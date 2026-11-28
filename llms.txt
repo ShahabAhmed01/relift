@@ -1,11 +1,11 @@
 # Relift
 
-Relift is a Rust CLI and Tauri desktop application for recovering deleted files from raw disk images and devices. Device scans open sources read-only. Recovery requires a separate destination that passes device-separation checks.
+Relift is a Rust CLI and Tauri desktop application for recovering deleted files from raw disk images and devices. Sources are opened read-only. Raw-device output separation is checked against physical-disk identity. For image files, sessions, reports, recovered files, and new images must use a different storage volume; Relift checks this and fails closed when it cannot identify either volume. It does not determine whether different volumes share a physical disk.
 
 - Repository: https://github.com/ShahabAhmed01/relift
 - Documentation: https://shahabahmed01.github.io/relift/
 - License: GPL-3.0-or-later
-- Status: v0.1.0 preview; synthetic-fixture validation only; release assets are unsigned.
+- Status: v1.0.0 stable release; synthetic-fixture validation only; release assets are unsigned and packaged application metadata still reports 0.1.0. No package-manager submission has been accepted.
 
 ## Repository references
 
@@ -17,4 +17,4 @@ Relift is a Rust CLI and Tauri desktop application for recovering deleted files 
 - [Verification record](https://github.com/ShahabAhmed01/relift/blob/main/docs/src/VERIFICATION.md)
 - [Threat model](https://github.com/ShahabAhmed01/relift/blob/main/docs/src/threat-model.md)
 
-Validation evidence currently comes from deterministic synthetic fixtures. The v0.1.0 release is a published prerelease, not a stable release. Do not claim real-media accuracy, stable release availability, signed artifacts, or package-manager installation.
+Validation evidence currently comes from deterministic synthetic fixtures. The v1.0.0 release is marked stable but unsigned. Do not claim real-media accuracy, signed artifacts, notarization, or package-manager availability.

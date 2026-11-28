@@ -15,7 +15,7 @@ use crate::candidate::DataLocation;
 use crate::error::{Error, Result};
 use crate::safety::{ensure_destination_directory, DestinationDirectory};
 use crate::session::{load_header, now_iso, CandidateReader, SessionHeader};
-use crate::source::SourceKind;
+use crate::source::{ensure_same_source, FileSource, ReadOnlySource, SourceKind};
 use crate::util::human_bytes;
 use crate::VERSION;
 
@@ -61,18 +61,40 @@ pub fn write_report(
     limit: usize,
 ) -> Result<ReportInfo> {
     let header = load_header(session_dir)?;
+    let source_handle = if header.source.kind == SourceKind::Image {
+        #[cfg(test)]
+        if header.source.path.starts_with("test-volume://") {
+            None
+        } else {
+            Some(FileSource::open(&header.source.path).map_err(|error| {
+                Error::UnsafeDestination(format!(
+                    "could not reopen the recorded image source {} to check report storage: {error}",
+                    header.source.path
+                ))
+            })?)
+        }
+        #[cfg(not(test))]
+        Some(FileSource::open(&header.source.path).map_err(|error| {
+            Error::UnsafeDestination(format!(
+                "could not reopen the recorded image source {} to check report storage: {error}",
+                header.source.path
+            ))
+        })?)
+    } else {
+        None
+    };
+    let safety_source = if let Some(opened) = &source_handle {
+        let current = opened.identity();
+        ensure_same_source(&header.source, &current)?;
+        current
+    } else {
+        header.source.clone()
+    };
     let parent = out
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let canonical_parent = if header.source.kind == SourceKind::RawDevice {
-        ensure_destination_directory(&header.source, parent)?
-    } else {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|source| Error::Io { offset: 0, source })?;
-        }
-        std::fs::canonicalize(parent).map_err(|source| Error::Io { offset: 0, source })?
-    };
+    let canonical_parent = ensure_destination_directory(&safety_source, parent)?;
     let name = out.file_name().ok_or_else(|| {
         Error::UnsafeDestination(format!(
             "report path {} does not name a file",
@@ -463,8 +485,9 @@ mod tests {
         let session = base.join("session");
         let identity = SourceIdentity {
             kind: SourceKind::Image,
-            path: "x.img".into(),
+            path: "test-volume://report-test.img".into(),
             device_id: None,
+            storage_id: None,
             size: 1,
             fingerprint: "c".repeat(64),
         };
@@ -501,6 +524,42 @@ mod tests {
                 assert!(text.contains("&lt;script&gt;"));
             }
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn report_refuses_output_on_image_source_volume_before_creating_file() {
+        let base =
+            std::env::temp_dir().join(format!("relift-report-same-volume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let image = base.join("source.img");
+        std::fs::write(&image, b"evidence image").unwrap();
+        let session = base.join("session");
+        let mut s = Session::create(
+            &session,
+            SourceIdentity {
+                kind: SourceKind::Image,
+                path: "test-volume://report-test.img".into(),
+                device_id: None,
+                storage_id: None,
+                size: 14,
+                fingerprint: "c".repeat(64),
+            },
+            SessionOptions::default(),
+        )
+        .unwrap();
+        s.finish(SessionStatus::Complete).unwrap();
+
+        let mut header = load_header(&session).unwrap();
+        header.source = FileSource::open(&image).unwrap().identity();
+        crate::session::save_header_to(&session, &header).unwrap();
+        let output = base.join("report.html");
+        let error = write_report(&session, ReportFormat::Html, &output, 0).unwrap_err();
+
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(error.to_string().contains("same storage volume"));
+        assert!(!output.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -6,16 +6,40 @@ Command: `cargo test --workspace --all-targets` (working tree with audit fixes)
 
 | Crate | Target | Result | Count |
 |-------|--------|--------|-------|
-| relift-core | lib unit tests | PASS | 93 |
-| relift-core | end_to_end integration | PASS | 11 |
+| relift-core | lib tests, including end-to-end fixtures | PASS | 117 |
 | relift-cli | lib unit tests | PASS | 8 |
 | relift-cli | contract integration | PASS | 5 |
-| relift-gui | lib unit tests | PASS | 2 |
+| relift-gui | lib unit tests | PASS | 5 |
 | relift-gui | main binary | PASS | 0 |
 | relift-testkit | lib unit tests | PASS | 2 |
 | relift-bench | main binary | PASS | 0 |
 
-**Total: 121 tests passed, 0 failed, 0 ignored.** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo doc --workspace --no-deps` also passed. Eight synthetic imaging tests cover resume after interruption with a torn map tail, changed-source refusal, unsampled source-prefix changes, modified partial-prefix refusal, hard-link alias refusals for the source and output files, and finishing the manifest after an interrupted final rename. A CLI contract test confirms the resume option is exposed. The fixtures remain synthetic; this run does not validate recovery accuracy on real media.
+**Total: 137 tests passed, 0 failed, 0 ignored.** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo doc --workspace --no-deps` also passed. Pagination tests cover global search/filter/sort, cursor navigation, invalid cursors, and a 250-row backend cap; selection tests cover streamed global rules, manual additions, and exclusions. Regression tests cover moved image paths, raw-device identity mismatch, and refusal to create session, report, imaging, or recovery output on the image source volume. The GUI recovery preflight also refuses a destination on the currently opened image volume before creating output directories. Image source volume identity and sampled fingerprint are captured from the opened read-only handle, and older session JSON remains readable. Imaging tests also cover resume after interruption with a torn map tail, changed-source refusal, unsampled source-prefix changes, modified partial-prefix refusal, hard-link alias refusals for the source and output files, and finishing the manifest after an interrupted final rename. Synthetic workflows use a test-only source adapter to model separate volumes; the real same-volume resolver is exercised on host paths. The fixtures remain synthetic; this run does not validate recovery accuracy on real media.
+
+`npm run check` and `npm run build` passed. `npm run tauri build` produced Windows x64 MSI and NSIS installers; they were built but not installed.
+
+Release metadata checks passed for the current source and the matching `v0.1.0` tag, and correctly rejected a `v1.0.0` mismatch and branch-triggered release. Six Node tests cover the release-overwrite guard, including API failures and malformed responses. The full `npm audit --audit-level=low` passed with zero known vulnerabilities. The release workflow itself was not executed against GitHub; it contains no local publish test.
+
+The pinned `cargo-cyclonedx` 0.5.10 generator was run locally against the
+workspace using CycloneDX 1.6 JSON, all features, and all target platforms.
+Both selected outputs parsed and passed checks for format, spec version,
+package identity, components, and dependency records: `relift-cli` contained
+95 components and 96 dependency entries; `relift-gui` contained 496 components
+and 497 dependency entries.
+The release workflow now uploads these as two separate assets and includes
+both in its 14-asset checksum set. This validates the generator commands and
+output shape locally, not the GitHub release workflow or upload permissions.
+
+## Generated large-session benchmark
+
+Command: `cargo bench -p relift-bench -- candidate_pages --sample-size 10 --measurement-time 1 --warm-up-time 1` (Windows x86_64, 2026-11-28; synthetic JSONL records)
+
+| Candidates | Global page query (median) | Global selection summary (median) |
+|---:|---:|---:|
+| 100,000 | 117 ms | 109 ms |
+| 500,000 | 585 ms | 542 ms |
+
+Each operation scans the candidate stream; elapsed time grows approximately linearly with row count. The page heap is capped at 250 candidate objects. This benchmark does not measure GUI rendering, process RSS, or selection-exception memory, and results are host-specific rather than product-wide performance claims.
 
 `cargo check -p relift-core --all-targets --target x86_64-unknown-linux-gnu` also passed. The whole-workspace Linux cross-check could not complete on this Windows host because the Tauri dependency `libdbus-sys` requires a Linux pkg-config/sysroot.
 

@@ -91,7 +91,11 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
 ## Recovery
 
 ### Destination safety
-- A destination on the same physical device as the source is refused.
+- For raw-device sources, session and recovery destinations on the same
+  physical disk are refused. For image-file sources, session, report, image,
+  and recovery outputs must use a different storage volume from the image.
+  This volume check does not determine whether two volumes share one physical
+  disk.
 - Network and FUSE destinations are allowed but atomicity is not guaranteed.
 
 ### Verification
@@ -114,8 +118,10 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
 - Completed sessions can be listed, recovered, and reported later. A cancelled
   or crashed scan can be continued with `relift scan --resume`; the checkpoint
   is volume-level, so the interrupted volume is rescanned from its start.
-- Recovery refuses a source whose size or fingerprint no longer matches the
-  identity recorded in the session. Scan resume applies the same check.
+- Recovery and scan resume require matching source kind, size, and sampled
+  fingerprint. Raw-device identity must also match; scans fail early when the
+  operating system cannot provide an identifier. Image paths may move if the
+  underlying image identity is unchanged.
 
 ## Performance
 

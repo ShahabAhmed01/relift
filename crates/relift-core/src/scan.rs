@@ -14,7 +14,7 @@ use crate::session::{
     load_header, now_iso, FilesystemReport, ManualVolume, Session, SessionHeader, SessionOptions,
     SessionStatus,
 };
-use crate::source::{ReadOnlySource, SourceKind};
+use crate::source::{ensure_raw_device_identified, ensure_same_source, ReadOnlySource};
 
 #[derive(Debug, Clone)]
 pub struct ScanRequest {
@@ -85,7 +85,9 @@ fn create_scan(
         volume_indices: request.volume_indices.clone(),
         manual_volume: request.manual_volume,
     };
-    let mut session = Session::create(&request.session_dir, src.identity(), options)?;
+    let identity = src.identity();
+    ensure_raw_device_identified(&identity)?;
+    let mut session = Session::create(&request.session_dir, identity, options)?;
     let desc = src.description();
     for w in &desc.warnings {
         session.header_mut().warnings.push(w.clone());
@@ -105,10 +107,10 @@ fn resume_scan(
 ) -> Result<SessionHeader> {
     let header = load_header(&request.session_dir)?;
     ensure_resumable(&header, src)?;
-    let stored = header.options.clone();
-    let mut session = Session::resume(&request.session_dir, header)?;
-
     let current = src.identity();
+    let stored = header.options.clone();
+    let mut session = Session::resume(&request.session_dir, header, &current)?;
+
     let recorded_path = session.header().source.path.clone();
     if current.path != recorded_path {
         let message = format!(
@@ -197,31 +199,7 @@ fn ensure_resumable(header: &SessionHeader, src: &dyn ReadOnlySource) -> Result<
         ));
     }
 
-    let current = src.identity();
-    let recorded = &header.source;
-    if current.kind != recorded.kind {
-        return Err(Error::SourceMismatch(format!(
-            "source kind changed from {:?} to {:?}",
-            recorded.kind, current.kind
-        )));
-    }
-    if current.size != recorded.size {
-        return Err(Error::SourceMismatch(format!(
-            "source size changed from {} to {} bytes",
-            recorded.size, current.size
-        )));
-    }
-    if current.fingerprint != recorded.fingerprint {
-        return Err(Error::SourceMismatch(
-            "source fingerprint does not match the session".into(),
-        ));
-    }
-    if current.kind == SourceKind::RawDevice && current.device_id != recorded.device_id {
-        return Err(Error::SourceMismatch(
-            "raw device identifier does not match the session".into(),
-        ));
-    }
-    Ok(())
+    ensure_same_source(&header.source, &src.identity())
 }
 
 fn scan_inner(
@@ -495,9 +473,13 @@ fn resolve_volumes(
 mod tests {
     use super::*;
     use crate::session::{load_header, SessionStatus};
-    use crate::source::FileSource;
+    use crate::source::{FileSource, SyntheticVolumeSource};
     use relift_testkit::{exfat_image, ext4_image, fat32_image, ntfs_image};
     use std::path::Path;
+
+    fn open_test_source(path: impl AsRef<Path>) -> SyntheticVolumeSource<FileSource> {
+        SyntheticVolumeSource::new(FileSource::open(path).unwrap())
+    }
 
     #[test]
     fn scans_fat32_fixture_into_a_session() {
@@ -507,7 +489,7 @@ mod tests {
         let image_path = dir.join("fat32.img");
         let fixture = fat32_image();
         std::fs::write(&image_path, fixture.image()).unwrap();
-        let src = FileSource::open(&image_path).unwrap();
+        let src = open_test_source(&image_path);
         let session_dir = dir.join("session");
         let request = ScanRequest::new(&session_dir);
         let mut progress = |_p: ScanProgress| {};
@@ -538,7 +520,7 @@ mod tests {
         let image_path = dir.join("exfat.img");
         let fixture = exfat_image();
         std::fs::write(&image_path, fixture.image()).unwrap();
-        let src = FileSource::open(&image_path).unwrap();
+        let src = open_test_source(&image_path);
         let session_dir = dir.join("session");
         let request = ScanRequest::new(&session_dir);
         let mut progress = |_p: ScanProgress| {};
@@ -581,7 +563,7 @@ mod tests {
         let image_path = dir.join("ntfs.img");
         let fixture = ntfs_image();
         std::fs::write(&image_path, fixture.image()).unwrap();
-        let src = FileSource::open(&image_path).unwrap();
+        let src = open_test_source(&image_path);
         let session_dir = dir.join("session");
         let request = ScanRequest::new(&session_dir);
         let mut progress = |_p: ScanProgress| {};
@@ -621,7 +603,7 @@ mod tests {
         let image_path = dir.join("ext4.img");
         let fixture = ext4_image();
         std::fs::write(&image_path, fixture.image()).unwrap();
-        let src = FileSource::open(&image_path).unwrap();
+        let src = open_test_source(&image_path);
         let session_dir = dir.join("session");
         let request = ScanRequest::new(&session_dir);
         let mut progress = |_p: ScanProgress| {};
@@ -735,7 +717,7 @@ mod tests {
         let dir = temp_dir("resume-carve");
         let fixture = fat32_image();
         let image = write_image(&dir, "fat32.img", fixture.image());
-        let src = FileSource::open(&image).unwrap();
+        let src = open_test_source(&image);
 
         let fresh_dir = dir.join("fresh");
         let mut fresh_req = ScanRequest::new(&fresh_dir);
@@ -818,7 +800,7 @@ mod tests {
         let dir = temp_dir("resume-volumes");
         let (disk, second_start) = two_volume_exfat_image();
         let image = write_image(&dir, "disk.img", &disk);
-        let src = FileSource::open(&image).unwrap();
+        let src = open_test_source(&image);
 
         let fresh_dir = dir.join("fresh");
         let mut noop = |_p: ScanProgress| {};
@@ -868,7 +850,7 @@ mod tests {
         let dir = temp_dir("resume-mismatch");
         let fixture = exfat_image();
         let image = write_image(&dir, "original.img", fixture.image());
-        let src = FileSource::open(&image).unwrap();
+        let src = open_test_source(&image);
 
         let session_dir = dir.join("session");
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -885,7 +867,7 @@ mod tests {
         let mut other = fixture.image().to_vec();
         other[0x100] ^= 0xFF;
         let other_path = write_image(&dir, "other.img", &other);
-        let other_src = FileSource::open(&other_path).unwrap();
+        let other_src = open_test_source(&other_path);
 
         let mut resume_req = ScanRequest::new(&session_dir);
         resume_req.resume = true;
@@ -906,7 +888,7 @@ mod tests {
         let dir = temp_dir("resume-complete");
         let fixture = exfat_image();
         let image = write_image(&dir, "exfat.img", fixture.image());
-        let src = FileSource::open(&image).unwrap();
+        let src = open_test_source(&image);
         let session_dir = dir.join("session");
         let mut noop = |_p: ScanProgress| {};
         let header = run_scan(&src, &ScanRequest::new(&session_dir), &mut noop).unwrap();
@@ -924,7 +906,7 @@ mod tests {
         let dir = temp_dir("resume-no-checkpoint");
         let fixture = exfat_image();
         let image = write_image(&dir, "exfat.img", fixture.image());
-        let src = FileSource::open(&image).unwrap();
+        let src = open_test_source(&image);
         let session_dir = dir.join("session");
         let mut noop = |_p: ScanProgress| {};
         run_scan(&src, &ScanRequest::new(&session_dir), &mut noop).unwrap();

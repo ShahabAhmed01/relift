@@ -695,8 +695,12 @@ pub fn check_raw_image_destination(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::FileSource;
+    use crate::source::{FileSource, SyntheticVolumeSource};
     use std::fs;
+
+    fn open_test_source(path: impl AsRef<Path>) -> SyntheticVolumeSource<FileSource> {
+        SyntheticVolumeSource::new(FileSource::open(path).unwrap())
+    }
 
     #[test]
     fn image_roundtrip_and_manifest() {
@@ -706,7 +710,7 @@ mod tests {
         let src_path = dir.join("src.img");
         let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         fs::write(&src_path, &data).unwrap();
-        let src = FileSource::open(&src_path).unwrap();
+        let src = open_test_source(&src_path);
         let dest = dir.join("copy.img");
         let mut progress = |_a: u64, _b: u64| {};
         let result = create_image(&src, &dest, &ImageOptions::default(), &mut progress).unwrap();
@@ -720,6 +724,34 @@ mod tests {
     }
 
     #[test]
+    fn image_copy_refuses_output_on_the_source_volume_before_creating_files() {
+        let dir =
+            std::env::temp_dir().join(format!("relift-image-same-volume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("source.img");
+        fs::write(&source_path, b"source bytes").unwrap();
+        let source = FileSource::open(&source_path).unwrap();
+        let destination = dir.join("copy.img");
+        let mut progress = |_done: u64, _total: u64| {};
+
+        let error = create_image(
+            &source,
+            &destination,
+            &ImageOptions::default(),
+            &mut progress,
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(!destination.exists());
+        assert!(!dir.join("copy.img.partial").exists());
+        assert!(!dir.join("copy.img.relift-map.jsonl").exists());
+        assert_eq!(fs::read(&source_path).unwrap(), b"source bytes");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn existing_manifest_is_never_overwritten() {
         let dir = std::env::temp_dir().join(format!(
             "relift-image-manifest-collision-{}",
@@ -729,7 +761,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("source.img");
         fs::write(&src_path, b"source bytes").unwrap();
-        let source = FileSource::open(&src_path).unwrap();
+        let source = open_test_source(&src_path);
         let destination = dir.join("copy.img");
         let manifest = manifest_path(&destination);
         fs::write(&manifest, b"keep this file").unwrap();
@@ -758,7 +790,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("source.img");
         fs::write(&src_path, b"source bytes").unwrap();
-        let source = FileSource::open(&src_path).unwrap();
+        let source = open_test_source(&src_path);
         let root = DestinationDirectory::open(&dir.canonicalize().unwrap()).unwrap();
         let partial_name = PathBuf::from("copy.img.partial");
         let final_name = PathBuf::from("copy.img");
@@ -797,7 +829,7 @@ mod tests {
             cancelled,
             ..ImageOptions::default()
         };
-        let source = FileSource::open(source_path).unwrap();
+        let source = open_test_source(source_path);
         let mut progress = |done: u64, _total: u64| {
             if done >= COPY_BLOCK as u64 {
                 options.cancelled.store(true, Ordering::Relaxed);
@@ -824,7 +856,7 @@ mod tests {
             .write_all(b"{\"record\":\"checkpoint\"")
             .unwrap();
 
-        let source = FileSource::open(&source_path).unwrap();
+        let source = open_test_source(&source_path);
         let options = ImageOptions {
             resume: true,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -855,7 +887,7 @@ mod tests {
         changed[0] ^= 0xff;
         fs::write(&source_path, changed).unwrap();
 
-        let source = FileSource::open(&source_path).unwrap();
+        let source = open_test_source(&source_path);
         let options = ImageOptions {
             resume: true,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -890,7 +922,7 @@ mod tests {
         let source_file = fs::File::create(&source_path).unwrap();
         source_file.set_len(source_len).unwrap();
         drop(source_file);
-        let source = FileSource::open(&source_path).unwrap();
+        let source = open_test_source(&source_path);
         let mut source_file = fs::OpenOptions::new()
             .write(true)
             .open(&source_path)
@@ -947,7 +979,7 @@ mod tests {
         partial_bytes[0] ^= 0xff;
         fs::write(&partial, partial_bytes).unwrap();
 
-        let source = FileSource::open(&source_path).unwrap();
+        let source = open_test_source(&source_path);
         let options = ImageOptions {
             resume: true,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -973,7 +1005,7 @@ mod tests {
         let map_path = dir.join("copy.img.relift-map.jsonl");
         fs::write(&source_path, b"read-only source bytes").unwrap();
         fs::hard_link(&source_path, &partial_path).unwrap();
-        let source = FileSource::open(&source_path).unwrap();
+        let source = open_test_source(&source_path);
         let root = DestinationDirectory::open(&dir.canonicalize().unwrap()).unwrap();
         let mut map = root
             .create_new_file(Path::new("copy.img.relift-map.jsonl"))
@@ -1011,7 +1043,7 @@ mod tests {
         fs::write(&source_path, source_bytes).unwrap();
         fs::write(&partial_path, b"partial image").unwrap();
         fs::hard_link(&source_path, &map_path).unwrap();
-        let source = FileSource::open(&source_path).unwrap();
+        let source = open_test_source(&source_path);
 
         let options = ImageOptions {
             resume: true,
@@ -1038,7 +1070,7 @@ mod tests {
         let partial_path = dir.join("copy.img.partial");
         let map_path = dir.join("copy.img.relift-map.jsonl");
         fs::write(&source_path, b"read-only source bytes").unwrap();
-        let source = FileSource::open(&source_path).unwrap();
+        let source = open_test_source(&source_path);
         let root = DestinationDirectory::open(&dir.canonicalize().unwrap()).unwrap();
         let mut map = root
             .create_new_file(Path::new("copy.img.relift-map.jsonl"))
@@ -1075,7 +1107,7 @@ mod tests {
             .map(|index| (index % 239) as u8)
             .collect();
         fs::write(&source_path, &data).unwrap();
-        let source = FileSource::open(&source_path).unwrap();
+        let source = open_test_source(&source_path);
         let root = DestinationDirectory::open(&dir.canonicalize().unwrap()).unwrap();
         let partial_name = PathBuf::from("copy.img.partial");
         let map_name = PathBuf::from("copy.img.relift-map.jsonl");

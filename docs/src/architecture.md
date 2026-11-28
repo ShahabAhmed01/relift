@@ -71,10 +71,14 @@ start; there is no chunk-level checkpoint.
 The recovery path opens and validates the source, compares its identity with
 the session, validates the destination, then writes only under the selected
 destination directory. Destination handling uses anchored directory handles,
-no-follow path traversal, and collision-safe file creation/finalization. On
-supported platforms, same-device destinations are rejected; cases whose
-physical backing cannot be proven fail closed. Platform details and remaining
-limits are in [`GAP_REPORT.md`](GAP_REPORT.md).
+no-follow path traversal, and collision-safe file creation/finalization. For
+raw-device sources, supported platforms reject same-device destinations and
+fail closed when physical backing cannot be proven. For image-file sources,
+session, recovery, report, and image destinations must resolve to a different
+storage volume; the check fails closed when either volume cannot be identified.
+This image-file check identifies volumes, not the physical disk underneath
+each volume. Platform details and remaining limits are in
+[`GAP_REPORT.md`](GAP_REPORT.md).
 
 Recovered files are re-read and SHA-256 checked by default. `--no-verify`
 disables this post-write check. The `image` command copies from a read-only

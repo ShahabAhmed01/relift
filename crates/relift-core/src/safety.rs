@@ -3,10 +3,9 @@
 //! Two independent rules are enforced here:
 //!
 //! 1. Recovery output must not be written back onto the evidence media. For a
-//!    disk image this means "not the same file". For a raw device it means "not
-//!    a volume on the same physical disk". The raw-device check fails closed:
-//!    if the platform cannot prove the destination is on a different disk,
-//!    recovery refuses and asks the user to image the device first.
+//!    disk image this means a different storage volume. For a raw device it
+//!    means a volume on a different physical disk. Both checks fail closed if
+//!    the platform cannot establish the relationship.
 //! 2. Names from damaged filesystems are untrusted. Every output component is
 //!    sanitized, reserved device names are escaped, traversal components are
 //!    removed, and the final path is confined to the destination root.
@@ -33,8 +32,9 @@ pub const MAX_PATH_DEPTH: usize = 12;
 /// Validate a destination directory and prove it is separate from the source.
 ///
 /// The directory must already exist. It is canonicalized before checks. For
-/// raw devices the platform-specific disk mapping is verified; see the module
-/// documentation for the fail-closed policy.
+/// image files the source and destination storage volumes are compared. For
+/// raw devices the platform-specific physical-disk mapping is verified. Both
+/// checks fail closed when storage cannot be identified.
 pub fn validate_destination(source: &SourceIdentity, dest: &Path) -> Result<PathBuf> {
     let meta = fs::metadata(dest).map_err(|e| {
         Error::UnsafeDestination(format!(
@@ -57,26 +57,54 @@ pub fn validate_destination(source: &SourceIdentity, dest: &Path) -> Result<Path
 
     match source.kind {
         SourceKind::Image => {
-            let source_path = fs::canonicalize(&source.path).map_err(|e| {
-                Error::UnsafeDestination(format!(
-                    "could not canonicalize source {}: {e}",
-                    source.path
-                ))
-            })?;
-            if canonical == source_path {
-                return Err(Error::UnsafeDestination(
-                    "destination is the source image itself".into(),
-                ));
-            }
-            // Writing next to the image is allowed; every output file is opened
-            // with create_new and a unique name, so the image itself can never
-            // be overwritten by a colliding recovered filename.
+            image_destination_is_separate(source, &canonical)?;
         }
         SourceKind::RawDevice => {
             raw_destination_is_separate(&source.path, &canonical)?;
         }
     }
     Ok(canonical)
+}
+
+fn image_destination_is_separate(source: &SourceIdentity, destination: &Path) -> Result<()> {
+    // Test-only sources use this URI to model a separately mounted evidence
+    // volume. It is not accepted by FileSource and does not exist in release
+    // builds; safety tests use ordinary paths to exercise the real resolver.
+    #[cfg(test)]
+    if source.path.starts_with("test-volume://") {
+        return Ok(());
+    }
+
+    let source_volume = source.storage_id.as_deref().ok_or_else(|| {
+        Error::UnsafeDestination(format!(
+            "the opened image source {} has no supported storage-volume identifier; refusing to write",
+            source.path
+        ))
+    })?;
+    let destination_volume = crate::source::storage_id_from_path(destination).ok_or_else(|| {
+        Error::UnsafeDestination(format!(
+            "the storage volume for destination {} cannot be identified; refusing to write",
+            destination.display()
+        ))
+    })?;
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (source_volume, destination_volume);
+        return Err(Error::UnsafeDestination(format!(
+            "image source and destination volume separation is not implemented on this platform ({} -> {})",
+            source.path,
+            destination.display()
+        )));
+    }
+
+    if source_volume == destination_volume {
+        return Err(Error::UnsafeDestination(format!(
+            "destination {} is on the same storage volume as evidence image {}; choose a destination on a different volume",
+            destination.display(),
+            source.path
+        )));
+    }
+    Ok(())
 }
 
 /// Validate a destination path without creating it. If some trailing
@@ -1555,7 +1583,7 @@ mod tests {
     }
 
     #[test]
-    fn image_destination_inside_source_parent_is_allowed_but_same_file_is_not() {
+    fn image_destination_on_source_volume_is_refused() {
         let dir = std::env::temp_dir().join(format!("relift-safety-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1567,11 +1595,48 @@ mod tests {
             kind: SourceKind::Image,
             path: image.to_string_lossy().to_string(),
             device_id: None,
+            storage_id: crate::source::storage_id_from_file(&File::open(&image).unwrap()),
             size: 1,
             fingerprint: "f".repeat(64),
         };
-        assert!(validate_destination(&identity, &out).is_ok());
-        assert!(validate_destination(&identity, &dir).is_ok());
+        assert!(matches!(
+            validate_destination(&identity, &out),
+            Err(Error::UnsafeDestination(_))
+        ));
+        assert!(matches!(
+            validate_destination(&identity, &dir),
+            Err(Error::UnsafeDestination(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_destination_fails_closed_without_a_source_volume_identifier() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-safety-missing-volume-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("source.img");
+        fs::write(&image, b"x").unwrap();
+        let destination = dir.join("out");
+        fs::create_dir_all(&destination).unwrap();
+        let identity = SourceIdentity {
+            kind: SourceKind::Image,
+            path: image.to_string_lossy().to_string(),
+            device_id: None,
+            storage_id: None,
+            size: 1,
+            fingerprint: "f".repeat(64),
+        };
+
+        let error = validate_destination(&identity, &destination).unwrap_err();
+
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(error
+            .to_string()
+            .contains("no supported storage-volume identifier"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -25,15 +25,15 @@ This produces Windows MSI and NSIS installers in `target/release/bundle/`.
 
 ## Prebuilt Binaries
 
-Prebuilt binaries are available on the [Releases page](https://github.com/ShahabAhmed01/relift/releases). The v0.1.0 preview includes:
+The [v1.0.0 stable release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0) includes:
 
-- Windows: MSI and NSIS installers (x86_64)
-- macOS: x86_64 and arm64 bundles
-- Linux: x86_64 and ARM64 CLI archives
-- SHA256SUMS manifest for all assets
+- Windows: MSI and NSIS installers plus a CLI archive (x86_64)
+- macOS: universal GUI bundle plus x86_64 and arm64 CLI archives
+- Linux: AppImage, deb, and rpm packages plus x86_64 and ARM64 CLI archives
+- `SHA256SUMS` manifest for the release assets
 
-All preview assets are unsigned; hashes detect byte mismatches but do not authenticate the publisher.
+All assets are unsigned and macOS bundles are not notarized; hashes detect byte mismatches but do not authenticate the publisher. The release tag is `v1.0.0`, while packaged application metadata remains `0.1.0`.
 
 ## Package Managers
 
-Package-manager manifests (Homebrew, winget, Scoop, AUR, Flatpak, Snap) are templates and have not yet been submitted to upstream repositories.
+No package-manager submission is currently accepted. Homebrew, Scoop, and Flathub PRs are closed unmerged; winget has an open PR with validation and CLA blockers. AUR and Snap have not been submitted. See [submission status](../../SUBMISSION_GUIDE.md) for links and details.

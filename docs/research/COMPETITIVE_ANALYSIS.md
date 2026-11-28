@@ -1,53 +1,172 @@
-# Open source recovery landscape and Relift gaps
+# Recovery software landscape and product implications
 
 **Reviewed:** 2026-11-28
+**Scope:** Representative primary-source desk research. This is not an
+exhaustive market census, a test of competing products, or a head-to-head
+recovery benchmark. Feature summaries reflect vendor/project documentation
+linked below and may change. No shared real-media corpus was used.
 
-**Scope:** Representative public projects and their documented behavior. This is not an exhaustive GitHub census or a head-to-head recovery benchmark. Product claims below come from the linked primary project documentation. Relift has not been tested against a shared real-media corpus.
+## Recovery products
 
-## Projects that define useful baselines
+| Product | Availability and workflow | Documented strengths | Practical lesson for Relift |
+|---|---|---|---|
+| [TestDisk / PhotoRec](https://www.cgsecurity.org/testdisk_doc/presentation.html) | Free, open source, Windows/macOS/Linux; separate partition-repair and file-carving tools | PhotoRec supports selecting formats, resuming recovery, and warns that fragmented files may be incomplete. It can recover content without original names or directory structure. | Keep name/path recovery and carving distinct. Preserve resume and format selection, but gate emitted candidates on structural validators and disclose fragmentation limits. |
+| [RecovMe](https://github.com/trevnedai/recovme) | Free, GPL-3.0 project with GUI and CLI workflows around established recovery utilities | Combines a metadata-oriented quick path with a deeper carving workflow and additional device-specific workflows. | A clear sequence across existing tools can reduce user effort. Do not bundle or call external engines until license, provenance, platform, and source-safety boundaries are reviewed. |
+| [Windows File Recovery](https://support.microsoft.com/en-us/windows/experience/backup-recovery/windows-file-recovery) | Free Microsoft Store command-line app for Windows 10/11; source and destination drives must differ | Provides Regular and Extensive modes with path/name filters; non-NTFS filesystems require Extensive mode. | Short source-to-destination commands and named modes are easy to explain. Relift can make safety and scan choices more legible while keeping a cross-platform CLI. |
+| [Recuva](https://www.ccleaner.com/recuva/download) | Windows GUI; free and paid editions are listed for home use | Offers a focused consumer recovery workflow; vendor feature table lists virtual hard-drive support and automatic updates in paid editions. | Make scan state and recoverability understandable to non-specialists. Keep Relift local and avoid implying a scan result guarantees intact file contents. |
+| [DMDE](https://dmde.com/manual/editions.html) | Windows, macOS, Linux, and DOS product; free edition with limits and paid licenses | The free edition includes basic features and allows up to 4,000 files per recovery operation from the active panel. Paid editions add, among other things, nested-directory restoration and resumable multi-pass disk copying. | State edition limits plainly and make large result sets manageable. Separate disk acquisition features from deleted-file recovery. |
+| [R-Studio](https://www.r-studio.com/Unformat_Help/r-studiofeat.html?nav=index) | Commercial recovery products for Windows, macOS, and Linux, plus a service-oriented edition | Its feature documentation covers advanced filesystem recovery, RAID, network recovery, disk images, and bad-sector controls. | Professional workflows have substantial breadth. Relift should prioritize tested use cases and honest support boundaries instead of copying a long feature checklist. |
 
-| Project | Main strength | What Relift should learn from it |
+## Evidence-based capability comparison
+
+`Documented` means the linked primary source describes the capability; it does
+not mean that Relift independently validated the competitor. `Partial` means
+the feature is present with a stated limit. `Not a focus / not established`
+avoids inferring absence from a feature page that does not discuss it.
+
+| Product | Cost and platforms | Metadata and original paths | Signature carving | Imaging / failing-media workflow | Comparative quality evidence |
+|---|---|---|---|---|---|
+| **Relift** | Free, GPL-3.0-or-later; Windows, macOS, Linux releases | Partial: deterministic fixtures for FAT, exFAT, NTFS, ext2/3/4; HFS+, APFS, Btrfs, XFS probes only | Validator-gated candidates; 153 registry identifiers, including marker-only entries | Partial: raw imaging and durable prefix resume; no unreadable-range map, retries, or multi-pass recovery | Synthetic fixtures only; no real-media accuracy study; GUI uses bounded candidate pages; a local 500k-row backend query measured 585 ms, while full GUI response and memory remain unmeasured |
+| **TestDisk / PhotoRec** | Free, open source; Windows, macOS, Linux | TestDisk supports filesystem-oriented undelete/copy workflows. PhotoRec carving does not preserve original filenames or directory structure. | PhotoRec documents more than 480 extensions across about 300 file families, format selection, and resume | Not the primary bad-media imaging workflow | Long-established upstream project; not run against Relift's fixtures |
+| **RecovMe** | Free, GPL-3.0 project; GUI and CLI | Quick metadata-oriented workflow through established tools | Deep workflow coordinates PhotoRec | Adds other device-specific workflows; not compared as an imager | No shared corpus or independent run in this review |
+| **Windows File Recovery** | Free Microsoft Store app; Windows 10/11 CLI | Regular/Extensive modes with path/name filters; non-NTFS requires Extensive | Extensive mode is documented for broader recovery; no validator comparison performed | Not a disk-imaging tool | No shared corpus or independent run in this review |
+| **Recuva** | Free home-use edition and paid tiers; Windows | Consumer deleted-file recovery workflow | Vendor page lists advanced file recovery; no validator coverage comparison performed | Vendor lists virtual hard-drive support in paid tiers; not an acquisition comparison | No shared corpus or independent run in this review |
+| **DMDE** | Free edition with limits; paid licenses; Windows, macOS, Linux, DOS | Filesystem-oriented recovery; free edition permits up to 4,000 files per recovery operation from the active panel | Not rated from the reviewed edition page | Paid Professional features include logs, resumable disk copying, and multiple passes | No shared corpus or independent run in this review |
+| **R-Studio** | Commercial products; Windows, macOS, Linux | Broad professional recovery feature set | Not rated from the reviewed feature page | Vendor documentation includes disk images and bad-sector controls | No shared corpus or independent run in this review |
+
+### Assessment method and limits
+
+The comparison prioritizes user-visible capabilities that can be supported by
+official project/vendor documentation. It does not assign a weighted numeric
+score: recovery accuracy, real-world reliability, performance, accessibility,
+security practice, and install quality were not measured under common
+conditions. Scoring those dimensions from feature pages or source inspection
+alone would create false precision. A future score should follow a published
+corpus, test protocol, hardware profile, clean-install matrix, and security
+review shared across the compared products.
+
+Evidence-backed Relift strengths are its free GPL license, local/offline
+workflow, explicit read-only source abstraction, raw-device destination
+checks, output verification, and tests that compare synthetic recovered bytes
+with fixture ground truth. Limits are material: no real-media accuracy data,
+image-file output separation has only synthetic and local-host coverage, only
+partial filesystem and format validation, and incomplete bad-sector imaging. A local generated-candidate
+benchmark measured backend query time; full GUI responsiveness and process
+memory at large session sizes remain unmeasured.
+Established alternatives remain stronger in mature partition workflows,
+carving breadth, professional filesystem/RAID recovery, and recovery from
+failing media. Relift's full-screen response time and memory use at large
+session sizes are not measured. No overall superiority claim is supported.
+
+## Lessons adopted, deferred, and rejected
+
+- **Retained and reinforced:** Keep the quick metadata path and deeper carving
+  path easy to select; report resume boundaries; keep original filesystem names
+  distinct from carved output; expose confidence and validator evidence. These
+  capabilities already exist in Relift and this research supports preserving
+  them while documenting their limits.
+- **Retained as a safety boundary:** TestDisk's partition repair and commercial
+  tools' repair-oriented features are outside Relift's source-read-only model.
+  Do not add in-place filesystem or partition repair.
+- **Deferred:** Do not bundle PhotoRec, The Sleuth Kit, or another external
+  engine until license compatibility, binary provenance, dependency updates,
+  output attribution, and read-only behavior are reviewed. RecovMe is useful as
+  a workflow example, but its orchestration does not by itself justify adding
+  more runtime engines.
+- **Rejected:** Do not turn the 153 registered identifiers into a headline
+  claim of 153 equally supported formats, or score Relift above competitors
+  using undocumented feature counts. Current validator coverage and fixture
+  evidence vary materially.
+- **Deferred until evidence exists:** Do not publish speed or accuracy
+  superiority claims without running all tools on the same legal corpus and
+  disclosed hardware.
+
+## Prioritized product work
+
+| Priority | Improvement | Acceptance evidence |
 |---|---|---|
-| [TestDisk and PhotoRec](https://github.com/cgsecurity/testdisk) | Partition and boot-sector recovery; PhotoRec carving across hundreds of format families; Windows, Linux and macOS support | Partition discovery and filesystem breadth are mature domains. PhotoRec documents per-format selection, free-space-only scans, resuming interrupted recovery, and the limits of fragmented-file carving. Relift should grow format coverage only with validators and ground-truth fixtures. |
-| [GNU ddrescue](https://www.gnu.org/software/ddrescue/manual/ddrescue_manual.html) | Resilient acquisition of failing media using a persistent mapfile, resumable passes and selective retries | Relift now resumes interrupted copies from checksummed prefix checkpoints. Its next imaging gaps are unreadable-range accounting, sector retries, multiple passes, and ddrescue map interoperability. |
-| [The Sleuth Kit](https://github.com/sleuthkit/sleuthkit) | Reusable forensic filesystem analysis libraries and command-line tools | Mature engines can extend filesystem support faster than writing many new parsers. Any integration needs a careful license, packaging, source-safety and evidence-provenance review. |
-| [RecovMe](https://github.com/trevnedai/recovme) | Open-source GUI and CLI orchestration around established recovery engines | A product can provide a coherent workflow by coordinating proven tools instead of cloning every parser. Relift can retain its native engine while adding opt-in adapters where the license and security boundary permit. |
-| [Foremost](https://github.com/korczis/foremost) | Small, configurable header/footer data carving utility | User-defined signatures and clear per-format controls are useful, but a header/footer match alone is weak recovery evidence. Any custom format support should expose validation strength and avoid presenting unvalidated bytes as verified. |
+| P1 | Validate large-session GUI responsiveness and memory | Backend pagination and global selection correctness are covered on generated 500,000-row data; local query timing is recorded. Measure full Tauri response time, process RSS, and manual-exception memory before making a GUI scale claim |
+| P1 | Align release and package metadata; exercise clean install/uninstall | Versioned source and manifests match an actual release; clean install evidence per claimed OS; signatures/provenance where available |
+| P1 | Build a redistributable real-media validation corpus | Published ground truth, provenance, hashes, false-positive and byte-accuracy results |
+| P2 | Add unreadable-range tracking, bounded retries, multi-pass imaging, and an interchange format | Fault-injection tests on synthetic sources plus compatibility tests; no source writes |
+| P2 | Expand metadata recovery through native parsers or reviewed adapters | License/supply-chain review and fixture coverage before a filesystem is described as supported |
 
-PhotoRec documents more than 480 extensions across roughly 300 file families, supports selecting formats, and warns that fragmentation can make carved files incomplete. TestDisk documents partition recovery and undelete workflows across several filesystem families. GNU ddrescue's mapfile records which areas have been copied or remain problematic so a run can continue without rereading successful regions. These are source-documented capabilities, not Relift benchmark results.
+The image-file output-volume check is implemented in the current working tree.
+Cross-platform runtime validation and real-media validation remain open.
 
-## Relift as implemented in this checkout
+PhotoRec's official documentation lists more than 480 extensions across about
+300 file families. This is a project-published coverage figure, not an
+independent quality measure. DMDE's recovery limit is stated in its own edition
+documentation. Recuva's edition and feature details come from its vendor page.
+No speed, accuracy, or safety ranking is implied by this table.
 
-- The Rust workspace has a shared recovery core, CLI, Tauri/Svelte GUI, fixture toolkit and benchmarks.
-- The source abstraction has no write operation. Raw-device destination checks reject destinations whose physical backing cannot be proven separate.
-- Metadata recovery is end-to-end fixture-tested for FAT12/16/32, exFAT, NTFS and ext2/3/4. HFS+, APFS, Btrfs and XFS remain experimental; their detection fixtures do not prove deleted-file recovery.
-- The carver registry contains 153 format identifiers. Some registry entries are markers without an emitting validator; the number 153 is not a count of equally mature or end-to-end-tested formats. Candidates are emitted only when their format validator accepts the structure.
-- Scan sessions resume at volume checkpoints. Imaging resumes at 256 MiB durable prefix checkpoints by default, verifies the partial prefix against the current source, and truncates uncheckpointed output. This re-reads the checkpointed range on resume. Scan-session identity still uses sampled blocks, so a change in an unsampled region may not be detected there.
-- Recovery verifies output bytes by default. `relift verify` independently streams SHA-256 checks and confines output paths to the session's recorded destination.
-- `relift partitions-scan` looks for known filesystem signatures and probes candidates. Its estimates are leads for inspection, not proof of a recoverable partition or a write-ready partition table.
-- Virtual-disk and forensic-image commands are not end-to-end scan support. Some readers are incomplete, some formats return `NotImplemented`, and `open_source` still reads regular raw image files and raw devices.
-- TOML settings apply to scan, list and recover; unknown config keys and invalid defaults are rejected.
+## Adjacent tools and capabilities
 
-The support boundary and validation evidence are maintained in the [support matrix](../src/support-matrix.md), [verification record](../src/VERIFICATION.md), and [claims ledger](../src/claims-ledger.md).
+| Project | Role | Relevant capability | Integration consideration |
+|---|---|---|---|
+| [GNU ddrescue](https://www.gnu.org/software/ddrescue/manual/ddrescue_manual.html) | Disk acquisition, not deleted-file recovery | Persistent mapfile, resumable copying, bad-area handling, and selective retries/passes | Relift imaging currently checkpoints a durable copied prefix. It lacks unreadable-range accounting, retry passes, and mapfile interoperability. |
+| [The Sleuth Kit](https://github.com/sleuthkit/sleuthkit) | Forensic filesystem analysis library and command-line tools | Mature filesystem analysis used by other forensic workflows | Review licenses component by component, along with binary provenance, result attribution, packaging, and read-only guarantees before any adapter. |
+| [Foremost](https://github.com/korczis/foremost) | Configurable command-line file carving | Header/footer signature rules and configurable formats | A signature match alone is weak evidence. Preserve Relift's validator requirement and distinguish confidence levels. |
 
-## What Relift should add next
+## Relift's current position
 
-1. **Complete bad-sector-aware imaging.** Add unreadable-range accounting, bounded sector retries, multi-pass recovery and ddrescue map import/export. Keep the source handle read-only and require a separate destination before the first write.
-2. **A real-media validation corpus.** Obtain legally redistributable or user-generated fixtures with known ground truth. Record source provenance, filesystem, deletion method, expected bytes and hashes. Publish false-positive, byte-accuracy and path/name recovery results.
-3. **Broader metadata support through maintained engines.** Prototype an optional Sleuth Kit adapter for filesystems Relift does not implement. Verify license compatibility, binary provenance, no-write behavior, and a clear distinction between native and delegated results before shipping it.
-4. **Safer partition workflows.** Improve lost-partition candidate validation, size confidence and user review. Never silently write a reconstructed partition table.
-5. **Honest parser coverage.** Track registered signatures, validators, positive fixtures, malformed-input fixtures and real-corpus validation as separate measures. Prefer fewer well-validated formats over a large headline count.
-6. **Operational usability.** Add bounded-memory candidate pagination to the GUI/CLI, clear cancellation and resume semantics, exportable scan diagnostics, and signed reproducible release artifacts.
+- Rust workspace with one shared recovery core, CLI, Tauri/Svelte desktop app,
+  synthetic fixture toolkit, and benchmark crate.
+- Source reads are exposed through a read-only abstraction. Raw-device recovery
+  destinations are checked against physical-device identity and fail closed
+  when separation cannot be established. For image files, the current code
+  checks that output uses a different storage volume from the source image and
+  fails closed when volume identity is unavailable. It does not establish
+  whether separate volumes share one physical disk.
+- Metadata recovery has deterministic end-to-end fixture coverage for FAT,
+  exFAT, NTFS, and ext2/3/4. HFS+, APFS, Btrfs, and XFS are experimental; probe
+  fixtures do not establish deleted-file recovery.
+- The carver registry has 153 format identifiers. This includes marker-only
+  entries; it is not a count of mature or independently tested formats.
+  Candidates are emitted only where a format validator accepts them.
+- Scan sessions resume at volume checkpoints. Imaging resumes from checksummed
+  prefix checkpoints. A checkpointed prefix is reread and compared on resume;
+  bad-sector retry passes are not implemented.
+- Recovery verifies output bytes by default. `relift verify` independently
+  streams SHA-256 checks and confines paths to the session's recorded output.
+- Virtual/forensic image inspection is partial and is not integrated with
+  scanning. The scan source supports raw image files and raw devices.
 
-These are ranked by recovery risk reduction and user value. They are roadmap items, not current features. No comparative accuracy or speed claim is justified until Relift and peer tools are run on the same published corpus and hardware.
+See the [support matrix](../src/support-matrix.md),
+[verification record](../src/VERIFICATION.md), and
+[claims ledger](../src/claims-ledger.md) for evidence and limits.
 
-## References
+## Highest-value product lessons
 
-- [PhotoRec documentation](https://github.com/cgsecurity/testdisk_documentation/blob/master/photorec.rst)
+1. **Prioritize trustworthy outcomes.** Grow format coverage only with
+   validators, malformed-input tests, and fixtures with known expected bytes.
+2. **Improve acquisition resilience.** Add explicit unreadable-range records,
+   bounded retries, multi-pass imaging, and a documented interchange format
+   before claiming parity with ddrescue-style rescue workflows.
+3. **Make large scans usable.** Add bounded-memory candidate pagination and
+   preserve global filtering/sorting semantics across pages.
+4. **Build a legal real-media corpus.** Record source provenance, filesystem,
+   deletion method, expected names/bytes, and hashes; publish false-positive,
+   byte-accuracy, and metadata-recovery results.
+5. **Close the image-output safety gap.** Prove image scan session/output
+   separation across supported operating systems, or fail closed when the
+   physical backing cannot be established.
+6. **Review integrations deliberately.** Prototype external filesystem engines
+   only after licensing, supply-chain provenance, and read-only behavior are
+   demonstrated.
+
+These are roadmap recommendations. No integration or comparative performance
+result is claimed here.
+
+## Sources
+
 - [PhotoRec user manual](https://www.cgsecurity.org/testdisk_doc/photorec.html)
-- [TestDisk and PhotoRec repository](https://github.com/cgsecurity/testdisk)
+- [TestDisk/PhotoRec presentation](https://www.cgsecurity.org/testdisk_doc/presentation.html)
+- [RecovMe repository](https://github.com/trevnedai/recovme)
+- [Microsoft Windows File Recovery documentation](https://support.microsoft.com/en-us/windows/experience/backup-recovery/windows-file-recovery)
+- [Recuva download and edition information](https://www.ccleaner.com/recuva/download)
+- [DMDE edition limits](https://dmde.com/manual/editions.html)
+- [R-Studio feature documentation](https://www.r-studio.com/Unformat_Help/r-studiofeat.html?nav=index)
 - [GNU ddrescue manual](https://www.gnu.org/software/ddrescue/manual/ddrescue_manual.html)
 - [The Sleuth Kit repository](https://github.com/sleuthkit/sleuthkit)
-- [RecovMe repository](https://github.com/trevnedai/recovme)
 - [Foremost repository](https://github.com/korczis/foremost)
-- [Relift support matrix](../src/support-matrix.md)

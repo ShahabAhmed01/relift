@@ -334,6 +334,7 @@ impl ReadOnlySource for VhdReader {
             size: self.info.virtual_size,
             fingerprint: format!("vhd:{}", self.info.uuid.as_deref().unwrap_or("unknown")),
             device_id: None,
+            storage_id: self.file.identity().storage_id,
         }
     }
 
@@ -747,6 +748,7 @@ impl ReadOnlySource for VhdxReader {
             size: self.virtual_size(),
             fingerprint: format!("vhdx:{}", self.info.uuid.as_deref().unwrap_or("unknown")),
             device_id: None,
+            storage_id: self.file.identity().storage_id,
         }
     }
 
@@ -1108,6 +1110,7 @@ impl ReadOnlySource for VmdkReader {
             size: self.info.virtual_size,
             fingerprint: format!("vmdk:{}", self.descriptor.cid),
             device_id: None,
+            storage_id: None,
         }
     }
 
@@ -1325,6 +1328,7 @@ impl ReadOnlySource for QcowReader {
             size: self.info.virtual_size,
             fingerprint: format!("qcow{}", if self.is_qcow2 { "2" } else { "" }),
             device_id: None,
+            storage_id: None,
         }
     }
 
@@ -1541,6 +1545,7 @@ impl ReadOnlySource for VdiReader {
             size: self.info.virtual_size,
             fingerprint: format!("vdi:{}", self.info.uuid.as_deref().unwrap_or("unknown")),
             device_id: None,
+            storage_id: self.file.identity().storage_id,
         }
     }
 

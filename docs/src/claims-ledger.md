@@ -21,25 +21,25 @@ retracted or corrected when the code or tests no longer support it.
 |---|---|---|---|---|---|
 | S1 | `ReadOnlySource` exposes no write method | Trait has only `len`, `sector_size`, `read_at`, `identity`, `description`, `read_exact_at`, `read_vec` | fixture-validated | `crates/relift-core/src/source.rs` | Yes |
 | S2 | Source is opened read-only on all platforms | `GENERIC_READ` only (Windows), `O_RDONLY` (Linux/macOS) | implemented | `crates/relift-core/src/source.rs` | Yes |
-| S3 | A raw-device destination on the same physical disk is refused | `validate_destination` resolves raw-device ancestry and rejects same-disk; image sources are checked against the source file itself | unit-tested | `crates/relift-core/src/safety.rs` | Yes |
+| S3 | Raw-device output on the same physical disk and image-file output on the same storage volume are refused | `validate_destination` resolves raw-device ancestry or image/destination volume identity; image workflows fail closed when identity is unknown. GUI recovery preflight uses the currently opened source identity. | unit-tested, plus CLI scan refusal and GUI recovery preflight | `crates/relift-core/src/safety.rs`, `session.rs`, `recover.rs`, `report.rs`, `imaging.rs`, `crates/relift-gui/src-tauri/src/commands.rs` | Yes |
 | S4 | Output files created with `create_new` (no overwrite) | `CapabilityOpenOptions::create_new(true)` | unit-tested | `crates/relift-core/src/safety.rs` | Yes |
 | S5 | Traversal components rejected in output paths | `sanitize_relative` rejects `..`, `.`, absolute, prefix | unit-tested | `crates/relift-core/src/safety.rs` | Yes |
-| S6 | Recovery refuses a source whose size/fingerprint differs from session | `run_recovery` compares `size` and `fingerprint` | unit-tested | `crates/relift-core/src/recover.rs` | Yes |
-| S7 | Scan resume refuses a changed source | `ensure_resumable` compares kind, size, fingerprint, device_id | unit-tested | `crates/relift-core/src/scan.rs` | Yes |
+| S6 | Recovery refuses a source whose kind, size, fingerprint, or raw-device ID differs from session | `run_recovery` and `ensure_same_source` share the comparison; unknown raw ID is refused | unit-tested | `crates/relift-core/src/recover.rs`, `source.rs` | Yes |
+| S7 | Scan creation/resume refuses an unverifiable raw source | New scans require a raw-device ID; resume compares kind, size, fingerprint, and raw ID | unit-tested | `crates/relift-core/src/scan.rs`, `source.rs` | Yes |
 | S8 | No telemetry or network calls | No network dependencies in Cargo workspace | implemented | `Cargo.toml`, `Cargo.lock` | Yes |
 
 ## Recovery correctness claims
 
 | ID | Claim | Evidence | Level | Location | Verified |
 |---|---|---|---|---|---|
-| R1 | FAT32 deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
-| R2 | exFAT deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
-| R3 | NTFS deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
-| R4 | ext4 deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
+| R1 | FAT32 deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| R2 | exFAT deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| R3 | NTFS deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| R4 | ext4 deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | R5 | NTFS deleted non-resident file with reallocated clusters is downgraded to `Partial` | Unit test: `cluster_reuse_downgrades_to_partial` | unit-tested | `crates/relift-core/src/fs/ntfs.rs` | Yes |
 | R6 | NTFS deleted non-resident file with free clusters stays `Likely` | Unit test: `cluster_free_keeps_likely` | unit-tested | `crates/relift-core/src/fs/ntfs.rs` | Yes |
 | R7 | NTFS unavailable bitmap reports `unknown` | Unit test: `bitmap_unavailable_reports_unknown` | unit-tested | `crates/relift-core/src/fs/ntfs.rs` | Yes |
-| R8 | Sparse file holes and unwritten extents keep byte offsets | End-to-end test: `recovers_ext4_fixture_bytes` checks `sparse.bin` | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
+| R8 | Sparse file holes and unwritten extents keep byte offsets | End-to-end test: `recovers_ext4_fixture_bytes` checks `sparse.bin` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 
 ## Carving claims
 
@@ -59,10 +59,10 @@ retracted or corrected when the code or tests no longer support it.
 
 | ID | Claim | Evidence | Level | Location | Verified |
 |---|---|---|---|---|---|
-| F1 | HFS+ probe identifies 'H+' at offset 1024 | Unit test: `probe_identifies_hfsplus` | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
-| F2 | APFS probe identifies 'NXSB' at offset 0 | Unit test: `probe_identifies_apfs` | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
-| F3 | Btrfs probe identifies `_BHRfS_M` | Unit test: `probe_identifies_btrfs` | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
-| F4 | XFS probe identifies 'XFSB' | Unit test: `probe_identifies_xfs` | fixture-validated | `crates/relift-core/tests/end_to_end.rs` | Yes |
+| F1 | HFS+ probe identifies 'H+' at offset 1024 | Unit test: `probe_identifies_hfsplus` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| F2 | APFS probe identifies 'NXSB' at offset 0 | Unit test: `probe_identifies_apfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| F3 | Btrfs probe identifies `_BHRfS_M` | Unit test: `probe_identifies_btrfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| F4 | XFS probe identifies 'XFSB' | Unit test: `probe_identifies_xfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F5 | HFS+/APFS/Btrfs/XFS metadata recovery not implemented | `scan_metadata` returns "not implemented" warning | implemented | `crates/relift-core/src/fs/mod.rs` | Yes |
 
 ## CLI claims
@@ -95,7 +95,7 @@ retracted or corrected when the code or tests no longer support it.
 | G4 | RAID assembly | Not implemented | `docs/src/GAP_REPORT.md` |
 | G5 | Encryption unlock (BitLocker/LUKS/VeraCrypt/FileVault) | Not implemented | `docs/src/GAP_REPORT.md` |
 | G6 | Signed releases / notarization | Not implemented; releases are unsigned | `docs/src/GAP_REPORT.md` |
-| G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flatpak/Snap) | Not submitted; templates only | `docs/src/GAP_REPORT.md` |
+| G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap) | None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted | `../RELEASE_READINESS.md`, `../../SUBMISSION_GUIDE.md` |
 | G8 | Real-media validation | Not performed; synthetic fixtures only | `docs/src/GAP_REPORT.md` |
 
 ## Claims that must be corrected if code changes

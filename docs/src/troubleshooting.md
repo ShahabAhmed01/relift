@@ -48,20 +48,25 @@ recorded; it has no resume control.
 
 ### The source changes before recovery
 
-Relift compares source size and fingerprint with the session. If they differ,
-re-scan the current image into a new session. The `--source` option can select
-the intended source path, but does not bypass the identity check.
+Relift compares source kind and size/fingerprint with the session. Raw-device
+identity must also match the OS device identifier. If identity differs,
+re-scan the source into a new session. Image files can be moved without
+changing their identity. The `--source` option can select the intended source
+path, but does not bypass the identity check.
 
 ## Recovery problems
 
 ### The destination is rejected
 
-Choose a directory on a different physical volume. Some virtual, stacked, or
-multi-device destinations are refused when Relift cannot prove their physical
-backing. Use an ordinary local volume or a raw image as the source.
+For a raw-device source, choose a directory on a different physical disk;
+Relift rejects known same-disk destinations and refuses ambiguous backing.
+For an image-file source, choose a different storage volume for the session or
+destination. Relift checks this and refuses when it cannot identify the
+volumes. It does not determine whether distinct volumes share one physical
+disk. Use an ordinary local volume when possible.
 
-Run recovery with `--dry-run` first. Confirm the destination is a separate
-physical volume before writing.
+Run recovery with `--dry-run` first. Confirm the destination matches the
+storage policy for the source before writing.
 
 ### A recovered file is partial or will not open
 

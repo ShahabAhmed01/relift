@@ -11,7 +11,8 @@
 //!
 //! Candidates stream to disk; a scan never buffers all results in memory.
 
-use std::collections::BTreeMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -226,14 +227,9 @@ impl Session {
         source: SourceIdentity,
         options: SessionOptions,
     ) -> Result<Self> {
-        // Sessions are written during scanning, so their storage location is
-        // subject to the same physical-device separation rule as recovered
-        // files. In particular, never create a session on the raw source disk.
-        let dir = if source.kind == crate::source::SourceKind::RawDevice {
-            ensure_destination_directory(&source, dir.as_ref())?
-        } else {
-            dir.as_ref().to_path_buf()
-        };
+        // Sessions are output too: they must be kept off both the image's
+        // storage volume and the raw source's physical disk.
+        let dir = ensure_destination_directory(&source, dir.as_ref())?;
         if dir.exists() {
             let meta = fs::metadata(&dir).map_err(|e| Error::Session(e.to_string()))?;
             if !meta.is_dir() {
@@ -298,14 +294,18 @@ impl Session {
     ///
     /// Candidates beyond the last checkpoint are truncated, the summary is
     /// rebuilt from the surviving lines, and candidate IDs continue from the
-    /// highest surviving ID. The caller is responsible for validating that the
-    /// source and options still match; see `scan::run_scan`.
-    pub fn resume(dir: impl AsRef<Path>, mut header: SessionHeader) -> Result<Self> {
-        let dir = if header.source.kind == crate::source::SourceKind::RawDevice {
-            validate_destination(&header.source, dir.as_ref())?
-        } else {
-            dir.as_ref().to_path_buf()
-        };
+    /// highest surviving ID. `source` must come from the currently opened
+    /// read-only source; it is checked against the session before any write.
+    /// Using its current identity matters when an image has moved: destination
+    /// safety must use the image's new storage volume, while the session keeps
+    /// its original recorded path.
+    pub fn resume(
+        dir: impl AsRef<Path>,
+        mut header: SessionHeader,
+        source: &SourceIdentity,
+    ) -> Result<Self> {
+        crate::source::ensure_same_source(&header.source, source)?;
+        let dir = validate_destination(source, dir.as_ref())?;
         let checkpoint = header.checkpoint.clone().ok_or_else(|| {
             Error::Session(
                 "session has no scan checkpoint; start a new scan instead of resuming".into(),
@@ -603,6 +603,472 @@ pub fn load_candidates(dir: impl AsRef<Path>) -> Result<Vec<Candidate>> {
     Ok(out)
 }
 
+/// Value held by a keyset cursor for the global candidate sort order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateSortValue {
+    Text(String),
+    Number(u64),
+}
+
+/// Opaque position in a globally filtered and sorted candidate stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidatePageCursor {
+    pub id: u64,
+    pub value: CandidateSortValue,
+    query_signature: String,
+}
+
+/// Query parameters for bounded-memory candidate pagination.
+#[derive(Debug, Clone)]
+pub struct CandidatePageQuery {
+    pub search: String,
+    pub category: String,
+    pub confidence: String,
+    pub sort: String,
+    pub descending: bool,
+    pub cursor: Option<CandidatePageCursor>,
+    /// When true, return the closest page before `cursor` in the same sort
+    /// order. Otherwise return the next page after it.
+    pub before: bool,
+    pub limit: usize,
+}
+
+/// A page of globally filtered and sorted candidates. Memory use is bounded
+/// by the page limit, regardless of the number of matching session records.
+#[derive(Debug)]
+pub struct CandidatePage {
+    pub total_matching: u64,
+    pub candidates: Vec<Candidate>,
+    pub has_more: bool,
+    pub before_cursor: Option<CandidatePageCursor>,
+    pub after_cursor: Option<CandidatePageCursor>,
+}
+
+/// Aggregate for server-side “Verified+” selection. The GUI stores this query
+/// and only keeps IDs for manual additions and exclusions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateSelectionSummary {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+/// Compact global selection rule used by the GUI. A rule captures the current
+/// filters; sorting and page position do not affect which candidates it selects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateSelectionRule {
+    pub search: String,
+    pub category: String,
+    pub confidence: String,
+    pub high_confidence: bool,
+}
+
+impl CandidateSelectionRule {
+    pub fn high_confidence() -> Self {
+        Self {
+            search: String::new(),
+            category: "all".into(),
+            confidence: "all".into(),
+            high_confidence: true,
+        }
+    }
+}
+
+const MAX_CANDIDATE_PAGE_SIZE: usize = 250;
+const MAX_CANDIDATE_SEARCH_BYTES: usize = 4096;
+const MAX_CANDIDATE_SELECTION_RULES: usize = 64;
+
+/// Filter, sort and page a session's JSONL candidate stream without loading
+/// the full result set. The heap retains at most `limit` candidate records.
+pub fn query_candidates(
+    dir: impl AsRef<Path>,
+    query: &CandidatePageQuery,
+) -> Result<CandidatePage> {
+    validate_candidate_query(query)?;
+    if query.before && query.cursor.is_none() {
+        return Err(Error::invalid("a previous-page request requires a cursor"));
+    }
+    let signature = query_signature(query);
+    if let Some(cursor) = &query.cursor {
+        if cursor.query_signature != signature {
+            return Err(Error::invalid(
+                "candidate page cursor does not match the active filters and sort order",
+            ));
+        }
+        if !matches!(
+            (&cursor.value, query.sort.as_str()),
+            (CandidateSortValue::Number(_), "size")
+                | (
+                    CandidateSortValue::Text(_),
+                    "name" | "path" | "format" | "confidence" | "modified"
+                )
+        ) {
+            return Err(Error::invalid(
+                "candidate page cursor has an invalid sort value",
+            ));
+        }
+    }
+
+    let page_limit = query.limit.clamp(1, MAX_CANDIDATE_PAGE_SIZE);
+    let search = query.search.to_lowercase();
+    let mut reader = CandidateReader::open(dir)?;
+    let mut total_matching = 0u64;
+    let mut eligible = 0usize;
+    let mut forward = BinaryHeap::<OrderedCandidate>::with_capacity(page_limit);
+    let mut backward = BinaryHeap::<Reverse<OrderedCandidate>>::with_capacity(page_limit);
+
+    while let Some(candidate) = reader.next_candidate() {
+        let candidate = candidate?;
+        if !candidate_matches_query(&candidate, query, &search) {
+            continue;
+        }
+        total_matching = total_matching.saturating_add(1);
+        let item = OrderedCandidate::new(candidate, &query.sort, query.descending);
+        let relative_to_cursor = query
+            .cursor
+            .as_ref()
+            .map(|cursor| item.compare_cursor(cursor))
+            .transpose()?;
+        let in_requested_direction = match relative_to_cursor {
+            None => true,
+            Some(Ordering::Greater) => !query.before,
+            Some(Ordering::Less) => query.before,
+            Some(Ordering::Equal) => false,
+        };
+        if !in_requested_direction {
+            continue;
+        }
+
+        eligible = eligible.saturating_add(1);
+        if query.before {
+            if backward.len() < page_limit {
+                backward.push(Reverse(item));
+            } else if backward
+                .peek()
+                .is_some_and(|worst| item.cmp(&worst.0) == Ordering::Greater)
+            {
+                backward.pop();
+                backward.push(Reverse(item));
+            }
+        } else if forward.len() < page_limit {
+            forward.push(item);
+        } else if forward
+            .peek()
+            .is_some_and(|worst| item.cmp(worst) == Ordering::Less)
+        {
+            forward.pop();
+            forward.push(item);
+        }
+    }
+
+    let mut selected: Vec<OrderedCandidate> = if query.before {
+        backward.into_iter().map(|item| item.0).collect()
+    } else {
+        forward.into_vec()
+    };
+    selected.sort();
+    let before_cursor = selected.first().map(|item| item.cursor(signature.clone()));
+    let after_cursor = selected.last().map(|item| item.cursor(signature));
+    let candidates = selected.into_iter().map(|item| item.candidate).collect();
+
+    Ok(CandidatePage {
+        total_matching,
+        candidates,
+        has_more: eligible > page_limit,
+        before_cursor,
+        after_cursor,
+    })
+}
+
+/// Count and total the size of candidates included by the global “Verified+”
+/// selection without retaining their records or IDs in memory.
+pub fn candidate_selection_summary(
+    dir: impl AsRef<Path>,
+    rules: &[CandidateSelectionRule],
+    ids: &HashSet<u64>,
+    excluded_ids: &HashSet<u64>,
+) -> Result<CandidateSelectionSummary> {
+    let compiled_rules = compile_selection_rules(rules)?;
+    let mut reader = CandidateReader::open(dir)?;
+    let mut selected = CandidateSelectionSummary { count: 0, bytes: 0 };
+    while let Some(candidate) = reader.next_candidate() {
+        let candidate = candidate?;
+        let included = ids.contains(&candidate.id)
+            || candidate_matches_selection_rules(&candidate, &compiled_rules);
+        if included && !excluded_ids.contains(&candidate.id) {
+            selected.count = selected.count.saturating_add(1);
+            selected.bytes = selected.bytes.saturating_add(candidate.size);
+        }
+    }
+    Ok(selected)
+}
+
+pub fn high_confidence_selection_summary(
+    dir: impl AsRef<Path>,
+) -> Result<CandidateSelectionSummary> {
+    candidate_selection_summary(
+        dir,
+        &[CandidateSelectionRule::high_confidence()],
+        &HashSet::new(),
+        &HashSet::new(),
+    )
+}
+
+fn validate_candidate_query(query: &CandidatePageQuery) -> Result<()> {
+    if query.search.len() > MAX_CANDIDATE_SEARCH_BYTES {
+        return Err(Error::invalid(format!(
+            "candidate search text exceeds {MAX_CANDIDATE_SEARCH_BYTES} bytes"
+        )));
+    }
+    if !matches!(
+        query.category.as_str(),
+        "all"
+            | "image"
+            | "video"
+            | "audio"
+            | "document"
+            | "archive"
+            | "database"
+            | "executable"
+            | "source"
+            | "other"
+    ) {
+        return Err(Error::invalid("unknown candidate category"));
+    }
+    if !matches!(
+        query.confidence.as_str(),
+        "all" | "verified" | "likely" | "partial" | "unverified"
+    ) {
+        return Err(Error::invalid("unknown candidate confidence label"));
+    }
+    if !matches!(
+        query.sort.as_str(),
+        "name" | "path" | "size" | "format" | "confidence" | "modified"
+    ) {
+        return Err(Error::invalid("unknown candidate sort column"));
+    }
+    Ok(())
+}
+
+fn validate_selection_rule(rule: &CandidateSelectionRule) -> Result<()> {
+    if rule.search.len() > MAX_CANDIDATE_SEARCH_BYTES {
+        return Err(Error::invalid(format!(
+            "candidate search text exceeds {MAX_CANDIDATE_SEARCH_BYTES} bytes"
+        )));
+    }
+    if !matches!(
+        rule.category.as_str(),
+        "all"
+            | "image"
+            | "video"
+            | "audio"
+            | "document"
+            | "archive"
+            | "database"
+            | "executable"
+            | "source"
+            | "other"
+    ) {
+        return Err(Error::invalid("unknown candidate category"));
+    }
+    if !matches!(
+        rule.confidence.as_str(),
+        "all" | "verified" | "likely" | "partial" | "unverified"
+    ) {
+        return Err(Error::invalid("unknown candidate confidence label"));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledCandidateSelectionRule {
+    search: String,
+    category: String,
+    confidence: String,
+    high_confidence: bool,
+}
+
+pub(crate) fn compile_selection_rules(
+    rules: &[CandidateSelectionRule],
+) -> Result<Vec<CompiledCandidateSelectionRule>> {
+    if rules.len() > MAX_CANDIDATE_SELECTION_RULES {
+        return Err(Error::invalid(format!(
+            "candidate selection has more than {MAX_CANDIDATE_SELECTION_RULES} global rules"
+        )));
+    }
+    rules
+        .iter()
+        .map(|rule| {
+            validate_selection_rule(rule)?;
+            Ok(CompiledCandidateSelectionRule {
+                search: rule.search.to_lowercase(),
+                category: rule.category.clone(),
+                confidence: rule.confidence.clone(),
+                high_confidence: rule.high_confidence,
+            })
+        })
+        .collect()
+}
+
+fn query_signature(query: &CandidatePageQuery) -> String {
+    // Serialize a tuple rather than delimiters so arbitrary search text cannot
+    // collide with the other query fields.
+    serde_json::to_string(&(
+        &query.search,
+        &query.category,
+        &query.confidence,
+        &query.sort,
+        query.descending,
+    ))
+    .expect("serializing a tuple of strings and a boolean cannot fail")
+}
+
+fn candidate_matches_query(
+    candidate: &Candidate,
+    query: &CandidatePageQuery,
+    search: &str,
+) -> bool {
+    if query.category != "all" && candidate.category.as_str() != query.category {
+        return false;
+    }
+    if query.confidence != "all" && candidate.confidence.label.as_str() != query.confidence {
+        return false;
+    }
+    if search.is_empty() {
+        return true;
+    }
+    candidate.name.to_lowercase().contains(search)
+        || candidate.path.to_lowercase().contains(search)
+        || candidate.format.to_lowercase().contains(search)
+}
+
+pub(crate) fn candidate_matches_selection_rules(
+    candidate: &Candidate,
+    rules: &[CompiledCandidateSelectionRule],
+) -> bool {
+    let mut lowercase_fields: Option<(String, String, String)> = None;
+    for rule in rules {
+        if rule.high_confidence {
+            if matches!(
+                candidate.confidence.label,
+                ConfidenceLabel::Verified | ConfidenceLabel::Likely
+            ) {
+                return true;
+            }
+            continue;
+        }
+        if rule.category != "all" && candidate.category.as_str() != rule.category {
+            continue;
+        }
+        if rule.confidence != "all" && candidate.confidence.label.as_str() != rule.confidence {
+            continue;
+        }
+        if rule.search.is_empty() {
+            return true;
+        }
+        let fields = lowercase_fields.get_or_insert_with(|| {
+            (
+                candidate.name.to_lowercase(),
+                candidate.path.to_lowercase(),
+                candidate.format.to_lowercase(),
+            )
+        });
+        if fields.0.contains(&rule.search)
+            || fields.1.contains(&rule.search)
+            || fields.2.contains(&rule.search)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct OrderedCandidate {
+    candidate: Candidate,
+    value: CandidateSortValue,
+    descending: bool,
+}
+
+impl OrderedCandidate {
+    fn new(candidate: Candidate, sort: &str, descending: bool) -> Self {
+        let value = match sort {
+            "name" => CandidateSortValue::Text(candidate.name.to_lowercase()),
+            "path" => CandidateSortValue::Text(candidate.path.to_lowercase()),
+            "size" => CandidateSortValue::Number(candidate.size),
+            "format" => CandidateSortValue::Text(candidate.format.to_lowercase()),
+            "confidence" => {
+                CandidateSortValue::Text(candidate.confidence.label.as_str().to_string())
+            }
+            "modified" => CandidateSortValue::Text(
+                candidate
+                    .modified
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase(),
+            ),
+            _ => unreachable!("candidate query sort is validated"),
+        };
+        Self {
+            candidate,
+            value,
+            descending,
+        }
+    }
+
+    fn compare_cursor(&self, cursor: &CandidatePageCursor) -> Result<Ordering> {
+        let order = self.value.cmp(&cursor.value);
+        if matches!(
+            (&self.value, &cursor.value),
+            (CandidateSortValue::Text(_), CandidateSortValue::Number(_))
+                | (CandidateSortValue::Number(_), CandidateSortValue::Text(_))
+        ) {
+            return Err(Error::invalid(
+                "candidate page cursor sort value has the wrong type",
+            ));
+        }
+        let order = if self.descending {
+            order.reverse()
+        } else {
+            order
+        };
+        Ok(order.then(self.candidate.id.cmp(&cursor.id)))
+    }
+
+    fn cursor(&self, query_signature: String) -> CandidatePageCursor {
+        CandidatePageCursor {
+            id: self.candidate.id,
+            value: self.value.clone(),
+            query_signature,
+        }
+    }
+}
+
+impl Ord for OrderedCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let order = self.value.cmp(&other.value);
+        let order = if self.descending {
+            order.reverse()
+        } else {
+            order
+        };
+        order.then(self.candidate.id.cmp(&other.candidate.id))
+    }
+}
+
+impl PartialOrd for OrderedCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for OrderedCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for OrderedCandidate {}
+
 pub fn now_iso() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -649,8 +1115,9 @@ mod tests {
     fn source() -> SourceIdentity {
         SourceIdentity {
             kind: crate::source::SourceKind::Image,
-            path: "test.img".into(),
+            path: "test-volume://session-test.img".into(),
             device_id: None,
+            storage_id: None,
             size: 4096,
             fingerprint: "a".repeat(64),
         }
@@ -739,6 +1206,239 @@ mod tests {
         crate::fs::CandidateSink::emit(session, c).unwrap();
     }
 
+    fn emit_query_candidate(
+        session: &mut Session,
+        name: &str,
+        format: &str,
+        size: u64,
+        confidence: ConfidenceLabel,
+        path: &str,
+    ) {
+        let candidate = Candidate::new(
+            name,
+            size,
+            format,
+            DataLocation::resident(Vec::new()),
+            RecoveryMethod::MetadataOnly,
+            Confidence::new(confidence, 80, vec!["query fixture".into()]),
+            "test",
+        )
+        .with_path(path);
+        crate::fs::CandidateSink::emit(session, candidate).unwrap();
+    }
+
+    fn candidate_page_query() -> CandidatePageQuery {
+        CandidatePageQuery {
+            search: String::new(),
+            category: "all".into(),
+            confidence: "all".into(),
+            sort: "name".into(),
+            descending: false,
+            cursor: None,
+            before: false,
+            limit: 2,
+        }
+    }
+
+    #[test]
+    fn candidate_pages_keep_global_filters_sort_and_cursor_navigation() {
+        let dir =
+            std::env::temp_dir().join(format!("relift-candidate-pages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut session = Session::create(&dir, source(), options()).unwrap();
+            emit_query_candidate(
+                &mut session,
+                "zeta.jpg",
+                "jpg",
+                9,
+                ConfidenceLabel::Verified,
+                "DCIM",
+            );
+            emit_query_candidate(
+                &mut session,
+                "alpha.txt",
+                "txt",
+                4,
+                ConfidenceLabel::Likely,
+                "Documents",
+            );
+            emit_query_candidate(
+                &mut session,
+                "middle.jpg",
+                "jpg",
+                2,
+                ConfidenceLabel::Partial,
+                "DCIM",
+            );
+            emit_query_candidate(
+                &mut session,
+                "Beta.jpg",
+                "jpg",
+                7,
+                ConfidenceLabel::Verified,
+                "DCIM",
+            );
+            session.finish(SessionStatus::Complete).unwrap();
+        }
+
+        let mut query = candidate_page_query();
+        query.search = "JPG".into();
+        query.category = "image".into();
+        let first = query_candidates(&dir, &query).unwrap();
+        assert_eq!(first.total_matching, 3);
+        assert!(first.has_more);
+        assert_eq!(
+            first
+                .candidates
+                .iter()
+                .map(|candidate| candidate.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Beta.jpg", "middle.jpg"]
+        );
+
+        let cursor_json = serde_json::to_value(first.after_cursor.as_ref().unwrap()).unwrap();
+        assert!(cursor_json.get("query_signature").is_some());
+        query.cursor = Some(serde_json::from_value(cursor_json).unwrap());
+        let second = query_candidates(&dir, &query).unwrap();
+        assert_eq!(second.total_matching, 3);
+        assert!(!second.has_more);
+        assert_eq!(second.candidates[0].name, "zeta.jpg");
+
+        query.cursor = second.before_cursor;
+        query.before = true;
+        let previous = query_candidates(&dir, &query).unwrap();
+        assert!(!previous.has_more);
+        assert_eq!(
+            previous
+                .candidates
+                .iter()
+                .map(|candidate| candidate.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Beta.jpg", "middle.jpg"]
+        );
+
+        let mut descending = candidate_page_query();
+        descending.sort = "size".into();
+        descending.descending = true;
+        let largest = query_candidates(&dir, &descending).unwrap();
+        assert_eq!(
+            largest
+                .candidates
+                .iter()
+                .map(|candidate| candidate.size)
+                .collect::<Vec<_>>(),
+            vec![9, 7]
+        );
+        assert!(largest.has_more);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_page_caps_memory_even_when_the_requested_limit_is_huge() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-candidate-page-limit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut session = Session::create(&dir, source(), options()).unwrap();
+            for index in 0..300 {
+                emit_query_candidate(
+                    &mut session,
+                    &format!("file-{index:03}.txt"),
+                    "txt",
+                    index,
+                    ConfidenceLabel::Verified,
+                    "",
+                );
+            }
+            session.finish(SessionStatus::Complete).unwrap();
+        }
+        let mut query = candidate_page_query();
+        query.limit = usize::MAX;
+        let page = query_candidates(&dir, &query).unwrap();
+        assert_eq!(page.total_matching, 300);
+        assert_eq!(page.candidates.len(), 250);
+        assert!(page.has_more);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_page_rejects_a_cursor_from_different_filters() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-candidate-page-cursor-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut session = Session::create(&dir, source(), options()).unwrap();
+            emit_named(&mut session, "one.txt");
+            session.finish(SessionStatus::Complete).unwrap();
+        }
+        let mut query = candidate_page_query();
+        let page = query_candidates(&dir, &query).unwrap();
+        query.cursor = page.after_cursor;
+        query.search = "one".into();
+        assert!(query_candidates(&dir, &query).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn high_confidence_selection_summary_counts_verified_and_likely_candidates() {
+        let dir =
+            std::env::temp_dir().join(format!("relift-candidate-selection-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut session = Session::create(&dir, source(), options()).unwrap();
+            emit_query_candidate(
+                &mut session,
+                "verified.jpg",
+                "jpg",
+                11,
+                ConfidenceLabel::Verified,
+                "",
+            );
+            emit_query_candidate(
+                &mut session,
+                "likely.txt",
+                "txt",
+                13,
+                ConfidenceLabel::Likely,
+                "",
+            );
+            emit_query_candidate(
+                &mut session,
+                "partial.pdf",
+                "pdf",
+                17,
+                ConfidenceLabel::Partial,
+                "",
+            );
+            session.finish(SessionStatus::Complete).unwrap();
+        }
+        let selected = high_confidence_selection_summary(&dir).unwrap();
+        assert_eq!(selected.count, 2);
+        assert_eq!(selected.bytes, 24);
+
+        let rules = vec![
+            CandidateSelectionRule::high_confidence(),
+            CandidateSelectionRule {
+                search: String::new(),
+                category: "image".into(),
+                confidence: "all".into(),
+                high_confidence: false,
+            },
+        ];
+        let combined =
+            candidate_selection_summary(&dir, &rules, &HashSet::from([3]), &HashSet::from([1]))
+                .unwrap();
+        assert_eq!(combined.count, 2);
+        assert_eq!(combined.bytes, 30);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resume_truncates_to_checkpoint_and_continues_ids() {
         let dir = std::env::temp_dir().join(format!("relift-resume-{}", std::process::id()));
@@ -767,7 +1467,8 @@ mod tests {
             header.checkpoint.as_ref().unwrap().completed_volumes,
             vec![0]
         );
-        let mut s = Session::resume(&dir, header).unwrap();
+        let current_source = source();
+        let mut s = Session::resume(&dir, header, &current_source).unwrap();
         assert_eq!(s.header().summary.candidates, 2);
         assert_eq!(s.header().summary.by_format.get("txt"), Some(&2));
 
@@ -801,7 +1502,8 @@ mod tests {
             .unwrap()
             .set_len(1)
             .unwrap();
-        let e = Session::resume(&dir, header).unwrap_err();
+        let current_source = source();
+        let e = Session::resume(&dir, header, &current_source).unwrap_err();
         assert!(e.to_string().contains("damaged"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }

@@ -29,10 +29,15 @@ destination volume.
 - Imaging and recovery use explicit destination writers. Destination paths are
   opened component-by-component, without following links, and retained as
   handles while output is created. Output files use collision-safe creation.
-- Source identity is recorded in the session; recovery refuses a source whose
-  size or fingerprint differs from the recorded source.
-- Platform-specific physical-device checks reject known same-device recovery
-  destinations. When backing cannot be proven, supported paths fail closed.
+- Source identity is recorded in the session; recovery requires matching
+  source kind, size, sampled fingerprint, and raw-device identifier. Raw scans
+  stop before creating a session when the OS cannot provide a device ID.
+- For raw-device sources, platform-specific physical-disk checks reject
+  same-disk session and recovery destinations and fail closed when backing
+  cannot be proven. For image files, the program checks that session, report,
+  image, and recovery outputs use a different storage volume from the source
+  image. It fails closed when it cannot identify a volume. It does not
+  determine whether different image-workflow volumes share one physical disk.
 - Recovered output is SHA-256 checked by default. The user can disable the
   post-write read-back check with `--no-verify`.
 
@@ -59,8 +64,8 @@ destination volume.
 ## Remaining threats and evidence gaps
 
 - Synthetic tests do not prove safety against every malformed image or real
-  device behavior. No comprehensive fuzz harness or 24-hour fuzz campaign is
-  checked in.
+  device behavior. Limited `cargo-fuzz` harnesses exist and CI runs bounded
+  fuzzing; no 24-hour fuzz campaign or crash-minimized corpus is recorded.
 - The Linux device-ancestry tests are synthetic; there has been no same-device
   refusal test against mounted physical disks.
 - Raw-device behavior and physical destination checks are not validated on
@@ -68,6 +73,9 @@ destination volume.
   closed.
 - Resource behavior on multi-terabyte images and very large candidate sets has
   not been profiled. There is no `--max-mem` or `--timeout` option.
+- Although candidates are streamed to the session JSONL file during scanning,
+  the desktop results command loads the full list into Rust and browser memory.
+  Large sessions may stall or exhaust memory.
 - Scan resume is volume-level: an interrupted volume is rescanned from its
   start, and candidates written after the last completed volume are discarded.
   The source fingerprint samples head/tail bytes rather than hashing the whole
@@ -77,8 +85,9 @@ destination volume.
 - A local process with write access to the destination can alter output or
   cause denial of service.
 - No signed release artifacts or notarized GUI bundles exist. The published
-  v0.1.0 preview has unsigned assets; its SHA256SUMS file does not authenticate
-  the publisher.
+  v1.0.0 release has unsigned assets; its SHA256SUMS file detects byte
+  mismatches but does not authenticate the publisher. The release tag and
+  embedded application version also differ (`v1.0.0` versus `0.1.0`).
 
 ## Forensic limits
 

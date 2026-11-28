@@ -47,3 +47,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Session / report schema version.
 pub const SCHEMA_VERSION: u32 = 1;
+
+#[cfg(test)]
+mod end_to_end_tests;

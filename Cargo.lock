@@ -3274,6 +3274,7 @@ dependencies = [
  "memchr",
  "relift-core",
  "relift-testkit",
+ "serde_json",
  "tempfile",
 ]
 

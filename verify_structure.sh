@@ -125,7 +125,7 @@ FILES=(
     "crates/relift-core/src/hash.rs"
     "crates/relift-core/src/partitions.rs"
     "crates/relift-core/src/util.rs"
-    "crates/relift-core/tests/end_to_end.rs"
+    "crates/relift-core/src/end_to_end_tests.rs"
     "crates/relift-cli/Cargo.toml"
     "crates/relift-cli/src/main.rs"
     "crates/relift-testkit/Cargo.toml"

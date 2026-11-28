@@ -7,10 +7,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use relift_core::candidate::EntryState;
-use relift_core::recover::{run_recovery, RecoverOptions, RecoveryStatus};
-use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
-use relift_core::source::{FileSource, ReadOnlySource};
+use crate::candidate::EntryState;
+use crate::recover::{run_recovery, RecoverOptions, RecoveryStatus};
+use crate::scan::{run_scan, ScanProgress, ScanRequest};
+use crate::source::{FileSource, ReadOnlySource, SyntheticVolumeSource};
 use relift_testkit::{
     apfs_image, btrfs_image, exfat_image, ext4_image, fat32_image, hfsplus_image, ntfs_image,
     sha256_hex, xfs_image, FixtureFile,
@@ -27,15 +27,15 @@ fn recover_fixture(label: &str, image: &[u8], files: &[FixtureFile]) {
     let base = case_dir(label);
     let image_path = base.join("source.img");
     fs::write(&image_path, image).unwrap();
-    let src = FileSource::open(&image_path).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
 
     let session = base.join("session");
     let request = ScanRequest::new(&session);
     let mut scan_progress = |_p: ScanProgress| {};
     let header = run_scan(&src, &request, &mut scan_progress).unwrap();
-    assert_eq!(header.status, relift_core::session::SessionStatus::Complete);
+    assert_eq!(header.status, crate::session::SessionStatus::Complete);
 
-    let candidates = relift_core::session::load_candidates(&session).unwrap();
+    let candidates = crate::session::load_candidates(&session).unwrap();
     let deleted: Vec<_> = candidates
         .iter()
         .filter(|c| c.state == EntryState::Deleted)
@@ -151,7 +151,7 @@ fn destination_separation_is_still_enforced_end_to_end() {
     let base = case_dir("dest-safety");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
-    let src = FileSource::open(&image_path).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
     let request = ScanRequest::new(base.join("session"));
     let mut progress = |_p: ScanProgress| {};
     run_scan(&src, &request, &mut progress).unwrap();
@@ -177,7 +177,7 @@ fn no_unexpected_files_are_written_outside_the_destination() {
     let base = case_dir("confinement");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
-    let src = FileSource::open(&image_path).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
     let session = base.join("session");
     let request = ScanRequest::new(&session);
     let mut progress = |_p: ScanProgress| {};
@@ -200,10 +200,10 @@ fn probe_identifies_xfs() {
     let base = case_dir("probe-xfs");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
-    let src = FileSource::open(&image_path).unwrap();
-    let vol_ref = relift_core::fs::VolumeRef::new(0, src.len());
-    let info = relift_core::fs::probe(&src, &vol_ref).unwrap();
-    assert_eq!(info.kind, relift_core::fs::FsKind::Xfs);
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+    let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+    let info = crate::fs::probe(&src, &vol_ref).unwrap();
+    assert_eq!(info.kind, crate::fs::FsKind::Xfs);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -214,10 +214,10 @@ fn probe_identifies_btrfs() {
     let base = case_dir("probe-btrfs");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
-    let src = FileSource::open(&image_path).unwrap();
-    let vol_ref = relift_core::fs::VolumeRef::new(0, src.len());
-    let info = relift_core::fs::probe(&src, &vol_ref).unwrap();
-    assert_eq!(info.kind, relift_core::fs::FsKind::Btrfs);
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+    let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+    let info = crate::fs::probe(&src, &vol_ref).unwrap();
+    assert_eq!(info.kind, crate::fs::FsKind::Btrfs);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -228,10 +228,10 @@ fn probe_identifies_hfsplus() {
     let base = case_dir("probe-hfsplus");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
-    let src = FileSource::open(&image_path).unwrap();
-    let vol_ref = relift_core::fs::VolumeRef::new(0, src.len());
-    let info = relift_core::fs::probe(&src, &vol_ref).unwrap();
-    assert_eq!(info.kind, relift_core::fs::FsKind::HfsPlus);
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+    let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+    let info = crate::fs::probe(&src, &vol_ref).unwrap();
+    assert_eq!(info.kind, crate::fs::FsKind::HfsPlus);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -242,10 +242,10 @@ fn probe_identifies_apfs() {
     let base = case_dir("probe-apfs");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
-    let src = FileSource::open(&image_path).unwrap();
-    let vol_ref = relift_core::fs::VolumeRef::new(0, src.len());
-    let info = relift_core::fs::probe(&src, &vol_ref).unwrap();
-    assert_eq!(info.kind, relift_core::fs::FsKind::Apfs);
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+    let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+    let info = crate::fs::probe(&src, &vol_ref).unwrap();
+    assert_eq!(info.kind, crate::fs::FsKind::Apfs);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -256,17 +256,17 @@ fn scan_metadata_reports_experimental_without_recovery() {
     let base = case_dir("scan-xfs");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
-    let src = FileSource::open(&image_path).unwrap();
-    let vol_ref = relift_core::fs::VolumeRef::new(0, src.len());
-    let mut sink = relift_core::fs::VecSink::default();
-    let summary = relift_core::fs::scan_metadata(
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+    let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+    let mut sink = crate::fs::VecSink::default();
+    let summary = crate::fs::scan_metadata(
         &src,
         &vol_ref,
-        &relift_core::fs::FsScanOptions::default(),
+        &crate::fs::FsScanOptions::default(),
         &mut sink,
     )
     .unwrap();
-    assert_eq!(summary.kind, Some(relift_core::fs::FsKind::Xfs));
+    assert_eq!(summary.kind, Some(crate::fs::FsKind::Xfs));
     // Experimental parsers should not emit candidates from metadata alone.
     assert_eq!(sink.items.len(), 0);
     let _ = fs::remove_dir_all(&base);

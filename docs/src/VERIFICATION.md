@@ -4,16 +4,21 @@ This record separates local checks from product-release evidence. A successful s
 
 ## Latest local audit run (2026-11-28)
 
-On the current Windows working tree, `cargo fmt --all -- --check`,
-`cargo clippy --workspace --all-targets -- -D warnings`, and
-`cargo doc --workspace --no-deps` passed, and
-`cargo test --workspace --all-targets` passed all 121 tests (93 core unit, 11
-end-to-end, 8 CLI unit, 5 CLI contract, 2 GUI, and 2 testkit). These checks use
-synthetic fixtures and do not measure real-media recovery accuracy. This is a
-local run, not a replacement for the cross-platform CI evidence below.
+The baseline on commit `148b9f5` passed 121 tests. The current Windows working
+tree passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo doc --workspace --no-deps`, and
+`cargo test --workspace --all-targets` with 137 tests (117 core tests including
+11 end-to-end fixtures, 8 CLI unit, 5 CLI contract, 5 GUI, and 2 testkit). New regression tests cover moved image
+paths, raw-device identity mismatches, and refusal to create image, report, or
+recovery outputs on the source volume. These checks
+use synthetic fixtures and do not measure real-media recovery accuracy. This
+is a local run, not a replacement for the cross-platform CI evidence below.
 The core crate also cross-compiles for `x86_64-unknown-linux-gnu`; a whole-
 workspace Linux cross-check requires the Tauri `libdbus` sysroot, which is not
 available on this Windows host.
+On 2026-11-28, `npm run tauri build` also produced Windows x64 MSI and NSIS
+installers. The installers were not installed, so clean install/uninstall
+behavior remains unverified.
 
 ## Gate status
 
@@ -23,18 +28,18 @@ available on this Windows host.
 | G2 | Metadata recall and precision targets | PARTIAL | Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification (end_to_end tests). Probe detection fixtures added for HFS+, APFS, Btrfs, XFS. No representative labeled corpus for recall/precision percentages yet. |
 | G3 | Carving recall and precision targets | PARTIAL | 153 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks; no physical-device before/after test |
-| G5 | Refuse destination on source device | PARTIAL | Synthetic ancestry and destination tests; no mounted raw-device validation |
+| G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change |
 | G6 | Throughput targets | PARTIAL | Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. No published hardware baseline or 1 TB device measurement yet. |
 | G7 | Quick scan of 1 TB NTFS under 90 seconds | PENDING | Not measured on a representative image and documented hardware |
-| G8 | GUI cold start and large-result performance | PENDING | Cold start, accessibility, and 500,000-row behavior not measured |
-| G9 | CLI JSON and exit-code contracts | PASS | CLI process-level contract tests; Tauri DTO casing contract tests |
+| G8 | GUI cold start and large-result performance | PARTIAL | Generated JSONL Criterion run on Windows measured 500,000-row global page query at 585 ms median and global selection summary at 542 ms median (10 samples). UI pages cap at 100 and the backend heap at 250 candidates. Full Tauri response time, process RSS, cold start, and accessibility remain unmeasured |
+| G9 | CLI JSON and exit-code contracts | PASS | CLI process tests cover version JSON, help, usage/runtime/safety exit codes, and fail-closed image scans; Tauri DTO casing contract tests |
 | G10 | Resume interrupted scan after process termination | IMPLEMENTED | Volume-level checkpoint resume: `relift scan --resume` revalidates source size/fingerprint, skips completed volumes, and rescans the interrupted volume from its start. Verified by unit tests (cancelled-carve, multi-volume skip, mismatch refusal, completed-session refusal) and a real process-kill test whose resumed `candidates.jsonl` is byte-identical (SHA-256) to an uninterrupted scan. |
 | G11 | 24-hour parser fuzzing | PARTIAL | cargo-fuzz harnesses for the carver and filesystem probes are checked in under fuzz/ and compile cleanly on nightly; a CI fuzz job runs bounded executions on Linux (nightly + clang). Local Windows execution is blocked by the missing clang/libFuzzer runtime DLL. Sustained 24-hour run and crash-minimized corpus remain pending |
 | G12 | Signed and notarized platform releases | PENDING | Release assets are unsigned; credentials are not configured |
 | G13 | Screenshots from the running GUI | PASS | Fresh 1280 × 800 captures of the Windows Tauri app against a generated FAT32 image are in `docs/assets/demo/verified-2026-11-28/`; legacy screenshots remain unverified and unused. |
-| G14 | Deployed, indexed documentation site | PENDING | No documentation site deployment or indexing evidence |
+| G14 | Deployed, indexed documentation site | PARTIAL | [Docs site](https://shahabahmed01.github.io/relift/) returned HTTP 200 on 2026-11-28 with the Relift Documentation title; Google Search Console/Bing indexing and search visibility are unverified. |
 | G15 | Product and documentation honesty review | PARTIAL | Claims were reconciled with implementation; visual, accessibility, and external launch review remain |
-| G16 | Installable package-manager releases | PENDING | Manifests are templates with placeholders; no upstream submissions |
+| G16 | Installable package-manager releases | PENDING | No submission has been accepted. Homebrew #328237 is closed unmerged after template and CI failures; Scoop #8883 is closed unmerged because the manifest fails package criteria and has a layout/version issue; winget #490778 remains open with a singleton-manifest validation error and CLA requirement; Flathub #11383 is closed because it targeted the wrong base branch. AUR and Snap have not been submitted. See `../RELEASE_READINESS.md`. |
 | G17 | Launch materials and distribution | PENDING | No verified launch kit or launch execution |
 | G18 | Current verification record | PASS | This file records current evidence and explicitly marks remaining gates |
 | G19 | Resume interrupted imaging safely | IMPLEMENTED | Synthetic tests cover cancellation after a durable checkpoint, torn JSONL tail recovery, changed source-prefix bytes including an unsampled identity region, modified-prefix refusal, source/output hard-link refusal, and completing manifest publication after a final-rename interruption. Raw-device behavior and power-loss testing remain unvalidated. |
@@ -57,7 +62,9 @@ Host: Windows 11 x86_64. Rust stable 1.100.0 and Rust 1.90.0 MSVC. Node.js 26.13
 | npm run tauri build on Windows | PASS, produced MSI and NSIS installers |
 | cmd /d /c verify_structure.bat | PASS |
 
-The full npm development dependency audit reports one low-severity advisory in the transitive deepmerge package used by the Svelte Vite plugin. The upstream advisory lists no patched release. The package is development-only and is not included in the desktop runtime; see docs/GAP_REPORT.md.
+The current full npm audit found no known vulnerabilities. A prior audit on
+2026-11-15 reported a low-severity transitive `deepmerge` advisory; the
+lockfile's current dependency tree no longer reports it.
 
 ## CI evidence
 
@@ -71,6 +78,6 @@ No physical device was accessed during this verification. macOS raw-device behav
 
 ## Release state
 
-The [v0.1.0 GitHub preview](https://github.com/ShahabAhmed01/relift/releases/tag/v0.1.0) is published as a prerelease with 12 unsigned binaries and a SHA256SUMS manifest. The manifest matches GitHub's asset digests but does not authenticate the publisher. No signing or notarization credentials are configured. Package-manager files still contain placeholders and are not installable or submitted.
+The latest GitHub release is [v1.0.0](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0), marked stable, with unsigned assets and a SHA256SUMS manifest. The checksum file detects byte mismatches but does not authenticate the publisher. No signing or notarization credentials are configured. Release assets still identify the application as `0.1.0`, while the Git tag is `v1.0.0`; reconcile this version drift before the next release. Package-manager submissions have not been accepted; the current PR states and blockers are recorded in `../RELEASE_READINESS.md`.
 
 See docs/GAP_REPORT.md for the authoritative open work list and docs/support-matrix.md for implementation status.

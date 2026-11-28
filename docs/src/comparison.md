@@ -9,16 +9,23 @@ accurate, safer in practice, or more complete than another product.
 ## What has evidence in this repository
 
 - FAT12/16/32, exFAT, NTFS, and ext2/3/4 have synthetic fixture tests.
-- HFS+, APFS, Btrfs, and XFS are experimental and lack fixture validation.
+- HFS+, APFS, Btrfs, and XFS have synthetic probe-detection fixtures, but no
+  fixture evidence for deleted-file recovery; those recovery paths remain
+  experimental or unimplemented.
 - Carved candidates are emitted only after a format-specific validator accepts
   them; that does not establish recovery accuracy on real-world data.
-- Recovery and imaging write to a validated destination path; raw-device
-  behavior has not been tested against physical disks.
+- Raw-device session and recovery destinations are checked against physical
+  backing; raw-device behavior has not been tested against physical disks.
+  For image files, the program checks that session, report, image, and recovery
+  outputs use a different storage volume from the source. This check does not
+  determine whether distinct volumes share one physical disk.
 - The CLI can export JSON, HTML, and CSV reports. The GUI covers a subset of
   CLI capabilities.
 
 See [`support-matrix.md`](support-matrix.md) and
 [`VERIFICATION.md`](VERIFICATION.md) for the evidence and gaps.
+The representative, source-linked product review is in the
+[recovery software landscape](../research/COMPETITIVE_ANALYSIS.md).
 
 ## How to compare tools for a recovery case
 

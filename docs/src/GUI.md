@@ -14,8 +14,12 @@ not inspect SMART health or reliably determine SSD TRIM status. Only raw image
 files are supported directly.
 
 The safety notice recommends stopping use of the source and recovering to a
-different physical drive. If the source is failing, consider professional
-recovery or image it before scanning.
+different volume. Raw-device output separation is checked against physical
+disks. For image-file scans, the core checks that the session and recovery
+destination use a different storage volume from the image and refuses when it
+cannot identify the volumes. The image check does not determine whether two
+volumes share one physical disk. If the source is failing, consider
+professional recovery or image it before scanning.
 
 Advanced options currently include:
 
@@ -40,10 +44,18 @@ not preview or recover candidates while scanning.
 
 ## Review and recover
 
-The results screen supports text search, type and confidence filters, sorting,
-selecting visible rows, and selecting Verified/Likely candidates. Its preview
-shows candidate metadata and validator notes; it does not render the recovered
-file contents.
+The results screen loads 100 candidates per page. Text search, type and
+confidence filters, and sorting apply across the full session. “Select all
+matching” captures the active filters; Verified+ selection uses its own global
+rule. The backend streams the JSONL file and retains at most 250 full candidate
+records while building a page. Bulk-selection totals are streamed; IDs are
+stored only for manual additions and exclusions. Each query reads the full
+candidate file. A generated 500,000-row local benchmark measured 585 ms for a
+global page query and 542 ms for a selection summary. These timings do not
+measure full Tauri screen response, process memory, or memory for manual
+selection exceptions.
+The preview shows candidate metadata and validator notes; it does not render the
+recovered file contents.
 
 The user selects a destination folder and starts recovery. The shared recovery
 engine validates the destination and verifies output hashes by default. The GUI
@@ -55,7 +67,7 @@ Recovery destination safety is still subject to the platform limits in
 
 - No imaging workflow in the GUI; use `relift image` from the CLI.
 - No report format picker in the GUI; use `relift report` from the CLI.
-- No content viewer, folder-tree view, or 500,000-row performance claim.
+- No content viewer or folder-tree view.
 - No pause/resume for a running scan, and no resume control in the GUI; the
   backend supports `relift scan --resume` from the CLI.
 - No device-health, SMART, or TRIM diagnosis.

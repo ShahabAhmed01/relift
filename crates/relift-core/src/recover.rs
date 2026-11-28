@@ -21,8 +21,8 @@ use crate::error::{Error, Result};
 use crate::filter::CandidateFilter;
 use crate::hash::{hash_reader, Hasher};
 use crate::safety::{
-    ensure_destination_directory, sanitize_filename, sanitize_relative, validate_destination_path,
-    DestinationDirectory,
+    ensure_destination_directory, sanitize_filename, sanitize_relative, validate_destination,
+    validate_destination_path, DestinationDirectory,
 };
 use crate::session::{
     append_json_line, load_header, now_iso, save_header_to, CandidateReader, RecoveryTotals,
@@ -39,6 +39,12 @@ pub struct RecoverOptions {
     pub verify: bool,
     pub min_confidence: Option<ConfidenceLabel>,
     pub ids: Option<HashSet<u64>>,
+    /// Global GUI selection rules. When present, recovery includes the union
+    /// of these rules and `ids`, less any excluded IDs.
+    pub selection_rules: Vec<crate::session::CandidateSelectionRule>,
+    /// Remove IDs from global selection rules without materializing every
+    /// candidate matched by those rules.
+    pub excluded_ids: HashSet<u64>,
     pub filter: Option<CandidateFilter>,
     /// Plan only: validate the source and destination, list what would be
     /// written, and leave both the session and destination untouched.
@@ -53,6 +59,8 @@ impl RecoverOptions {
             verify: true,
             min_confidence: None,
             ids: None,
+            selection_rules: Vec::new(),
+            excluded_ids: HashSet::new(),
             filter: None,
             dry_run: false,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -131,18 +139,27 @@ pub fn run_recovery(
     progress: &mut dyn FnMut(RecoveryProgress),
 ) -> Result<RecoverySummary> {
     let mut header = load_header(session_dir)?;
-    let identity = src.identity();
-    if identity.size != header.source.size || identity.fingerprint != header.source.fingerprint {
-        return Err(Error::SourceMismatch(format!(
-            "source does not match the session: expected size {} fingerprint {}, got size {} \
-             fingerprint {}. Re-scan the current source instead of recovering stale results.",
-            header.source.size, header.source.fingerprint, identity.size, identity.fingerprint
-        )));
+    let selection_rules = crate::session::compile_selection_rules(&options.selection_rules)?;
+    let current_source = src.identity();
+    crate::source::ensure_same_source(&header.source, &current_source).map_err(|error| {
+        let reason = match error {
+            Error::SourceMismatch(reason) => reason,
+            other => other.to_string(),
+        };
+        Error::SourceMismatch(format!(
+            "source does not match the session: {reason}. Re-scan the current source instead of recovering stale results."
+        ))
+    })?;
+    // A non-dry-run recovery also updates the session header and recovery log.
+    // Check that existing session storage remains separate from the currently
+    // opened evidence source before the first such write.
+    if !options.dry_run {
+        validate_destination(&current_source, session_dir)?;
     }
     let dest = if options.dry_run {
-        validate_destination_path(&header.source, &options.dest)?
+        validate_destination_path(&current_source, &options.dest)?
     } else {
-        ensure_destination_directory(&header.source, &options.dest)?
+        ensure_destination_directory(&current_source, &options.dest)?
     };
     let destination_root = if options.dry_run {
         None
@@ -197,11 +214,9 @@ pub fn run_recovery(
             );
             break;
         }
-        if let Some(ids) = &options.ids {
-            if !ids.contains(&candidate.id) {
-                summary.skipped += 1;
-                continue;
-            }
+        if !matches_selection(options, &selection_rules, &candidate) {
+            summary.skipped += 1;
+            continue;
         }
         if let Some(min) = options.min_confidence {
             if confidence_rank(candidate.confidence.label) < confidence_rank(min) {
@@ -342,6 +357,29 @@ pub fn run_recovery(
         save_header_to(session_dir, &header)?;
     }
     Ok(summary)
+}
+
+fn matches_selection(
+    options: &RecoverOptions,
+    selection_rules: &[crate::session::CompiledCandidateSelectionRule],
+    candidate: &Candidate,
+) -> bool {
+    if !options.selection_rules.is_empty() {
+        if options.excluded_ids.contains(&candidate.id) {
+            return false;
+        }
+        let explicitly_selected = options
+            .ids
+            .as_ref()
+            .is_some_and(|ids| ids.contains(&candidate.id));
+        explicitly_selected
+            || crate::session::candidate_matches_selection_rules(candidate, selection_rules)
+    } else {
+        options
+            .ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&candidate.id))
+    }
 }
 
 fn push_result(summary: &mut RecoverySummary, record: RecoveredFile) {
@@ -686,8 +724,28 @@ mod tests {
     use crate::candidate::{Confidence, RecoveryMethod};
     use crate::fs::CandidateSink;
     use crate::session::{load_candidates, Session, SessionOptions};
-    use crate::source::{FileSource, SourceIdentity, SourceKind};
+    use crate::source::{FileSource, SourceIdentity, SourceKind, SyntheticVolumeSource};
     use std::fs;
+
+    fn open_test_source(path: impl AsRef<Path>) -> SyntheticVolumeSource<FileSource> {
+        SyntheticVolumeSource::new(FileSource::open(path).unwrap())
+    }
+
+    struct IdentityOnlySource(SourceIdentity);
+
+    impl ReadOnlySource for IdentityOnlySource {
+        fn len(&self) -> u64 {
+            self.0.size
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn identity(&self) -> SourceIdentity {
+            self.0.clone()
+        }
+    }
 
     fn setup() -> (PathBuf, PathBuf) {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -702,8 +760,9 @@ mod tests {
         let session = base.join("session");
         let identity = SourceIdentity {
             kind: SourceKind::Image,
-            path: image.to_string_lossy().to_string(),
+            path: format!("test-volume://{}", image.to_string_lossy()),
             device_id: None,
+            storage_id: None,
             size: 11,
             fingerprint: "b".repeat(64),
         };
@@ -738,7 +797,7 @@ mod tests {
     fn recovers_and_verifies_resident_file() {
         let (base, session) = setup();
         let image = base.join("src.img");
-        let src = FileSource::open(&image).unwrap();
+        let src = open_test_source(&image);
         // The test session's identity is synthetic, so recovery must verify
         // against it. Replace the header identity with the real one.
         let mut header = load_header(&session).unwrap();
@@ -762,7 +821,7 @@ mod tests {
         let (base, session) = setup();
         let image = base.join("src.img");
         fs::write(&image, b"different!").unwrap();
-        let src = FileSource::open(&image).unwrap();
+        let src = open_test_source(&image);
         let dest = base.join("out");
         fs::create_dir_all(&dest).unwrap();
         let options = RecoverOptions::new(&dest);
@@ -773,10 +832,95 @@ mod tests {
     }
 
     #[test]
+    fn high_confidence_selection_supports_manual_additions_and_exclusions() {
+        let (base, session) = setup();
+        let mut candidates = load_candidates(&session).unwrap();
+        let verified = candidates.remove(0);
+        let mut partial = verified.clone();
+        partial.id = verified.id + 1;
+        partial.confidence = Confidence::new(
+            ConfidenceLabel::Partial,
+            40,
+            vec!["manual selection fixture".into()],
+        );
+
+        let mut options = RecoverOptions::new(base.join("out"));
+        options.selection_rules = vec![crate::session::CandidateSelectionRule::high_confidence()];
+        let compiled = crate::session::compile_selection_rules(&options.selection_rules).unwrap();
+        assert!(matches_selection(&options, &compiled, &verified));
+        assert!(!matches_selection(&options, &compiled, &partial));
+
+        options.ids = Some(HashSet::from([partial.id]));
+        assert!(matches_selection(&options, &compiled, &partial));
+        options.excluded_ids.insert(verified.id);
+        assert!(!matches_selection(&options, &compiled, &verified));
+        assert!(matches_selection(&options, &compiled, &partial));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_applies_global_selection_exclusions_without_materializing_ids() {
+        let (base, session) = setup();
+        let image = base.join("src.img");
+        let src = open_test_source(&image);
+        let mut header = load_header(&session).unwrap();
+        header.source = src.identity();
+        save_header_to(&session, &header).unwrap();
+
+        let dest = base.join("out");
+        let mut options = RecoverOptions::new(&dest);
+        options.dry_run = true;
+        options.selection_rules = vec![crate::session::CandidateSelectionRule::high_confidence()];
+        options.excluded_ids.insert(1);
+        let mut progress = |_p: RecoveryProgress| {};
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+
+        assert_eq!(summary.attempted, 0);
+        assert_eq!(summary.skipped, 1);
+        assert!(!dest.exists());
+        assert!(!session.join(RECOVERED_FILE).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refuses_recovery_from_a_different_raw_device_with_same_fingerprint() {
+        let (base, session) = setup();
+        let mut header = load_header(&session).unwrap();
+        header.source = SourceIdentity {
+            kind: SourceKind::RawDevice,
+            path: r"\\.\PhysicalDrive1".into(),
+            device_id: Some("disk:1:part:0:type:7".into()),
+            storage_id: None,
+            size: 11,
+            fingerprint: "same-sampled-content".into(),
+        };
+        save_header_to(&session, &header).unwrap();
+
+        let other_device = IdentityOnlySource(SourceIdentity {
+            kind: SourceKind::RawDevice,
+            path: r"\\.\PhysicalDrive2".into(),
+            device_id: Some("disk:2:part:0:type:7".into()),
+            storage_id: None,
+            size: 11,
+            fingerprint: "same-sampled-content".into(),
+        });
+        let destination = base.join("out");
+        let options = RecoverOptions::new(&destination);
+        let mut progress = |_p: RecoveryProgress| {};
+
+        let error = run_recovery(&session, &other_device, &options, &mut progress).unwrap_err();
+
+        assert!(matches!(&error, Error::SourceMismatch(_)));
+        assert!(error.to_string().contains("device identifier"));
+        assert!(!destination.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn dry_run_plans_without_writing_or_mutating_the_session() {
         let (base, session) = setup();
         let image = base.join("src.img");
-        let src = FileSource::open(&image).unwrap();
+        let src = open_test_source(&image);
         let mut header = load_header(&session).unwrap();
         header.source = src.identity();
         save_header_to(&session, &header).unwrap();
@@ -804,10 +948,33 @@ mod tests {
     }
 
     #[test]
-    fn filter_selects_candidates_for_recovery() {
+    fn dry_run_refuses_recovery_destination_on_image_source_volume() {
         let (base, session) = setup();
         let image = base.join("src.img");
         let src = FileSource::open(&image).unwrap();
+        let mut header = load_header(&session).unwrap();
+        header.source = src.identity();
+        save_header_to(&session, &header).unwrap();
+        let dest = base.join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        let mut options = RecoverOptions::new(&dest);
+        options.dry_run = true;
+        let mut progress = |_p: RecoveryProgress| {};
+        let error = run_recovery(&session, &src, &options, &mut progress).unwrap_err();
+
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(error.to_string().contains("same storage volume"));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        assert!(!session.join(RECOVERED_FILE).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn filter_selects_candidates_for_recovery() {
+        let (base, session) = setup();
+        let image = base.join("src.img");
+        let src = open_test_source(&image);
         let mut header = load_header(&session).unwrap();
         header.source = src.identity();
         save_header_to(&session, &header).unwrap();

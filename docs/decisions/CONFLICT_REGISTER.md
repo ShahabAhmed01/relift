@@ -19,7 +19,7 @@ current safety instructions take precedence over aspirational alternatives.
 | Recovery evidence | Mark fixture-validated and experimental support separately; publish only measured results | Claims of broad accuracy, superiority, or real-media validation without evidence | `docs/src/support-matrix.md`, `docs/src/GAP_REPORT.md`, `docs/src/VERIFICATION.md` |
 | Sessions | Directory with JSON header and JSONL records; volume-level scan checkpoints | SQLite database | `crates/relift-core/src/session.rs`; no SQLite dependency |
 | Network and telemetry | No telemetry or automatic update checks; recovery is local | Required accounts, cloud scanning, silent telemetry | No network client in the core/CLI; no update command is implemented |
-| Release status | Published v0.1.0 preview; unsigned artifacts | Claiming a stable or signed release | Preview assets and SHA256SUMS are published; no signing or notarization credentials are configured |
+| Release status | Published v1.0.0 stable tag; unsigned artifacts and `0.1.0` embedded metadata | Claiming signed, notarized, or package-manager availability | [v1.0.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0); version drift and unsigned assets are disclosed in `docs/RELEASE_READINESS.md` |
 
 ## Filesystem and format status
 

@@ -36,10 +36,70 @@ pub struct SourceIdentity {
     pub path: String,
     /// Stable OS device identifier when available (physical drive number, etc.).
     pub device_id: Option<String>,
+    /// Storage volume identifier captured from the opened image handle. It is
+    /// used for output placement, not source matching. Older sessions may omit
+    /// it; image output safety then fails closed unless the current source is
+    /// reopened and supplies a fresh identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_id: Option<String>,
     pub size: u64,
     /// SHA-256 over the size and sampled head/tail bytes. Used to refuse a
     /// resume against a different image that happens to reuse the same path.
     pub fingerprint: String,
+}
+
+/// Confirm that a newly opened source is the same source recorded by a scan.
+///
+/// Paths and image storage IDs are intentionally not compared: image files
+/// can be moved without changing their content, and the current storage ID is
+/// used for output placement. Raw devices also require their OS device
+/// identity to match, even though current device fingerprints include that
+/// identifier.
+pub(crate) fn ensure_same_source(expected: &SourceIdentity, actual: &SourceIdentity) -> Result<()> {
+    if expected.kind != actual.kind {
+        return Err(Error::SourceMismatch(format!(
+            "source kind changed from {:?} to {:?}",
+            expected.kind, actual.kind
+        )));
+    }
+    if expected.size != actual.size {
+        return Err(Error::SourceMismatch(format!(
+            "source size changed from {} to {} bytes",
+            expected.size, actual.size
+        )));
+    }
+    if expected.kind == SourceKind::RawDevice {
+        match (&expected.device_id, &actual.device_id) {
+            (Some(expected), Some(actual)) if expected == actual => {}
+            (Some(_), Some(_)) => {
+                return Err(Error::SourceMismatch(
+                    "raw device identifier does not match the session".into(),
+                ));
+            }
+            _ => {
+                return Err(Error::SourceMismatch(
+                    "raw device identifier is unavailable; refusing to match a device by sampled content alone".into(),
+                ));
+            }
+        }
+    }
+    if expected.fingerprint != actual.fingerprint {
+        return Err(Error::SourceMismatch(
+            "source fingerprint does not match the session".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse to start a raw-device scan if the OS could not provide an identity
+/// that later scans and recovery can compare independently of sampled bytes.
+pub(crate) fn ensure_raw_device_identified(identity: &SourceIdentity) -> Result<()> {
+    if identity.kind == SourceKind::RawDevice && identity.device_id.is_none() {
+        return Err(Error::SourceMismatch(
+            "the operating system did not provide a raw-device identifier; refusing to start a scan that could not be safely resumed or recovered".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -225,7 +285,7 @@ impl FileSource {
             )));
         }
         let len = meta.len();
-        let identity = compute_identity(SourceKind::Image, path, len, None);
+        let identity = compute_file_identity(path, len, &file);
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -267,6 +327,47 @@ impl ReadOnlySource for FileSource {
 
     fn is_same_file(&self, file: &File) -> Result<bool> {
         files_are_same(&self.file, file)
+    }
+}
+
+/// Test adapter for exercising scan, recovery and imaging flows with synthetic
+/// images that necessarily share the host test filesystem with their outputs.
+/// The storage relationship itself is tested with real paths in `safety`.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct SyntheticVolumeSource<S> {
+    inner: S,
+}
+
+#[cfg(test)]
+impl<S> SyntheticVolumeSource<S> {
+    pub(crate) fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+#[cfg(test)]
+impl<S: ReadOnlySource> ReadOnlySource for SyntheticVolumeSource<S> {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn identity(&self) -> SourceIdentity {
+        let mut identity = self.inner.identity();
+        identity.path = format!("test-volume://{}", identity.path);
+        identity
+    }
+
+    fn is_same_file(&self, file: &File) -> Result<bool> {
+        self.inner.is_same_file(file)
     }
 }
 
@@ -457,6 +558,28 @@ fn compute_identity(
     size: u64,
     device_id: Option<String>,
 ) -> SourceIdentity {
+    compute_identity_inner(kind, path, size, device_id, None, None)
+}
+
+fn compute_file_identity(path: &Path, size: u64, file: &File) -> SourceIdentity {
+    compute_identity_inner(
+        SourceKind::Image,
+        path,
+        size,
+        None,
+        Some(file),
+        storage_id_from_file(file),
+    )
+}
+
+fn compute_identity_inner(
+    kind: SourceKind,
+    path: &Path,
+    size: u64,
+    device_id: Option<String>,
+    opened_file: Option<&File>,
+    storage_id: Option<String>,
+) -> SourceIdentity {
     let mut hasher = Sha256::new();
     hasher.update(b"relift-source-identity-v2");
     hasher.update(size.to_le_bytes());
@@ -488,22 +611,25 @@ fn compute_identity(
         indices
     };
 
+    let path_file = if opened_file.is_none() {
+        File::open(path).ok()
+    } else {
+        None
+    };
     let mut hit_any = false;
-    if let Ok(f) = File::open(path) {
-        if let Ok(meta) = f.metadata() {
-            if meta.is_file() {
-                for &block_idx in &block_indices {
-                    let offset = block_idx * IDENTITY_BLOCK_SIZE;
-                    let len = (size - offset).min(IDENTITY_BLOCK_SIZE);
-                    if let Ok(bytes) = read_sample(&f, offset, len) {
-                        // Hash each block individually
-                        let mut block_hasher = Sha256::new();
-                        block_hasher.update(b"relift-block-v1");
-                        block_hasher.update(block_idx.to_le_bytes());
-                        block_hasher.update(&bytes);
-                        hasher.update(block_hasher.finalize());
-                        hit_any = true;
-                    }
+    if let Some(file) = opened_file.or(path_file.as_ref()) {
+        if file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+            for &block_idx in &block_indices {
+                let offset = block_idx * IDENTITY_BLOCK_SIZE;
+                let len = (size - offset).min(IDENTITY_BLOCK_SIZE);
+                if let Ok(bytes) = read_sample(file, offset, len) {
+                    // Hash each block individually
+                    let mut block_hasher = Sha256::new();
+                    block_hasher.update(b"relift-block-v1");
+                    block_hasher.update(block_idx.to_le_bytes());
+                    block_hasher.update(&bytes);
+                    hasher.update(block_hasher.finalize());
+                    hit_any = true;
                 }
             }
         }
@@ -518,9 +644,88 @@ fn compute_identity(
         kind,
         path: path.to_string_lossy().to_string(),
         device_id,
+        storage_id,
         size,
         fingerprint,
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn storage_id_from_file(file: &File) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some(format!("unix-dev:{}", meta.dev()))
+}
+
+#[cfg(windows)]
+pub(crate) fn storage_id_from_file(file: &File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    windows_volume_id(file.as_raw_handle())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn storage_id_from_file(_file: &File) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+pub(crate) fn storage_id_from_path(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| format!("unix-dev:{}", meta.dev()))
+}
+
+#[cfg(windows)]
+pub(crate) fn storage_id_from_path(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated. Zero desired access requests metadata
+    // only; backup semantics permits opening a directory handle.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let id = windows_volume_id(handle);
+    // SAFETY: `handle` was successfully returned by CreateFileW above.
+    unsafe {
+        CloseHandle(handle);
+    }
+    id
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn storage_id_from_path(_path: &Path) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn windows_volume_id(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the caller passes a valid open file or directory handle and
+    // `info` is writable for the duration of the API call.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    (ok != 0).then(|| format!("windows-volume:{:08x}", info.dwVolumeSerialNumber))
 }
 
 fn read_sample(file: &File, offset: u64, len: u64) -> io::Result<Vec<u8>> {
@@ -923,6 +1128,63 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn source_identity_matches_moved_images_but_checks_kind_and_raw_device_id() {
+        let image = SourceIdentity {
+            kind: SourceKind::Image,
+            path: "old/location.img".into(),
+            device_id: None,
+            storage_id: None,
+            size: 4096,
+            fingerprint: "same-image".into(),
+        };
+        let moved_image = SourceIdentity {
+            path: "new/location.img".into(),
+            ..image.clone()
+        };
+        assert!(ensure_same_source(&image, &moved_image).is_ok());
+
+        let raw = SourceIdentity {
+            kind: SourceKind::RawDevice,
+            path: "\\\\.\\PhysicalDrive1".into(),
+            device_id: Some("disk:1:part:0:type:7".into()),
+            storage_id: None,
+            size: 4096,
+            fingerprint: "same-sampled-bytes".into(),
+        };
+        let wrong_kind = SourceIdentity {
+            kind: SourceKind::Image,
+            ..raw.clone()
+        };
+        assert!(matches!(
+            ensure_same_source(&raw, &wrong_kind),
+            Err(Error::SourceMismatch(_))
+        ));
+
+        let other_device = SourceIdentity {
+            path: "\\\\.\\PhysicalDrive2".into(),
+            device_id: Some("disk:2:part:0:type:7".into()),
+            ..raw.clone()
+        };
+        assert!(matches!(
+            ensure_same_source(&raw, &other_device),
+            Err(Error::SourceMismatch(message)) if message.contains("device identifier")
+        ));
+
+        let unidentified_raw = SourceIdentity {
+            device_id: None,
+            ..raw.clone()
+        };
+        assert!(matches!(
+            ensure_raw_device_identified(&unidentified_raw),
+            Err(Error::SourceMismatch(message)) if message.contains("did not provide")
+        ));
+        assert!(matches!(
+            ensure_same_source(&unidentified_raw, &raw),
+            Err(Error::SourceMismatch(message)) if message.contains("unavailable")
+        ));
+    }
+
+    #[test]
     fn file_source_is_bounded_and_read_only() {
         let dir = std::env::temp_dir().join(format!("relift-src-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -939,6 +1201,24 @@ mod tests {
         assert_eq!(src.read_at(0, &mut []).unwrap(), 0);
         assert_eq!(src.identity().kind, SourceKind::Image);
         assert_eq!(src.identity().fingerprint.len(), 64);
+    }
+
+    #[test]
+    fn file_source_records_handle_volume_and_reads_legacy_identity_json() {
+        let path =
+            std::env::temp_dir().join(format!("relift-storage-id-{}.img", std::process::id()));
+        std::fs::write(&path, b"opened image").unwrap();
+        let source = FileSource::open(&path).unwrap();
+        let identity = source.identity();
+        #[cfg(any(unix, windows))]
+        assert!(identity.storage_id.is_some());
+
+        let mut legacy = serde_json::to_value(&identity).unwrap();
+        legacy.as_object_mut().unwrap().remove("storage_id");
+        let decoded: SourceIdentity = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.storage_id, None);
+        assert_eq!(decoded.fingerprint, identity.fingerprint);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -1,38 +1,76 @@
-# Build status
+# Build and verification status
 
-Last full local verification: 2026-11-28 on Windows 11 x86_64. Frontend and installer checks below were last run on 2026-11-15.
-Toolchains: Rust 1.100.0 MSVC, Rust 1.90.0 MSVC, Node.js 26.13.0.
+**Last local verification:** 2026-11-28, Windows 11 x86_64
+**Toolchains:** Rust 1.100.0 MSVC, Rust 1.90.0 MSVC, Node.js 26.13.0
 
-## Local verification
+## Current local checks
 
 | Check | Result |
 |---|---|
-| Rust formatting | PASS: cargo fmt --all -- --check |
-| Rust lints | PASS: cargo clippy --workspace --all-targets -- -D warnings |
-| Workspace tests | PASS on Windows local audit: 121 tests (`cargo test --workspace --all-targets`) |
-| Rust documentation | PASS: cargo doc --workspace --no-deps |
-| Frontend dependency install | PASS: npm ci |
-| Svelte and TypeScript checks | PASS: npm run check, 0 errors and 0 warnings |
-| Frontend production build | PASS: npm run build |
-| Production dependency audit | PASS: npm audit --omit=dev --audit-level=low |
-| Windows Tauri packages | PASS: MSI and NSIS installers built locally |
-| Full development dependency audit | One low-severity transitive deepmerge advisory remains; no upstream patched version is available |
+| Rust formatting | PASS: `cargo fmt --all -- --check` |
+| Workspace tests | PASS: 137 tests, `cargo test --workspace --all-targets` |
+| Rust lints | PASS: `cargo clippy --workspace --all-targets -- -D warnings` |
+| Rust documentation | PASS: `cargo doc --workspace --no-deps` |
+| Svelte and TypeScript | PASS: `npm run check`, 0 errors and 0 warnings |
+| Frontend production build | PASS: `npm run build` |
+| Windows Tauri bundle build | PASS: `npm run tauri build` produced x64 MSI and NSIS installers; not installed |
+| Full npm dependency audit | PASS: `npm audit --audit-level=low`, 0 known vulnerabilities |
+| Rust dependency/license policy | PASS: `cargo deny check`; emits non-blocking duplicate-crate and unmatched-license-allowance warnings |
+| Linux core cross-compilation | PASS: `cargo check -p relift-core --all-targets --target x86_64-unknown-linux-gnu`; full workspace cross-check is unavailable without the Tauri `libdbus` sysroot |
+| Markdown links | PASS: `node scripts/check-links.mjs`, 61 Markdown files |
+| Text encoding | PASS: `node scripts/check-encoding.mjs`, 156 text files |
+| Documentation consistency | PASS: `node scripts/check-docs-consistency.mjs`, 137 tests and 153 registered carve identifiers |
+| Candidate-page scale benchmark | PASS: generated 500k-row JSONL; page query 585 ms and global selection summary 542 ms median on this Windows host |
+| Release metadata check | PASS: Cargo, Tauri, npm, lockfile, and citation versions agree at 0.1.0; tag mismatch and branch-dispatch cases rejected |
+| Release-target safety tests | PASS: 6 Node tests cover new/draft/published tags, HTTP failures, malformed responses, and encoded tags |
 
-An earlier release-workflow revision passed [cross-platform CI run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160), including frontend, dependency/license, documentation, and Linux/macOS/Windows Rust jobs on stable and Rust 1.90. The [v0.1.0 release workflow](https://github.com/ShahabAhmed01/relift/actions/runs/43701736196) built all 12 binaries and generated SHA256SUMS; its entries were checked against GitHub's asset digests. The published [v0.1.0 preview](https://github.com/ShahabAhmed01/relift/releases/tag/v0.1.0) is unsigned and not notarized. The benchmark job was skipped because CI did not request benchmark execution. Current changes have not yet run in GitHub Actions; pushing this update will trigger CI.
+The test suite uses deterministic synthetic fixtures. It does not establish
+recovery accuracy on real media. No physical device was accessed. This working
+tree has not been pushed, so these changes do not have a new GitHub Actions CI
+run.
+
+The candidate-page benchmark uses generated JSONL records and Criterion's
+10-sample local run. It measures backend query latency, not full GUI response
+time or process memory. Page candidate retention is capped at 250 records;
+manual selection exceptions grow with the number of exceptions.
+The release workflow now gives write permission only to artifact-upload jobs,
+rejects mismatched or non-tag releases, refuses to overwrite a published
+release, validates the source before building, and waits for CLI and GUI SBOM
+generation before producing a 14-entry SHA-256 manifest (12 binary assets and
+two SBOMs). The updated workflow has not yet run on GitHub Actions; the working
+tree has not been pushed.
+
+## Existing release evidence
+
+The [v1.0.0 GitHub release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0)
+is marked stable and has 12 distributable assets plus `SHA256SUMS`. Assets are
+unsigned and macOS bundles are not notarized. The release tag says `v1.0.0`,
+while packaged application metadata and asset filenames say `0.1.0`. A dated
+static checksum comparison is recorded in
+[`docs/RELEASE_READINESS.md`](docs/RELEASE_READINESS.md); it does not
+authenticate the publisher. No package-manager submission has been accepted.
+
+Earlier cross-platform CI evidence is linked from the release and verification
+records. It predates the current working-tree changes and is not evidence that
+this update passed remote CI. A fresh `npm run tauri build` on 2026-11-28
+produced the Windows x64 MSI and NSIS bundles. They were built but not
+installed; clean install/uninstall behavior remains unverified.
 
 ## Workspace
 
-- crates/relift-core: recovery engine and filesystem parsers
-- crates/relift-cli: command-line interface
-- crates/relift-testkit: deterministic synthetic fixtures
-- crates/relift-gui: SvelteKit frontend
-- crates/relift-gui/src-tauri: Tauri desktop backend
-- crates/relift-bench: Criterion benchmarks
+- `crates/relift-core`: recovery engine, filesystem parsers, source/output safety
+- `crates/relift-cli`: CLI and machine-readable interfaces
+- `crates/relift-gui`: SvelteKit frontend
+- `crates/relift-gui/src-tauri`: Tauri desktop backend
+- `crates/relift-testkit`: deterministic synthetic fixtures
+- `crates/relift-bench`: Criterion benchmark harness
 
-## Remaining release gates
+## Open verification gaps
 
-See docs/GAP_REPORT.md and docs/VERIFICATION.md. Physical-media validation,
-representative accuracy data, long-duration fuzzing, hardware performance
-targets, macOS raw-device testing, signing and notarization, and package-manager
-submissions remain outstanding. Checkpoint-based scan resume (G10) is
-implemented and verified.
+Real-media validation, cross-platform runtime coverage for image-file volume
+checks, long-duration fuzzing, performance targets, macOS raw-device behavior, signed
+and reproducible release artifacts, clean-installer testing for every claimed
+platform, and accepted package-manager distribution remain outstanding. See
+[`docs/src/GAP_REPORT.md`](docs/src/GAP_REPORT.md),
+[`docs/src/VERIFICATION.md`](docs/src/VERIFICATION.md), and
+[`docs/RELEASE_READINESS.md`](docs/RELEASE_READINESS.md).

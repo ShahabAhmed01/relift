@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -35,6 +36,7 @@
     size: number;
     size_human: string;
     format: string;
+    category: string;
     confidence: string;
     confidence_score: number;
     confidence_reasons: string[];
@@ -68,9 +70,49 @@
     percent: number;
   }
 
+  interface CandidatePageCursor {
+    id: number;
+    value: unknown;
+    query_signature: string;
+  }
+
+  interface CandidatePage {
+    total_matching: number;
+    candidates: Candidate[];
+    has_more: boolean;
+    before_cursor: CandidatePageCursor | null;
+    after_cursor: CandidatePageCursor | null;
+  }
+
+  interface CandidateSelectionSummary {
+    count: number;
+    bytes: number;
+  }
+
+  interface CandidateSelectionRule {
+    search: string;
+    category: string;
+    confidence: string;
+    high_confidence: boolean;
+  }
+
   // State
   let candidates = $state<Candidate[]>([]);
-  let selectedIds = $state<Set<number>>(new Set());
+  let selectedIds = new SvelteSet<number>();
+  let selectionRules = $state<CandidateSelectionRule[]>([]);
+  let selectionCount = $state(0);
+  let selectionBytes = $state(0);
+  let excludedIds = new SvelteSet<number>();
+  let excludedSizes = new SvelteMap<number, number>();
+  let candidateTotal = $state(0);
+  let pageNumber = $state(1);
+  let hasPreviousPage = $state(false);
+  let hasNextPage = $state(false);
+  let beforeCursor = $state<CandidatePageCursor | null>(null);
+  let afterCursor = $state<CandidatePageCursor | null>(null);
+  let requestVersion = 0;
+  let queryTimer: ReturnType<typeof setTimeout> | undefined;
+  let selectionBusy = $state(false);
   let searchQuery = $state('');
   let selectedType = $state<string>('all');
   let selectedConfidence = $state<string>('all');
@@ -93,6 +135,8 @@
     { value: 'document', label: 'Documents', icon: FileText },
     { value: 'archive', label: 'Archives', icon: Archive },
     { value: 'database', label: 'Databases', icon: Database },
+    { value: 'executable', label: 'Executables', icon: null },
+    { value: 'source', label: 'Source code', icon: FileText },
     { value: 'other', label: 'Other', icon: null }
   ];
 
@@ -105,56 +149,15 @@
   ];
 
   // Computed
-  let totalSelected = $derived(selectedIds.size);
-  let totalSelectedSize = $derived(
-    Array.from(selectedIds).reduce((sum, id) => {
-      const c = candidates.find(x => x.id === id);
-      return sum + (c?.size || 0);
-    }, 0)
-  );
+  let totalSelected = $derived(selectionCount);
+  let totalSelectedSize = $derived(selectionBytes);
 
-  // Filtering and sorting are derived from the raw candidate list plus the
-  // current query/sort state, so no manual recomputation is needed.
-  let filteredCandidates = $derived.by(() => {
-    let result = candidates;
-
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      result = result.filter(c =>
-        c.name.toLowerCase().includes(q) ||
-        c.path.toLowerCase().includes(q) ||
-        c.format.toLowerCase().includes(q)
-      );
-    }
-
-    if (selectedType !== 'all') {
-      result = result.filter(c => getTypeCategory(c.format) === selectedType);
-    }
-
-    if (selectedConfidence !== 'all') {
-      result = result.filter(c => c.confidence === selectedConfidence);
-    }
-
-    return [...result].sort((a, b) => {
-      let aVal: any = a[sortColumn as keyof Candidate];
-      let bVal: any = b[sortColumn as keyof Candidate];
-
-      if (typeof aVal === 'string') {
-        aVal = aVal.toLowerCase();
-        bVal = bVal.toLowerCase();
-      }
-
-      if (aVal < bVal) return sortDirection === 'asc' ? -1 : 1;
-      if (aVal > bVal) return sortDirection === 'asc' ? 1 : -1;
-      return 0;
-    });
-  });
+  let filteredCandidates = $derived(candidates);
 
   let selectAllState = $derived.by<'none' | 'all' | 'partial'>(() => {
-    const visible = filteredCandidates.map(c => c.id);
-    if (visible.length === 0) return 'none';
-    if (visible.every(id => selectedIds.has(id))) return 'all';
-    if (visible.some(id => selectedIds.has(id))) return 'partial';
+    if (filteredCandidates.length === 0) return 'none';
+    if (filteredCandidates.every(isCandidateSelected)) return 'all';
+    if (filteredCandidates.some(isCandidateSelected)) return 'partial';
     return 'none';
   });
 
@@ -170,23 +173,6 @@
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
   }
 
-  function getTypeCategory(format: string): string {
-    const img = ['jpg', 'png', 'gif', 'bmp', 'tiff', 'webp', 'heic', 'avif'];
-    const vid = ['mp4', 'mov', 'mkv', 'avi', 'webm', 'flv', 'wmv', '3gp'];
-    const aud = ['mp3', 'wav', 'flac', 'ogg', 'aac', 'm4a'];
-    const doc = ['pdf', 'docx', 'xlsx', 'pptx', 'doc', 'xls', 'ppt', 'rtf', 'txt', 'odt', 'ods', 'odp'];
-    const arc = ['zip', 'rar', '7z', 'gz', 'tar', 'bz2', 'xz', 'zst'];
-    const db = ['sqlite', 'mdb', 'accdb'];
-    
-    if (img.includes(format)) return 'image';
-    if (vid.includes(format)) return 'video';
-    if (aud.includes(format)) return 'audio';
-    if (doc.includes(format)) return 'document';
-    if (arc.includes(format)) return 'archive';
-    if (db.includes(format)) return 'database';
-    return 'other';
-  }
-
   function getConfidenceBadge(confidence: string) {
     const badges: Record<string, string> = {
       verified: 'badge-verified',
@@ -197,8 +183,7 @@
     return badges[confidence] || 'badge-unverified';
   }
 
-  function getFileIcon(format: string) {
-    const cat = getTypeCategory(format);
+  function getFileIcon(category: string) {
     const icons: Record<string, any> = {
       image: Image,
       video: Video,
@@ -207,35 +192,111 @@
       archive: Archive,
       database: Database
     };
-    return icons[cat] || FileText;
+    return icons[category] || FileText;
+  }
+
+  function matchesSelectionRule(candidate: Candidate, rule: CandidateSelectionRule): boolean {
+    if (rule.high_confidence) {
+      return candidate.confidence === 'verified' || candidate.confidence === 'likely';
+    }
+    if (rule.category !== 'all' && candidate.category !== rule.category) return false;
+    if (rule.confidence !== 'all' && candidate.confidence !== rule.confidence) return false;
+    const query = rule.search.toLowerCase();
+    return !query || candidate.name.toLowerCase().includes(query) ||
+      candidate.path.toLowerCase().includes(query) || candidate.format.toLowerCase().includes(query);
+  }
+
+  function isCandidateSelected(candidate: Candidate): boolean {
+    const includedByRule = selectionRules.some(rule => matchesSelectionRule(candidate, rule));
+    if (includedByRule && excludedIds.has(candidate.id)) return false;
+    return includedByRule || selectedIds.has(candidate.id);
+  }
+
+  function setCandidateSelected(candidate: Candidate, selected: boolean) {
+    const current = isCandidateSelected(candidate);
+    if (current === selected) return;
+    const includedByRule = selectionRules.some(rule => matchesSelectionRule(candidate, rule));
+    if (includedByRule) {
+      selectedIds.delete(candidate.id);
+      if (selected) {
+        excludedIds.delete(candidate.id);
+        excludedSizes.delete(candidate.id);
+      } else {
+        excludedIds.add(candidate.id);
+        excludedSizes.set(candidate.id, candidate.size);
+      }
+    } else {
+      if (selected) selectedIds.add(candidate.id);
+      else selectedIds.delete(candidate.id);
+    }
+    selectionCount = Math.max(0, selectionCount + (selected ? 1 : -1));
+    selectionBytes = Math.max(0, selectionBytes + (selected ? candidate.size : -candidate.size));
   }
 
   function toggleSelectAll() {
-    if (selectAllState === 'all') {
-      // Deselect all visible
-      filteredCandidates.forEach(c => selectedIds.delete(c.id));
-    } else {
-      // Select all visible
-      filteredCandidates.forEach(c => selectedIds.add(c.id));
-    }
+    const selected = selectAllState !== 'all';
+    filteredCandidates.forEach(candidate => setCandidateSelected(candidate, selected));
   }
 
   function toggleSelect(id: number) {
-    if (selectedIds.has(id)) {
-      selectedIds.delete(id);
-    } else {
-      selectedIds.add(id);
+    const candidate = candidates.find(c => c.id === id);
+    if (candidate) setCandidateSelected(candidate, !isCandidateSelected(candidate));
+  }
+
+  async function addSelectionRule(rule: CandidateSelectionRule) {
+    if (selectionRules.some(existing => JSON.stringify(existing) === JSON.stringify(rule))) return;
+    if (selectionRules.length >= 64) {
+      alert('Clear the current selection before adding more selection groups.');
+      return;
+    }
+    selectionBusy = true;
+    try {
+      const session = JSON.parse(sessionStorage.getItem('relift_session') || '{}');
+      if (!session.session_dir) throw new Error('Session not found');
+      const summary = await invoke<CandidateSelectionSummary>('candidate_selection_summary_cmd', {
+        request: {
+          session_dir: session.session_dir,
+          rules: [...selectionRules, rule],
+          ids: Array.from(selectedIds),
+          excluded_ids: Array.from(excludedIds)
+        }
+      });
+      selectionRules = [...selectionRules, rule];
+      selectionCount = summary.count;
+      selectionBytes = summary.bytes;
+    } catch (e) {
+      console.error('Failed to apply candidate selection:', e);
+      alert(`Could not select candidates: ${e}`);
+    } finally {
+      selectionBusy = false;
     }
   }
 
   function selectHighConfidence() {
-    candidates
-      .filter(c => c.confidence === 'verified' || c.confidence === 'likely')
-      .forEach(c => selectedIds.add(c.id));
+    void addSelectionRule({
+      search: '',
+      category: 'all',
+      confidence: 'all',
+      high_confidence: true
+    });
+  }
+
+  function selectAllMatching() {
+    void addSelectionRule({
+      search: searchQuery,
+      category: selectedType,
+      confidence: selectedConfidence,
+      high_confidence: false
+    });
   }
 
   function clearSelection() {
     selectedIds.clear();
+    selectionRules = [];
+    excludedIds.clear();
+    excludedSizes.clear();
+    selectionCount = 0;
+    selectionBytes = 0;
   }
 
   function handleSort(column: string) {
@@ -245,21 +306,72 @@
       sortColumn = column;
       sortDirection = 'asc';
     }
+    scheduleQueryReload();
   }
 
-  async function loadCandidates() {
+  function scheduleQueryReload() {
+    if (queryTimer) clearTimeout(queryTimer);
+    loading = true;
+    queryTimer = setTimeout(() => {
+      void loadCandidates(null, false, 1);
+    }, 250);
+  }
+
+  async function loadCandidates(
+    cursor: CandidatePageCursor | null = null,
+    before = false,
+    targetPage = 1
+  ) {
+    const version = ++requestVersion;
     loading = true;
     try {
       const sessionDir = sessionStorage.getItem('relift_session');
-      if (sessionDir) {
-        const session = JSON.parse(sessionDir);
-        const result = await invoke<Candidate[]>('list_candidates_cmd', { sessionDir: session.session_dir });
-        candidates = result;
-      }
+      const session = sessionDir ? JSON.parse(sessionDir) : {};
+      if (!session.session_dir) throw new Error('Session not found');
+      const result = await invoke<CandidatePage>('list_candidates_page_cmd', {
+        request: {
+          session_dir: session.session_dir,
+          search: searchQuery,
+          category: selectedType,
+          confidence: selectedConfidence,
+          sort: sortColumn,
+          descending: sortDirection === 'desc',
+          cursor,
+          before,
+          limit: 100
+        }
+      });
+      if (version !== requestVersion) return;
+      candidates = result.candidates;
+      candidateTotal = result.total_matching;
+      beforeCursor = result.before_cursor;
+      afterCursor = result.after_cursor;
+      hasPreviousPage = before ? result.has_more : cursor !== null;
+      hasNextPage = before ? cursor !== null : result.has_more;
+      pageNumber = targetPage;
     } catch (e) {
+      if (version !== requestVersion) return;
       console.error('Failed to load candidates:', e);
+      candidates = [];
+      candidateTotal = 0;
+      hasPreviousPage = false;
+      hasNextPage = false;
+      beforeCursor = null;
+      afterCursor = null;
     } finally {
-      loading = false;
+      if (version === requestVersion) loading = false;
+    }
+  }
+
+  function nextPage() {
+    if (hasNextPage && afterCursor) {
+      void loadCandidates(afterCursor, false, pageNumber + 1);
+    }
+  }
+
+  function previousPage() {
+    if (hasPreviousPage && beforeCursor) {
+      void loadCandidates(beforeCursor, true, Math.max(1, pageNumber - 1));
     }
   }
 
@@ -269,6 +381,7 @@
   }
 
   async function startRecovery() {
+    if (selectionBusy || loading || recovering) return;
     if (totalSelected === 0) {
       alert('No files selected');
       return;
@@ -287,9 +400,9 @@
     
     recovering = true;
     recoverySummary = null;
-    
+    let stopListening: (() => void) | undefined;
     try {
-      const unlisten = await listen<RecoveryProgress>('recover-progress', (event) => {
+      stopListening = await listen<RecoveryProgress>('recover-progress', (event) => {
         recoveryProgress = event.payload;
       });
       
@@ -297,19 +410,20 @@
         options: {
           session_dir: sessionDir,
           dest: destination,
-          min_confidence: selectedConfidence === 'all' ? undefined : selectedConfidence,
           ids: Array.from(selectedIds),
+          selection_rules: selectionRules,
+          excluded_ids: Array.from(excludedIds),
           verify: true
         }
       });
       
-      unlisten();
       recoverySummary = summary;
-      recovering = false;
     } catch (e) {
       console.error('Recovery failed:', e);
-      recovering = false;
       alert(`Recovery failed: ${e}`);
+    } finally {
+      stopListening?.();
+      recovering = false;
     }
   }
 
@@ -324,8 +438,12 @@
     }
   }
 
-  onMount(async () => {
-    await loadCandidates();
+  onMount(() => {
+    void loadCandidates();
+    return () => {
+      if (queryTimer) clearTimeout(queryTimer);
+      requestVersion++;
+    };
   });
 </script>
 
@@ -340,7 +458,7 @@
       <div>
         <h1 class="text-lg font-semibold text-text">Results</h1>
         <p class="text-xs text-text-muted">
-          {candidates.length} candidates found · {filteredCandidates.length} visible
+          {candidateTotal.toLocaleString()} matching candidates · page {pageNumber}
         </p>
       </div>
     </div>
@@ -365,6 +483,7 @@
               id="candidate-search"
               type="text"
               bind:value={searchQuery}
+              oninput={scheduleQueryReload}
               placeholder="Search name, path, format…"
               class="input pl-9"
             />
@@ -373,7 +492,7 @@
         
         <div>
           <label class="label" for="candidate-type">Type</label>
-          <select id="candidate-type" bind:value={selectedType} class="input">
+          <select id="candidate-type" bind:value={selectedType} onchange={scheduleQueryReload} class="input">
             {#each typeCategories as cat}
               <option value={cat.value}>{cat.label}</option>
             {/each}
@@ -382,7 +501,7 @@
         
         <div>
           <label class="label" for="candidate-confidence">Confidence</label>
-          <select id="candidate-confidence" bind:value={selectedConfidence} class="input">
+          <select id="candidate-confidence" bind:value={selectedConfidence} onchange={scheduleQueryReload} class="input">
             {#each confidenceLevels as conf}
               <option value={conf.value}>{conf.label}</option>
             {/each}
@@ -390,10 +509,10 @@
         </div>
         
         <div class="flex gap-2">
-          <button class="btn-ghost text-xs flex-1" onclick={selectHighConfidence}>
-            <CheckCheck class="w-3 h-3" /> Select Verified+
+          <button class="btn-ghost text-xs flex-1" onclick={selectHighConfidence} disabled={selectionBusy}>
+            {#if selectionBusy}<Loader2 class="w-3 h-3 animate-spin" />{:else}<CheckCheck class="w-3 h-3" />{/if} Select Verified+
           </button>
-          <button class="btn-ghost text-xs flex-1" onclick={clearSelection}>
+          <button class="btn-ghost text-xs flex-1" onclick={clearSelection} disabled={selectionBusy}>
             <X class="w-3 h-3" /> Clear
           </button>
         </div>
@@ -412,11 +531,15 @@
               checked={selectAllChecked}
               indeterminate={selectAllIndeterminate}
               onchange={toggleSelectAll}
+              disabled={selectionBusy || loading}
               class="w-4 h-4 accent-accent"
             />
-            <span class="text-sm text-text-muted">Select all visible</span>
+            <span class="text-sm text-text-muted">Select this page</span>
           </label>
         </div>
+        <button class="btn-ghost text-xs" onclick={selectAllMatching} disabled={selectionBusy || loading || candidateTotal === 0}>
+          Select all {candidateTotal.toLocaleString()} matching
+        </button>
         <div class="flex-1"></div>
       </div>
 
@@ -442,8 +565,9 @@
                     checked={selectAllChecked}
                     indeterminate={selectAllIndeterminate}
                     onchange={toggleSelectAll}
+                    disabled={selectionBusy || loading}
                     class="w-4 h-4 accent-accent"
-                    aria-label="Select all"
+                    aria-label="Select this page"
                   />
                 </th>
                 <th class="w-10"></th>
@@ -470,13 +594,14 @@
             </thead>
             <tbody>
               {#each filteredCandidates as candidate}
-                {@const CandidateIcon = getFileIcon(candidate.format)}
-                <tr class={candidate.complete ? '' : 'opacity-60'} class:selected={selectedIds.has(candidate.id)}>
+                {@const CandidateIcon = getFileIcon(candidate.category)}
+                <tr class={candidate.complete ? '' : 'opacity-60'} class:selected={isCandidateSelected(candidate)}>
                   <td>
                     <input
                       type="checkbox"
-                      checked={selectedIds.has(candidate.id)}
+                      checked={isCandidateSelected(candidate)}
                       onchange={() => toggleSelect(candidate.id)}
+                      disabled={selectionBusy || loading}
                       class="w-4 h-4 accent-accent"
                     />
                   </td>
@@ -517,6 +642,20 @@
         {/if}
       </div>
 
+      <div class="border-t border-border px-3 py-2 flex items-center justify-between gap-3">
+        <span class="text-xs text-text-muted">
+          Page {pageNumber} · {candidates.length} of {candidateTotal.toLocaleString()} matching
+        </span>
+        <div class="flex items-center gap-2">
+          <button class="btn-ghost p-2" onclick={previousPage} disabled={!hasPreviousPage || loading} aria-label="Previous page">
+            <ChevronRight class="w-4 h-4 rotate-180" />
+          </button>
+          <button class="btn-ghost p-2" onclick={nextPage} disabled={!hasNextPage || loading} aria-label="Next page">
+            <ChevronRight class="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
       <!-- Recovery Bar -->
       <div class="border-t border-border p-3 bg-bg/80 backdrop-blur-sm flex items-center justify-between gap-4">
         <div class="flex items-center gap-3">
@@ -542,7 +681,7 @@
           <button
             class="btn-primary min-w-[160px]"
             onclick={startRecovery}
-            disabled={recovering || totalSelected === 0 || !destination}
+            disabled={selectionBusy || loading || recovering || totalSelected === 0 || !destination}
           >
             {#if recovering}
               <Loader2 class="animate-spin w-4 h-4" /> Recovering…
@@ -557,7 +696,7 @@
 
   <!-- Preview Panel -->
       {#if showPreview && previewCandidate}
-    {@const PreviewIcon = getFileIcon(previewCandidate.format)}
+    {@const PreviewIcon = getFileIcon(previewCandidate.category)}
     <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm">
       <div class="bg-surface border border-border rounded-lg shadow-lg w-full max-w-3xl max-h-[80vh] flex flex-col overflow-hidden">
         <div class="p-3 border-b border-border flex items-center justify-between">

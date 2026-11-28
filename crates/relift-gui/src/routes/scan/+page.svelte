@@ -172,10 +172,9 @@
   async function refreshCandidateCount() {
     if (!session?.session_dir) return;
     try {
-      const candidates = await invoke<unknown[]>('list_candidates_cmd', {
+      candidatesFound = await invoke<number>('candidate_count_cmd', {
         sessionDir: session.session_dir
       });
-      candidatesFound = candidates.length;
     } catch {
       // The session candidate file may not exist until the first result is written.
     }

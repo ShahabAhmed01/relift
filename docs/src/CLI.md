@@ -52,6 +52,13 @@ relift devices [--json]
 
 Probe filesystems and write deleted-file candidates to a session directory.
 
+Keep the session directory off the evidence storage. Raw-device scans enforce
+physical-disk separation before creating or reopening the session. For an
+image-file source, Relift checks that the session volume differs from the image
+volume and fails closed when it cannot identify either volume. A raw-device
+scan also stops before creating a session if the OS does not provide a device
+identifier that can be checked again during resume and recovery.
+
 ```
 relift scan <SOURCE> --session <DIR> [OPTIONS]
 ```
@@ -147,6 +154,9 @@ relift list ./session --json
 
 Recover candidates from a session into a destination directory. The source's
 identity must still match the session record; a changed image is refused.
+For raw-device sources, Relift checks physical-disk separation. For image-file
+sources, Relift checks that the destination volume differs from the source
+image volume and fails closed if it cannot identify either volume.
 
 ```
 relift recover <SESSION> --dest <DIR> [OPTIONS]
@@ -155,7 +165,7 @@ relift recover <SESSION> --dest <DIR> [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `<SESSION>` | Session directory produced by `relift scan` |
-| `--dest <DIR>` | Destination directory (must be on a different physical device); can come from `[output].dest` |
+| `--dest <DIR>` | Destination directory; image sources require a different storage volume, raw-device sources require a different physical disk. Can come from `[output].dest`. |
 | `--source <PATH>` | Re-open this source instead of the path recorded in the session |
 | `--filter <EXPR>` | Filter candidates (repeatable): same expressions as `relift list` |
 | `--dry-run` | Plan only: validate source and destination, list what would be written. No files are written and the session is not modified. |
@@ -223,6 +233,9 @@ relift doctor [--json]
 ### `relift report`
 
 Render a saved session as JSON, HTML or CSV.
+For image-file sessions, Relift reopens the recorded source read-only and checks
+its identity and storage volume before writing the report. The recorded source
+path must still be accessible and match the session.
 
 ```
 relift report <SESSION> [OPTIONS]
@@ -304,7 +317,7 @@ These are status stubs. `self-update` does not query or install releases, and
 | 0 | `EXIT_OK` | Success |
 | 1 | `EXIT_RUNTIME` | Runtime error |
 | 2 | `EXIT_USAGE` | Usage/argument error |
-| 3 | `EXIT_UNSAFE` | Destination safety refusal (same physical device) |
+| 3 | `EXIT_UNSAFE` | Destination is invalid or safety could not be proven |
 | 4 | `EXIT_MISMATCH` | Source mismatch (session source != actual source) |
 | 5 | `EXIT_PARTIAL` | Partial (some files failed or were incomplete) |
 

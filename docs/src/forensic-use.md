@@ -57,8 +57,11 @@ and compute any hashes required by your procedure independently.
 
 - The source abstraction is read-only, but this alone does not certify forensic
   soundness or prevent the operating system from changing a mounted source.
-- Destination separation is checked by Relift where the platform can establish
-  physical backing. Review warnings and do not use an ambiguous destination.
+- For raw-device sources, Relift checks destination physical backing and fails
+  closed when it cannot establish separation. For image-file sources, Relift
+  checks that sessions and recovery destinations use a different storage
+  volume from the image and fails closed when volume identity is unknown. The
+  check does not determine whether separate volumes share one physical disk.
 - Only raw disk images are supported directly; other containers must be
   converted with an appropriate tool.
 - Filesystem recovery has deterministic synthetic-fixture evidence only.

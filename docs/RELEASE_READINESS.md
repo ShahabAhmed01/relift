@@ -1,6 +1,6 @@
 # Release Readiness — Relift
 
-**Date:** 2026-11-27  
+**Last checked:** 2026-11-28
 **Branch:** main  
 **Current release:** v1.0.0 (stable, published)  
 **Previous release:** v0.1.0 Preview (prerelease, unsigned)
@@ -11,13 +11,18 @@
 |------|--------|----------|
 | Tag | v1.0.0 exists (stable) | `git tag v1.0.0`, GitHub release page |
 | Previous tag | v0.1.0 exists (prerelease) | `git tag`, GitHub release page |
-| Assets | 13 binaries + SHA256SUMS | GitHub release assets |
+| Assets | 12 distributable assets + `SHA256SUMS` | GitHub release assets |
 | Signing | Not signed, not notarized | Release notes state "All release assets are unsigned" |
 | Notarization | Not configured | No Apple Developer ID, no Authenticode certificate |
-| SBOM | Not generated | No CycloneDX or equivalent |
+| SBOMs | Not attached to published v1.0.0 | The current release workflow generates separate CLI and GUI CycloneDX SBOMs for future releases and includes both in the checksum manifest |
 | Attestations | Not generated | No GitHub artifact attestations/provenance |
-| Package managers | Submitted as PRs | Scoop #8883, Homebrew #328237, winget #490778, Flathub #11383 |
-| Checksums | SHA256SUMS attached | Verified against GitHub asset digests |
+| Package managers | No accepted package | Four upstream PRs are unmerged; AUR and Snap have not been submitted |
+| Checksums | `SHA256SUMS` attached | Static asset digests were checked against GitHub's asset digests on 2026-11-27; this does not authenticate the publisher |
+
+The release is tagged `v1.0.0`, but packaged application metadata and asset
+filenames still say `0.1.0`. Resolve this version drift before another release.
+The asset table below is a dated audit of the published files, not a fresh
+download-and-hash verification performed by the current local build.
 
 ## Release artifact audit
 
@@ -39,7 +44,8 @@ v1.0.0 assets (from GitHub API):
 | Relift_universal.app.tar.gz | d3a1e3bb48a9ef791b70810fdfd9fda31d85b943134ecdd85320c51e9b86d6 | 6,601,994 |
 | SHA256SUMS | 77d8d9b283f1a859b1ba8ad895b27bc60f51d5a601ba0ba319fff0ec9a4627aa | 1,138 |
 
-All 13 entries present. Checksums verified against GitHub's reported asset digests.
+All 13 published v1.0.0 entries are present. Checksums were checked against
+GitHub's reported asset digests.
 
 ## Stable release gates (v1.0.0)
 
@@ -47,12 +53,12 @@ Per the master prompt (Section 10.3), a stable release requires:
 
 | Gate | Status | Evidence |
 |------|--------|----------|
-| Resolved P0/P1 issues | PASS | CI fixed, claims reconciled (PR #1 merged) |
+| Resolved P0/P1 issues | PARTIAL | Image-file output volume checks and GUI preflight are locally tested. Release workflow now rejects non-tag dispatches, source/tag version mismatches, and overwriting published releases; the existing v1.0.0 version drift remains unresolved |
 | Current documentation | PASS | README, docs, llms files reconciled |
 | Accurate support matrix | PASS | Corrected to reflect probe-tested experimental parsers |
 | Safe end-to-end validation | PARTIAL | Synthetic fixtures only; no real-media validation |
 | Tested clean installs | NOT DONE | Installer testing not performed |
-| Verified artifacts | PARTIAL | Checksums exist; no SBOM/attestations/signing |
+| Verified artifacts | PARTIAL | v1.0.0 has checksums but no SBOM, attestations, or signatures. The release workflow now adds CLI and GUI SBOMs and checksums them for future releases; attestations and signing remain absent |
 | Release notes with limitations | PASS | v1.0.0 notes are honest about limitations |
 | Owner approval | PASS | Owner authorized tag and release creation |
 
@@ -60,12 +66,12 @@ Per the master prompt (Section 10.3), a stable release requires:
 
 | Channel | PR URL | Status |
 |---------|--------|--------|
-| Scoop | https://github.com/ScoopInstaller/Main/pull/8883 | Submitted |
-| Homebrew | https://github.com/Homebrew/homebrew-core/pull/328237 | Submitted |
-| winget | https://github.com/microsoft/winget-pkgs/pull/490778 | Submitted |
-| Flathub | https://github.com/flathub/flathub/pull/11383 | Submitted |
-| AUR | Not submitted | Requires SSH access to AUR git repository |
-| Snap | Not submitted | Requires snapcraft command (not available on Windows) |
+| Scoop | https://github.com/ScoopInstaller/Main/pull/8883 | Closed unmerged; maintainers directed it to a separate bucket; manifest version/archive layout also needs correction |
+| Homebrew | https://github.com/Homebrew/homebrew-core/pull/328237 | Closed unmerged after formula and CI issues |
+| winget | https://github.com/microsoft/winget-pkgs/pull/490778 | Open, unmerged; singleton manifest validation error and CLA requirement |
+| Flathub | https://github.com/flathub/flathub/pull/11383 | Closed unmerged; wrong base branch, requires a correctly based `new-pr` submission |
+| AUR | Not submitted | Draft only |
+| Snap | Not submitted | Draft only |
 
 ## Blockers
 
@@ -73,8 +79,9 @@ Per the master prompt (Section 10.3), a stable release requires:
 |---------|----------|-----------------|------|
 | No signing credentials | P3 | Owner must approve enrollment in signing program | Owner |
 | No notarization | P3 | macOS bundles not notarized; owner must approve | Owner |
-| No SBOM/attestations | P3 | Generate CycloneDX SBOM and GitHub artifact attestations | Engineering |
+| No SBOM/attestations | P3 | v1.0.0 has no SBOM. Future release workflow generates and checksums CLI and GUI CycloneDX SBOMs; add GitHub artifact attestations before claiming provenance | Engineering |
 | No clean-install testing | P2 | Test install/uninstall on claimed platforms | Engineering |
+| Release version drift | P1 | Source metadata is internally checked and release workflow rejects tag mismatches. Owner must choose the version for the next release; do not rewrite v1.0.0 assets | Owner |
 | No real-media validation | P2 | Cannot be done by this agent (rule 3.1) | Owner |
 | AUR submission | P3 | Requires SSH access to AUR git repo | Owner/manual |
 | Snap submission | P3 | Requires snapcraft command | Owner/manual |

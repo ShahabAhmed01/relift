@@ -50,7 +50,9 @@ deliberate, and tracked.
 ## Platform gaps
 
 - Windows: raw physical disk enumeration requires elevation. Non-elevated
-  sessions list drive letters only with an honest warning.
+  sessions list drive letters only with an honest warning. If a raw device can
+  be opened but the OS does not return a stable device identifier, scanning is
+  refused because later resume/recovery cannot safely re-identify that source.
 - Windows ARM64: no build or runtime testing yet.
 - macOS: raw-device destination safety fails closed with imaging advice; macOS
   raw paths are untested.
@@ -64,10 +66,10 @@ deliberate, and tracked.
 
 ## Validation gaps
 
-- `npm audit` (2026-11-15) reports one low-severity prototype-poisoning advisory
-  in the transitive, development-only `deepmerge` dependency of
-  `@sveltejs/vite-plugin-svelte`. The upstream advisory lists no patched version;
-  the affected package is not part of the built desktop runtime.
+- A full `npm audit` on 2026-11-28 reported no known vulnerabilities. The
+  2026-11-15 audit had reported a low-severity advisory in the development-only
+  transitive `deepmerge` dependency; the current lockfile tree no longer reports
+  it.
 - Recovery and imaging now walk canonical destination paths from the volume
   root with no-follow directory opens, retain directory handles, and create
   output relative to those handles. This blocks traversal through symlinked or
@@ -90,9 +92,34 @@ deliberate, and tracked.
 - `cargo-fuzz` harnesses for the signature carver and filesystem probes are checked in under `fuzz/`, and CI runs bounded fuzz executions on Linux runners (nightly + clang). Local Windows execution is blocked because the clang/libFuzzer runtime DLL is not installed on this host; the harnesses compile cleanly. A sustained 24-hour fuzz campaign and crash-minimized corpus remain pending CI execution.
 - Code coverage is not measured in CI.
 
+## Destination separation
+
+- Raw-device session, report, imaging, and recovery writes are checked against
+  physical-disk ancestry where implemented and fail closed when backing cannot
+  be established. macOS raw-device destination mapping remains unsupported and
+  therefore refuses writes.
+- Image-file session, report, image, and recovery outputs are checked against
+  the source image's storage volume. Unix compares filesystem device IDs;
+  Windows compares volume serials read from open file/directory handles. Checks
+  fail closed if the source or destination volume cannot be resolved. GUI
+  recovery preflight uses the currently opened image identity before creating
+  its destination. Reports reopen and verify the recorded image before writing.
+- The image-file check does not determine whether different volumes share one
+  physical disk, and no physical-device workflow has been validated on real
+  media. Cross-platform runtime coverage for these checks remains needed.
+
 ## Interface gaps
 
 - No TUI. The CLI and Tauri desktop GUI are the supported interfaces.
+- GUI candidate results use keyset pagination with a 100-row page and a
+  250-candidate backend heap cap. Search, type/confidence filters, and all
+  supported sort columns apply globally; bulk selections use compact query
+  rules, streamed summaries, and IDs only for manual additions/exclusions. A
+  generated 500,000-row Criterion run measured 585 ms for a global page query
+  and 542 ms for a global selection summary on this Windows host. Each operation
+  still scans the full JSONL session; process RSS, full GUI response time, and
+  memory for large sets of manual exceptions have not been measured. See
+  [`TEST_RESULTS.md`](../TEST_RESULTS.md) for the benchmark setup and limits.
 - The GUI exposes stop/cancel but not live pause/resume for scans; checkpoint
   resume is CLI-only via `relift scan --resume`.
 - The GUI does not export JSON/CSV/HTML reports; use `relift report` on the
@@ -100,10 +127,22 @@ deliberate, and tracked.
 
 ## Release gaps
 
-- No signing certificates or notarization credentials. Releases are unsigned
-  unless credentials are provided.
-- Homebrew, winget, Scoop, AUR, Flatpak and Snap manifests are not yet
-  submitted to their upstream repositories.
+- The v1.0.0 release is unsigned and not notarized. Its tag says `1.0.0`, while
+  bundled application metadata and asset filenames still say `0.1.0`.
+- The release workflow now verifies that source version files agree with each
+  other and with the release tag, refuses branch-triggered release builds, and
+  blocks overwriting a published release. The source-to-release version choice
+  remains an owner decision. Future checksum generation waits for both SBOMs
+  and covers all 14 payload assets (12 binaries and two SBOMs), then attaches
+  the checksum manifest; v1.0.0 remains unchanged.
+- Release artifact generation is now gated on format/lint, workspace tests,
+  frontend checks, production build, and a full npm audit. This workflow change
+  has been exercised locally at the component level but has not yet run on
+  GitHub Actions.
+- No package-manager submission is accepted. Homebrew, Scoop, and Flathub PRs
+  are closed unmerged; winget remains open but unmerged with validation and CLA
+  blockers. AUR and Snap have not been submitted. See
+  [`../../SUBMISSION_GUIDE.md`](../../SUBMISSION_GUIDE.md).
 - Linux ARM64 is cross-compiled for the CLI only; GUI bundles are x86_64.
 
 ## Deliberate exclusions (not bugs)

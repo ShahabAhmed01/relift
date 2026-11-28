@@ -24,11 +24,14 @@ signature alone is not enough to emit a candidate.
 
 ### Does Relift write to the source?
 
-Scanning uses a read-only source interface. Recovery and imaging write to
-separate destination paths. Always confirm that the destination is on a
-different physical volume, and run recovery with `--dry-run` first. Do not let
-an agent access a physical device without first confirming the source and
-destination with a human.
+Scanning uses a read-only source interface. For raw-device scans, Relift checks
+that session and recovery output are on another physical disk. For image-file
+workflows, it checks that sessions, reports, recovered files, and new images
+use a different storage volume from the source image, and refuses writes when
+it cannot identify the volumes. The image-file check does not determine
+whether two distinct volumes share one physical disk. Run recovery with
+`--dry-run` first. Do not let an agent access a physical device without first
+confirming the source and destination with a human.
 
 ### Can I recover deleted data from an SSD?
 
@@ -79,8 +82,10 @@ relift list ./session
 relift recover ./session --dest /mnt/recovery --dry-run
 ```
 
-Review the dry-run output, confirm the destination is on a separate physical
-volume, then run recovery without `--dry-run`.
+Keep both the session and recovery output on a different storage volume from
+the image file. Relift checks this and refuses to write if it cannot identify
+the volumes. Review the dry-run output and confirm the destination before
+running recovery without `--dry-run`.
 
 ### How do I scan for carved files?
 
@@ -147,10 +152,12 @@ service is required.
 
 ### Is there a stable release or package-manager installer?
 
-The [v0.1.0 preview](https://github.com/ShahabAhmed01/relift/releases/tag/v0.1.0)
-is published with unsigned assets and a SHA256SUMS file. No stable, signed, or
-notarized release is available. Homebrew, winget, Scoop, AUR, Flatpak, and Snap
-submissions have not been completed. See [`GAP_REPORT.md`](GAP_REPORT.md).
+The [v1.0.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0)
+is marked stable and includes unsigned assets with a SHA256SUMS file. It is not
+signed or notarized, and the binary metadata still reports version 0.1.0. No
+package-manager submission is currently accepted: several PRs were closed
+unmerged, winget remains open with validation and CLA blockers, and AUR/Snap
+have not been submitted. See [`../RELEASE_READINESS.md`](../RELEASE_READINESS.md).
 
 ## Validation limits
 

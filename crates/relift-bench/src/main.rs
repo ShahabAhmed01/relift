@@ -2,11 +2,80 @@
 //!
 //! Run with: `cargo bench -p relift-bench`
 
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use relift_core::{
+    candidate::{Candidate, Confidence, DataLocation, RecoveryMethod},
+    session::{
+        candidate_selection_summary, query_candidates, CandidatePageQuery, CandidateSelectionRule,
+    },
+};
 use relift_core::{carve::CarveOptions, fs::FsScanOptions, source::FileSource};
 use relift_testkit::{exfat_image, ext4_image, fat32_image, ntfs_image};
+use std::collections::HashSet;
 use std::hint::black_box;
+use std::io::{BufWriter, Write};
 use tempfile::tempdir;
+
+fn bench_candidate_pages(c: &mut Criterion) {
+    let mut group = c.benchmark_group("candidate_pages");
+    group.sample_size(10);
+
+    for count in [100_000usize, 500_000] {
+        let dir = tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("candidates.jsonl")).unwrap();
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        for id in 1..=count {
+            let mut candidate = Candidate::new(
+                format!("photo_{id:06}.jpg"),
+                4096,
+                "jpg",
+                DataLocation::None,
+                RecoveryMethod::MetadataOnly,
+                Confidence::verified(90, "pagination benchmark fixture"),
+                "synthetic",
+            );
+            candidate.id = id as u64;
+            serde_json::to_writer(&mut writer, &candidate).unwrap();
+            writer.write_all(b"\n").unwrap();
+        }
+        writer.flush().unwrap();
+
+        let query = CandidatePageQuery {
+            search: "photo_".into(),
+            category: "image".into(),
+            confidence: "all".into(),
+            sort: "name".into(),
+            descending: false,
+            cursor: None,
+            before: false,
+            limit: 100,
+        };
+        group.throughput(Throughput::Elements(count as u64));
+        group.bench_function(BenchmarkId::new("global_name_filter", count), |b| {
+            b.iter(|| {
+                let page = query_candidates(black_box(dir.path()), black_box(&query)).unwrap();
+                black_box((page.total_matching, page.candidates.len()))
+            });
+        });
+
+        let rules = [CandidateSelectionRule::high_confidence()];
+        let ids = HashSet::new();
+        group.bench_function(BenchmarkId::new("global_selection_summary", count), |b| {
+            b.iter(|| {
+                let summary = candidate_selection_summary(
+                    black_box(dir.path()),
+                    black_box(&rules),
+                    black_box(&ids),
+                    black_box(&ids),
+                )
+                .unwrap();
+                black_box((summary.count, summary.bytes))
+            });
+        });
+    }
+
+    group.finish();
+}
 
 fn bench_signature_sweep(c: &mut Criterion) {
     let mut group = c.benchmark_group("signature_sweep");
@@ -350,6 +419,7 @@ criterion_group!(
     bench_signature_sweep,
     bench_carvers,
     bench_metadata_scan,
-    bench_probe
+    bench_probe,
+    bench_candidate_pages
 );
 criterion_main!(benches);

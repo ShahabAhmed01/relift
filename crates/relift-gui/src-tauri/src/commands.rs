@@ -8,7 +8,7 @@ use relift_core::{
     safety::validate_destination,
     scan::{run_scan, ScanProgress, ScanRequest},
     session::load_header,
-    source::open_source,
+    source::{open_source, ReadOnlySource},
 };
 
 use crate::state::AppState;
@@ -46,6 +46,10 @@ pub struct RecoverOptionsDto {
     pub dest: String,
     pub min_confidence: Option<String>,
     pub ids: Option<Vec<u64>>,
+    #[serde(default)]
+    pub selection_rules: Vec<relift_core::session::CandidateSelectionRule>,
+    #[serde(default)]
+    pub excluded_ids: Vec<u64>,
     pub verify: bool,
 }
 
@@ -122,6 +126,7 @@ pub struct CandidateDto {
     pub size: u64,
     pub size_human: String,
     pub format: String,
+    pub category: String,
     pub confidence: String,
     pub confidence_score: u8,
     pub confidence_reasons: Vec<String>,
@@ -134,6 +139,72 @@ pub struct CandidateDto {
     pub record_id: Option<String>,
     pub complete: bool,
     pub validation: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct CandidatePageDto {
+    pub total_matching: u64,
+    pub candidates: Vec<CandidateDto>,
+    pub has_more: bool,
+    pub before_cursor: Option<relift_core::session::CandidatePageCursor>,
+    pub after_cursor: Option<relift_core::session::CandidatePageCursor>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CandidatePageRequestDto {
+    pub session_dir: String,
+    pub search: String,
+    pub category: String,
+    pub confidence: String,
+    pub sort: String,
+    pub descending: bool,
+    pub cursor: Option<relift_core::session::CandidatePageCursor>,
+    pub before: bool,
+    pub limit: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CandidateSelectionSummaryRequestDto {
+    pub session_dir: String,
+    pub rules: Vec<relift_core::session::CandidateSelectionRule>,
+    #[serde(default)]
+    pub ids: Vec<u64>,
+    #[serde(default)]
+    pub excluded_ids: Vec<u64>,
+}
+
+fn candidate_dto(candidate: relift_core::candidate::Candidate) -> CandidateDto {
+    CandidateDto {
+        id: candidate.id,
+        name: candidate.name,
+        path: candidate.path,
+        size: candidate.size,
+        size_human: relift_core::util::human_bytes(candidate.size),
+        format: candidate.format,
+        category: candidate.category.as_str().to_string(),
+        confidence: candidate.confidence.label.as_str().to_string(),
+        confidence_score: candidate.confidence.score,
+        confidence_reasons: candidate.confidence.reasons,
+        method: candidate.method.as_str().to_string(),
+        state: candidate.state.as_str().to_string(),
+        modified: candidate.modified,
+        accessed: candidate.accessed,
+        created: candidate.created,
+        volume_offset: candidate.volume_offset,
+        record_id: candidate.record_id,
+        complete: candidate.complete,
+        validation: candidate.validation,
+    }
+}
+
+fn validate_recovery_destination(
+    src: &dyn ReadOnlySource,
+    dest: &std::path::Path,
+) -> relift_core::Result<std::path::PathBuf> {
+    // An image may have moved since the session was created. Use the storage
+    // identity from the currently opened read-only handle before creating the
+    // destination; the session identity is only used to verify source content.
+    validate_destination(&src.identity(), dest)
 }
 
 #[tauri::command]
@@ -251,33 +322,56 @@ pub async fn cancel_scan_cmd(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn list_candidates_cmd(session_dir: String) -> Result<Vec<CandidateDto>, String> {
-    let candidates = relift_core::session::load_candidates(std::path::PathBuf::from(&session_dir))
-        .map_err(|e| format!("could not load candidates: {}", e))?;
+pub async fn list_candidates_page_cmd(
+    request: CandidatePageRequestDto,
+) -> Result<CandidatePageDto, String> {
+    let path = std::path::PathBuf::from(request.session_dir);
+    let query = relift_core::session::CandidatePageQuery {
+        search: request.search,
+        category: request.category,
+        confidence: request.confidence,
+        sort: request.sort,
+        descending: request.descending,
+        cursor: request.cursor,
+        before: request.before,
+        limit: request.limit,
+    };
+    let page =
+        tokio::task::spawn_blocking(move || relift_core::session::query_candidates(path, &query))
+            .await
+            .map_err(|e| format!("candidate page task failed: {e}"))?
+            .map_err(|e| format!("could not query candidates: {e}"))?;
 
-    Ok(candidates
-        .into_iter()
-        .map(|c| CandidateDto {
-            id: c.id,
-            name: c.name,
-            path: c.path,
-            size: c.size,
-            size_human: relift_core::util::human_bytes(c.size),
-            format: c.format,
-            confidence: format!("{:?}", c.confidence.label).to_lowercase(),
-            confidence_score: c.confidence.score,
-            confidence_reasons: c.confidence.reasons,
-            method: format!("{:?}", c.method).to_lowercase(),
-            state: format!("{:?}", c.state).to_lowercase(),
-            modified: c.modified,
-            accessed: c.accessed,
-            created: c.created,
-            volume_offset: c.volume_offset,
-            record_id: c.record_id,
-            complete: c.complete,
-            validation: c.validation,
-        })
-        .collect())
+    Ok(CandidatePageDto {
+        total_matching: page.total_matching,
+        candidates: page.candidates.into_iter().map(candidate_dto).collect(),
+        has_more: page.has_more,
+        before_cursor: page.before_cursor,
+        after_cursor: page.after_cursor,
+    })
+}
+
+#[tauri::command]
+pub async fn candidate_selection_summary_cmd(
+    request: CandidateSelectionSummaryRequestDto,
+) -> Result<relift_core::session::CandidateSelectionSummary, String> {
+    let path = std::path::PathBuf::from(request.session_dir);
+    let rules = request.rules;
+    let ids = request.ids.into_iter().collect();
+    let excluded_ids = request.excluded_ids.into_iter().collect();
+    tokio::task::spawn_blocking(move || {
+        relift_core::session::candidate_selection_summary(path, &rules, &ids, &excluded_ids)
+    })
+    .await
+    .map_err(|e| format!("candidate selection task failed: {e}"))?
+    .map_err(|e| format!("could not summarize candidates: {e}"))
+}
+
+#[tauri::command]
+pub async fn candidate_count_cmd(session_dir: String) -> Result<u64, String> {
+    let header = load_header(std::path::PathBuf::from(session_dir))
+        .map_err(|e| format!("could not read session summary: {e}"))?;
+    Ok(header.summary.candidates)
 }
 
 #[tauri::command]
@@ -299,7 +393,8 @@ pub async fn recover_cmd(
     // Validate destination separation BEFORE creating anything on disk. This
     // prevents an accidentally-chosen source drive from having a destination
     // directory created on it before the safety check runs.
-    validate_destination(&header.source, &dest).map_err(|e| format!("unsafe destination: {e}"))?;
+    validate_recovery_destination(src.as_ref(), &dest)
+        .map_err(|e| format!("unsafe destination: {e}"))?;
     if !dest.exists() {
         std::fs::create_dir_all(&dest)
             .map_err(|e| format!("could not create destination: {}", e))?;
@@ -321,6 +416,8 @@ pub async fn recover_cmd(
     recover_options.verify = options.verify;
     recover_options.min_confidence = min_confidence;
     recover_options.ids = options.ids.map(|v| v.into_iter().collect());
+    recover_options.selection_rules = options.selection_rules;
+    recover_options.excluded_ids = options.excluded_ids.into_iter().collect();
 
     let app_handle = app.clone();
     let mut progress = move |p: relift_core::recover::RecoveryProgress| {
@@ -443,7 +540,32 @@ pub async fn get_sessions_dir() -> Result<String, String> {
 
 #[cfg(test)]
 mod dto_contract_tests {
-    use super::{DeviceInfoDto, ScanOptionsDto};
+    use super::{
+        validate_recovery_destination, CandidatePageRequestDto,
+        CandidateSelectionSummaryRequestDto, DeviceInfoDto, ScanOptionsDto,
+    };
+    use relift_core::source::FileSource;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn recovery_preflight_refuses_the_current_image_volume() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "relift-gui-recovery-safety-{}-{serial}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let image = dir.join("source.img");
+        fs::write(&image, []).unwrap();
+        let source = FileSource::open(&image).unwrap();
+
+        assert!(validate_recovery_destination(&source, &dir).is_err());
+
+        drop(source);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn scan_options_deserialize_snake_case_fields() {
@@ -459,6 +581,50 @@ mod dto_contract_tests {
 
         assert_eq!(options.session_dir, "session");
         assert!(options.carve);
+    }
+
+    #[test]
+    fn candidate_page_request_deserializes_a_cursor_and_query() {
+        let request: CandidatePageRequestDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "session",
+            "search": "photo",
+            "category": "image",
+            "confidence": "all",
+            "sort": "name",
+            "descending": false,
+            "cursor": {
+                "id": 12,
+                "value": { "text": "photo.jpg" },
+                "query_signature": "signature"
+            },
+            "before": false,
+            "limit": 100
+        }))
+        .unwrap();
+
+        assert_eq!(request.session_dir, "session");
+        assert_eq!(request.cursor.unwrap().id, 12);
+    }
+
+    #[test]
+    fn selection_summary_request_deserializes_global_rules_and_exceptions() {
+        let request: CandidateSelectionSummaryRequestDto =
+            serde_json::from_value(serde_json::json!({
+                "session_dir": "session",
+                "rules": [{
+                    "search": "photo",
+                    "category": "image",
+                    "confidence": "likely",
+                    "high_confidence": false
+                }],
+                "ids": [12],
+                "excluded_ids": [17]
+            }))
+            .unwrap();
+
+        assert_eq!(request.rules[0].search, "photo");
+        assert_eq!(request.ids, vec![12]);
+        assert_eq!(request.excluded_ids, vec![17]);
     }
 
     #[test]

@@ -8,15 +8,15 @@
 
 Relift scans disk images and raw devices without writing to them, records what it finds in a session directory, and recovers validated byte ranges only to a separate destination. Unsupported filesystems and unvalidated carves are reported, never silently presented as recovered.
 
-> **Status: v0.1.0 preview.** Validation is limited to deterministic synthetic fixtures. No real drive, deleted volume, or representative recovery corpus has been validated. Release binaries are unsigned and not notarized. Do not rely on Relift as the only copy or recovery method for important data.
+> **Release: v1.0.0 stable.** Validation is limited to deterministic synthetic fixtures. No real drive, deleted volume, or representative recovery corpus has been validated. Release binaries are unsigned and not notarized. The release tag is `v1.0.0`, while the packaged application metadata still reports `0.1.0`. Do not rely on Relift as the only copy or recovery method for important data.
 
 > **Safety first.** Never write to the source device. Always recover to a different physical volume than the one you are scanning. Use `--dry-run` before writing any recovered files. Stop using the drive immediately after deletion — continued use overwrites deleted data.
 
 [![CI](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v0.1.0%20preview-orange)](https://github.com/ShahabAhmed01/relift/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/badge/release-v1.0.0%20stable-blue)](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![MSRV](https://img.shields.io/badge/rust-1.90%2B-blue)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-121%20passing-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-123%20passing-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
 
 <p align="center">
   <img src="docs/assets/demo/verified-2026-11-28/walkthrough.gif" alt="Real Relift desktop app scan, results, and recovery safety screens using a synthetic FAT32 image" width="960" />
@@ -48,7 +48,9 @@ the safety of the evidence over the speed of the recovery.
 - **Raw-device output is checked before writes.** Relift refuses a session or
   recovery destination on the same physical disk as a raw source, including
   partition and stacked-device ancestry on Linux. For image-file sources,
-  choose a separate physical volume manually.
+  sessions, reports, recovered files, and new images must use a different
+  storage volume. Relift checks this and fails closed when volume identity is
+  unavailable; it does not determine whether separate volumes share a disk.
 - **Recovery is verified, not assumed.** Recovered files are hashed with SHA-256
   by default. The check proves the destination bytes match what was read back;
   it does not prove they match an unknown original file.
@@ -82,9 +84,9 @@ HFS+, APFS, Btrfs, and XFS parsers are implemented and wired into scanning, but 
 
 ## Install
 
-### Prebuilt preview
+### Stable v1.0.0 release
 
-Download the bundle for your platform from the [v0.1.0 preview release](https://github.com/ShahabAhmed01/relift/releases/tag/v0.1.0):
+Download the bundle for your platform from the [v1.0.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0):
 
 - Windows: `.msi` or `-setup.exe`
 - macOS: `.dmg` (universal)
@@ -97,7 +99,7 @@ The release includes `SHA256SUMS`. On Linux or macOS, verify a download with:
 sha256sum --check SHA256SUMS
 ```
 
-All assets are unsigned and not notarized. Checksums detect byte mismatches; they do not authenticate the publisher. Package-manager manifests in `packaging/` are drafts and have not been submitted.
+All assets are unsigned and not notarized. Checksums detect byte mismatches; they do not authenticate the publisher. No package-manager submission is currently accepted; see [submission status](SUBMISSION_GUIDE.md).
 
 ### From source
 
@@ -255,7 +257,7 @@ cargo test --workspace --all-targets
 cargo doc --workspace --no-deps
 ```
 
-The current workspace run passed 121 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes.
+The 2026-11-28 Windows workspace run passed 137 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
 
 ## Security
 

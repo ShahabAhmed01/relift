@@ -1,6 +1,6 @@
 # Discoverability Strategy — Relift
 
-**Date:** 2026-11-27  
+**Date:** 2026-11-28
 **Repository:** https://github.com/ShahabAhmed01/relift  
 **Docs site:** https://shahabahmed01.github.io/relift/
 
@@ -59,16 +59,18 @@ No thin pages that differ only by OS or keyword. Each page states its verificati
 
 ## External distribution opportunities
 
-All listed as **draft / not submitted**. No PRs opened to external repositories yet.
+The v1.0.0 release has generated four upstream PRs. None has been accepted as
+of 2026-11-28; AUR and Snap have not been submitted. The packaging files remain
+drafts and should not be described as available installers.
 
 | Destination | Type | Eligibility | Status | Notes |
 |-------------|------|-------------|--------|-------|
-| crates.io | Package registry | GPL-3.0-or-later OK; needs stable release | Not submitted | Owner approval required |
-| Homebrew tap | Package manager | Formula submitted; v1.0.0 source verified | PR #328237 open | Submitted to Homebrew/homebrew-core |
-| winget | Package manager | Manifest submitted; MSI verified | PR #490778 open | Submitted to microsoft/winget-pkgs |
-| Scoop | Package manager | Manifest submitted; ZIP verified | PR #8883 open | Submitted to ScoopInstaller/Main |
+| crates.io | Package registry | GPL-3.0-or-later; align package version with release first | Not submitted | Owner approval required |
+| Homebrew Core | Package manager | Formula draft; v1.0.0 source | PR #328237 closed unmerged | Formula and CI issues; see [PR](https://github.com/Homebrew/homebrew-core/pull/328237) |
+| winget | Package manager | Manifest draft; v1.0.0 source | PR #490778 open, unmerged | Singleton manifest validation and CLA requirement; see [PR](https://github.com/microsoft/winget-pkgs/pull/490778) |
+| Scoop Main | Package manager | Manifest draft; v1.0.0 source | PR #8883 closed unmerged | Separate bucket recommended; manifest layout/version also needs correction; see [PR](https://github.com/ScoopInstaller/Main/pull/8883) |
 | AUR | Package manager | PKGBUILD exists with verified checksum | Not submitted | Requires SSH access to AUR git |
-| Flatpak | Package manager | Manifest submitted; tag v1.0.0 | PR #11383 open | Submitted to flathub/flathub |
+| Flathub | Package manager | Manifest draft; tag v1.0.0 | PR #11383 closed unmerged | Wrong base branch; see [PR](https://github.com/flathub/flathub/pull/11383) |
 | Snap | Package manager | snapcraft.yaml exists with tag v1.0.0 | Not submitted | Requires snapcraft command |
 
 For each submission: check upstream rules, verify package name availability, use real URLs/checksums, test clean install, disclose maintainer affiliation.
@@ -97,7 +99,7 @@ Not yet performed. If done, would sample fixed neutral prompts across available 
 
 ## Next steps
 
-1. Wait for package-manager PR reviews (Scoop #8883, Homebrew #328237, winget #490778, Flathub #11383).
+1. Resolve the release version drift and manifest problems before considering fresh package-manager submissions; check current upstream requirements and PR state first.
 2. Wait for Search Console/Bing access from owner (if desired).
 3. Identify relevant curated lists (data-recovery, forensics, Rust, Tauri) and submit per their rules.
 4. Record search baseline once indexing is confirmed.

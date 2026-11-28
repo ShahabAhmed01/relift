@@ -40,6 +40,12 @@ jobs:
       - name: Check documentation consistency
         run: node scripts/check-docs-consistency.mjs
 
+      - name: Check release metadata consistency
+        run: node scripts/check-release-metadata.mjs
+
+      - name: Test release-target safety checks
+        run: node --test scripts/test-check-release-target.mjs
+
   gui:
     name: GUI frontend
     runs-on: ubuntu-latest
@@ -67,9 +73,9 @@ jobs:
         working-directory: crates/relift-gui
         run: npm run build
 
-      - name: Audit production dependencies
+      - name: Audit all dependencies
         working-directory: crates/relift-gui
-        run: npm audit --omit=dev --audit-level=low
+        run: npm audit --audit-level=low
 
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.rust }})

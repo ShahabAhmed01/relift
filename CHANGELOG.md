@@ -16,11 +16,32 @@ Notable changes to Relift are recorded here.
   retry unreadable sectors or implement multi-pass recovery.
 - Fuzz harnesses for the carving validator and filesystem scanner in `fuzz/`.
 - Benchmark results and methodology in `docs/benches/results/`.
+- Release metadata validation and release-target safety checks to prevent
+  mismatched tags and accidental overwrite of published releases.
 
 ### Changed
 
 - `scan` accepts `--session` pointing to an existing interrupted session when
   combined with `--resume`.
+- Source identity checks are shared across scan resume and recovery. Raw-device
+  kind, size, OS device identifier, and sampled fingerprint must match; a new
+  raw-device scan stops before creating a session if the OS does not provide an
+  identifier.
+- Image-file session, report, imaging, and recovery outputs are refused on
+  the source image's storage volume; checks use the opened image handle and
+  fail closed when volume identity is unavailable. GUI recovery now preflights
+  against the currently opened image, including when its storage volume has
+  changed since the session was created.
+- The GUI results screen now uses globally filtered and sorted keyset pages;
+  bulk filter selection uses server-side rules with compact manual additions
+  and exclusions instead of sending every candidate record to the browser.
+- Release artifacts are gated on source/tag consistency, workspace and frontend
+  checks, and a full npm audit. The checksum job waits for CLI and GUI SBOMs and
+  covers them alongside the binary artifacts; upload jobs receive write
+  permissions only.
+- Release, package-submission, validation, safety, and competitive-research
+  documentation now reflects the published v1.0.0 release and current local
+  evidence.
 ## [0.1.0] - 2026-11-15 (preview)
 
 ### Added

@@ -9,16 +9,99 @@ env:
   CARGO_TERM_COLOR: always
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  release-preflight:
+    name: Validate release target
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Check source version and tag
+        run: node scripts/check-release-metadata.mjs --ref-type "$GITHUB_REF_TYPE" --tag "$GITHUB_REF_NAME"
+
+      - name: Refuse to overwrite a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/check-release-target.mjs
+
+  validate:
+    name: Validate release source
+    needs: release-preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            patchelf \
+            pkg-config \
+            build-essential
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/relift-gui/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: crates/relift-gui
+        run: npm ci
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets --locked
+
+      - name: Check and build frontend
+        working-directory: crates/relift-gui
+        run: |
+          npm run check
+          npm run build
+          npm audit --audit-level=low
+
   gui:
     name: GUI bundle (${{ matrix.platform }})
+    needs: validate
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -84,7 +167,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: ${{ startsWith(github.ref_name, 'v0.') || contains(github.ref_name, '-') && format('Relift {0} Preview', github.ref_name) || format('Relift {0}', github.ref_name) }}
           releaseBody: |
-            Relift ${{ github.ref_name }} is an early preview of deleted-file recovery for disk images and drives.
+            Relift ${{ github.ref_name }} is a release of deleted-file recovery for disk images and drives.
 
             The release includes unsigned CLI archives and desktop installers. SHA256SUMS is generated from the uploaded assets and attached after all builds finish. Hashes help detect download corruption; they do not authenticate the publisher.
 
@@ -95,8 +178,10 @@ jobs:
 
   cli:
     name: CLI (${{ matrix.platform }})
-    needs: gui
+    needs: [ validate, gui ]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -169,8 +254,10 @@ jobs:
 
   checksums:
     name: Verify assets and publish checksums
-    needs: cli
+    needs: [ cli, sbom ]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download release assets
         env:
@@ -186,11 +273,11 @@ jobs:
         shell: bash
         run: |
           asset_count=$(find . -maxdepth 1 -type f ! -name SHA256SUMS | wc -l)
-          test "$asset_count" -eq 12
+          test "$asset_count" -eq 14
           find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
             | LC_ALL=C sort -z \
             | xargs -0 sha256sum > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 12
+          test "$(wc -l < SHA256SUMS)" -eq 14
 
       - name: Upload SHA-256 manifest
         env:
@@ -204,6 +291,8 @@ jobs:
     name: SBOM generation
     needs: [cli, gui]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -213,19 +302,31 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Install cargo-cyclonedx
-        run: cargo install cargo-cyclonedx
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
 
-      - name: Generate CycloneDX SBOM
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --version 0.5.10 --locked
+
+      - name: Generate and validate CLI and GUI CycloneDX SBOMs
         run: |
           mkdir -p dist
-          cargo cyclonedx --all-features --output-format json > dist/sbom.json
+          cargo cyclonedx --format json --all --all-features --target all --spec-version 1.6 \
+            --manifest-path Cargo.toml \
+            --override-filename relift-release-sbom
+          mv crates/relift-cli/relift-release-sbom.json dist/relift-cli-sbom.json
+          mv crates/relift-gui/src-tauri/relift-release-sbom.json dist/relift-gui-sbom.json
+          node -e 'for (const [file, name] of [["dist/relift-cli-sbom.json", "relift-cli"], ["dist/relift-gui-sbom.json", "relift-gui"]]) { const bom = JSON.parse(require("node:fs").readFileSync(file, "utf8")); if (bom.bomFormat !== "CycloneDX" || bom.specVersion !== "1.6" || bom.metadata?.component?.name !== name || !bom.components?.length || !bom.dependencies?.length) throw new Error(`Invalid SBOM: ${file}`); }'
 
-      - name: Upload SBOM to release
+      - name: Upload CLI and GUI SBOMs to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" dist/sbom.json \
+          gh release upload "${GITHUB_REF_NAME}" \
+            dist/relift-cli-sbom.json \
+            dist/relift-gui-sbom.json \
             --repo "${GITHUB_REPOSITORY}" \
             --clobber
 

@@ -92,13 +92,13 @@ changes, so this table cannot drift silently.
 | Quick scan (metadata) | ✓ | ✓ | `--mode quick` |
 | Deep scan (carve) | ✓ | ✓ | `--mode deep` / `--carve` |
 | Keep partial results after stopping a scan | ✓ | ✓ | Scan cancellation preserves candidates already written to the session |
-| Resume an interrupted scan from a checkpoint | ✓ | ✗ | CLI `--resume`; volume-level checkpoint. Completed volumes are skipped and the interrupted volume is rescanned from its start. Source size/fingerprint must match |
+| Resume an interrupted scan from a checkpoint | ✓ | ✗ | CLI `--resume`; volume-level checkpoint. Completed volumes are skipped and the interrupted volume is rescanned from its start. Source kind, size, sampled fingerprint, and raw-device ID must match |
 | Resume interrupted imaging | ✓ | ✗ | CLI `relift image --resume` validates source identity and the saved prefix; checkpoints are 256 MiB by default |
 | Live file listing | ✓ | ✓ | `--live` |
 | Filter by extension/confidence | ✓ | ✓ | Filter expressions |
 | Preview (text/hex/metadata) | ✗ | ✓ | Results pane |
 | SHA-256 verification | ✓ | ✓ | Default on |
-| Destination safety | ✓ | ✓ | Blocks the same physical device |
+| Destination safety | ✓ | ✓ | Raw-device same-disk session/recovery destinations are blocked; image-file session, report, image, and recovery output must use a different storage volume |
 | Disk imaging | ✓ | ✗ | CLI only |
 | Lost-partition signature scan | ✓ | ✗ | `relift partitions-scan`; estimated candidates for review, no table repair |
 | Bad-sector map, retry passes, ddrescue map import/export | ✗ | ✗ | Unreadable reads stop the current run; use a dedicated bad-sector-aware imager for failing media |

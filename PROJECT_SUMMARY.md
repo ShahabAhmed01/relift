@@ -1,6 +1,6 @@
 # Relift project summary
 
-Relift is a Rust command-line and Tauri desktop application for scanning raw disk images and devices for recoverable files. Source access uses a read-only abstraction. Recovery writes to a destination that must pass device-separation checks.
+Relift is a Rust command-line and Tauri desktop application for scanning raw disk images and devices for recoverable files. Source access uses a read-only abstraction. Raw-device session and recovery destinations must pass physical-disk separation checks. For image-file workflows, sessions, reports, recovered files, and new images must be placed on a different storage volume from the source image; the program checks this and fails closed when it cannot identify the volumes.
 
 ## Workspace
 
@@ -24,7 +24,7 @@ Only raw images are supported. Imaging can resume from durable prefix checkpoint
 
 ## Verification
 
-The current Rust workspace has 121 tests; the full workspace suite passed on 2026-11-28 on Windows. Earlier checks on stable and Rust 1.90.0, the Svelte and TypeScript checks, the production build, and a local Windows Tauri installer build were recorded on 2026-11-15. Carving registers 153 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
+The current Rust workspace has 137 tests; the full workspace suite, Svelte and TypeScript checks, frontend production build, and Windows x64 Tauri MSI/NSIS bundle build passed on 2026-11-28. The installers were built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 153 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
 
 All recovery accuracy evidence is synthetic. No physical drive or representative real-media corpus has been validated. Open release gates are listed in docs/GAP_REPORT.md.
 

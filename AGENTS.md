@@ -28,18 +28,22 @@ npm ci
 npm run tauri build
 ```
 
-The v0.1.0 preview is published with unsigned release artifacts and a SHA256SUMS
-manifest on GitHub. Package-manager submissions (Homebrew, winget, Scoop, AUR,
-Flatpak, Snap) remain templates only and have not been submitted or verified.
+The latest GitHub release is v1.0.0 (stable), published with unsigned artifacts
+and a SHA256SUMS manifest. The packaged application metadata still reports
+0.1.0. As of 2026-11-28, no package-manager submission is accepted: Homebrew,
+Scoop, and Flathub pull requests are closed unmerged; the winget pull request is
+open but has validation and CLA blockers; AUR and Snap have not been submitted.
+See SUBMISSION_GUIDE.md for links and current verification limits.
 
 ## Safety rules (MUST follow)
 
 1. **Never write to the source device.** Relift enforces this, but agents must
    not bypass it.
 2. **Keep all output off the evidence device.** Verify that `--session` and
-   `--dest` are on a different physical device for raw-device scans. For
-   image-file scans, keep recovery output on a separate physical volume too.
-   Use `lsblk`/`diskutil`/`Get-PhysicalDisk` before specifying output paths.
+   `--dest` are on a different physical device for raw-device scans. Relift
+   checks image-file session and recovery volumes, but agents must still choose
+   a volume that does not share the image's physical disk when required by the
+   case. Use `lsblk`/`diskutil`/`Get-PhysicalDisk` before specifying paths.
 3. **Use `--dry-run` first.** Preview what would be recovered without writing.
 4. **Ask the human** before touching any physical device. Confirm source path
    and destination.
@@ -151,7 +155,7 @@ and `finished` fields.
 | 0 | Success |
 | 1 | Runtime error |
 | 2 | Usage error |
-| 3 | Unsafe destination (same physical device) |
+| 3 | Unsafe destination or destination safety could not be proven |
 | 4 | Source mismatch (session vs actual source) |
 | 5 | Partial (some files failed) |
 
@@ -213,7 +217,9 @@ is not implemented yet. Do not configure `relift mcp` in Claude Desktop.
 
 > "I need to recover deleted photos from a USB drive. The drive is /dev/sdb1
 > (FAT32). I have a separate recovery drive at /mnt/recovery. Please:
-> 1. Verify the source and destination are different physical devices
+> 1. Verify the source and destination are different physical devices for a
+>    raw-device source; for an image source, verify they are on different
+>    storage volumes
 > 2. Run a quick scan first to see if metadata undelete works
 > 3. If that finds nothing, run a deep scan with carving
 > 4. Only recover files with 'verified' or 'likely' confidence
