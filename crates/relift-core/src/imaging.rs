@@ -24,6 +24,33 @@ use crate::VERSION;
 const COPY_BLOCK: usize = 8 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_INTERVAL: u64 = 256 * 1024 * 1024;
 const IMAGE_MAP_SCHEMA: u32 = 1;
+const DEFAULT_RETRIES: u32 = 3;
+
+/// Status of a block in a ddrescue-compatible mapfile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapStatus {
+    /// Known good: successfully read.
+    Good,
+    /// Known bad: unreadable after all retries.
+    Bad,
+}
+
+impl MapStatus {
+    fn as_char(self) -> char {
+        match self {
+            MapStatus::Good => '+',
+            MapStatus::Bad => '-',
+        }
+    }
+}
+
+/// A run of sectors with a single status in the mapfile.
+#[derive(Debug, Clone)]
+struct MapRun {
+    start: u64,
+    length: u64,
+    status: MapStatus,
+}
 
 #[derive(Debug, Clone)]
 pub struct ImageOptions {
@@ -33,6 +60,10 @@ pub struct ImageOptions {
     /// Bytes copied between durable checkpoints. Smaller values reduce the
     /// amount recopied after interruption at the cost of more sync operations.
     pub checkpoint_interval_bytes: u64,
+    /// Number of retries for a read that fails before marking a sector bad.
+    pub retries: u32,
+    /// Optional path to a ddrescue-compatible mapfile recording good/bad sectors.
+    pub mapfile: Option<PathBuf>,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -42,6 +73,8 @@ impl Default for ImageOptions {
             verify: true,
             resume: false,
             checkpoint_interval_bytes: DEFAULT_CHECKPOINT_INTERVAL,
+            retries: DEFAULT_RETRIES,
+            mapfile: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -72,6 +105,12 @@ pub struct ImageResult {
     pub resumed: bool,
     pub manifest_path: Option<PathBuf>,
     pub elapsed_seconds: f64,
+    /// Number of bytes that could not be read after all retries.
+    pub bad_bytes: u64,
+    /// Number of distinct bad-sector runs recorded.
+    pub bad_runs: usize,
+    /// Path to the written mapfile, if `--mapfile` was requested.
+    pub mapfile_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Serialize, serde::Deserialize)]
@@ -261,6 +300,8 @@ pub fn create_image(
     progress(at, total);
     let mut buf = vec![0u8; COPY_BLOCK];
     let mut warnings = Vec::new();
+    // Bad-sector runs discovered during the copy pass.
+    let mut bad_runs: Vec<MapRun> = Vec::new();
     while at < total {
         if options.cancelled.load(Ordering::Relaxed) {
             out.flush()
@@ -271,16 +312,57 @@ pub fn create_image(
             return Err(Error::Cancelled);
         }
         let want = ((total - at) as usize).min(buf.len());
-        let n = src.read_at(at, &mut buf[..want]).map_err(|e| Error::Io {
-            offset: at,
-            source: std::io::Error::other(e.to_string()),
-        })?;
+
+        // Fast path: try reading the whole block at once, with retries.
+        let mut n = 0usize;
+        let mut unreadable: Vec<(u64, u64)> = Vec::new();
+        let mut fast_ok = false;
+        for _ in 0..=options.retries {
+            match src.read_at(at, &mut buf[..want]) {
+                Ok(m) => {
+                    n = m;
+                    fast_ok = true;
+                    break;
+                }
+                Err(_) => {} // retry
+            }
+        }
+
+        if !fast_ok {
+            // Slow path: per-sector tolerant read to isolate bad sectors.
+            match src.read_at_tolerant(at, &mut buf[..want]) {
+                Ok((done, bad)) => {
+                    n = done;
+                    unreadable = bad;
+                }
+                Err(e) => {
+                    return Err(Error::Io {
+                        offset: at,
+                        source: std::io::Error::other(e.to_string()),
+                    });
+                }
+            }
+        }
+
         if n == 0 {
             return Err(Error::Other(format!(
                 "source ended early at {at:#x} while copying {total} bytes; partial image left at {}",
                 partial.display()
             )));
         }
+
+        // Zero-fill any unreadable sub-ranges before hashing/writing.
+        for (start, len) in &unreadable {
+            let rel_start = start.saturating_sub(at) as usize;
+            let rel_end = (rel_start + (*len as usize)).min(n);
+            buf[rel_start..rel_end].fill(0);
+            bad_runs.push(MapRun {
+                start: *start,
+                length: *len,
+                status: MapStatus::Bad,
+            });
+        }
+
         out.write_all(&buf[..n]).map_err(|e| Error::Io {
             offset: at,
             source: e,
@@ -312,6 +394,35 @@ pub fn create_image(
     })?;
     save_checkpoint(map_file, at, &hasher, &mut checkpoint_at)?;
     let digest = hasher.finish_hex();
+
+    // Write the ddrescue-compatible bad-sector mapfile if requested.
+    let mut bad_bytes: u64 = 0;
+    let mut merged: Vec<MapRun> = Vec::new();
+    let mapfile_path = if let Some(map_path) = &options.mapfile {
+        bad_runs.sort_by_key(|r| r.start);
+        for run in bad_runs {
+            if let Some(last) = merged.last_mut() {
+                if run.start <= last.start.saturating_add(last.length) {
+                    last.length = last
+                        .start
+                        .saturating_add(last.length)
+                        .max(run.start.saturating_add(run.length))
+                        .saturating_sub(last.start);
+                } else {
+                    merged.push(run);
+                }
+            } else {
+                merged.push(run);
+            }
+        }
+        for run in &merged {
+            bad_bytes = bad_bytes.saturating_add(run.length);
+        }
+        write_mapfile(map_path, &merged, total)?;
+        Some(map_path.clone())
+    } else {
+        None
+    };
 
     let mut verified = false;
     let mut verification = "not requested".to_string();
@@ -388,6 +499,9 @@ pub fn create_image(
         resumed,
         manifest_path: Some(manifest_path),
         elapsed_seconds: started.elapsed().as_secs_f64(),
+        bad_bytes,
+        bad_runs: merged.len(),
+        mapfile_path,
     })
 }
 
@@ -478,6 +592,9 @@ fn resume_finalized_image(
         resumed: true,
         manifest_path: Some(manifest_path),
         elapsed_seconds: started.elapsed().as_secs_f64(),
+        bad_bytes: 0,
+        bad_runs: 0,
+        mapfile_path: None,
     })
 }
 
@@ -679,6 +796,48 @@ fn suffixed_name(name: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(result)
 }
 
+/// Write a ddrescue-compatible mapfile.
+///
+/// Each line covers a contiguous run of the image with a status character:
+/// `+` for known-good, `-` for known-bad, `?` for never-attempted.
+/// Positions and lengths are hexadecimal with a `0x` prefix.
+fn write_mapfile(path: &Path, bad_runs: &[MapRun], total: u64) -> Result<()> {
+    let mut file = std::fs::File::create(path)
+        .map_err(|source| Error::Io { offset: 0, source })?;
+
+    // Build a complete coverage of [0, total) by merging bad runs with
+    // implicit good gaps between them.
+    let mut pos: u64 = 0;
+    let mut lines: Vec<String> = Vec::new();
+    for run in bad_runs {
+        if run.start > pos {
+            lines.push(format!(
+                "0x{:08x} 0x{:08x} {}",
+                pos,
+                run.start - pos,
+                MapStatus::Good.as_char()
+            ));
+        }
+        lines.push(format!(
+            "0x{:08x} 0x{:08x} {}",
+            run.start,
+            run.length,
+            run.status.as_char()
+        ));
+        pos = run.start.saturating_add(run.length);
+    }
+    if pos < total {
+        lines.push(format!("0x{:08x} 0x{:08x} +", pos, total - pos));
+    }
+
+    for line in lines {
+        writeln!(file, "{line}").map_err(|source| Error::Io { offset: 0, source })?;
+    }
+    file.sync_all()
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    Ok(())
+}
+
 /// Refuse to image a raw device onto a filesystem that might be on that same
 /// disk. This is a separate helper so the CLI can present a focused message.
 pub fn check_raw_image_destination(
@@ -695,8 +854,9 @@ pub fn check_raw_image_destination(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::{FileSource, SyntheticVolumeSource};
+    use crate::source::{FileSource, SourceIdentity, SyntheticVolumeSource};
     use std::fs;
+    use std::io;
 
     fn open_test_source(path: impl AsRef<Path>) -> SyntheticVolumeSource<FileSource> {
         SyntheticVolumeSource::new(FileSource::open(path).unwrap())
@@ -1139,6 +1299,202 @@ mod tests {
         assert_eq!(fs::read(&result.path).unwrap(), data);
         assert!(result.manifest_path.unwrap().exists());
         assert!(!dir.join(map_name).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // Bad-sector-aware imaging tests
+    // ------------------------------------------------------------------
+
+    /// A test source that returns I/O errors for configured bad ranges.
+    struct BadSectorSource {
+        inner: FileSource,
+        bad_runs: Vec<(u64, u64)>, // (start, length) inclusive-exclusive
+    }
+
+    impl BadSectorSource {
+        fn new(path: &Path, bad_runs: Vec<(u64, u64)>) -> Result<Self> {
+            Ok(Self {
+                inner: FileSource::open(path)?,
+                bad_runs,
+            })
+        }
+
+        fn is_bad(&self, offset: u64, len: u64) -> bool {
+            self.bad_runs.iter().any(|(start, run_len)| {
+                offset < start.saturating_add(*run_len) && offset.saturating_add(len) > *start
+            })
+        }
+    }
+
+    impl ReadOnlySource for BadSectorSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn sector_size(&self) -> u32 {
+            self.inner.sector_size()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            if self.is_bad(offset, buf.len() as u64) {
+                return Err(io::Error::other("simulated bad sector").into());
+            }
+            self.inner.read_at(offset, buf)
+        }
+
+        fn identity(&self) -> SourceIdentity {
+            let mut identity = self.inner.identity();
+            identity.path = format!("test-volume://{}", identity.path);
+            identity
+        }
+    }
+
+    #[test]
+    fn image_tolerant_read_zero_fills_bad_sectors() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-image-bad-sector-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.img");
+        let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        fs::write(&src_path, &data).unwrap();
+
+        // Make sectors at offset 64KiB (length 8KiB) unreadable
+        let source = BadSectorSource::new(&src_path, vec![(64 * 1024, 8 * 1024)]).unwrap();
+        let dest = dir.join("copy.img");
+        let mapfile = dir.join("copy.map");
+        let mut progress = |_a: u64, _b: u64| {};
+        let options = ImageOptions {
+            retries: 0,
+            mapfile: Some(mapfile.clone()),
+            ..ImageOptions::default()
+        };
+        let result = create_image(&source, &dest, &options, &mut progress).unwrap();
+
+        assert!(result.verified);
+        assert_eq!(result.bytes, data.len() as u64);
+        assert!(result.bad_runs > 0);
+        assert!(result.bad_bytes > 0);
+        assert!(mapfile.exists());
+
+        // The image should contain zeroes where the source had bad sectors.
+        let imaged = fs::read(&dest).unwrap();
+        for i in (64 * 1024)..(64 * 1024 + 8 * 1024) {
+            assert_eq!(imaged[i], 0, "byte {i} should be zero-filled");
+        }
+        // And correct data elsewhere.
+        assert_eq!(&imaged[0..64], &data[0..64]);
+        assert_eq!(
+            &imaged[(64 * 1024 + 8 * 1024)..(64 * 1024 + 8 * 1024 + 64)],
+            &data[(64 * 1024 + 8 * 1024)..(64 * 1024 + 8 * 1024 + 64)]
+        );
+
+        // Verify mapfile content
+        let map_content = fs::read_to_string(&mapfile).unwrap();
+        assert!(map_content.contains("0x00010000"), "mapfile should cover 64KiB");
+        assert!(map_content.contains("-\n"), "mapfile should mark bad sectors");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_retries_before_marking_bad() {
+        use std::io;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "relift-image-retry-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.img");
+        let data: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        fs::write(&src_path, &data).unwrap();
+
+        struct FailingSource {
+            inner: FileSource,
+            fail_count: AtomicU32,
+            fail_first_n: u32,
+        }
+        impl ReadOnlySource for FailingSource {
+            fn len(&self) -> u64 {
+                self.inner.len()
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                let n = self.fail_count.fetch_add(1, Ordering::SeqCst);
+                if n < self.fail_first_n {
+                    return Err(io::Error::other("transient read error").into());
+                }
+                self.inner.read_at(offset, buf)
+            }
+            fn identity(&self) -> SourceIdentity {
+                let mut identity = self.inner.identity();
+                identity.path = format!("test-volume://{}", identity.path);
+                identity
+            }
+        }
+        let source = FailingSource {
+            inner: FileSource::open(&src_path).unwrap(),
+            fail_count: AtomicU32::new(0),
+            fail_first_n: 2, // fail twice, then succeed on the 3rd attempt
+        };
+        let dest = dir.join("copy.img");
+        let mut progress = |_a: u64, _b: u64| {};
+        let options = ImageOptions {
+            retries: 3,
+            ..ImageOptions::default()
+        };
+        let result = create_image(&source, &dest, &options, &mut progress).unwrap();
+
+        assert!(result.verified);
+        assert_eq!(result.bad_runs, 0); // retries succeeded, no bad sectors
+        assert_eq!(fs::read(&dest).unwrap(), data);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_mapfile_records_bad_runs() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-image-mapfile-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.img");
+        let data: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        fs::write(&src_path, &data).unwrap();
+
+        // Two separate bad regions
+        let source = BadSectorSource::new(
+            &src_path,
+            vec![(16 * 1024, 4 * 1024), (128 * 1024, 4 * 1024)],
+        )
+        .unwrap();
+        let dest = dir.join("copy.img");
+        let mapfile = dir.join("copy.map");
+        let mut progress = |_a: u64, _b: u64| {};
+        let options = ImageOptions {
+            retries: 0,
+            mapfile: Some(mapfile.clone()),
+            ..ImageOptions::default()
+        };
+        let result = create_image(&source, &dest, &options, &mut progress).unwrap();
+
+        assert!(result.bad_runs >= 2);
+        assert!(mapfile.exists());
+
+        let map_content = fs::read_to_string(&mapfile).unwrap();
+        // Each bad region should appear with `-` status
+        let bad_count = map_content.matches("-\n").count();
+        assert!(bad_count >= 2, "expected at least 2 bad runs in mapfile, got {bad_count}");
+        // Good regions should appear with `+` status
+        assert!(map_content.contains("+\n"), "mapfile should mark good sectors");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

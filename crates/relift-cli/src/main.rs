@@ -241,6 +241,14 @@ struct ImageArgs {
     /// Resume from the last durable checkpoint in the existing `.partial` image.
     #[arg(long)]
     resume: bool,
+
+    /// Number of retries for a read that fails before marking a sector bad.
+    #[arg(long, default_value = "3")]
+    retries: u32,
+
+    /// Write a ddrescue-compatible mapfile recording good/bad sectors.
+    #[arg(long, value_name = "FILE")]
+    mapfile: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -536,6 +544,8 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
     let options = ImageOptions {
         verify: !args.no_verify,
         resume: args.resume,
+        retries: args.retries,
+        mapfile: args.mapfile,
         ..ImageOptions::default()
     };
     let result = {
@@ -562,6 +572,16 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
             println!("manifest:  {}", manifest.display());
         }
         println!("elapsed:   {:.2}s", result.elapsed_seconds);
+        if result.bad_runs > 0 {
+            println!(
+                "bad_sectors: {} runs, {} bytes unrecovered",
+                result.bad_runs,
+                human_bytes(result.bad_bytes)
+            );
+        }
+        if let Some(mapfile) = &result.mapfile_path {
+            println!("mapfile:   {}", mapfile.display());
+        }
     }
     Ok(if result.verified || args.no_verify {
         EXIT_OK

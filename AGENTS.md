@@ -187,13 +187,16 @@ The following are tracked in `docs/src/GAP_REPORT.md`:
 - **TUI**: no terminal user interface; CLI and GUI are the supported interfaces.
 - **Self-update** (`relift self-update`): status stub; no update check or install.
 - **MCP** (`relift mcp`): status stub; no server starts.
-- **Scanning virtual/forensic images**: inspection is partial and not integrated
-  with `scan`. Convert E01/AFF4/VHD/VMDK/QCOW2/DMG to raw before scanning.
+- **Scanning virtual/forensic images**: VHD, VHDX, QCOW2, and VDI images are
+  auto-detected by extension and scanned through `VirtualDiskReader` via
+  `relift scan`. E01/AFF4/DMG/Parallels remain stubs; convert those to raw
+  before scanning.
 - **Lost-partition recovery**: `relift partitions-scan` reports signature-based
   candidate ranges but does not repair a partition table or scan those ranges.
-- **Bad-sector-aware imaging**: `relift image --resume` uses durable prefix
-  checkpoints, but does not retry unreadable sectors or provide ddrescue-style
-  multi-pass recovery.
+- **Bad-sector-aware imaging**: `relift image` now tolerates unreadable sectors
+  with retries, zero-fills bad sectors, and writes a ddrescue-compatible
+  `--mapfile`. Multi-pass trim/scrape and `--mapfile` guided scraping are not
+  yet implemented.
 - **Code signing / notarization**: release artifacts are unsigned.
 
 ### MCP server (planned, not implemented)

@@ -223,9 +223,11 @@ pub trait ReadOnlySource: Send + Sync {
                     if current_unreadable_start.is_none() {
                         current_unreadable_start = Some(at);
                     }
-                    // Zero-fill this sector and advance
-                    let sector_end = at
-                        .div_ceil(sector_size)
+                    // Zero-fill this sector and advance to the next sector
+                    // boundary. Use `(at / sector_size + 1) * sector_size`
+                    // rather than `div_ceil` because `div_ceil` returns the
+                    // current sector when `at` is already aligned.
+                    let sector_end = (at / sector_size + 1)
                         .checked_mul(sector_size)
                         .unwrap_or(at + sector_size);
                     let skip = (sector_end - at).min((buf.len() - done) as u64) as usize;
@@ -525,10 +527,14 @@ impl ReadOnlySource for RawDeviceSource {
 pub fn open_source(path: impl AsRef<Path>) -> Result<Box<dyn ReadOnlySource>> {
     let p = path.as_ref();
     if looks_like_device(p) {
-        Ok(Box::new(RawDeviceSource::open(p)?))
-    } else {
-        Ok(Box::new(FileSource::open(p)?))
+        return Ok(Box::new(RawDeviceSource::open(p)?));
     }
+    if let Some(format) = crate::virtual_disk::VirtualDiskFormat::from_path(p) {
+        if format != crate::virtual_disk::VirtualDiskFormat::Raw {
+            return Ok(Box::new(crate::virtual_disk::VirtualDiskSource::open(p)?));
+        }
+    }
+    Ok(Box::new(FileSource::open(p)?))
 }
 
 pub fn looks_like_device(path: &Path) -> bool {

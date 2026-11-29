@@ -3,7 +3,9 @@
 //! Supports reading VHD/VHDX (Hyper-V), VMDK (VMware), QCOW/QCOW2 (QEMU),
 //! VDI (VirtualBox), DMG (macOS), and Parallels HDD/HDS formats.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::error::{Error, Result};
 use crate::source::{FileSource, ReadOnlySource, SourceIdentity, SourceKind};
@@ -77,6 +79,73 @@ pub struct VirtualDiskInfo {
 pub trait VirtualDiskReader: ReadOnlySource {
     fn info(&self) -> &VirtualDiskInfo;
     fn format(&self) -> VirtualDiskFormat;
+}
+
+/// Adapter that exposes a virtual disk reader through the generic source trait
+/// without relying on trait upcasting.
+pub struct VirtualDiskSource {
+    inner: Box<dyn VirtualDiskReader>,
+}
+
+impl std::fmt::Debug for VirtualDiskSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VirtualDiskSource")
+            .field("format", &self.inner.format())
+            .field("info", self.inner.info())
+            .finish()
+    }
+}
+
+impl VirtualDiskSource {
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            inner: open_virtual_disk(path)?,
+        })
+    }
+
+    pub fn new(inner: Box<dyn VirtualDiskReader>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ReadOnlySource for VirtualDiskSource {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.inner.read_vec(offset, len)
+    }
+
+    fn identity(&self) -> SourceIdentity {
+        self.inner.identity()
+    }
+
+    fn description(&self) -> crate::source::SourceDescription {
+        self.inner.description()
+    }
+
+    fn is_same_file(&self, file: &std::fs::File) -> Result<bool> {
+        self.inner.is_same_file(file)
+    }
+}
+
+impl VirtualDiskReader for VirtualDiskSource {
+    fn info(&self) -> &VirtualDiskInfo {
+        self.inner.info()
+    }
+
+    fn format(&self) -> VirtualDiskFormat {
+        self.inner.format()
+    }
 }
 
 /// Open a virtual disk image, auto-detecting format
@@ -183,6 +252,83 @@ pub fn open_virtual_disk_chain(path: &Path) -> Result<Vec<Box<dyn VirtualDiskRea
     Ok(chain)
 }
 
+fn format_uuid(bytes: &[u8]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[3], bytes[2], bytes[1], bytes[0],
+        bytes[5], bytes[4],
+        bytes[7], bytes[6],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+// ============================================================================
+// Shared binary helpers
+// ============================================================================
+
+fn u16_le(data: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([data[at], data[at + 1]])
+}
+
+fn u32_le(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+}
+
+fn u64_le(data: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        data[at],
+        data[at + 1],
+        data[at + 2],
+        data[at + 3],
+        data[at + 4],
+        data[at + 5],
+        data[at + 6],
+        data[at + 7],
+    ])
+}
+
+fn u32_be(data: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+}
+
+fn u64_be(data: &[u8], at: usize) -> u64 {
+    u64::from_be_bytes([
+        data[at],
+        data[at + 1],
+        data[at + 2],
+        data[at + 3],
+        data[at + 4],
+        data[at + 5],
+        data[at + 6],
+        data[at + 7],
+    ])
+}
+
+/// CRC-32C (Castagnoli), as used by VHDX. The checksum is computed with the
+/// stored checksum field zeroed; the caller handles that substitution.
+fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn crc32c_valid(data: &[u8]) -> bool {
+    if data.len() < 8 {
+        return false;
+    }
+    let stored = u32_le(data, 4);
+    let mut copy = data.to_vec();
+    copy[4..8].fill(0);
+    crc32c(&copy) == stored
+}
+
 // ============================================================================
 // VHD (Virtual Hard Disk) - Original Hyper-V format
 // ============================================================================
@@ -190,13 +336,17 @@ pub fn open_virtual_disk_chain(path: &Path) -> Result<Vec<Box<dyn VirtualDiskRea
 struct VhdReader {
     file: FileSource,
     info: VirtualDiskInfo,
-    footer: VhdFooter,
+    disk_type: u32,
+    block_size: u64,
+    /// Sector bitmap size for dynamic disks, rounded up to a 512-byte sector.
+    bitmap_size: u64,
+    bat: Vec<u32>,
 }
 
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 struct VhdFooter {
-    cookie: [u8; 8], // "conectix"
+    cookie: [u8; 8],
     features: u32,
     file_format_version: u32,
     data_offset: u64,
@@ -218,61 +368,139 @@ impl VhdReader {
     fn open(path: &Path) -> Result<Self> {
         let file = FileSource::open(path)?;
         let file_len = file.len();
-
-        // Read footer from end of file (512 bytes)
-        let footer_data = file.read_vec(file_len.saturating_sub(512), 512)?;
-        if footer_data.len() < 512 {
+        if file_len < 512 {
             return Err(Error::Corrupt("VHD file too small for footer".into()));
         }
 
-        let footer = Self::parse_footer(&footer_data)?;
-
-        // Verify checksum
+        let footer_data = file.read_vec(file_len - 512, 512)?;
+        if &footer_data[0..8] != b"conectix" {
+            return Err(Error::Corrupt("Invalid VHD footer cookie".into()));
+        }
         if !Self::verify_checksum(&footer_data) {
             return Err(Error::Corrupt("VHD footer checksum mismatch".into()));
         }
+        let footer = Self::parse_footer(&footer_data)?;
+        let disk_type = footer.disk_type;
+        let virtual_size = footer.current_size;
+        if virtual_size == 0 {
+            return Err(Error::Corrupt("VHD reports a zero virtual size".into()));
+        }
 
-        // Verify cookie
-        if &footer.cookie != b"conectix" {
-            return Err(Error::Corrupt("Invalid VHD footer cookie".into()));
+        let mut block_size = 2 * 1024 * 1024u64;
+        let mut bat = Vec::new();
+        match disk_type {
+            2 => {
+                // Fixed disk: the virtual disk starts at byte 0 and is followed
+                // by a 512-byte footer.
+                if virtual_size > file_len.saturating_sub(512) {
+                    return Err(Error::Corrupt(format!(
+                        "VHD fixed disk claims {virtual_size} bytes but only {} data bytes are present",
+                        file_len.saturating_sub(512)
+                    )));
+                }
+            }
+            3 => {
+                // Dynamic disk: footer copy at 0, dynamic header at 512, BAT at
+                // the dynamic header's table offset, blocks after the BAT.
+                let dynamic = file.read_vec(512, 1024)?;
+                if &dynamic[0..8] != b"cxsparse" {
+                    return Err(Error::Corrupt(
+                        "VHD dynamic disk header is missing the cxsparse cookie".into(),
+                    ));
+                }
+                let table_offset = u64_be(&dynamic, 16);
+                let max_entries = u32_be(&dynamic, 28) as usize;
+                let declared_block_size = u32_be(&dynamic, 32) as u64;
+                if declared_block_size < 512
+                    || !declared_block_size.is_power_of_two()
+                    || declared_block_size % 512 != 0
+                {
+                    return Err(Error::Corrupt(format!(
+                        "VHD dynamic disk has invalid block size {declared_block_size}"
+                    )));
+                }
+                block_size = declared_block_size;
+                let needed = virtual_size.div_ceil(block_size) as usize;
+                if max_entries < needed || max_entries > 16_777_216 {
+                    return Err(Error::Corrupt(format!(
+                        "VHD BAT has {max_entries} entries, but {needed} are required"
+                    )));
+                }
+                let bat_bytes = (max_entries as u64)
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::Corrupt("VHD BAT size overflow".into()))?;
+                let bat_data = file.read_vec(table_offset, bat_bytes)?;
+                bat = bat_data
+                    .chunks_exact(4)
+                    .map(|c| u32_be(c, 0))
+                    .collect();
+            }
+            4 => {
+                return Err(Error::NotImplemented(
+                    "VHD differencing disks require a parent chain; flatten the chain with \
+                     `qemu-img convert` and scan the flattened image"
+                        .into(),
+                ));
+            }
+            other => {
+                return Err(Error::Corrupt(format!(
+                    "Unsupported VHD disk type {other} (expected 2, 3, or 4)"
+                )));
+            }
         }
 
         let info = VirtualDiskInfo {
             format: VirtualDiskFormat::Vhd,
-            virtual_size: footer.current_size,
+            virtual_size,
             physical_size: file_len,
-            block_size: 2 * 1024 * 1024, // 2 MB blocks
+            block_size,
             sector_size: 512,
             parent: None,
             children: Vec::new(),
-            description: "VHD (Virtual Hard Disk)".into(),
+            description: match disk_type {
+                2 => "VHD fixed disk".to_string(),
+                _ => "VHD dynamic disk".to_string(),
+            },
             uuid: Some(format_uuid(&footer.unique_id)),
-            is_sparse: footer.disk_type == 3, // Dynamic
+            is_sparse: disk_type == 3,
             is_compressed: false,
             is_encrypted: false,
         };
 
-        Ok(Self { file, info, footer })
+        let bitmap_size = if disk_type == 3 {
+            ((block_size / (8 * 512)) + 511) & !511
+        } else {
+            0
+        };
+
+        Ok(Self {
+            file,
+            info,
+            disk_type,
+            block_size,
+            bitmap_size,
+            bat,
+        })
     }
 
     fn parse_footer(data: &[u8]) -> Result<VhdFooter> {
         if data.len() < 512 {
-            return Err(Error::Corrupt("Footer too small".into()));
+            return Err(Error::Corrupt("VHD footer too small".into()));
         }
         Ok(VhdFooter {
             cookie: data[0..8].try_into().unwrap(),
-            features: u32::from_be_bytes(data[8..12].try_into().unwrap()),
-            file_format_version: u32::from_be_bytes(data[12..16].try_into().unwrap()),
-            data_offset: u64::from_be_bytes(data[16..24].try_into().unwrap()),
-            time_stamp: u32::from_be_bytes(data[24..28].try_into().unwrap()),
+            features: u32_be(data, 8),
+            file_format_version: u32_be(data, 12),
+            data_offset: u64_be(data, 16),
+            time_stamp: u32_be(data, 24),
             creator_app: data[28..32].try_into().unwrap(),
-            creator_version: u32::from_be_bytes(data[32..36].try_into().unwrap()),
+            creator_version: u32_be(data, 32),
             creator_host_os: data[36..40].try_into().unwrap(),
-            original_size: u64::from_be_bytes(data[40..48].try_into().unwrap()),
-            current_size: u64::from_be_bytes(data[48..56].try_into().unwrap()),
+            original_size: u64_be(data, 40),
+            current_size: u64_be(data, 48),
             disk_geometry: data[56..60].try_into().unwrap(),
-            disk_type: u32::from_be_bytes(data[60..64].try_into().unwrap()),
-            checksum: u32::from_be_bytes(data[64..68].try_into().unwrap()),
+            disk_type: u32_be(data, 60),
+            checksum: u32_be(data, 64),
             unique_id: data[68..84].try_into().unwrap(),
             saved_state: data[84],
             reserved: data[85..512].try_into().unwrap(),
@@ -280,14 +508,17 @@ impl VhdReader {
     }
 
     fn verify_checksum(data: &[u8]) -> bool {
+        if data.len() < 512 {
+            return false;
+        }
         let mut sum: u32 = 0;
         for (i, byte) in data.iter().take(512).enumerate() {
             if (64..68).contains(&i) {
                 continue;
-            } // Skip checksum field
+            }
             sum = sum.wrapping_add(*byte as u32);
         }
-        !sum == u32::from_be_bytes(data[64..68].try_into().unwrap())
+        !sum == u32_be(data, 64)
     }
 }
 
@@ -300,24 +531,59 @@ impl ReadOnlySource for VhdReader {
         if offset >= self.info.virtual_size {
             return Ok(0);
         }
-        let to_read = buf.len().min((self.info.virtual_size - offset) as usize);
-
-        // VHD dynamic disks have a block allocation table (BAT)
-        // For simplicity, we'll implement a basic reader that handles
-        // both fixed and dynamic disks
-        let disk_type = self.footer.disk_type;
-        if disk_type == 2 {
-            // Fixed disk - data starts at offset 0
-            return self.file.read_at(offset, &mut buf[..to_read]);
-        } else if disk_type == 3 {
-            // Dynamic disk - need to translate via BAT
-            return self.read_dynamic(offset, &mut buf[..to_read]);
+        let want = buf.len().min((self.info.virtual_size - offset) as usize);
+        if self.disk_type == 2 {
+            return self.file.read_at(offset, &mut buf[..want]);
         }
 
-        Err(Error::Corrupt(format!(
-            "Unsupported VHD disk type: {}",
-            disk_type
-        )))
+        let mut done = 0usize;
+        while done < want {
+            let current = offset + done as u64;
+            let block_index = current / self.block_size;
+            let in_block = current % self.block_size;
+            let chunk = ((self.block_size - in_block) as usize).min(want - done);
+            let entry = self
+                .bat
+                .get(block_index as usize)
+                .copied()
+                .unwrap_or(0xFFFF_FFFF);
+
+            if entry == 0xFFFF_FFFF {
+                buf[done..done + chunk].fill(0);
+                done += chunk;
+                continue;
+            }
+
+            // Each dynamic block starts with a sector bitmap (rounded up to a
+            // 512-byte sector) that records which sectors in the block have
+            // been written.
+            let block_file_offset = entry as u64 * 512;
+            let bitmap = self
+                .file
+                .read_vec(block_file_offset, self.bitmap_size)?;
+            let data_offset = block_file_offset + self.bitmap_size + in_block;
+            let n = self
+                .file
+                .read_at(data_offset, &mut buf[done..done + chunk])?;
+            if n < chunk {
+                buf[done + n..done + chunk].fill(0);
+            }
+
+            let first_sector = (in_block / 512) as usize;
+            let sectors = chunk.div_ceil(512);
+            for s in 0..sectors {
+                let bit = first_sector + s;
+                let allocated =
+                    bit / 8 < bitmap.len() && (bitmap[bit / 8] & (1 << (bit % 8))) != 0;
+                if !allocated {
+                    let start = (s * 512).min(chunk);
+                    let end = ((s + 1) * 512).min(chunk);
+                    buf[done + start..done + end].fill(0);
+                }
+            }
+            done += chunk;
+        }
+        Ok(done)
     }
 
     fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -351,84 +617,6 @@ impl ReadOnlySource for VhdReader {
     }
 }
 
-impl VhdReader {
-    fn read_dynamic(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        // Dynamic VHD:
-        // - Footer at end (512 bytes)
-        // - BAT (Block Allocation Table) at data_offset from footer
-        // - Each block = 2 MB + sector bitmap (1 sector per 2KB chunk)
-
-        const BLOCK_SIZE: u64 = 2 * 1024 * 1024;
-        let bat_offset = self.footer.data_offset;
-        let bat_entries = self.footer.current_size.div_ceil(BLOCK_SIZE);
-
-        // Read BAT (array of u32 block offsets in sectors)
-        let bat_size = bat_entries * 4;
-        let bat_data = self.file.read_vec(bat_offset, bat_size)?;
-
-        let mut total_read = 0;
-        let mut buf_offset = 0;
-        let mut remaining = buf.len();
-        let mut current_offset = offset;
-
-        while remaining > 0 {
-            let block_index = current_offset / BLOCK_SIZE;
-            let block_offset = current_offset % BLOCK_SIZE;
-            let chunk_in_block = block_offset / 2048; // 2KB chunks
-            let _sector_in_block = chunk_in_block; // 1 sector per chunk
-
-            if block_index >= bat_entries {
-                // Beyond allocated blocks - zero fill
-                let to_fill = remaining.min((BLOCK_SIZE - block_offset) as usize);
-                buf[buf_offset..buf_offset + to_fill].fill(0);
-                buf_offset += to_fill;
-                remaining -= to_fill;
-                current_offset += to_fill as u64;
-                continue;
-            }
-
-            let bat_entry = u32::from_be_bytes([
-                bat_data[(block_index * 4) as usize],
-                bat_data[(block_index * 4 + 1) as usize],
-                bat_data[(block_index * 4 + 2) as usize],
-                bat_data[(block_index * 4 + 3) as usize],
-            ]);
-
-            if bat_entry == 0xFFFFFFFF {
-                // Unallocated block - zero fill
-                let to_fill = remaining.min((BLOCK_SIZE - block_offset) as usize);
-                buf[buf_offset..buf_offset + to_fill].fill(0);
-                buf_offset += to_fill;
-                remaining -= to_fill;
-                current_offset += to_fill as u64;
-                continue;
-            }
-
-            // Block data starts at bat_entry * 512 (sector)
-            // First sector is bitmap, then data sectors
-            let block_data_offset = (bat_entry as u64) * 512 + 512; // Skip bitmap
-            let data_offset_in_block = block_offset;
-            let absolute_offset = block_data_offset + data_offset_in_block;
-
-            let to_read = remaining.min((BLOCK_SIZE - block_offset) as usize);
-            let n = self
-                .file
-                .read_at(absolute_offset, &mut buf[buf_offset..buf_offset + to_read])?;
-
-            buf_offset += n;
-            remaining -= n;
-            current_offset += n as u64;
-            total_read += n;
-
-            if n < to_read {
-                break; // EOF
-            }
-        }
-
-        Ok(total_read)
-    }
-}
-
 impl VirtualDiskReader for VhdReader {
     fn info(&self) -> &VirtualDiskInfo {
         &self.info
@@ -438,300 +626,562 @@ impl VirtualDiskReader for VhdReader {
     }
 }
 
-fn format_uuid(bytes: &[u8]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[3], bytes[2], bytes[1], bytes[0],
-        bytes[5], bytes[4],
-        bytes[7], bytes[6],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
-}
-
 // ============================================================================
 // VHDX (Hyper-V Virtual Hard Disk v2)
 // ============================================================================
 
+const VHDX_HEADER1_OFFSET: u64 = 0x1_0000;
+const VHDX_HEADER2_OFFSET: u64 = 0x2_0000;
+const VHDX_REGION_TABLE1_OFFSET: u64 = 0x3_0000;
+const VHDX_REGION_TABLE2_OFFSET: u64 = 0x4_0000;
+const VHDX_HEADER_SIZE: u64 = 4096;
+const VHDX_REGION_TABLE_SIZE: u64 = 65536;
+const VHDX_BAT_STATE_MASK: u64 = 0x7;
+const VHDX_BAT_FILE_OFFSET_MASK: u64 = 0xFFFF_FFFF_FFF0_0000;
+const VHDX_BAT_FULLY_PRESENT: u64 = 6;
+const VHDX_BAT_PARTIALLY_PRESENT: u64 = 7;
+const VHDX_SB_PRESENT: u64 = 6;
+
+const VHDX_BAT_GUID: [u8; 16] = [
+    0x66, 0x77, 0xC2, 0x2D, 0xF6, 0x23, 0x00, 0x42, 0x9D, 0x64, 0x11, 0x5E, 0x9B, 0xFD, 0x4A,
+    0x08,
+];
+const VHDX_METADATA_GUID: [u8; 16] = [
+    0x06, 0xA2, 0x7C, 0x8B, 0x90, 0x47, 0x9A, 0x4B, 0xB8, 0xFE, 0x57, 0x5F, 0x05, 0x0F, 0x88,
+    0x6E,
+];
+const VHDX_FILE_PARAMETERS_GUID: [u8; 16] = [
+    0x37, 0x67, 0xA1, 0xCA, 0x36, 0xFA, 0x43, 0x4D, 0xB3, 0xB6, 0x33, 0xF0, 0xAA, 0x44, 0xE7,
+    0x6B,
+];
+const VHDX_VIRTUAL_SIZE_GUID: [u8; 16] = [
+    0x24, 0x42, 0xA5, 0x2F, 0x1B, 0xCD, 0x76, 0x48, 0xB2, 0x11, 0x5D, 0xBE, 0xD8, 0x3B, 0xF4,
+    0xB8,
+];
+const VHDX_LOGICAL_SECTOR_GUID: [u8; 16] = [
+    0x1D, 0xBF, 0x41, 0x81, 0x6F, 0xA9, 0x09, 0x47, 0xBA, 0x47, 0xF2, 0x33, 0xA8, 0xFA, 0xAB,
+    0x5F,
+];
+const VHDX_PHYSICAL_SECTOR_GUID: [u8; 16] = [
+    0xC7, 0x48, 0xA3, 0xCD, 0x5D, 0x44, 0x71, 0x44, 0x9C, 0xC9, 0xE9, 0x88, 0x52, 0x51, 0xC5,
+    0x56,
+];
+const VHDX_VIRTUAL_DISK_ID_GUID: [u8; 16] = [
+    0xAB, 0x12, 0xCA, 0xBE, 0xE6, 0xB2, 0x23, 0x45, 0x93, 0xEF, 0xC3, 0x09, 0xE0, 0x00, 0xC7,
+    0x46,
+];
+const VHDX_PARENT_LOCATOR_GUID: [u8; 16] = [
+    0x2D, 0x5F, 0xD3, 0xA8, 0x0B, 0xB3, 0x4D, 0x45, 0xAB, 0xF7, 0xD3, 0xD8, 0x48, 0x34, 0xAB,
+    0x0C,
+];
+
 struct VhdxReader {
     file: FileSource,
     info: VirtualDiskInfo,
-    header: VhdxHeader,
-    bat: Vec<u64>, // Block allocation table (file offsets)
-    block_size: u32,
+    block_size: u64,
+    chunk_ratio: u64,
+    _block_count: u64,
+    bat: Vec<u64>,
     logical_sector_size: u32,
     physical_sector_size: u32,
+    has_parent: bool,
+    warnings: Vec<String>,
 }
 
-#[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 struct VhdxHeader {
-    signature: [u8; 8], // "vhdxfile"
-    checksum: u32,
     sequence: u64,
     file_write_guid: [u8; 16],
     data_write_guid: [u8; 16],
     log_guid: [u8; 16],
-    log_version: u32,
-    version: u32,
-    log_length: u64,
+    log_length: u32,
     log_offset: u64,
 }
 
-#[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 struct VhdxRegionEntry {
     guid: [u8; 16],
     file_offset: u64,
-    length: u64,
+    length: u32,
     required: u32,
-    reserved: u32,
+}
+
+#[derive(Debug, Clone)]
+struct VhdxMetadata {
+    virtual_size: u64,
+    block_size: u32,
+    logical_sector_size: u32,
+    physical_sector_size: u32,
+    virtual_disk_id: [u8; 16],
+    leave_allocated: bool,
+    has_parent: bool,
+    warnings: Vec<String>,
 }
 
 impl VhdxReader {
     fn open(path: &Path) -> Result<Self> {
         let file = FileSource::open(path)?;
         let file_len = file.len();
-
-        if file_len < 4096 {
-            return Err(Error::Corrupt("VHDX file too small".into()));
+        if file_len < VHDX_REGION_TABLE2_OFFSET + VHDX_REGION_TABLE_SIZE {
+            return Err(Error::Corrupt("VHDX file is too small for its headers".into()));
         }
 
-        // VHDX has headers at 0 and 64 MB
-        let file_len = file.len();
-        let header_data = file.read_vec(0, 4096)?;
-        if header_data.len() < 4096 {
-            return Err(Error::Corrupt("Cannot read VHDX header".into()));
+        let identifier = file.read_vec(0, 8)?;
+        if &identifier != b"vhdxfile" {
+            return Err(Error::Corrupt("Invalid VHDX file identifier".into()));
         }
 
-        if &header_data[0..8] != b"vhdxfile" {
-            return Err(Error::Corrupt("Invalid VHDX signature".into()));
-        }
+        let (header, mut warnings) = Self::read_current_header(&file)?;
+        let (regions, region_warnings) = Self::read_region_table(&file)?;
+        warnings.extend(region_warnings);
 
-        let header = Self::parse_header(&header_data)?;
+        let bat_region = regions
+            .iter()
+            .find(|r| r.guid == VHDX_BAT_GUID)
+            .copied()
+            .ok_or_else(|| Error::Corrupt("VHDX BAT region is missing".into()))?;
+        let metadata_region = regions
+            .iter()
+            .find(|r| r.guid == VHDX_METADATA_GUID)
+            .copied()
+            .ok_or_else(|| Error::Corrupt("VHDX metadata region is missing".into()))?;
 
-        // Read region table
-        let region_data = file.read_vec(header.log_offset, header.log_length)?;
-        let region_table = Self::parse_region_table(&region_data)?;
-
-        // Find BAT and metadata regions
-        // GUIDs in binary format (little-endian for first three components)
-        const BAT_REGION_GUID: [u8; 16] = [
-            0x66, 0x77, 0xc2, 0x2d, 0x23, 0xf6, 0x00, 0x42, 0x9d, 0x64, 0x11, 0x5e, 0x9b, 0xfd,
-            0x4a, 0x08,
-        ];
-        const METADATA_REGION_GUID: [u8; 16] = [
-            0x06, 0xa2, 0x7c, 0x8b, 0x90, 0x47, 0x9a, 0x4b, 0xb8, 0xfe, 0x57, 0x5f, 0x05, 0x0f,
-            0x88, 0x6e,
-        ];
-
-        let mut bat_region = None;
-        let mut metadata_region = None;
-
-        for entry in &region_table {
-            if entry.guid == BAT_REGION_GUID {
-                bat_region = Some(*entry);
-            } else if entry.guid == METADATA_REGION_GUID {
-                metadata_region = Some(*entry);
+        for region in &regions {
+            if region.required != 0
+                && region.guid != VHDX_BAT_GUID
+                && region.guid != VHDX_METADATA_GUID
+            {
+                return Err(Error::NotImplemented(format!(
+                    "VHDX requires an unsupported region (GUID {})",
+                    format_uuid(&region.guid)
+                )));
             }
         }
 
-        let mut reader = Self {
-            file,
-            info: VirtualDiskInfo::default(),
-            header,
-            bat: Vec::new(),
-            block_size: 0,
-            logical_sector_size: 512,
-            physical_sector_size: 4096,
+        let metadata = Self::read_metadata(&file, &metadata_region)?;
+        warnings.extend(metadata.warnings.iter().cloned());
+        if metadata.virtual_size == 0 {
+            return Err(Error::Corrupt("VHDX virtual disk size metadata is missing".into()));
+        }
+        if metadata.block_size == 0
+            || metadata.block_size < 1024 * 1024
+            || metadata.block_size > 256 * 1024 * 1024
+            || !(metadata.block_size as u64).is_power_of_two()
+        {
+            return Err(Error::Corrupt(format!(
+                "VHDX block size {} is invalid",
+                metadata.block_size
+            )));
+        }
+        let logical_sector_size = match metadata.logical_sector_size {
+            0 => 512,
+            512 | 4096 => metadata.logical_sector_size,
+            other => {
+                return Err(Error::Corrupt(format!(
+                    "VHDX logical sector size {other} is not supported"
+                )))
+            }
+        };
+        let physical_sector_size = match metadata.physical_sector_size {
+            0 => 4096,
+            512 | 4096 => metadata.physical_sector_size,
+            other => {
+                return Err(Error::Corrupt(format!(
+                    "VHDX physical sector size {other} is not supported"
+                )))
+            }
         };
 
-        // Read BAT
-        if let Some(bat_reg) = bat_region {
-            reader.read_bat(&bat_reg)?;
+        let block_size = metadata.block_size as u64;
+        let chunk_ratio = (8_388_608u64 * logical_sector_size as u64) / block_size;
+        if chunk_ratio == 0 {
+            return Err(Error::Corrupt("VHDX chunk ratio is zero".into()));
+        }
+        let block_count = metadata.virtual_size.div_ceil(block_size);
+        // Sector bitmap entries are interleaved after every full chunk. A
+        // non-differencing disk does not need a bitmap for a trailing partial
+        // chunk; a differencing disk reserves a full chunk plus its bitmap.
+        let bat_entries = if metadata.has_parent {
+            block_count
+                .div_ceil(chunk_ratio)
+                .checked_mul(chunk_ratio + 1)
+                .ok_or_else(|| Error::Corrupt("VHDX BAT entry count overflow".into()))?
+        } else {
+            block_count
+                .checked_add(block_count.saturating_sub(1) / chunk_ratio)
+                .ok_or_else(|| Error::Corrupt("VHDX BAT entry count overflow".into()))?
+        };
+        let bat_bytes = bat_entries
+            .checked_mul(8)
+            .ok_or_else(|| Error::Corrupt("VHDX BAT size overflow".into()))?;
+        if bat_bytes > bat_region.length as u64 {
+            return Err(Error::Corrupt(format!(
+                "VHDX BAT region is {} bytes, but {bat_bytes} are required",
+                bat_region.length
+            )));
+        }
+        if bat_region.file_offset.saturating_add(bat_bytes) > file_len {
+            return Err(Error::Corrupt("VHDX BAT extends past the end of the file".into()));
+        }
+        let bat_data = file.read_vec(bat_region.file_offset, bat_bytes)?;
+        let bat = bat_data.chunks_exact(8).map(|c| u64_le(c, 0)).collect();
+
+        if !header.log_guid.iter().all(|&b| b == 0) && header.log_length > 0 {
+            warnings.push(format!(
+                "VHDX has a non-empty log at {:#x} ({} bytes); Relift reads the on-disk \
+                 structures without replaying the log. Quiesce the VM and convert the image with \
+                 qemu-img if the log matters.",
+                header.log_offset, header.log_length
+            ));
+        }
+        if metadata.has_parent {
+            warnings.push(
+                "VHDX is a differencing disk. Blocks that live only in the parent are read as \
+                 zeros; flatten the chain with qemu-img for complete recovery."
+                    .to_string(),
+            );
         }
 
-        // Read metadata for virtual size, block size, etc.
-        if let Some(meta_reg) = metadata_region {
-            reader.read_metadata(&meta_reg)?;
-        }
+        let info = VirtualDiskInfo {
+            format: VirtualDiskFormat::Vhdx,
+            virtual_size: metadata.virtual_size,
+            physical_size: file_len,
+            block_size,
+            sector_size: logical_sector_size,
+            parent: None,
+            children: Vec::new(),
+            description: if metadata.has_parent {
+                "VHDX differencing disk".to_string()
+            } else if metadata.leave_allocated {
+                "VHDX fixed disk".to_string()
+            } else {
+                "VHDX dynamic disk".to_string()
+            },
+            uuid: Some(format_uuid(&metadata.virtual_disk_id)),
+            is_sparse: !metadata.leave_allocated,
+            is_compressed: false,
+            is_encrypted: false,
+        };
 
-        reader.info.format = VirtualDiskFormat::Vhdx;
-        reader.info.virtual_size = reader.virtual_size();
-        reader.info.physical_size = file_len;
-        reader.info.block_size = reader.block_size as u64;
-        reader.info.sector_size = reader.logical_sector_size;
-        reader.info.description = "VHDX (Hyper-V Virtual Hard Disk v2)".into();
-        reader.info.is_sparse = true;
-        reader.info.uuid = Some(format_uuid(&reader.header.file_write_guid));
-
-        Ok(reader)
-    }
-
-    fn parse_header(data: &[u8]) -> Result<VhdxHeader> {
-        Ok(VhdxHeader {
-            signature: data[0..8].try_into().unwrap(),
-            checksum: u32::from_le_bytes(data[8..12].try_into().unwrap()),
-            sequence: u64::from_le_bytes(data[12..20].try_into().unwrap()),
-            file_write_guid: data[20..36].try_into().unwrap(),
-            data_write_guid: data[36..52].try_into().unwrap(),
-            log_guid: data[52..68].try_into().unwrap(),
-            log_version: u32::from_le_bytes(data[68..72].try_into().unwrap()),
-            version: u32::from_le_bytes(data[72..76].try_into().unwrap()),
-            log_length: u64::from_le_bytes(data[76..84].try_into().unwrap()),
-            log_offset: u64::from_le_bytes(data[84..92].try_into().unwrap()),
+        Ok(Self {
+            file,
+            info,
+            block_size,
+            chunk_ratio,
+            _block_count: block_count,
+            bat,
+            logical_sector_size,
+            physical_sector_size,
+            has_parent: metadata.has_parent,
+            warnings,
         })
     }
 
-    fn parse_region_table(data: &[u8]) -> Result<Vec<VhdxRegionEntry>> {
-        let mut entries = Vec::new();
-        let mut offset = 0;
-        while offset + 48 <= data.len() {
-            let entry = VhdxRegionEntry {
-                guid: data[offset..offset + 16].try_into().unwrap(),
-                file_offset: u64::from_le_bytes(data[offset + 16..offset + 24].try_into().unwrap()),
-                length: u64::from_le_bytes(data[offset + 24..offset + 32].try_into().unwrap()),
-                required: u32::from_le_bytes(data[offset + 32..offset + 36].try_into().unwrap()),
-                reserved: u32::from_le_bytes(data[offset + 36..offset + 40].try_into().unwrap()),
-            };
-            if entry.length == 0 {
-                break;
+    fn read_current_header(file: &FileSource) -> Result<(VhdxHeader, Vec<String>)> {
+        let mut valid = Vec::new();
+        let mut warnings = Vec::new();
+        for (index, offset) in [VHDX_HEADER1_OFFSET, VHDX_HEADER2_OFFSET]
+            .iter()
+            .enumerate()
+        {
+            let data = file.read_vec(*offset, VHDX_HEADER_SIZE)?;
+            if &data[0..4] != b"head" {
+                warnings.push(format!("VHDX header {} has an invalid signature", index + 1));
+                continue;
             }
-            entries.push(entry);
-            offset += 48;
+            if !crc32c_valid(&data) {
+                warnings.push(format!("VHDX header {} failed its CRC-32C check", index + 1));
+                continue;
+            }
+            let version = u16_le(&data, 66);
+            if version != 1 {
+                warnings.push(format!(
+                    "VHDX header {} has unsupported version {version}",
+                    index + 1
+                ));
+                continue;
+            }
+            valid.push(VhdxHeader {
+                sequence: u64_le(&data, 8),
+                file_write_guid: data[16..32].try_into().unwrap(),
+                data_write_guid: data[32..48].try_into().unwrap(),
+                log_guid: data[48..64].try_into().unwrap(),
+                log_length: u32_le(&data, 68),
+                log_offset: u64_le(&data, 72),
+            });
         }
-        Ok(entries)
-    }
-
-    fn read_bat(&mut self, region: &VhdxRegionEntry) -> Result<()> {
-        let bat_data = self.file.read_vec(region.file_offset, region.length)?;
-        // BAT is array of u64 file offsets (in bytes), 0 = unallocated
-        let entries = bat_data.len() / 8;
-        self.bat = (0..entries)
-            .map(|i| u64::from_le_bytes(bat_data[i * 8..i * 8 + 8].try_into().unwrap()))
-            .collect();
-        Ok(())
-    }
-
-    fn read_metadata(&mut self, region: &VhdxRegionEntry) -> Result<()> {
-        let meta_data = self.file.read_vec(region.file_offset, region.length)?;
-        // Parse metadata items (key-value pairs)
-        let mut offset = 0;
-        while offset + 8 <= meta_data.len() {
-            let item_id = u32::from_le_bytes(meta_data[offset..offset + 4].try_into().unwrap());
-            let item_len =
-                u32::from_le_bytes(meta_data[offset + 4..offset + 8].try_into().unwrap()) as usize;
-            if offset + 8 + item_len > meta_data.len() {
-                break;
+        match valid.len() {
+            0 => Err(Error::Corrupt(
+                "no valid VHDX header (both copies failed validation)".into(),
+            )),
+            1 => Ok((valid[0], warnings)),
+            _ => {
+                if valid[0].sequence > valid[1].sequence {
+                    Ok((valid[0], warnings))
+                } else if valid[1].sequence > valid[0].sequence {
+                    Ok((valid[1], warnings))
+                } else if valid[0].file_write_guid == valid[1].file_write_guid
+                    && valid[0].data_write_guid == valid[1].data_write_guid
+                {
+                    Ok((valid[0], warnings))
+                } else {
+                    Err(Error::Corrupt(
+                        "VHDX headers have equal sequence numbers but different contents".into(),
+                    ))
+                }
             }
+        }
+    }
 
-            match item_id {
-                1 => {
-                    // Virtual disk size
-                    if item_len >= 8 {
-                        let size = u64::from_le_bytes(
-                            meta_data[offset + 8..offset + 16].try_into().unwrap(),
-                        );
-                        self.info.virtual_size = size;
+    fn read_region_table(file: &FileSource) -> Result<(Vec<VhdxRegionEntry>, Vec<String>)> {
+        let mut warnings = Vec::new();
+        for (index, offset) in [VHDX_REGION_TABLE1_OFFSET, VHDX_REGION_TABLE2_OFFSET]
+            .iter()
+            .enumerate()
+        {
+            let data = file.read_vec(*offset, VHDX_REGION_TABLE_SIZE)?;
+            if &data[0..4] != b"regi" {
+                warnings.push(format!("VHDX region table {} has an invalid signature", index + 1));
+                continue;
+            }
+            if !crc32c_valid(&data) {
+                warnings.push(format!("VHDX region table {} failed its CRC-32C check", index + 1));
+                continue;
+            }
+            let count = u32_le(&data, 8) as usize;
+            if count > 2047 {
+                warnings.push(format!(
+                    "VHDX region table {} declares {count} entries (maximum 2047)",
+                    index + 1
+                ));
+                continue;
+            }
+            let mut entries = Vec::with_capacity(count);
+            for i in 0..count {
+                let at = 16 + i * 32;
+                entries.push(VhdxRegionEntry {
+                    guid: data[at..at + 16].try_into().unwrap(),
+                    file_offset: u64_le(&data, at + 16),
+                    length: u32_le(&data, at + 24),
+                    required: u32_le(&data, at + 28),
+                });
+            }
+            return Ok((entries, warnings));
+        }
+        Err(Error::Corrupt(
+            "no valid VHDX region table (both copies failed validation)".into(),
+        ))
+    }
+
+    fn read_metadata(file: &FileSource, region: &VhdxRegionEntry) -> Result<VhdxMetadata> {
+        if region.length < 65536 {
+            return Err(Error::Corrupt("VHDX metadata region is too small".into()));
+        }
+        if region.file_offset.saturating_add(region.length as u64) > file.len() {
+            return Err(Error::Corrupt(
+                "VHDX metadata region extends past the end of the file".into(),
+            ));
+        }
+        let data = file.read_vec(region.file_offset, region.length as u64)?;
+        if &data[0..8] != b"metadata" {
+            return Err(Error::Corrupt(
+                "VHDX metadata table is missing the metadata signature".into(),
+            ));
+        }
+        let count = u16_le(&data, 10) as usize;
+        if count > 2047 {
+            return Err(Error::Corrupt(format!(
+                "VHDX metadata table declares {count} entries"
+            )));
+        }
+
+        let mut metadata = VhdxMetadata {
+            virtual_size: 0,
+            block_size: 0,
+            logical_sector_size: 0,
+            physical_sector_size: 0,
+            virtual_disk_id: [0u8; 16],
+            leave_allocated: false,
+            has_parent: false,
+            warnings: Vec::new(),
+        };
+
+        for i in 0..count {
+            let at = 32 + i * 32;
+            if at + 32 > data.len() {
+                return Err(Error::Corrupt("VHDX metadata table is truncated".into()));
+            }
+            let id: [u8; 16] = data[at..at + 16].try_into().unwrap();
+            let item_offset = u32_le(&data, at + 16) as usize;
+            let item_length = u32_le(&data, at + 20) as usize;
+            let flags = u32_le(&data, at + 24);
+            if item_length == 0 {
+                continue;
+            }
+            let end = item_offset
+                .checked_add(item_length)
+                .ok_or_else(|| Error::Corrupt("VHDX metadata item offset overflow".into()))?;
+            if item_offset < 65536 || end > data.len() {
+                return Err(Error::Corrupt(format!(
+                    "VHDX metadata item at {item_offset}..{end} lies outside the metadata region"
+                )));
+            }
+            let item = &data[item_offset..end];
+
+            match id {
+                VHDX_FILE_PARAMETERS_GUID => {
+                    if item.len() < 8 {
+                        return Err(Error::Corrupt("VHDX file parameters item is too short".into()));
                     }
+                    metadata.block_size = u32_le(item, 0);
+                    let file_flags = u32_le(item, 4);
+                    metadata.leave_allocated = file_flags & 1 != 0;
+                    metadata.has_parent = file_flags & 2 != 0;
                 }
-                2 => {
-                    // Block size
-                    if item_len >= 4 {
-                        self.block_size = u32::from_le_bytes(
-                            meta_data[offset + 8..offset + 12].try_into().unwrap(),
-                        );
+                VHDX_VIRTUAL_SIZE_GUID => {
+                    if item.len() < 8 {
+                        return Err(Error::Corrupt("VHDX virtual size item is too short".into()));
                     }
+                    metadata.virtual_size = u64_le(item, 0);
                 }
-                3 => {
-                    // Logical sector size
-                    if item_len >= 4 {
-                        self.logical_sector_size = u32::from_le_bytes(
-                            meta_data[offset + 8..offset + 12].try_into().unwrap(),
-                        );
+                VHDX_LOGICAL_SECTOR_GUID => {
+                    if item.len() < 4 {
+                        return Err(Error::Corrupt(
+                            "VHDX logical sector size item is too short".into(),
+                        ));
                     }
+                    metadata.logical_sector_size = u32_le(item, 0);
                 }
-                4 => {
-                    // Physical sector size
-                    if item_len >= 4 {
-                        self.physical_sector_size = u32::from_le_bytes(
-                            meta_data[offset + 8..offset + 12].try_into().unwrap(),
-                        );
+                VHDX_PHYSICAL_SECTOR_GUID => {
+                    if item.len() < 4 {
+                        return Err(Error::Corrupt(
+                            "VHDX physical sector size item is too short".into(),
+                        ));
                     }
+                    metadata.physical_sector_size = u32_le(item, 0);
+                }
+                VHDX_VIRTUAL_DISK_ID_GUID => {
+                    if item.len() < 16 {
+                        return Err(Error::Corrupt("VHDX virtual disk ID item is too short".into()));
+                    }
+                    metadata.virtual_disk_id.copy_from_slice(&item[..16]);
+                }
+                VHDX_PARENT_LOCATOR_GUID => {}
+                _ if flags & 4 != 0 => {
+                    return Err(Error::NotImplemented(format!(
+                        "VHDX requires unsupported metadata item {}",
+                        format_uuid(&id)
+                    )));
                 }
                 _ => {}
             }
-            offset += 8 + item_len;
         }
-        Ok(())
+        Ok(metadata)
     }
 
-    fn virtual_size(&self) -> u64 {
-        self.info.virtual_size
+    fn read_block(
+        &self,
+        block_index: u64,
+        in_block: u64,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let chunk_index = block_index / self.chunk_ratio;
+        let payload_index = block_index + chunk_index;
+        let entry = self.bat.get(payload_index as usize).copied().unwrap_or(0);
+        let state = entry & VHDX_BAT_STATE_MASK;
+        let file_offset = entry & VHDX_BAT_FILE_OFFSET_MASK;
+
+        match state {
+            VHDX_BAT_FULLY_PRESENT => {
+                if file_offset == 0 {
+                    out.fill(0);
+                    return Ok(());
+                }
+                let n = self.file.read_at(file_offset + in_block, out)?;
+                if n < out.len() {
+                    out[n..].fill(0);
+                }
+                Ok(())
+            }
+            VHDX_BAT_PARTIALLY_PRESENT => {
+                if file_offset == 0 {
+                    out.fill(0);
+                    return Ok(());
+                }
+                let n = self.file.read_at(file_offset + in_block, out)?;
+                if n < out.len() {
+                    out[n..].fill(0);
+                }
+                if !self.has_parent {
+                    // A non-differencing disk has no sector bitmap entry for a
+                    // trailing partial chunk, so there is nothing to mask.
+                    return Ok(());
+                }
+                let sb_index = chunk_index * (self.chunk_ratio + 1) + self.chunk_ratio;
+                let sb_entry = self.bat.get(sb_index as usize).copied().unwrap_or(0);
+                if sb_entry & VHDX_BAT_STATE_MASK != VHDX_SB_PRESENT {
+                    // No bitmap and no parent reader: the safe interpretation is
+                    // that only the bytes actually read are trustworthy.
+                    out.fill(0);
+                    return Ok(());
+                }
+                let sb_offset = sb_entry & VHDX_BAT_FILE_OFFSET_MASK;
+                if sb_offset == 0 {
+                    out.fill(0);
+                    return Ok(());
+                }
+                let bitmap = self.file.read_vec(sb_offset, 1024 * 1024)?;
+                let sector_size = self.logical_sector_size as u64;
+                let first_sector = (block_index % self.chunk_ratio) * (self.block_size / sector_size)
+                    + in_block / sector_size;
+                let sectors = out.len().div_ceil(sector_size as usize);
+                for s in 0..sectors {
+                    let bit = first_sector + s as u64;
+                    let allocated = bit / 8 < bitmap.len() as u64
+                        && (bitmap[(bit / 8) as usize] & (1 << (bit % 8))) != 0;
+                    if !allocated {
+                        let start = (s * sector_size as usize).min(out.len());
+                        let end = ((s + 1) * sector_size as usize).min(out.len());
+                        out[start..end].fill(0);
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                // NOT_PRESENT, UNDEFINED, ZERO, and UNMAPPED all read as zeros
+                // unless a parent chain is available (which this reader does not
+                // apply).
+                out.fill(0);
+                Ok(())
+            }
+        }
     }
 }
 
 impl ReadOnlySource for VhdxReader {
     fn len(&self) -> u64 {
-        self.virtual_size()
+        self.info.virtual_size
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.logical_sector_size
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        if offset >= self.virtual_size() {
+        if offset >= self.info.virtual_size {
             return Ok(0);
         }
-        let to_read = buf.len().min((self.virtual_size() - offset) as usize);
-
-        let block_size = self.block_size as u64;
-        let mut total_read = 0;
-        let mut buf_offset = 0;
-        let mut remaining = to_read;
-        let mut current_offset = offset;
-
-        while remaining > 0 {
-            let block_index = current_offset / block_size;
-            let block_offset = current_offset % block_size;
-
-            if block_index >= self.bat.len() as u64 {
-                // Beyond BAT - zero fill
-                let to_fill = remaining.min((block_size - block_offset) as usize);
-                buf[buf_offset..buf_offset + to_fill].fill(0);
-                buf_offset += to_fill;
-                remaining -= to_fill;
-                current_offset += to_fill as u64;
-                continue;
-            }
-
-            let bat_entry = self.bat[block_index as usize];
-            if bat_entry == 0 {
-                // Unallocated - zero fill
-                let to_fill = remaining.min((block_size - block_offset) as usize);
-                buf[buf_offset..buf_offset + to_fill].fill(0);
-                buf_offset += to_fill;
-                remaining -= to_fill;
-                current_offset += to_fill as u64;
-                continue;
-            }
-
-            // Data is at bat_entry (file offset)
-            let absolute_offset = bat_entry + block_offset;
-            let to_read_now = remaining.min((block_size - block_offset) as usize);
-            let n = self.file.read_at(
-                absolute_offset,
-                &mut buf[buf_offset..buf_offset + to_read_now],
-            )?;
-
-            buf_offset += n;
-            remaining -= n;
-            current_offset += n as u64;
-            total_read += n;
-
-            if n < to_read_now {
-                break;
-            }
+        let want = buf.len().min((self.info.virtual_size - offset) as usize);
+        let mut done = 0usize;
+        while done < want {
+            let current = offset + done as u64;
+            let block_index = current / self.block_size;
+            let in_block = current % self.block_size;
+            let chunk = ((self.block_size - in_block) as usize).min(want - done);
+            self.read_block(block_index, in_block, &mut buf[done..done + chunk])?;
+            done += chunk;
         }
-
-        Ok(total_read)
+        Ok(done)
     }
 
     fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -745,7 +1195,7 @@ impl ReadOnlySource for VhdxReader {
         SourceIdentity {
             kind: SourceKind::Image,
             path: self.file.identity().path.clone(),
-            size: self.virtual_size(),
+            size: self.info.virtual_size,
             fingerprint: format!("vhdx:{}", self.info.uuid.as_deref().unwrap_or("unknown")),
             device_id: None,
             storage_id: self.file.identity().storage_id,
@@ -757,10 +1207,19 @@ impl ReadOnlySource for VhdxReader {
             identity: self.identity(),
             sector_size: self.logical_sector_size,
             read_only: true,
-            warnings: vec![format!(
-                "VHDX virtual disk: {} bytes virtual",
-                self.virtual_size()
-            )],
+            warnings: {
+                let mut warnings = self.warnings.clone();
+                warnings.push(format!(
+                    "VHDX virtual disk: {} bytes virtual, {} bytes physical, block size {}, \
+                     logical sector size {}, physical sector size {}",
+                    self.info.virtual_size,
+                    self.info.physical_size,
+                    self.block_size,
+                    self.logical_sector_size,
+                    self.physical_sector_size
+                ));
+                warnings
+            },
         }
     }
 }
@@ -1221,82 +1680,299 @@ impl VirtualDiskReader for VmdkReader {
 }
 
 // ============================================================================
-// QCOW/QCOW2 (QEMU Copy On Write)
+// QCOW2 (QEMU Copy On Write v2)
 // ============================================================================
+
+const QCOW2_MAGIC: u32 = 0x5146_49FB;
+const QCOW1_MAGIC: u32 = 0x5146_49FA;
+const QCOW_L1_OFFSET_MASK: u64 = 0x00FF_FFFF_FFFF_FE00;
+const QCOW_L2_OFFSET_MASK: u64 = 0x00FF_FFFF_FFFF_FE00;
+const QCOW_OFLAG_COMPRESSED: u64 = 1 << 62;
+const QCOW_OFLAG_ZERO: u64 = 1;
 
 struct QcowReader {
     file: FileSource,
     info: VirtualDiskInfo,
-    header: QcowHeader,
-    is_qcow2: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct QcowHeader {
     cluster_bits: u8,
-    size: u64,
-    crypt_method: u32,
+    cluster_size: u64,
+    l1: Vec<u64>,
+    l2_cache: Mutex<Option<(u64, Vec<u64>)>>,
+    compressed_cache: Mutex<Option<(u64, Vec<u8>)>>,
+    backing: Option<Box<dyn VirtualDiskReader>>,
+    warnings: Vec<String>,
 }
 
 impl QcowReader {
     fn open(path: &Path) -> Result<Self> {
-        let file = FileSource::open(path)?;
-        let file_len = file.len();
-        let header_data = file.read_vec(0, 128)?; // Max header size
-        if header_data.len() < 72 {
-            return Err(Error::Corrupt("QCOW header too small".into()));
-        }
-
-        let magic = u32::from_be_bytes(header_data[0..4].try_into().unwrap());
-        let is_qcow2 = magic == 0x514649FB; // "QFI\FB"
-        let is_qcow1 = magic == 0x514649FA; // "QFI\FA"
-
-        if !is_qcow1 && !is_qcow2 {
-            return Err(Error::Corrupt("Invalid QCOW magic".into()));
-        }
-
-        let header = Self::parse_header(&header_data, is_qcow2)?;
-
-        let mut reader = Self {
-            file,
-            info: VirtualDiskInfo::default(),
-            header,
-            is_qcow2,
-        };
-
-        reader.info.format = if is_qcow2 {
-            VirtualDiskFormat::Qcow2
-        } else {
-            VirtualDiskFormat::Qcow
-        };
-        reader.info.virtual_size = reader.header.size;
-        reader.info.physical_size = file_len;
-        reader.info.block_size = 1u64 << reader.header.cluster_bits;
-        reader.info.sector_size = 512;
-        reader.info.description = format!("QCOW{}", if is_qcow2 { "2" } else { "" });
-        reader.info.is_sparse = true;
-        reader.info.is_compressed = false;
-        reader.info.is_encrypted = reader.header.crypt_method != 0;
-
-        Ok(reader)
+        Self::open_depth(path, 0)
     }
 
-    fn parse_header(data: &[u8], is_qcow2: bool) -> Result<QcowHeader> {
-        let version = u32::from_be_bytes(data[4..8].try_into().unwrap());
-        if (is_qcow2 && !(2..=3).contains(&version)) || (!is_qcow2 && version != 1) {
-            return Err(Error::Corrupt("Unsupported QCOW version".into()));
+    fn open_depth(path: &Path, depth: usize) -> Result<Self> {
+        if depth > 8 {
+            return Err(Error::Corrupt(
+                "QCOW2 backing-file chain is deeper than 8 images".into(),
+            ));
         }
-
-        let cluster_bits = data[20];
+        let file = FileSource::open(path)?;
+        let file_len = file.len();
+        if file_len < 72 {
+            return Err(Error::Corrupt("QCOW header is too small".into()));
+        }
+        let header_len = file_len.min(112) as usize;
+        let header = file.read_vec(0, header_len as u64)?;
+        let magic = u32_be(&header, 0);
+        if magic == QCOW1_MAGIC {
+            return Err(Error::NotImplemented(
+                "QCOW version 1 is not supported; convert it with `qemu-img convert -O qcow2`"
+                    .into(),
+            ));
+        }
+        if magic != QCOW2_MAGIC {
+            return Err(Error::Corrupt("Invalid QCOW magic".into()));
+        }
+        let version = u32_be(&header, 4);
+        if version != 2 && version != 3 {
+            return Err(Error::Corrupt(format!(
+                "Unsupported QCOW2 version {version}"
+            )));
+        }
+        let backing_offset = u64_be(&header, 8);
+        let backing_size = u32_be(&header, 16) as usize;
+        let cluster_bits = header[20];
         if !(9..=21).contains(&cluster_bits) {
-            return Err(Error::Corrupt("Invalid QCOW cluster size".into()));
+            return Err(Error::Corrupt(format!(
+                "Invalid QCOW2 cluster_bits {cluster_bits}"
+            )));
+        }
+        let cluster_size = 1u64 << cluster_bits;
+        let virtual_size = u64_be(&header, 24);
+        if virtual_size == 0 {
+            return Err(Error::Corrupt("QCOW2 virtual size is zero".into()));
+        }
+        let crypt_method = u32_be(&header, 32);
+        if crypt_method != 0 {
+            return Err(Error::NotImplemented(format!(
+                "QCOW2 image is encrypted (crypt method {crypt_method}); decryption requires \
+                 credentials and is not implemented"
+            )));
+        }
+        let l1_size = u32_be(&header, 36);
+        let l1_offset = u64_be(&header, 40);
+        if l1_size == 0 || l1_size > 4 * 1024 * 1024 {
+            return Err(Error::Corrupt(format!(
+                "QCOW2 L1 table size {l1_size} is invalid"
+            )));
+        }
+        let l1_bytes = l1_size as u64 * 8;
+        if l1_offset
+            .checked_add(l1_bytes)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err(Error::Corrupt("QCOW2 L1 table lies outside the file".into()));
         }
 
-        Ok(QcowHeader {
+        let mut warnings = Vec::new();
+        let incompatible = if version >= 3 && header.len() >= 80 {
+            u64_be(&header, 72)
+        } else {
+            0
+        };
+        if incompatible & 0x1 != 0 {
+            warnings.push(
+                "QCOW2 dirty bit is set; the image may have inconsistent refcounts. Relift reads \
+                 only, so the guest data mapping is unaffected."
+                    .to_string(),
+            );
+        }
+        if incompatible & 0x2 != 0 {
+            warnings.push("QCOW2 corrupt bit is set; metadata may be damaged".to_string());
+        }
+        if incompatible & 0x4 != 0 {
+            return Err(Error::NotImplemented(
+                "QCOW2 external data files are not supported; convert with qemu-img".into(),
+            ));
+        }
+        if incompatible & 0x10 != 0 {
+            return Err(Error::NotImplemented(
+                "QCOW2 extended L2 entries are not supported; convert with qemu-img".into(),
+            ));
+        }
+        if incompatible & !0x1F != 0 {
+            return Err(Error::NotImplemented(format!(
+                "QCOW2 uses unsupported incompatible features {incompatible:#x}"
+            )));
+        }
+        let compression_type = if version >= 3 && header.len() >= 108 {
+            u32_be(&header, 104)
+        } else {
+            0
+        };
+        if incompatible & 0x8 != 0 && compression_type != 0 {
+            return Err(Error::NotImplemented(format!(
+                "QCOW2 compression type {compression_type} is not supported (only deflate)"
+            )));
+        }
+
+        let l1_data = file.read_vec(l1_offset, l1_bytes)?;
+        let l1 = l1_data.chunks_exact(8).map(|c| u64_be(c, 0)).collect();
+
+        let mut backing = None;
+        let mut backing_path = None;
+        if backing_offset != 0 && backing_size > 0 && backing_size <= 1023 {
+            if backing_offset
+                .checked_add(backing_size as u64)
+                .is_some_and(|end| end <= file_len)
+            {
+                let name_bytes = file.read_vec(backing_offset, backing_size as u64)?;
+                let name = String::from_utf8_lossy(&name_bytes)
+                    .trim_end_matches('\0')
+                    .to_string();
+                if !name.is_empty() {
+                    let resolved = path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(&name);
+                    backing_path = Some(resolved.clone());
+                    match VirtualDiskFormat::from_path(&resolved) {
+                        Some(_) => match open_virtual_disk(&resolved) {
+                            Ok(reader) => backing = Some(reader),
+                            Err(error) => warnings.push(format!(
+                                "QCOW2 backing file {} could not be opened ({error}); \
+                                 unallocated clusters will read as zeros",
+                                resolved.display()
+                            )),
+                        },
+                        None => match RawDiskReader::open(&resolved) {
+                            Ok(reader) => backing = Some(Box::new(reader)),
+                            Err(error) => warnings.push(format!(
+                                "QCOW2 backing file {} could not be opened ({error}); \
+                                 unallocated clusters will read as zeros",
+                                resolved.display()
+                            )),
+                        },
+                    }
+                }
+            } else {
+                warnings.push(
+                    "QCOW2 backing file name lies outside the image; unallocated clusters will \
+                     read as zeros"
+                        .to_string(),
+                );
+            }
+        }
+
+        let info = VirtualDiskInfo {
+            format: VirtualDiskFormat::Qcow2,
+            virtual_size,
+            physical_size: file_len,
+            block_size: cluster_size,
+            sector_size: 512,
+            parent: backing_path,
+            children: Vec::new(),
+            description: format!("QCOW2 v{version} ({} byte clusters)", cluster_size),
+            uuid: None,
+            is_sparse: true,
+            is_compressed: false,
+            is_encrypted: false,
+        };
+
+        Ok(Self {
+            file,
+            info,
             cluster_bits,
-            size: u64::from_be_bytes(data[24..32].try_into().unwrap()),
-            crypt_method: u32::from_be_bytes(data[32..36].try_into().unwrap()),
+            cluster_size,
+            l1,
+            l2_cache: Mutex::new(None),
+            compressed_cache: Mutex::new(None),
+            backing,
+            warnings,
         })
+    }
+
+    fn l2_table(&self, offset: u64) -> Result<Vec<u64>> {
+        {
+            let cache = self
+                .l2_cache
+                .lock()
+                .map_err(|_| Error::Other("QCOW2 L2 cache lock poisoned".into()))?;
+            if let Some((cached_offset, table)) = cache.as_ref() {
+                if *cached_offset == offset {
+                    return Ok(table.clone());
+                }
+            }
+        }
+        let data = self.file.read_vec(offset, self.cluster_size)?;
+        let table: Vec<u64> = data.chunks_exact(8).map(|c| u64_be(c, 0)).collect();
+        let mut cache = self
+            .l2_cache
+            .lock()
+            .map_err(|_| Error::Other("QCOW2 L2 cache lock poisoned".into()))?;
+        *cache = Some((offset, table.clone()));
+        Ok(table)
+    }
+
+    fn read_backing(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        if let Some(backing) = &self.backing {
+            let n = backing.read_at(offset, out)?;
+            if n < out.len() {
+                out[n..].fill(0);
+            }
+        } else {
+            out.fill(0);
+        }
+        Ok(())
+    }
+
+    fn decompress_cluster(&self, cluster_index: u64, entry: u64) -> Result<Vec<u8>> {
+        {
+            let cache = self
+                .compressed_cache
+                .lock()
+                .map_err(|_| Error::Other("QCOW2 compressed cache lock poisoned".into()))?;
+            if let Some((cached_index, data)) = cache.as_ref() {
+                if *cached_index == cluster_index {
+                    return Ok(data.clone());
+                }
+            }
+        }
+        let x = 62u32
+            .checked_sub(self.cluster_bits as u32 - 8)
+            .ok_or_else(|| Error::Corrupt("QCOW2 compressed cluster descriptor is invalid".into()))?;
+        if x >= 62 {
+            return Err(Error::Corrupt(
+                "QCOW2 compressed cluster descriptor has no offset bits".into(),
+            ));
+        }
+        let host_offset = entry & ((1u64 << x) - 1);
+        let sector_count = ((entry >> x) & ((1u64 << (62 - x)) - 1)) + 1;
+        // The field counts sectors beyond the sector that contains the
+        // unaligned start offset, so trim the leading partial sector.
+        let byte_len = sector_count
+            .checked_mul(512)
+            .and_then(|bytes| bytes.checked_sub(host_offset & 511))
+            .ok_or_else(|| Error::Corrupt("QCOW2 compressed cluster size overflow".into()))?;
+        if byte_len > 64 * 1024 * 1024 {
+            return Err(Error::Corrupt(format!(
+                "QCOW2 compressed cluster claims {byte_len} bytes"
+            )));
+        }
+        let compressed = self.file.read_vec(host_offset, byte_len)?;
+        let mut decoder = flate2::read::DeflateDecoder::new(&compressed[..]);
+        let mut out = Vec::with_capacity(self.cluster_size as usize);
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|error| Error::Corrupt(format!("QCOW2 deflate stream is invalid: {error}")))?;
+        if out.len() < self.cluster_size as usize {
+            out.resize(self.cluster_size as usize, 0);
+        } else if out.len() > self.cluster_size as usize {
+            out.truncate(self.cluster_size as usize);
+        }
+        let mut cache = self
+            .compressed_cache
+            .lock()
+            .map_err(|_| Error::Other("QCOW2 compressed cache lock poisoned".into()))?;
+        *cache = Some((cluster_index, out.clone()));
+        Ok(out)
     }
 }
 
@@ -1305,13 +1981,53 @@ impl ReadOnlySource for QcowReader {
         self.info.virtual_size
     }
 
-    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
-        // QCOW read implementation would go here
-        // This is complex due to cluster allocation, compression, encryption
-        // For now, return unimplemented
-        Err(Error::NotImplemented(
-            "QCOW read not fully implemented yet".into(),
-        ))
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if offset >= self.info.virtual_size {
+            return Ok(0);
+        }
+        let want = buf.len().min((self.info.virtual_size - offset) as usize);
+        let l2_entries = self.cluster_size / 8;
+        let mut done = 0usize;
+        while done < want {
+            let current = offset + done as u64;
+            let cluster_index = current / self.cluster_size;
+            let in_cluster = current % self.cluster_size;
+            let chunk = ((self.cluster_size - in_cluster) as usize).min(want - done);
+            let l1_index = (cluster_index / l2_entries) as usize;
+            let l2_index = (cluster_index % l2_entries) as usize;
+            let l1_entry = self.l1.get(l1_index).copied().unwrap_or(0);
+            let l2_offset = l1_entry & QCOW_L1_OFFSET_MASK;
+            if l2_offset == 0 {
+                self.read_backing(current, &mut buf[done..done + chunk])?;
+                done += chunk;
+                continue;
+            }
+            let l2 = self.l2_table(l2_offset)?;
+            let entry = l2.get(l2_index).copied().unwrap_or(0);
+            if entry & QCOW_OFLAG_COMPRESSED != 0 {
+                let cluster = self.decompress_cluster(cluster_index, entry)?;
+                let start = in_cluster as usize;
+                buf[done..done + chunk].copy_from_slice(&cluster[start..start + chunk]);
+            } else {
+                let host_offset = entry & QCOW_L2_OFFSET_MASK;
+                if entry & QCOW_OFLAG_ZERO != 0 {
+                    // A zero cluster must read as zeros even when a backing
+                    // file exists.
+                    buf[done..done + chunk].fill(0);
+                } else if host_offset == 0 {
+                    self.read_backing(current, &mut buf[done..done + chunk])?;
+                } else {
+                    let n = self
+                        .file
+                        .read_at(host_offset + in_cluster, &mut buf[done..done + chunk])?;
+                    if n < chunk {
+                        buf[done + n..done + chunk].fill(0);
+                    }
+                }
+            }
+            done += chunk;
+        }
+        Ok(done)
     }
 
     fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -1326,9 +2042,12 @@ impl ReadOnlySource for QcowReader {
             kind: SourceKind::Image,
             path: self.file.identity().path.clone(),
             size: self.info.virtual_size,
-            fingerprint: format!("qcow{}", if self.is_qcow2 { "2" } else { "" }),
+            fingerprint: format!(
+                "qcow2:{}:{}",
+                self.info.virtual_size, self.cluster_size
+            ),
             device_id: None,
-            storage_id: None,
+            storage_id: self.file.identity().storage_id,
         }
     }
 
@@ -1337,7 +2056,14 @@ impl ReadOnlySource for QcowReader {
             identity: self.identity(),
             sector_size: 512,
             read_only: true,
-            warnings: vec!["QCOW/QCOW2 support is experimental".into()],
+            warnings: {
+                let mut warnings = self.warnings.clone();
+                warnings.push(format!(
+                    "QCOW2 virtual disk: {} bytes virtual, {} bytes physical, {} byte clusters",
+                    self.info.virtual_size, self.info.physical_size, self.cluster_size
+                ));
+                warnings
+            },
         }
     }
 }
@@ -1347,11 +2073,7 @@ impl VirtualDiskReader for QcowReader {
         &self.info
     }
     fn format(&self) -> VirtualDiskFormat {
-        if self.is_qcow2 {
-            VirtualDiskFormat::Qcow2
-        } else {
-            VirtualDiskFormat::Qcow
-        }
+        VirtualDiskFormat::Qcow2
     }
 }
 
@@ -1366,113 +2088,145 @@ struct VdiReader {
     block_map: Vec<u32>,
 }
 
-#[repr(C, packed)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct VdiHeader {
-    text: [u8; 64], // "<<< Oracle VM VirtualBox Disk Image >>>"
-    signature: u32, // 0xBEDA107F
-    version: u32,
-    header_size: u32,
-    image_type: u32, // 1=dynamic, 2=fixed, 3=diff
-    flags: u32,
-    description: [u8; 256],
-    blocks: u32,
     block_size: u32,
-    geometry: [u32; 4], // cylinders, heads, sectors, sector_size
-    dummy: u32,
-    uuid: [u8; 16],
-    last_snap_uuid: [u8; 16],
-    link_uuid: [u8; 16],
-    parent_uuid: [u8; 16],
-    lch_uuid: [u8; 16],
-    parent_filename: [u8; 256],
+    data_offset: u64,
+    sector_size: u32,
+    warnings: Vec<String>,
 }
 
 impl VdiReader {
     fn open(path: &Path) -> Result<Self> {
         let file = FileSource::open(path)?;
+        let file_len = file.len();
+        if file_len < 512 {
+            return Err(Error::Corrupt("VDI header is too small".into()));
+        }
         let header_data = file.read_vec(0, 512)?;
-        if header_data.len() < 512 {
-            return Err(Error::Corrupt("VDI header too small".into()));
-        }
-
-        if &header_data[0..8] != b"<<< Ora" {
-            return Err(Error::Corrupt("Invalid VDI signature".into()));
-        }
-
-        let header = VdiHeader {
-            text: header_data[0..64].try_into().unwrap(),
-            signature: u32::from_le_bytes(header_data[64..68].try_into().unwrap()),
-            version: u32::from_le_bytes(header_data[68..72].try_into().unwrap()),
-            header_size: u32::from_le_bytes(header_data[72..76].try_into().unwrap()),
-            image_type: u32::from_le_bytes(header_data[76..80].try_into().unwrap()),
-            flags: u32::from_le_bytes(header_data[80..84].try_into().unwrap()),
-            description: header_data[84..340].try_into().unwrap(),
-            blocks: u32::from_le_bytes(header_data[340..344].try_into().unwrap()),
-            block_size: u32::from_le_bytes(header_data[344..348].try_into().unwrap()),
-            geometry: [
-                u32::from_le_bytes(header_data[348..352].try_into().unwrap()),
-                u32::from_le_bytes(header_data[352..356].try_into().unwrap()),
-                u32::from_le_bytes(header_data[356..360].try_into().unwrap()),
-                u32::from_le_bytes(header_data[360..364].try_into().unwrap()),
-            ],
-            dummy: u32::from_le_bytes(header_data[364..368].try_into().unwrap()),
-            uuid: header_data[368..384].try_into().unwrap(),
-            last_snap_uuid: header_data[384..400].try_into().unwrap(),
-            link_uuid: header_data[400..416].try_into().unwrap(),
-            parent_uuid: header_data[416..432].try_into().unwrap(),
-            lch_uuid: header_data[432..448].try_into().unwrap(),
-            parent_filename: header_data[448..704].try_into().unwrap(),
-        };
-
-        if header.signature != 0xBEDA107F {
+        if u32_le(&header_data, 64) != 0xBEDA_107F {
             return Err(Error::Corrupt("Invalid VDI signature value".into()));
         }
+        let version = u32_le(&header_data, 68);
+        let major = version >> 16;
+        if major != 1 {
+            return Err(Error::NotImplemented(format!(
+                "VDI header version {major}.{} is not supported",
+                version & 0xFFFF
+            )));
+        }
 
-        let file_len = file.len();
+        let image_type = u32_le(&header_data, 76);
+        let description = String::from_utf8_lossy(&header_data[84..340])
+            .trim_end_matches('\0')
+            .to_string();
+        let block_map_offset = u32_le(&header_data, 340) as u64;
+        let data_offset = u32_le(&header_data, 344) as u64;
+        let sector_size = u32_le(&header_data, 360);
+        let disk_size = u64_le(&header_data, 368);
+        let block_size = u32_le(&header_data, 376);
+        let block_extra = u32_le(&header_data, 380);
+        let blocks = u32_le(&header_data, 384);
+        let uuid: [u8; 16] = header_data[392..408].try_into().unwrap();
 
-        // Read block map (after header)
-        let block_map_offset = header.header_size as u64;
-        let block_map_size = header.blocks as usize * 4;
-        let block_map_data = file.read_vec(block_map_offset, block_map_size as u64)?;
-        let block_map = (0..header.blocks as usize)
-            .map(|i| u32::from_le_bytes(block_map_data[i * 4..i * 4 + 4].try_into().unwrap()))
+        if disk_size == 0 {
+            return Err(Error::Corrupt("VDI reports a zero disk size".into()));
+        }
+        if block_size < 512
+            || !block_size.is_power_of_two()
+            || block_size % 512 != 0
+            || block_size > 256 * 1024 * 1024
+        {
+            return Err(Error::Corrupt(format!(
+                "VDI block size {block_size} is invalid"
+            )));
+        }
+        if sector_size != 0 && (sector_size < 512 || !sector_size.is_power_of_two()) {
+            return Err(Error::Corrupt(format!(
+                "VDI sector size {sector_size} is invalid"
+            )));
+        }
+        let required_blocks = disk_size.div_ceil(block_size as u64);
+        if (blocks as u64) < required_blocks {
+            return Err(Error::Corrupt(format!(
+                "VDI header declares {blocks} blocks, but {required_blocks} are required"
+            )));
+        }
+        let map_bytes = (blocks as u64)
+            .checked_mul(4)
+            .ok_or_else(|| Error::Corrupt("VDI block map size overflow".into()))?;
+        if block_map_offset
+            .checked_add(map_bytes)
+            .is_none_or(|end| end > file_len)
+        {
+            return Err(Error::Corrupt("VDI block map lies outside the file".into()));
+        }
+        let block_map_data = file.read_vec(block_map_offset, map_bytes)?;
+        let block_map = block_map_data
+            .chunks_exact(4)
+            .map(|c| u32_le(c, 0))
             .collect();
 
-        let mut reader = Self {
-            file,
-            info: VirtualDiskInfo::default(),
-            header,
-            block_map,
-        };
-
-        reader.info.format = VirtualDiskFormat::Vdi;
-        reader.info.virtual_size = header.blocks as u64 * header.block_size as u64;
-        reader.info.physical_size = file_len;
-        reader.info.block_size = header.block_size as u64;
-        reader.info.sector_size = header.geometry[3]; // sector_size
-        reader.info.description = format!(
-            "VDI (type {})",
-            match header.image_type {
-                1 => "dynamic",
-                2 => "fixed",
-                3 => "diff",
-                _ => "unknown",
-            }
-        );
-        reader.info.is_sparse = header.image_type == 1 || header.image_type == 3;
-        reader.info.parent = if header.parent_uuid.iter().all(|&b| b == 0) {
-            None
-        } else {
-            Some(PathBuf::from(
-                String::from_utf8_lossy(&header.parent_filename)
-                    .trim_end_matches('\0')
+        let mut warnings = Vec::new();
+        if image_type == 3 || image_type == 4 {
+            warnings.push(
+                "VDI is an undo/differencing image. Blocks stored only in the parent are read as \
+                 zeros; attach the parent in VirtualBox or convert the chain with VBoxManage."
                     .to_string(),
-            ))
-        };
-        reader.info.uuid = Some(format_uuid(&header.uuid));
+            );
+        }
+        if image_type != 1 && image_type != 2 && image_type != 3 && image_type != 4 {
+            return Err(Error::Corrupt(format!(
+                "Unsupported VDI image type {image_type}"
+            )));
+        }
+        if block_extra != 0 {
+            warnings.push(format!(
+                "VDI header declares {block_extra} bytes of per-block metadata; Relift uses the \
+                 standard block layout and ignores it"
+            ));
+        }
 
-        Ok(reader)
+        let info = VirtualDiskInfo {
+            format: VirtualDiskFormat::Vdi,
+            virtual_size: disk_size,
+            physical_size: file_len,
+            block_size: block_size as u64,
+            sector_size: if sector_size == 0 { 512 } else { sector_size },
+            parent: None,
+            children: Vec::new(),
+            description: format!(
+                "VDI (type {}, {})",
+                match image_type {
+                    1 => "dynamic",
+                    2 => "fixed",
+                    3 => "undo",
+                    4 => "differencing",
+                    _ => "unknown",
+                },
+                if description.is_empty() {
+                    "no description"
+                } else {
+                    &description
+                }
+            ),
+            uuid: Some(format_uuid(&uuid)),
+            is_sparse: image_type != 2,
+            is_compressed: false,
+            is_encrypted: false,
+        };
+
+        Ok(Self {
+            file,
+            info,
+            header: VdiHeader {
+                block_size,
+                data_offset,
+                sector_size: if sector_size == 0 { 512 } else { sector_size },
+                warnings,
+            },
+            block_map,
+        })
     }
 }
 
@@ -1481,54 +2235,41 @@ impl ReadOnlySource for VdiReader {
         self.info.virtual_size
     }
 
+    fn sector_size(&self) -> u32 {
+        self.header.sector_size
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         if offset >= self.info.virtual_size {
             return Ok(0);
         }
-
+        let want = buf.len().min((self.info.virtual_size - offset) as usize);
         let block_size = self.header.block_size as u64;
-        let mut total_read = 0;
-        let mut remaining = buf.len();
-        let mut buf_offset = 0;
-        let mut current_offset = offset;
-
-        while remaining > 0 {
-            let block_index = current_offset / block_size;
-            let block_offset = current_offset % block_size;
-
-            if block_index >= self.block_map.len() as u64 {
-                break;
+        let mut done = 0usize;
+        while done < want {
+            let current = offset + done as u64;
+            let block_index = current / block_size;
+            let in_block = current % block_size;
+            let chunk = ((block_size - in_block) as usize).min(want - done);
+            let entry = self
+                .block_map
+                .get(block_index as usize)
+                .copied()
+                .unwrap_or(0xFFFF_FFFF);
+            if entry >= 0xFFFF_FFFE {
+                buf[done..done + chunk].fill(0);
+            } else {
+                let block_offset = self.header.data_offset
+                    + entry as u64 * block_size
+                    + in_block;
+                let n = self.file.read_at(block_offset, &mut buf[done..done + chunk])?;
+                if n < chunk {
+                    buf[done + n..done + chunk].fill(0);
+                }
             }
-
-            let block_map_entry = self.block_map[block_index as usize];
-            if block_map_entry == 0xFFFFFFFF {
-                // Unallocated - zero fill
-                let to_fill = remaining.min((block_size - block_offset) as usize);
-                buf[buf_offset..buf_offset + to_fill].fill(0);
-                buf_offset += to_fill;
-                remaining -= to_fill;
-                current_offset += to_fill as u64;
-                continue;
-            }
-
-            // Block data offset = block_map_entry * block_size
-            let absolute_offset = (block_map_entry as u64) * block_size + block_offset;
-            let to_read = remaining.min((block_size - block_offset) as usize);
-            let n = self
-                .file
-                .read_at(absolute_offset, &mut buf[buf_offset..buf_offset + to_read])?;
-
-            buf_offset += n;
-            remaining -= n;
-            current_offset += n as u64;
-            total_read += n;
-
-            if n < to_read {
-                break;
-            }
+            done += chunk;
         }
-
-        Ok(total_read)
+        Ok(done)
     }
 
     fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -1552,12 +2293,16 @@ impl ReadOnlySource for VdiReader {
     fn description(&self) -> crate::source::SourceDescription {
         crate::source::SourceDescription {
             identity: self.identity(),
-            sector_size: self.header.geometry[3],
+            sector_size: self.header.sector_size,
             read_only: true,
-            warnings: vec![format!(
-                "VDI virtual disk: {} bytes virtual",
-                self.info.virtual_size
-            )],
+            warnings: {
+                let mut warnings = self.header.warnings.clone();
+                warnings.push(format!(
+                    "VDI virtual disk: {} bytes virtual, {} bytes physical, {} byte blocks",
+                    self.info.virtual_size, self.info.physical_size, self.header.block_size
+                ));
+                warnings
+            },
         }
     }
 }
@@ -1610,7 +2355,8 @@ mod tests {
     #[test]
     fn vhd_fixed_disk() {
         let mut file = NamedTempFile::new().unwrap();
-        let mut disk = vec![0u8; 10 * 1024 * 1024]; // 10 MB
+        let mut disk = vec![0u8; 10 * 1024 * 1024]; // 10 MB including the 512-byte footer
+        let virtual_size = (disk.len() - 512) as u64;
 
         // Write some test data at offset 1 MB
         let test_data = b"TEST DATA IN VHD FIXED DISK";
@@ -1627,8 +2373,8 @@ mod tests {
         footer[28..32].copy_from_slice(b"test"); // creator_app
         footer[32..36].copy_from_slice(&0u32.to_be_bytes()); // creator_version
         footer[36..40].copy_from_slice(b"Wi2k"); // creator_host_os
-        footer[40..48].copy_from_slice(&(disk.len() as u64).to_be_bytes()); // original_size
-        footer[48..56].copy_from_slice(&(disk.len() as u64).to_be_bytes()); // current_size
+        footer[40..48].copy_from_slice(&virtual_size.to_be_bytes()); // original_size
+        footer[48..56].copy_from_slice(&virtual_size.to_be_bytes()); // current_size
         footer[56..60].copy_from_slice(&[0, 0, 0, 0]); // geometry
         footer[60..64].copy_from_slice(&2u32.to_be_bytes()); // disk_type = fixed
         footer[68..84].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]); // UUID
@@ -1669,7 +2415,7 @@ mod tests {
         );
 
         let reader = VhdReader::open(file.path()).unwrap();
-        assert_eq!(reader.info.virtual_size, disk.len() as u64);
+        assert_eq!(reader.info.virtual_size, virtual_size);
         assert!(!reader.info.is_sparse);
 
         // Read test data
@@ -1678,5 +2424,426 @@ mod tests {
         let n = reader.read_at(1024 * 1024, &mut buf).unwrap();
         assert_eq!(n, test_data.len());
         assert_eq!(&buf, test_data);
+    }
+
+    // ------------------------------------------------------------------
+    // Fixture helpers
+    // ------------------------------------------------------------------
+
+    fn put_u32_be(buf: &mut [u8], at: usize, value: u32) {
+        buf[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    fn put_u64_be(buf: &mut [u8], at: usize, value: u64) {
+        buf[at..at + 8].copy_from_slice(&value.to_be_bytes());
+    }
+
+    fn put_u32_le(buf: &mut [u8], at: usize, value: u32) {
+        buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u16_le(buf: &mut [u8], at: usize, value: u16) {
+        buf[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64_le(buf: &mut [u8], at: usize, value: u64) {
+        buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn finish_vhd_footer(footer: &mut [u8; 512]) {
+        footer[64..68].fill(0);
+        let mut sum = 0u32;
+        for &byte in footer.iter() {
+            sum = sum.wrapping_add(byte as u32);
+        }
+        footer[64..68].copy_from_slice(&(!sum).to_be_bytes());
+    }
+
+    fn vhd_footer(disk_type: u32, virtual_size: u64) -> [u8; 512] {
+        let mut footer = [0u8; 512];
+        footer[0..8].copy_from_slice(b"conectix");
+        put_u32_be(&mut footer, 8, 2); // features: reserved + temp
+        put_u32_be(&mut footer, 12, 0x0001_0000);
+        put_u64_be(&mut footer, 16, u64::MAX); // fixed-disk sentinel
+        footer[28..32].copy_from_slice(b"test");
+        footer[36..40].copy_from_slice(b"Wi2k");
+        put_u64_be(&mut footer, 40, virtual_size);
+        put_u64_be(&mut footer, 48, virtual_size);
+        put_u32_be(&mut footer, 60, disk_type);
+        footer[68..84].copy_from_slice(&[0x10; 16]);
+        finish_vhd_footer(&mut footer);
+        footer
+    }
+
+    fn set_crc32c(buf: &mut [u8]) {
+        buf[4..8].fill(0);
+        let crc = crc32c(buf);
+        buf[4..8].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    // ------------------------------------------------------------------
+    // VHD dynamic
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn vhd_dynamic_disk_honours_bat_and_sector_bitmap() {
+        const BLOCK: usize = 2 * 1024 * 1024;
+        const VIRTUAL: u64 = 6 * 1024 * 1024;
+        const BLOCK0_OFFSET: usize = 4 * 512; // BAT lives at sector 3
+        const BLOCK2_OFFSET: usize = BLOCK0_OFFSET + 512 + BLOCK;
+
+        let mut disk = vec![0u8; BLOCK2_OFFSET + 512 + BLOCK + 512];
+        disk[0..512].copy_from_slice(&vhd_footer(3, VIRTUAL));
+
+        // Dynamic header at sector 1.
+        let dyn_at = 512;
+        disk[dyn_at..dyn_at + 8].copy_from_slice(b"cxsparse");
+        put_u64_be(&mut disk, dyn_at + 8, u64::MAX); // data_offset
+        put_u64_be(&mut disk, dyn_at + 16, 3 * 512); // table_offset
+        put_u32_be(&mut disk, dyn_at + 24, 0x0001_0000);
+        put_u32_be(&mut disk, dyn_at + 28, 3); // max_table_entries
+        put_u32_be(&mut disk, dyn_at + 32, BLOCK as u32);
+        let mut sum = 0u32;
+        for byte in &disk[dyn_at..dyn_at + 1024] {
+            sum = sum.wrapping_add(*byte as u32);
+        }
+        put_u32_be(&mut disk, dyn_at + 36, !sum);
+
+        // BAT: block 0 and block 2 allocated, block 1 unallocated.
+        put_u32_be(&mut disk, 3 * 512, (BLOCK0_OFFSET / 512) as u32);
+        put_u32_be(&mut disk, 3 * 512 + 4, 0xFFFF_FFFF);
+        put_u32_be(&mut disk, 3 * 512 + 8, (BLOCK2_OFFSET / 512) as u32);
+
+        // Block 0: bitmap marks every sector allocated except sector 5.
+        let bitmap = &mut disk[BLOCK0_OFFSET..BLOCK0_OFFSET + 512];
+        bitmap.fill(0xFF);
+        bitmap[5 / 8] &= !(1 << (5 % 8));
+        disk[BLOCK0_OFFSET + 512..BLOCK0_OFFSET + 512 + BLOCK].fill(0xAB);
+
+        // Block 2: fully allocated, different pattern.
+        disk[BLOCK2_OFFSET..BLOCK2_OFFSET + 512].fill(0xFF);
+        disk[BLOCK2_OFFSET + 512..BLOCK2_OFFSET + 512 + BLOCK].fill(0xCD);
+
+        let footer_at = disk.len() - 512;
+        disk[footer_at..].copy_from_slice(&vhd_footer(3, VIRTUAL));
+
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&disk).unwrap();
+        file.flush().unwrap();
+
+        let reader = VhdReader::open(file.path()).unwrap();
+        assert_eq!(reader.info.virtual_size, VIRTUAL);
+        assert_eq!(reader.block_size, BLOCK as u64);
+        assert_eq!(reader.bitmap_size, 512);
+
+        let mut buf = [0u8; 32];
+        reader.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0xAB; 32]);
+
+        // Sector 5 is marked unallocated in the bitmap.
+        let mut sector = [0xFFu8; 512];
+        reader.read_at(5 * 512, &mut sector).unwrap();
+        assert_eq!(sector, [0u8; 512]);
+
+        // Block 1 has no BAT entry.
+        let mut unallocated = [0xFFu8; 512];
+        reader.read_at(BLOCK as u64 + 100, &mut unallocated).unwrap();
+        assert_eq!(unallocated, [0u8; 512]);
+
+        // Read spanning the block 0 / block 1 boundary.
+        let mut span = [0u8; 32];
+        reader
+            .read_at(BLOCK as u64 - 16, &mut span)
+            .unwrap();
+        assert_eq!(&span[..16], &[0xAB; 16]);
+        assert_eq!(&span[16..], &[0u8; 16]);
+
+        let mut block2 = [0u8; 64];
+        reader.read_at(4 * 1024 * 1024, &mut block2).unwrap();
+        assert_eq!(block2, [0xCD; 64]);
+
+        // Reads past the virtual end return nothing.
+        assert_eq!(reader.read_at(VIRTUAL, &mut buf).unwrap(), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // VHDX
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn vhdx_dynamic_disk_reads_bat_payload_and_states() {
+        const BLOCK: usize = 1024 * 1024;
+        const VIRTUAL: u64 = 4 * BLOCK as u64;
+        const BAT_OFFSET: usize = 1024 * 1024;
+        const METADATA_OFFSET: usize = 2 * 1024 * 1024;
+        const FILE_SIZE: usize = 5 * 1024 * 1024;
+
+        let mut disk = vec![0u8; FILE_SIZE];
+        disk[0..8].copy_from_slice(b"vhdxfile");
+
+        for header_at in [64 * 1024usize, 128 * 1024] {
+            let header = &mut disk[header_at..header_at + 4096];
+            header[0..4].copy_from_slice(b"head");
+            put_u64_le(header, 8, 1);
+            header[16..32].fill(0x21);
+            header[32..48].fill(0x22);
+            put_u16_le(header, 64, 0); // log version
+            put_u16_le(header, 66, 1); // version
+            put_u32_le(header, 68, 0); // log length
+            put_u64_le(header, 72, 0); // log offset
+            set_crc32c(header);
+        }
+
+        for table_at in [192 * 1024usize, 256 * 1024] {
+            let table = &mut disk[table_at..table_at + 65536];
+            table[0..4].copy_from_slice(b"regi");
+            put_u32_le(table, 8, 2);
+            table[16..32].copy_from_slice(&VHDX_BAT_GUID);
+            put_u64_le(table, 32, BAT_OFFSET as u64);
+            put_u32_le(table, 40, 1024 * 1024);
+            put_u32_le(table, 44, 1);
+            table[48..64].copy_from_slice(&VHDX_METADATA_GUID);
+            put_u64_le(table, 64, METADATA_OFFSET as u64);
+            put_u32_le(table, 72, 1024 * 1024);
+            put_u32_le(table, 76, 1);
+            set_crc32c(table);
+        }
+
+        // Metadata table with the five items Relift consumes.
+        let meta = &mut disk[METADATA_OFFSET..METADATA_OFFSET + 1024 * 1024];
+        meta[0..8].copy_from_slice(b"metadata");
+        put_u16_le(meta, 10, 5);
+        let items: [([u8; 16], usize, usize); 5] = [
+            (VHDX_FILE_PARAMETERS_GUID, 65536, 8),
+            (VHDX_VIRTUAL_SIZE_GUID, 65544, 8),
+            (VHDX_LOGICAL_SECTOR_GUID, 65552, 4),
+            (VHDX_PHYSICAL_SECTOR_GUID, 65556, 4),
+            (VHDX_VIRTUAL_DISK_ID_GUID, 65560, 16),
+        ];
+        for (index, (guid, offset, length)) in items.iter().enumerate() {
+            let at = 32 + index * 32;
+            meta[at..at + 16].copy_from_slice(guid);
+            put_u32_le(meta, at + 16, *offset as u32);
+            put_u32_le(meta, at + 20, *length as u32);
+        }
+        put_u32_le(meta, 65536, BLOCK as u32);
+        put_u32_le(meta, 65540, 0); // dynamic, no parent
+        put_u64_le(meta, 65544, VIRTUAL);
+        put_u32_le(meta, 65552, 512);
+        put_u32_le(meta, 65556, 4096);
+        meta[65560..65576].fill(0x33);
+
+        // BAT: block 0 fully present, block 1 not present, block 2 fully
+        // present, block 3 explicitly zero. A dynamic disk needs no sector
+        // bitmap entry for the trailing partial chunk.
+        let payload_offsets = [3 * 1024 * 1024usize, 4 * 1024 * 1024];
+        put_u64_le(&mut disk, BAT_OFFSET, payload_offsets[0] as u64 | 6);
+        put_u64_le(&mut disk, BAT_OFFSET + 8, 0);
+        put_u64_le(&mut disk, BAT_OFFSET + 16, payload_offsets[1] as u64 | 6);
+        put_u64_le(&mut disk, BAT_OFFSET + 24, 2);
+
+        disk[payload_offsets[0]..payload_offsets[0] + BLOCK].fill(0x11);
+        disk[payload_offsets[1]..payload_offsets[1] + BLOCK].fill(0x33);
+
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&disk).unwrap();
+        file.flush().unwrap();
+
+        let reader = VhdxReader::open(file.path()).unwrap();
+        assert_eq!(reader.info.virtual_size, VIRTUAL);
+        assert_eq!(reader.block_size, BLOCK as u64);
+        assert_eq!(reader.logical_sector_size, 512);
+        assert_eq!(reader.physical_sector_size, 4096);
+        assert_eq!(reader.bat.len(), 4);
+
+        let mut buf = [0u8; 64];
+        reader.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0x11; 64]);
+
+        // Spans block 0 into not-present block 1.
+        let mut span = [0u8; 64];
+        reader.read_at(BLOCK as u64 - 32, &mut span).unwrap();
+        assert_eq!(&span[..32], &[0x11; 32]);
+        assert_eq!(&span[32..], &[0u8; 32]);
+
+        let mut block2 = [0u8; 32];
+        reader.read_at(2 * BLOCK as u64, &mut block2).unwrap();
+        assert_eq!(block2, [0x33; 32]);
+
+        // Block 3 is marked ZERO and must not expose stale file data.
+        let mut block3 = [0xFFu8; 32];
+        reader.read_at(3 * BLOCK as u64, &mut block3).unwrap();
+        assert_eq!(block3, [0u8; 32]);
+    }
+
+    // ------------------------------------------------------------------
+    // QCOW2
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn qcow2_reads_allocated_compressed_and_backing_clusters() {
+        const CLUSTER_BITS: u8 = 16;
+        const CLUSTER: usize = 1 << CLUSTER_BITS;
+        const VIRTUAL: u64 = 4 * CLUSTER as u64;
+
+        let backing = NamedTempFile::new().unwrap();
+        let mut backing_data = vec![0u8; 4 * CLUSTER];
+        backing_data.fill(0xBB);
+        backing.as_file().write_all(&backing_data).unwrap();
+        backing.as_file().flush().unwrap();
+        let backing_name = backing
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        let l1_offset = CLUSTER;
+        let l2_offset = 2 * CLUSTER;
+        let data0 = 3 * CLUSTER;
+        let data1 = 4 * CLUSTER;
+        let compressed_at = 5 * CLUSTER;
+        let mut disk = vec![0u8; 6 * CLUSTER];
+
+        put_u32_be(&mut disk, 0, 0x5146_49FB);
+        put_u32_be(&mut disk, 4, 3);
+        put_u64_be(&mut disk, 8, 112); // backing file name offset
+        put_u32_be(&mut disk, 16, backing_name.len() as u32);
+        disk[20] = CLUSTER_BITS;
+        put_u64_be(&mut disk, 24, VIRTUAL);
+        put_u32_be(&mut disk, 32, 0); // crypt method
+        put_u32_be(&mut disk, 36, 1); // l1_size
+        put_u64_be(&mut disk, 40, l1_offset as u64);
+        put_u64_be(&mut disk, 48, 0); // refcount table
+        put_u32_be(&mut disk, 56, 0);
+        put_u32_be(&mut disk, 60, 0);
+        put_u64_be(&mut disk, 64, 0);
+        put_u64_be(&mut disk, 72, 0); // incompatible features
+        put_u64_be(&mut disk, 80, 0);
+        put_u64_be(&mut disk, 88, 0);
+        put_u32_be(&mut disk, 96, 4);
+        put_u32_be(&mut disk, 100, 104);
+        disk[112..112 + backing_name.len()].copy_from_slice(backing_name.as_bytes());
+
+        put_u64_be(&mut disk, l1_offset, l2_offset as u64 | (1u64 << 63));
+
+        // Compressed payload for guest cluster 3.
+        let mut encoder = flate2::write::DeflateEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        );
+        let compressed_source = vec![0xDDu8; CLUSTER];
+        encoder.write_all(&compressed_source).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() < 512);
+        disk[compressed_at..compressed_at + compressed.len()].copy_from_slice(&compressed);
+
+        let x = 62 - (CLUSTER_BITS as u32 - 8);
+        assert!(compressed_at < (1usize << x));
+        // One 512-byte sector is enough; the sector-count field is zero.
+        let compressed_entry = (1u64 << 62) | compressed_at as u64;
+
+        put_u64_be(&mut disk, l2_offset, data0 as u64 | (1u64 << 63));
+        put_u64_be(&mut disk, l2_offset + 8, data1 as u64 | (1u64 << 63));
+        put_u64_be(&mut disk, l2_offset + 16, 0); // backing file
+        put_u64_be(&mut disk, l2_offset + 24, compressed_entry);
+
+        disk[data0..data0 + CLUSTER].fill(0xAA);
+        disk[data1..data1 + CLUSTER].fill(0xCC);
+
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&disk).unwrap();
+        file.flush().unwrap();
+
+        let reader = QcowReader::open(file.path()).unwrap();
+        assert_eq!(reader.info.virtual_size, VIRTUAL);
+        assert_eq!(reader.cluster_size, CLUSTER as u64);
+        assert!(reader.backing.is_some());
+
+        let mut buf = [0u8; 64];
+        reader.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0xAA; 64]);
+
+        reader.read_at(CLUSTER as u64, &mut buf).unwrap();
+        assert_eq!(buf, [0xCC; 64]);
+
+        reader.read_at(2 * CLUSTER as u64, &mut buf).unwrap();
+        assert_eq!(buf, [0xBB; 64]);
+
+        reader.read_at(3 * CLUSTER as u64, &mut buf).unwrap();
+        assert_eq!(buf, [0xDD; 64]);
+
+        // Spanning cluster 0 into cluster 1.
+        let mut span = [0u8; 64];
+        reader.read_at(CLUSTER as u64 - 32, &mut span).unwrap();
+        assert_eq!(&span[..32], &[0xAA; 32]);
+        assert_eq!(&span[32..], &[0xCC; 32]);
+
+        assert_eq!(reader.read_at(VIRTUAL, &mut buf).unwrap(), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // VDI
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn vdi_dynamic_disk_uses_block_numbers_not_offsets() {
+        const BLOCK: usize = 1024 * 1024;
+        const DISK_SIZE: u64 = 3 * BLOCK as u64;
+        const DATA_OFFSET: usize = 1024;
+
+        let mut disk = vec![0u8; DATA_OFFSET + 3 * BLOCK];
+        let banner = b"<<< QEMU VM Virtual Disk Image >>>\n";
+        disk[..banner.len()].copy_from_slice(banner);
+        put_u32_le(&mut disk, 64, 0xBEDA_107F);
+        put_u32_le(&mut disk, 68, 0x0001_0001);
+        put_u32_le(&mut disk, 72, 0x180);
+        put_u32_le(&mut disk, 76, 1); // dynamic
+        put_u32_le(&mut disk, 80, 0);
+        disk[84..90].copy_from_slice(b"test\0\0");
+        put_u32_le(&mut disk, 340, 512); // block map
+        put_u32_le(&mut disk, 344, DATA_OFFSET as u32);
+        put_u32_le(&mut disk, 360, 512);
+        put_u64_le(&mut disk, 368, DISK_SIZE);
+        put_u32_le(&mut disk, 376, BLOCK as u32);
+        put_u32_le(&mut disk, 380, 0);
+        put_u32_le(&mut disk, 384, 3);
+        put_u32_le(&mut disk, 388, 2);
+        disk[392..408].fill(0x44);
+
+        put_u32_le(&mut disk, 512, 0);
+        put_u32_le(&mut disk, 516, 0xFFFF_FFFF);
+        put_u32_le(&mut disk, 520, 2);
+
+        disk[DATA_OFFSET..DATA_OFFSET + BLOCK].fill(0x5A);
+        disk[DATA_OFFSET + 2 * BLOCK..DATA_OFFSET + 3 * BLOCK].fill(0x6B);
+
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&disk).unwrap();
+        file.flush().unwrap();
+
+        let reader = VdiReader::open(file.path()).unwrap();
+        assert_eq!(reader.info.virtual_size, DISK_SIZE);
+        assert_eq!(reader.info.block_size, BLOCK as u64);
+
+        let mut buf = [0u8; 64];
+        reader.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0x5A; 64]);
+
+        // Block 1 is unallocated.
+        let mut unallocated = [0xFFu8; 64];
+        reader.read_at(BLOCK as u64 + 512, &mut unallocated).unwrap();
+        assert_eq!(unallocated, [0u8; 64]);
+
+        // Block 2 must resolve via block number 2, not byte offset 2.
+        let mut block2 = [0u8; 64];
+        reader.read_at(2 * BLOCK as u64, &mut block2).unwrap();
+        assert_eq!(block2, [0x6B; 64]);
+
+        // Spanning block 0 into unallocated block 1.
+        let mut span = [0u8; 64];
+        reader.read_at(BLOCK as u64 - 32, &mut span).unwrap();
+        assert_eq!(&span[..32], &[0x5A; 32]);
+        assert_eq!(&span[32..], &[0u8; 32]);
     }
 }
