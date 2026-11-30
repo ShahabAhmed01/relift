@@ -33,6 +33,8 @@
   let scanMode = $state<'quick' | 'deep'>('quick');
   let includeLive = $state(false);
   let showImagePicker = $state(false);
+  // Comma-separated carve format names for deep scans; empty means all formats.
+  let carveFormats = $state('');
 
   // Computed
   let scanDisabled = $derived(!selectedDevice && !selectedImage);
@@ -79,13 +81,18 @@
       const source = selectedImage || selectedDevice!.path;
       const sessionDir = await getSessionDir(source);
 
+      const formats = carveFormats
+        .split(',')
+        .map((f) => f.trim())
+        .filter((f) => f.length > 0);
       sessionStorage.setItem('relift_scan_request', JSON.stringify({
         source,
         session_dir: sessionDir,
         include_live: includeLive,
         carve: scanMode === 'deep',
         volume_indices: [],
-        max_candidates: 1000000
+        max_candidates: 1000000,
+        carve_formats: formats.length > 0 ? formats : null
       }));
       sessionStorage.removeItem('relift_session');
       goto('/scan');
@@ -248,6 +255,19 @@
               <span class="text-sm text-text">List non-deleted files</span>
             </label>
           </div>
+          {#if scanMode === 'deep'}
+            <div class="sm:col-span-2">
+              <label class="label" for="carve-formats">Carve formats (optional)</label>
+              <input
+                id="carve-formats"
+                type="text"
+                bind:value={carveFormats}
+                placeholder="empty = all formats, e.g. jpg, png, pdf, docx"
+                class="input w-full"
+              />
+              <p class="text-xs text-text-muted mt-1">Comma-separated format names; invalid names are rejected at scan start.</p>
+            </div>
+          {/if}
         </div>
       </section>
     {/if}

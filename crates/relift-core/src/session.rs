@@ -58,6 +58,9 @@ pub struct SessionOptions {
     /// Manual volume override (`--offset` / `--length`).
     #[serde(default)]
     pub manual_volume: Option<ManualVolume>,
+    /// Restrict carving to these registered format names; `None` scans all.
+    #[serde(default)]
+    pub carve_formats: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1137,6 +1140,7 @@ mod tests {
                     max_candidates: 10,
                     volume_indices: vec![],
                     manual_volume: None,
+                    carve_formats: None,
                 },
             )
             .unwrap();
@@ -1176,6 +1180,7 @@ mod tests {
                 max_candidates: 10,
                 volume_indices: vec![],
                 manual_volume: None,
+                carve_formats: None,
             },
         )
         .unwrap_err();
@@ -1190,6 +1195,7 @@ mod tests {
             max_candidates: 10,
             volume_indices: vec![],
             manual_volume: None,
+            carve_formats: None,
         }
     }
 

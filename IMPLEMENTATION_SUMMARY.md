@@ -68,7 +68,7 @@ The extension dispatcher exists, but currently returns `NotImplemented` for:
 ## Phase 3: Carving & Signature Excellence - EXISTING (Strong Foundation)
 
 ### 3.1 Signature registry and validators
-The registry contains 153 identifiers, including marker-only entries. Only candidates accepted by implemented validators can be emitted. The tested validator set is listed in the [verification record](docs/src/VERIFICATION.md); registered identifiers are not a count of equally validated formats.
+The registry contains 154 identifiers, including marker-only entries. Only candidates accepted by implemented validators can be emitted. The tested validator set is listed in the [verification record](docs/src/VERIFICATION.md); registered identifiers are not a count of equally validated formats.
 
 Examples of covered file families include:
 - Images: JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF
@@ -215,7 +215,7 @@ New tests added:
 | Open Source | ✅ GPL-3.0+ | ✅ GPLv2+ | ❌ | ❌ |
 | Read-only source access | Implemented; see threat model | See linked comparative research | Not assessed here | Not assessed here |
 | Destination separation | Raw-device same-disk refusal; image files require user volume choice | See linked comparative research | Not assessed here | Not assessed here |
-| Carving | 153 registered IDs; validator-backed subset emits candidates | See linked comparative research | Not assessed here | Not assessed here |
+| Carving | 154 registered IDs; validator-backed subset emits candidates | See linked comparative research | Not assessed here | Not assessed here |
 | SHA-256 verification | Available during recovery; may be disabled | See linked comparative research | Not assessed here | Not assessed here |
 | Sessions/resume | Scan resume implemented; recovery resume not implemented | See linked comparative research | Not assessed here | Not assessed here |
 | Partition recovery | Lost-signature scan; no partition table write | See linked comparative research | Not assessed here | Not assessed here |

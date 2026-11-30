@@ -7,8 +7,11 @@ complete, uncorrupted, or openable in every application.
 
 The implementation is in
 [`crates/relift-core/src/carve.rs`](https://github.com/ShahabAhmed01/relift/blob/main/crates/relift-core/src/carve.rs).
-The 153 identifiers below are registered for carving; marker-only entries
-without a working validator are not emitted.
+The 154 identifiers below are registered for carving; marker-only entries
+without a working validator are not emitted. Signatures are matched in a single
+pass over each chunk; when several formats share one start offset (ZIP/OOXML,
+RIFF subtypes, `ftyp` brands, OLE), every matching validator runs and the
+candidate with the strongest evidence wins.
 
 ## Registered formats
 
@@ -28,8 +31,11 @@ without a working validator are not emitted.
 | Game / ROM | NES |
 
 The MP4/ISO-BMFF validator does not separately classify MOV. WebM is handled by
-the MKV/Matroska validator. DOCX/XLSX/PPTX are checked as ZIP containers with
-expected package entries. Relift does not extract archive members.
+the MKV/Matroska validator. RIFF subtypes are validated separately: WAVE needs
+`fmt `+`data`, WebP needs a VP8/VP8L/VP8X chunk, and AVI needs a `LIST hdrl`
+with `avih` plus `movi`/`idx1`. DOCX/XLSX/PPTX are checked as ZIP containers
+with expected package entries (brand probed within the first 16 MiB).
+Relift does not extract archive members.
 
 ## Not emitted
 

@@ -25,6 +25,7 @@
     MoreHorizontal,
     RotateCcw,
     X,
+    Square,
     Loader2
   } from '@lucide/svelte';
 
@@ -122,6 +123,7 @@
   let previewCandidate: Candidate | null = $state(null);
   let destination = $state('');
   let recovering = $state(false);
+  let cancelRequested = $state(false);
   let recoveryProgress = $state<RecoveryProgress>({ index: 0, total: 0, percent: 0 });
   let recoverySummary: RecoverySummary | null = $state(null);
   let loading = $state(true);
@@ -399,6 +401,7 @@
     }
     
     recovering = true;
+    cancelRequested = false;
     recoverySummary = null;
     let stopListening: (() => void) | undefined;
     try {
@@ -424,6 +427,16 @@
     } finally {
       stopListening?.();
       recovering = false;
+    }
+  }
+
+  async function cancelRecovery() {
+    if (!recovering) return;
+    cancelRequested = true;
+    try {
+      await invoke('cancel_recover_cmd');
+    } catch (e) {
+      console.error('Cancel request failed:', e);
     }
   }
 
@@ -678,6 +691,11 @@
           <span class="text-sm text-text-muted">
             {totalSelected} files · {formatBytes(totalSelectedSize)}
           </span>
+          {#if recovering}
+            <button class="btn-secondary min-w-[110px]" onclick={cancelRecovery} disabled={cancelRequested}>
+              <Square class="w-4 h-4" /> {cancelRequested ? 'Cancelling…' : 'Cancel'}
+            </button>
+          {/if}
           <button
             class="btn-primary min-w-[160px]"
             onclick={startRecovery}
@@ -766,15 +784,21 @@
     </div>
   {/if}
 
-  <!-- Recovery Complete Modal -->
+  <!-- Recovery Result Modal -->
   {#if recoverySummary && !recovering}
+    {@const cancelled = cancelRequested}
+    {@const issues = recoverySummary.partial > 0 || recoverySummary.failed > 0}
+    {@const title = cancelled ? 'Recovery Cancelled' : issues ? 'Recovery Finished With Issues' : 'Recovery Complete'}
     <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm">
       <div class="bg-surface border border-border rounded-lg shadow-lg w-full max-w-md p-6">
         <div class="text-center mb-4">
-          <div class="w-16 h-16 rounded-full bg-success-muted flex items-center justify-center mx-auto mb-3">
-            <CheckCircle class="w-8 h-8 text-success" />
+          <div class="w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-3 {cancelled || issues ? 'bg-warning-muted' : 'bg-success-muted'}">
+            <CheckCircle class="w-8 h-8 {cancelled || issues ? 'text-warning' : 'text-success'}" />
           </div>
-          <h2 class="text-lg font-semibold text-text">Recovery Complete</h2>
+          <h2 class="text-lg font-semibold text-text">{title}</h2>
+          {#if cancelled}
+            <p class="text-sm text-text-muted mt-1">Stopped early; already-written files are kept and marked partial.</p>
+          {/if}
         </div>
         <dl class="grid grid-cols-2 gap-2 text-sm mb-4">
           <dt class="text-text-muted">Recovered</dt>

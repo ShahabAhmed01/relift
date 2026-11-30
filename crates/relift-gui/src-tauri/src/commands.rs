@@ -13,7 +13,7 @@ use relift_core::{
 
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State, Window};
 
 // ===== Tauri Commands =====
@@ -38,6 +38,9 @@ pub struct ScanOptionsDto {
     pub carve: bool,
     pub volume_indices: Vec<u32>,
     pub max_candidates: usize,
+    /// Restrict carving to these registered format names; null scans all.
+    #[serde(default)]
+    pub carve_formats: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -230,14 +233,42 @@ pub async fn list_devices_cmd() -> Result<Vec<DeviceInfoDto>, String> {
     Ok(devices)
 }
 
+/// Claim the single-operation cancel slot, rejecting a concurrent operation of
+/// the same type instead of silently replacing its cancel flag.
+fn claim_cancel_slot(
+    slot: &Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    what: &str,
+) -> Result<Arc<std::sync::atomic::AtomicBool>, String> {
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut guard = slot.lock().unwrap();
+    if guard.is_some() {
+        return Err(format!("a {what} is already running"));
+    }
+    *guard = Some(flag.clone());
+    Ok(flag)
+}
+
+/// Release the cancel slot on completion if it still belongs to `flag`.
+fn release_cancel_slot(
+    slot: &Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    flag: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut guard = slot.lock().unwrap();
+    if guard
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, flag))
+    {
+        *guard = None;
+    }
+}
+
 #[tauri::command]
 pub async fn scan_cmd(
     app: AppHandle,
     options: ScanOptionsDto,
     state: State<'_, AppState>,
 ) -> Result<SessionSummaryDto, String> {
-    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    *state.scan_cancel.lock().unwrap() = Some(cancel_flag.clone());
+    let cancel_flag = claim_cancel_slot(&state.scan_cancel, "scan")?;
 
     let src = open_source(&options.source).map_err(|e| format!("could not open source: {}", e))?;
 
@@ -251,31 +282,46 @@ pub async fn scan_cmd(
     request.carve = options.carve;
     request.volume_indices = options.volume_indices;
     request.max_candidates = options.max_candidates.max(1);
-    request.cancelled = cancel_flag;
+    request.cancelled = cancel_flag.clone();
+    request.carve_formats = options
+        .carve_formats
+        .as_deref()
+        .map(relift_core::carve::parse_format_selection)
+        .transpose()
+        .map_err(|e| format!("invalid carve format selection: {e}"))?
+        .flatten();
 
+    let session_dir = options.session_dir.clone();
     let app_handle = app.clone();
-    let mut progress = move |p: ScanProgress| {
-        let percent = if p.total == 0 {
-            100
-        } else {
-            ((p.done.min(p.total) as u128 * 100) / p.total as u128) as u32
+    // Scanning is blocking disk I/O; run it off the async executor so the UI
+    // stays responsive and progress events keep flowing.
+    let header = tokio::task::spawn_blocking(move || {
+        let mut progress = move |p: ScanProgress| {
+            let percent = if p.total == 0 {
+                100
+            } else {
+                ((p.done.min(p.total) as u128 * 100) / p.total as u128) as u32
+            };
+            let _ = app_handle.emit(
+                "scan-progress",
+                ScanProgressDto {
+                    phase: p.phase.to_string(),
+                    done: p.done,
+                    total: p.total,
+                    percent,
+                },
+            );
         };
-        let _ = app_handle.emit(
-            "scan-progress",
-            ScanProgressDto {
-                phase: p.phase.to_string(),
-                done: p.done,
-                total: p.total,
-                percent,
-            },
-        );
-    };
+        run_scan(src.as_ref(), &request, &mut progress)
+    })
+    .await
+    .map_err(|e| format!("scan task failed: {e}"))?
+    .map_err(|e| format!("scan failed: {}", e))?;
 
-    let header = run_scan(src.as_ref(), &request, &mut progress)
-        .map_err(|e| format!("scan failed: {}", e))?;
+    release_cancel_slot(&state.scan_cancel, &cancel_flag);
 
     let summary = SessionSummaryDto {
-        session_dir: options.session_dir,
+        session_dir,
         source_path: header.source.path,
         source_size: header.source.size,
         source_size_human: relift_core::util::human_bytes(header.source.size),
@@ -380,8 +426,7 @@ pub async fn recover_cmd(
     options: RecoverOptionsDto,
     state: State<'_, AppState>,
 ) -> Result<RecoverySummaryDto, String> {
-    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    *state.recover_cancel.lock().unwrap() = Some(cancel_flag.clone());
+    let cancel_flag = claim_cancel_slot(&state.recover_cancel, "recovery")?;
 
     let header = load_header(std::path::PathBuf::from(&options.session_dir))
         .map_err(|e| format!("could not read session: {}", e))?;
@@ -390,15 +435,12 @@ pub async fn recover_cmd(
     let src = open_source(&source_path).map_err(|e| format!("could not open source: {}", e))?;
 
     let dest = std::path::PathBuf::from(&options.dest);
-    // Validate destination separation BEFORE creating anything on disk. This
-    // prevents an accidentally-chosen source drive from having a destination
-    // directory created on it before the safety check runs.
+    // Validate destination separation BEFORE anything is created on disk. The
+    // destination directory itself is created by relift-core's validated
+    // destination handling inside run_recovery; creating it here would put a
+    // directory on the evidence volume before the safety check ran.
     validate_recovery_destination(src.as_ref(), &dest)
         .map_err(|e| format!("unsafe destination: {e}"))?;
-    if !dest.exists() {
-        std::fs::create_dir_all(&dest)
-            .map_err(|e| format!("could not create destination: {}", e))?;
-    }
 
     let min_confidence =
         options
@@ -418,31 +460,37 @@ pub async fn recover_cmd(
     recover_options.ids = options.ids.map(|v| v.into_iter().collect());
     recover_options.selection_rules = options.selection_rules;
     recover_options.excluded_ids = options.excluded_ids.into_iter().collect();
+    // Wire the cancel flag the UI's Cancel button sets; recovery checks it
+    // between candidates and mid-file while copying.
+    recover_options.cancelled = cancel_flag.clone();
 
+    let session_dir = std::path::PathBuf::from(&options.session_dir);
     let app_handle = app.clone();
-    let mut progress = move |p: relift_core::recover::RecoveryProgress| {
-        let percent = if p.total == 0 {
-            100
-        } else {
-            ((p.index.min(p.total) as u128 * 100) / p.total as u128) as u32
+    // Recovery is blocking disk I/O; run it off the async executor so the UI
+    // stays responsive and progress events keep flowing.
+    let summary = tokio::task::spawn_blocking(move || {
+        let mut progress = move |p: relift_core::recover::RecoveryProgress| {
+            let percent = if p.total == 0 {
+                100
+            } else {
+                ((p.index.min(p.total) as u128 * 100) / p.total as u128) as u32
+            };
+            let _ = app_handle.emit(
+                "recover-progress",
+                RecoveryProgressDto {
+                    index: p.index,
+                    total: p.total,
+                    percent,
+                },
+            );
         };
-        let _ = app_handle.emit(
-            "recover-progress",
-            RecoveryProgressDto {
-                index: p.index,
-                total: p.total,
-                percent,
-            },
-        );
-    };
-
-    let summary = run_recovery(
-        std::path::Path::new(&options.session_dir),
-        src.as_ref(),
-        &recover_options,
-        &mut progress,
-    )
+        run_recovery(&session_dir, src.as_ref(), &recover_options, &mut progress)
+    })
+    .await
+    .map_err(|e| format!("recovery task failed: {e}"))?
     .map_err(|e| format!("recovery failed: {}", e))?;
+
+    release_cancel_slot(&state.recover_cancel, &cancel_flag);
 
     Ok(RecoverySummaryDto {
         destination: summary.destination,
@@ -472,36 +520,38 @@ pub async fn create_image_cmd(
     options: ImageOptionsDto,
 ) -> Result<serde_json::Value, String> {
     let src = open_source(&options.source).map_err(|e| format!("could not open source: {}", e))?;
+    let dest = std::path::PathBuf::from(&options.dest);
 
     let app_handle = app.clone();
-    let mut progress = move |done: u64, total: u64| {
-        let percent = if total == 0 {
-            100
-        } else {
-            ((done.min(total) as u128 * 100) / total as u128) as u32
+    // Imaging is blocking disk I/O; run it off the async executor so the UI
+    // stays responsive and progress events keep flowing.
+    let result = tokio::task::spawn_blocking(move || {
+        let mut progress = move |done: u64, total: u64| {
+            let percent = if total == 0 {
+                100
+            } else {
+                ((done.min(total) as u128 * 100) / total as u128) as u32
+            };
+            let _ = app_handle.emit(
+                "image-progress",
+                ScanProgressDto {
+                    phase: "image".to_string(),
+                    done,
+                    total,
+                    percent,
+                },
+            );
         };
-        let _ = app_handle.emit(
-            "image-progress",
-            ScanProgressDto {
-                phase: "image".to_string(),
-                done,
-                total,
-                percent,
-            },
-        );
-    };
 
-    let image_options = ImageOptions {
-        verify: options.verify,
-        ..Default::default()
-    };
+        let image_options = ImageOptions {
+            verify: options.verify,
+            ..Default::default()
+        };
 
-    let result = create_image(
-        src.as_ref(),
-        &std::path::PathBuf::from(&options.dest),
-        &image_options,
-        &mut progress,
-    )
+        create_image(src.as_ref(), &dest, &image_options, &mut progress)
+    })
+    .await
+    .map_err(|e| format!("imaging task failed: {e}"))?
     .map_err(|e| format!("imaging failed: {}", e))?;
 
     Ok(serde_json::json!({
@@ -541,12 +591,30 @@ pub async fn get_sessions_dir() -> Result<String, String> {
 #[cfg(test)]
 mod dto_contract_tests {
     use super::{
-        validate_recovery_destination, CandidatePageRequestDto,
-        CandidateSelectionSummaryRequestDto, DeviceInfoDto, ScanOptionsDto,
+        claim_cancel_slot, release_cancel_slot, validate_recovery_destination,
+        CandidatePageRequestDto, CandidateSelectionSummaryRequestDto, DeviceInfoDto,
+        ScanOptionsDto,
     };
     use relift_core::source::FileSource;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn cancel_slot_rejects_concurrent_op_and_releases_only_its_own_flag() {
+        let slot: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>> =
+            Arc::new(Mutex::new(None));
+        let first = claim_cancel_slot(&slot, "scan").unwrap();
+        assert!(claim_cancel_slot(&slot, "scan").is_err());
+        // Releasing a different flag must not clear the slot.
+        let other = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        release_cancel_slot(&slot, &other);
+        assert!(slot.lock().unwrap().is_some());
+        release_cancel_slot(&slot, &first);
+        assert!(slot.lock().unwrap().is_none());
+        // After release, a new operation can be claimed again.
+        assert!(claim_cancel_slot(&slot, "scan").is_ok());
+    }
 
     #[test]
     fn recovery_preflight_refuses_the_current_image_volume() {

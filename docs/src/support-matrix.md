@@ -56,7 +56,7 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 ## Carved format support
 
 Every emitted carve must pass a structural validator. The registry contains
-153 format identifiers, including marker-only entries that cannot emit
+154 format identifiers, including marker-only entries that cannot emit
 candidates yet. This count is not the number of equally mature, fixture-tested,
 or end-to-end-validated formats.
 
@@ -65,7 +65,7 @@ or end-to-end-validated formats.
 | Images | JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF, TGA, PCX, PBM, PGM, PPM, ICO, ICNS, CUR, EMF, WMF, PSD, XCF, CDR, AI, EPS, PS, EXR, HDR, ORF, RW2, X3F, CRW, CR3, RAF, MRW, DDS |
 | Documents | PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, PUB, WPD, WPS, XLR, RTF, TEX, LYX, FB2, PAGES, NUMBERS, KEY |
 | Archives and containers | ZIP, 7z, RAR4, RAR5, gzip, bzip2, xz, zstd, TAR, ISO 9660, CAB, ACE, ARJ, LZH, LZO, PAR2, RPM, XAR, DEB, BKF, ARC, ZOO, WIM, APK |
-| Video | MP4/ISO-BMFF, MKV, MPEG-TS, FLV, SWF, MXF, DPX, VOB, ASF |
+| Video | MP4/ISO-BMFF, MKV, MPEG-TS, FLV, SWF, MXF, DPX, VOB, ASF, AVI |
 | Audio | MP3, WAV/RIFF, Ogg, FLAC, AMR, AAC, M4A, WMA, AIFF, AU, MID, IT, XM, S3M, MOD, APE, VOC, SPX, WV, TTA |
 | Databases | SQLite, MDB, ACCDB |
 | System | PST/OST, LNK, EVTX, DBX, MSG, MBX, EML, NSF |
@@ -79,7 +79,11 @@ or end-to-end-validated formats.
 BIN have no working validator in this build and are not emitted despite having
 markers. ZIP64 (shares the PK\\x03\\x04 local-header magic with ZIP; handled by
 the existing ZIP validator), and formats without a registered validator. MOV is
-classified as MP4/ISO-BMFF; WebM is classified as MKV; AVI is classified as RIFF.
+classified as MP4/ISO-BMFF; WebM is classified as MKV. Signatures shared by
+several formats (`PK\\x03\\x04`, `RIFF`, `ftyp`, the OLE magic) are matched once
+per scan; every matching format is validated at that offset and the strongest
+result wins, so DOCX/XLSX/PPTX are not reported as generic ZIP, WebP and AVI are
+not reported as WAV, and HEIC/AVIF are not reported as generic MP4.
 
 The `registered_format_count_is_stable` unit test fails when the marker set
 changes, so this table cannot drift silently.

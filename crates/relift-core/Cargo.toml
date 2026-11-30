@@ -9,6 +9,7 @@ authors.workspace = true
 description = "Recovery engine for Relift: read-only sources, filesystem metadata recovery, validating carving"
 
 [dependencies]
+aho-corasick.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 crc32fast.workspace = true

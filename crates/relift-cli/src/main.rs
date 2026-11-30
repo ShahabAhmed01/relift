@@ -13,6 +13,7 @@ use anyhow::{bail, Context};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use relift_core::candidate::ConfidenceLabel;
+use relift_core::carve::{parse_format_selection, registered_format_count, registered_formats};
 use relift_core::devices::{doctor, list_devices, CheckStatus};
 use relift_core::error::Error;
 use relift_core::filter::CandidateFilter;
@@ -78,6 +79,8 @@ enum Command {
     Devices,
     /// Run self-tests for hashing, carving, storage and raw access.
     Doctor,
+    /// List the registered carve formats usable with --carve-format.
+    Formats,
     /// Render a saved session as JSON, HTML or CSV.
     Report(ReportArgs),
     /// Generate shell completions.
@@ -161,6 +164,11 @@ struct ScanArgs {
     /// Stop after this many candidates.
     #[arg(long, value_name = "N")]
     max_candidates: Option<usize>,
+
+    /// Restrict carving to this format (repeatable); see `relift formats`.
+    /// Overrides config scan.carve_formats. Default: all registered formats.
+    #[arg(long = "carve-format", value_name = "FORMAT")]
+    carve_format: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -394,6 +402,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Image(args) => cmd_image(args, cli.json),
         Command::Devices => cmd_devices(cli.json),
         Command::Doctor => cmd_doctor(cli.json),
+        Command::Formats => cmd_formats(cli.json),
         Command::Report(args) => cmd_report(args, cli.json),
         Command::Completions(args) => cmd_completions(args),
         Command::Version => cmd_version(cli.json),
@@ -457,7 +466,21 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         .or(config.scan.max_candidates)
         .unwrap_or(config::DEFAULT_MAX_CANDIDATES)
         .max(1);
+    // CLI --carve-format wins over config scan.carve_formats; an empty
+    // selection means all registered formats.
+    let format_names: Vec<String> = if !args.carve_format.is_empty() {
+        args.carve_format.clone()
+    } else {
+        config.scan.carve_formats.clone().unwrap_or_default()
+    };
+    request.carve_formats =
+        parse_format_selection(&format_names).map_err(|e| anyhow::anyhow!("{e}"))?;
     request.resume = args.resume;
+    if args.resume && !args.carve_format.is_empty() {
+        eprintln!(
+            "note: --resume uses the carve formats recorded in the session; --carve-format is ignored"
+        );
+    }
 
     let mut printer = Progress::new(!json);
     let header = {
@@ -708,6 +731,28 @@ fn cmd_version(json: bool) -> anyhow::Result<u8> {
         }))?;
     } else {
         println!("relift {VERSION} (session schema {SCHEMA_VERSION})");
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_formats(json: bool) -> anyhow::Result<u8> {
+    let formats = registered_formats();
+    if json {
+        print_json(&serde_json::json!({
+            "count": registered_format_count(),
+            "formats": formats,
+            "note": "Registered identifiers include marker-only entries; a candidate is \
+                     emitted only when a format validator accepts the structure it finds. \
+                     Use `relift scan --carve-format FMT` (repeatable) to restrict carving.",
+        }))?;
+    } else {
+        println!(
+            "{} registered carve formats (some marker-only; only validated candidates emit):",
+            registered_format_count()
+        );
+        for f in &formats {
+            println!("  {f}");
+        }
     }
     Ok(EXIT_OK)
 }

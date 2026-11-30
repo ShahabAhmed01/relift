@@ -8,7 +8,7 @@
 | Check | Result |
 |---|---|
 | Rust formatting | PASS: `cargo fmt --all -- --check` |
-| Workspace tests | PASS: 137 tests, `cargo test --workspace --all-targets` |
+| Workspace tests | PASS: 165 tests, `cargo test --workspace --all-targets` |
 | Rust lints | PASS: `cargo clippy --workspace --all-targets -- -D warnings` |
 | Rust documentation | PASS: `cargo doc --workspace --no-deps` |
 | Svelte and TypeScript | PASS: `npm run check`, 0 errors and 0 warnings |
@@ -19,7 +19,7 @@
 | Linux core cross-compilation | PASS: `cargo check -p relift-core --all-targets --target x86_64-unknown-linux-gnu`; full workspace cross-check is unavailable without the Tauri `libdbus` sysroot |
 | Markdown links | PASS: `node scripts/check-links.mjs`, 61 Markdown files |
 | Text encoding | PASS: `node scripts/check-encoding.mjs`, 156 text files |
-| Documentation consistency | PASS: `node scripts/check-docs-consistency.mjs`, 137 tests and 153 registered carve identifiers |
+| Documentation consistency | PASS: `node scripts/check-docs-consistency.mjs`, 165 tests and 154 registered carve identifiers |
 | Candidate-page scale benchmark | PASS: generated 500k-row JSONL; page query 585 ms and global selection summary 542 ms median on this Windows host |
 | Release metadata check | PASS: Cargo, Tauri, npm, lockfile, and citation versions agree at 0.1.0; tag mismatch and branch-dispatch cases rejected |
 | Release-target safety tests | PASS: 6 Node tests cover new/draft/published tags, HTTP failures, malformed responses, and encoded tags |

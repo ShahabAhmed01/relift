@@ -2,15 +2,18 @@
 
 This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.
 
-## Latest local audit run (2026-11-28)
+## Latest local audit run (2026-11-30)
 
 The baseline on commit `148b9f5` passed 121 tests. The current Windows working
 tree passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
 -- -D warnings`, `cargo doc --workspace --no-deps`, and
-`cargo test --workspace --all-targets` with 137 tests (117 core tests including
-11 end-to-end fixtures, 8 CLI unit, 5 CLI contract, 5 GUI, and 2 testkit). New regression tests cover moved image
-paths, raw-device identity mismatches, and refusal to create image, report, or
-recovery outputs on the source volume. These checks
+`cargo test --workspace --all-targets` with 165 tests (131 core tests including
+end-to-end fixtures, 18 CLI unit, 5 CLI contract, 3 MCP stdio, 6 GUI, and 2
+testkit). New regression tests cover moved image
+paths, raw-device identity mismatches, refusal to create image, report, or
+recovery outputs on the source volume, single-pass shared-signature carving
+(DOCX vs ZIP, WAVE/WebP/AVI, HEIC vs MP4), carve-format selection, mid-file
+recovery cancellation, and the GUI cancel-slot guard. These checks
 use synthetic fixtures and do not measure real-media recovery accuracy. This
 is a local run, not a replacement for the cross-platform CI evidence below.
 The core crate also cross-compiles for `x86_64-unknown-linux-gnu`; a whole-
@@ -26,7 +29,7 @@ behavior remains unverified.
 |---|---|---|---|
 | G1 | Linux, macOS, and Windows CI | PASS | [GitHub Actions run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160): frontend, dependency/license, documentation, and Rust jobs passed across Linux, macOS, and Windows on stable and Rust 1.90 |
 | G2 | Metadata recall and precision targets | PARTIAL | Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification (end_to_end tests). Probe detection fixtures added for HFS+, APFS, Btrfs, XFS. No representative labeled corpus for recall/precision percentages yet. |
-| G3 | Carving recall and precision targets | PARTIAL | 153 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
+| G3 | Carving recall and precision targets | PARTIAL | 154 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks; no physical-device before/after test |
 | G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change |
 | G6 | Throughput targets | PARTIAL | Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. No published hardware baseline or 1 TB device measurement yet. |
@@ -72,7 +75,7 @@ The current release workflow source passed [GitHub Actions run 43701255160](http
 
 ## Recovery evidence and limits
 
-The Rust suite uses deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures with byte-exact SHA-256 verification. Probe detection fixtures were added for HFS+, APFS, Btrfs, and XFS (identified but metadata recovery not implemented). The carver registers 153 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. These tests do not measure precision or recall on a representative corpus and do not exercise physical drives.
+The Rust suite uses deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures with byte-exact SHA-256 verification. Probe detection fixtures were added for HFS+, APFS, Btrfs, and XFS (identified but metadata recovery not implemented). The carver registers 154 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. These tests do not measure precision or recall on a representative corpus and do not exercise physical drives.
 
 No physical device was accessed during this verification. macOS raw-device behavior remains untested, Windows raw-device enumeration requires elevation, and Linux destination ancestry tests are synthetic/CI-only.
 

@@ -43,6 +43,7 @@
     carve: boolean;
     volume_indices: number[];
     max_candidates: number;
+    carve_formats?: string[] | null;
   }
 
   interface FilesystemSummary {

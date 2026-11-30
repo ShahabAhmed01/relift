@@ -276,6 +276,9 @@ fn tool_scan(args: &Value) -> anyhow::Result<Value> {
     request.max_candidates = optional_u64(args, "max_candidates")
         .unwrap_or(1_000_000)
         .clamp(1, usize::MAX as u64) as usize;
+    request.carve_formats =
+        relift_core::carve::parse_format_selection(&optional_str_array(args, "carve_formats")?)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     request.resume = optional_bool(args, "resume").unwrap_or(false);
     request.manual_volume = match (optional_str(args, "offset"), optional_str(args, "length")) {
         (Some(offset), Some(length)) => Some(ManualVolume {
@@ -557,6 +560,11 @@ fn tool_definitions() -> Vec<Value> {
                     "session": { "type": "string", "description": "New or empty session directory." },
                     "mode": { "type": "string", "enum": ["quick", "deep"], "default": "quick" },
                     "carve": { "type": "boolean", "default": false, "description": "Enable signature carving. deep implies true." },
+                    "carve_formats": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Restrict carving to these registered formats (see relift_formats). Omit for all formats."
+                    },
                     "include_live": { "type": "boolean", "default": false, "description": "Include files that are not marked deleted." },
                     "max_candidates": { "type": "integer", "minimum": 1, "default": 1000000 },
                     "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length." },
@@ -738,7 +746,7 @@ mod tests {
             structured["count"].as_u64().unwrap() as usize,
             registered_format_count()
         );
-        assert!(registered_format_count() >= 153);
+        assert!(registered_format_count() >= 154);
     }
 
     #[test]

@@ -77,6 +77,7 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 | `--offset <BYTES>` | Manual volume offset in bytes (requires `--length`) |
 | `--length <BYTES>` | Manual volume length in bytes (requires `--offset`) |
 | `--max-candidates <N>` | Stop after this many candidates (default: config value or 1,000,000) |
+| `--carve-format <FORMAT>` | Restrict carving to this format (repeatable); see `relift formats`. Overrides config `scan.carve_formats`. Default: all registered formats |
 | `--json` | Machine-readable JSON output |
 
 **Examples:**
@@ -87,6 +88,9 @@ relift scan /dev/sdb --session ./session
 
 # Deep scan with validating signature carving
 relift scan image.dd --session ./session --mode deep
+
+# Deep scan carving only photos and PDFs
+relift scan image.dd --session ./session --mode deep --carve-format jpg --carve-format png --carve-format pdf
 
 # Continue a cancelled or crashed scan (the source must be unchanged)
 relift scan image.dd --session ./session --resume
@@ -231,6 +235,18 @@ Run self-tests for hashing, carving, storage and raw access.
 
 ```
 relift doctor [--json]
+```
+
+### `relift formats`
+
+List the registered carve formats and their count. A registered identifier is
+not a guarantee of emission: marker-only entries never emit, and every emitted
+candidate must pass a format-specific structural validator. Use these names with
+`relift scan --carve-format <FORMAT>` (repeatable), config `scan.carve_formats`,
+or the MCP `relift_scan` `carve_formats` array.
+
+```
+relift formats [--json]
 ```
 
 ### `relift report`

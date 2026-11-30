@@ -89,7 +89,7 @@ fn mcp_stdio_is_newline_delimited_json_rpc() {
     let count = responses[2]["result"]["structuredContent"]["count"]
         .as_u64()
         .expect("format count");
-    assert!(count >= 153, "expected at least 153 formats, got {count}");
+    assert!(count >= 154, "expected at least 154 formats, got {count}");
 }
 
 #[test]

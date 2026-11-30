@@ -6,6 +6,39 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- Carve-format selection: `relift scan --carve-format <FMT>` (repeatable),
+  `relift formats` to list registered formats, config `scan.carve_formats`,
+  MCP `relift_scan` `carve_formats`, and a GUI deep-scan format field. Unknown
+  format names are rejected with the registered list. Format selection is
+  recorded in the session and reused by `--resume`.
+- Single-pass signature matching: all registered signatures are matched in one
+  Aho-Corasick sweep per chunk (overlapping matches included) instead of one
+  memmem pass per format. Hits sharing a start offset (ZIP/OOXML, RIFF
+  subtypes, `ftyp` brands, OLE) are grouped and every matching validator runs;
+  the candidate with the strongest evidence (score, then signature length)
+  wins. DOCX/XLSX/PPTX are no longer masked by the generic ZIP handler, WebP
+  and AVI are no longer emitted as `wav`, and HEIC/AVIF are no longer emitted
+  as generic MP4. OOXML/iWork brand probes are capped at the first 16 MiB of
+  an archive.
+- Explicit AVI (RIFF/`AVI `) marker and validator requiring `LIST hdrl` with
+  `avih` plus `movi`/`idx1`; the RIFF validator now accepts only WAVE
+  (`fmt `+`data`). Registered carve identifiers: 153 -> 154.
+- Mid-file recovery cancellation: the recovery copy loop checks the cancel
+  flag between chunks and during zero-fill, leaving the partial file reported
+  as partial (not failed). The GUI recovery Cancel button is now wired to the
+  engine.
+
+### Fixed
+
+- GUI: scan, recovery, and imaging now run on `spawn_blocking` so the async
+  command path is not blocked by disk I/O; a second concurrent scan/recovery
+  is rejected instead of silently replacing its cancel flag; the cancel slot
+  is released when the operation finishes; the redundant destination
+  `create_dir_all` before recovery was removed (the core performs validated
+  destination creation); the results page shows a working Cancel button while
+  recovering and reports "Recovery Cancelled" / "Recovery Finished With Issues"
+  instead of always "Recovery Complete".
+
 - Checkpoint-based scan resume: `relift scan --resume` continues a cancelled or
   crashed scan after revalidating source identity (size, kind, fingerprint).
   Completed volumes are skipped; the interrupted volume is rescanned from its

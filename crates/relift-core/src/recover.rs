@@ -275,7 +275,14 @@ pub fn run_recovery(
             let destination_root = destination_root.as_ref().ok_or_else(|| {
                 Error::Other("recovery destination was not opened for a write run".into())
             })?;
-            let outcome = recover_one(src, &dest, destination_root, &candidate, options.verify);
+            let outcome = recover_one(
+                src,
+                &dest,
+                destination_root,
+                &candidate,
+                options.verify,
+                &options.cancelled,
+            );
             match outcome {
                 Ok(record) => {
                     summary.bytes_written += record.bytes_written;
@@ -405,6 +412,7 @@ fn recover_one(
     root: &DestinationDirectory,
     candidate: &Candidate,
     verify: bool,
+    cancelled: &AtomicBool,
 ) -> Result<RecoveredFile> {
     let rel = output_relative_path(candidate);
     let mut output = create_output(root_path, root, &rel)?;
@@ -415,21 +423,28 @@ fn recover_one(
     let mut hasher = Hasher::new();
     let mut written = 0u64;
     let mut complete = candidate.complete;
-    let write_result = write_data(
-        src,
-        &mut file,
-        &candidate.data,
-        candidate.size,
-        &mut written,
-        &mut hasher,
-    );
+    let write_result = {
+        let mut ctx = CopyCtx {
+            out: &mut file,
+            written: &mut written,
+            hasher: &mut hasher,
+            cancelled,
+            size: candidate.size,
+        };
+        write_data(src, &mut ctx, &candidate.data)
+    };
 
     let mut note = None;
     let mut status = RecoveryStatus::Recovered;
     let mut io_failed = false;
     match write_result {
         Ok(()) => {
-            if written < candidate.size {
+            if cancelled.load(Ordering::Relaxed) {
+                // Stop promptly mid-file; the partial output is kept and
+                // reported as partial, not failed.
+                complete = false;
+                note = Some("recovery cancelled while writing this file".into());
+            } else if written < candidate.size {
                 complete = false;
                 note = Some(format!(
                     "only {written} of {} recorded bytes were locatable",
@@ -523,57 +538,62 @@ fn recover_one(
     })
 }
 
-fn write_data(
-    src: &dyn ReadOnlySource,
-    out: &mut File,
-    data: &DataLocation,
+/// Mutable state threaded through the copy helpers so cancellation can be
+/// checked between chunks without growing the argument list.
+struct CopyCtx<'a> {
+    out: &'a mut File,
+    written: &'a mut u64,
+    hasher: &'a mut Hasher,
+    cancelled: &'a AtomicBool,
     size: u64,
-    written: &mut u64,
-    hasher: &mut Hasher,
-) -> Result<()> {
+}
+
+impl CopyCtx<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn done(&self) -> bool {
+        *self.written >= self.size || self.is_cancelled()
+    }
+}
+
+fn write_data(src: &dyn ReadOnlySource, ctx: &mut CopyCtx, data: &DataLocation) -> Result<()> {
     match data {
         DataLocation::Extents { extents } => {
             for extent in extents {
-                if *written >= size {
+                if ctx.done() {
                     break;
                 }
-                copy_extent(
-                    src,
-                    out,
-                    extent.offset,
-                    extent.length,
-                    size,
-                    written,
-                    hasher,
-                )?;
+                copy_extent(src, ctx, extent.offset, extent.length)?;
             }
         }
         DataLocation::Segments { segments } => {
             for segment in segments {
-                if *written >= size {
+                if ctx.done() {
                     break;
                 }
                 match segment {
                     crate::candidate::Segment::Data { offset, length } => {
-                        copy_extent(src, out, *offset, *length, size, written, hasher)?;
+                        copy_extent(src, ctx, *offset, *length)?;
                     }
                     crate::candidate::Segment::Zero { length } => {
-                        write_zeros(out, *length, size, written, hasher)?;
+                        write_zeros(ctx, *length)?;
                     }
                 }
             }
         }
         DataLocation::Resident { bytes } => {
-            let take = (bytes.len() as u64).min(size) as usize;
-            out.write_all(&bytes[..take]).map_err(|e| Error::Io {
+            let take = (bytes.len() as u64).min(ctx.size) as usize;
+            ctx.out.write_all(&bytes[..take]).map_err(|e| Error::Io {
                 offset: 0,
                 source: e,
             })?;
-            hasher.update(&bytes[..take]);
-            *written += take as u64;
+            ctx.hasher.update(&bytes[..take]);
+            *ctx.written += take as u64;
         }
         DataLocation::Raw { offset, length } => {
-            copy_extent(src, out, *offset, *length, size, written, hasher)?;
+            copy_extent(src, ctx, *offset, *length)?;
         }
         DataLocation::None => {}
     }
@@ -582,12 +602,9 @@ fn write_data(
 
 fn copy_extent(
     src: &dyn ReadOnlySource,
-    out: &mut File,
+    ctx: &mut CopyCtx,
     offset: u64,
     length: u64,
-    size: u64,
-    written: &mut u64,
-    hasher: &mut Hasher,
 ) -> Result<()> {
     let source_len = src.len();
     let end = offset
@@ -601,8 +618,11 @@ fn copy_extent(
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut at = offset;
     let mut left = length;
-    while left > 0 && *written < size {
-        let want = left.min(buf.len() as u64).min(size - *written) as usize;
+    while left > 0 && *ctx.written < ctx.size {
+        if ctx.is_cancelled() {
+            break; // partial write; recover_one reports it as partial
+        }
+        let want = left.min(buf.len() as u64).min(ctx.size - *ctx.written) as usize;
         let n = src.read_at(at, &mut buf[..want])?;
         if n == 0 {
             return Err(Error::UnexpectedEof {
@@ -611,35 +631,32 @@ fn copy_extent(
                 got: 0,
             });
         }
-        out.write_all(&buf[..n]).map_err(|e| Error::Io {
+        ctx.out.write_all(&buf[..n]).map_err(|e| Error::Io {
             offset: 0,
             source: e,
         })?;
-        hasher.update(&buf[..n]);
-        *written += n as u64;
+        ctx.hasher.update(&buf[..n]);
+        *ctx.written += n as u64;
         at += n as u64;
         left -= n as u64;
     }
     Ok(())
 }
 
-fn write_zeros(
-    out: &mut File,
-    length: u64,
-    size: u64,
-    written: &mut u64,
-    hasher: &mut Hasher,
-) -> Result<()> {
-    let mut left = length.min(size.saturating_sub(*written));
+fn write_zeros(ctx: &mut CopyCtx, length: u64) -> Result<()> {
+    let mut left = length.min(ctx.size.saturating_sub(*ctx.written));
     let zeros = vec![0u8; COPY_CHUNK];
     while left > 0 {
+        if ctx.is_cancelled() {
+            break;
+        }
         let n = left.min(zeros.len() as u64) as usize;
-        out.write_all(&zeros[..n]).map_err(|e| Error::Io {
+        ctx.out.write_all(&zeros[..n]).map_err(|e| Error::Io {
             offset: 0,
             source: e,
         })?;
-        hasher.update(&zeros[..n]);
-        *written += n as u64;
+        ctx.hasher.update(&zeros[..n]);
+        *ctx.written += n as u64;
         left -= n as u64;
     }
     Ok(())
@@ -775,6 +792,7 @@ mod tests {
                 max_candidates: 10,
                 volume_indices: vec![],
                 manual_volume: None,
+                carve_formats: None,
             },
         )
         .unwrap();
@@ -813,6 +831,99 @@ mod tests {
         assert_eq!(load_candidates(&session).unwrap().len(), 1);
         let log = fs::read_to_string(session.join(RECOVERED_FILE)).unwrap();
         assert!(log.contains("greeting.txt"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A source that flips a shared cancel flag once reads pass a threshold,
+    /// simulating the user pressing Cancel while a large file is being copied.
+    struct CancellingSource {
+        inner: SyntheticVolumeSource<FileSource>,
+        flag: Arc<AtomicBool>,
+        trigger_at: u64,
+    }
+
+    impl ReadOnlySource for CancellingSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            if offset >= self.trigger_at {
+                self.flag.store(true, Ordering::Relaxed);
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn identity(&self) -> SourceIdentity {
+            self.inner.identity()
+        }
+    }
+
+    #[test]
+    fn cancel_mid_file_leaves_partial_not_failed() {
+        use std::sync::atomic::AtomicU64;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "relift-recover-cancel-{}-{serial}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let image = base.join("src.img");
+        fs::write(&image, vec![0xABu8; 1024 * 1024]).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let src = CancellingSource {
+            inner: open_test_source(&image),
+            flag: flag.clone(),
+            trigger_at: 512 * 1024,
+        };
+        let session = base.join("session");
+        let mut s = Session::create(
+            &session,
+            src.identity(),
+            SessionOptions {
+                include_live: false,
+                carve: false,
+                max_candidates: 10,
+                volume_indices: vec![],
+                manual_volume: None,
+                carve_formats: None,
+            },
+        )
+        .unwrap();
+        let mut c = Candidate::new(
+            "big.bin",
+            1024 * 1024,
+            "bin",
+            DataLocation::raw(0, 1024 * 1024),
+            RecoveryMethod::Carved,
+            Confidence::verified(90, "test"),
+            "carved",
+        );
+        c.complete = true;
+        CandidateSink::emit(&mut s, c).unwrap();
+        s.finish(SessionStatus::Complete).unwrap();
+
+        let dest = base.join("out");
+        let mut options = RecoverOptions::new(&dest);
+        options.cancelled = flag.clone();
+        let mut progress = |_p: RecoveryProgress| {};
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(
+            summary.partial, 1,
+            "cancelled mid-file must be partial: {summary:?}"
+        );
+        assert_eq!(summary.failed, 0, "cancelled mid-file must not be failed");
+        assert!(
+            summary.warnings.iter().any(|w| w.contains("cancelled")),
+            "cancel warning expected: {:?}",
+            summary.warnings
+        );
+        let written = fs::metadata(dest.join("big.bin")).unwrap().len();
+        assert!(
+            written < 1024 * 1024,
+            "copy must stop early, wrote {written}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -55,7 +55,7 @@ the safety of the evidence over the speed of the recovery.
   by default. The check proves the destination bytes match what was read back;
   it does not prove they match an unknown original file.
 - **Carving requires structural validation.** A magic-byte match alone is never
-  emitted as a candidate. The registry has 153 format identifiers, including
+  emitted as a candidate. The registry has 154 format identifiers, including
   marker-only entries; candidates are emitted only when a format validator
   accepts their structure. Registry size is not a count of equally mature
   formats.
@@ -77,7 +77,7 @@ the safety of the evidence over the speed of the recovery.
 |---|---|---|
 | Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Fixture-validated end to end with SHA-256 |
 | Filesystem detection | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | HFS+/APFS/Btrfs/XFS have probe fixtures; the rest are detection-only |
-| Signature carving | 153 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
+| Signature carving | 154 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | CLI | scan, recover, image, devices, doctor, report, completions, mcp | Process-level contract tests |
 | MCP server | stdio JSON-RPC with 10 tools; raw-device and write gates | Process-level contract tests |
@@ -260,7 +260,7 @@ cargo test --workspace --all-targets
 cargo doc --workspace --no-deps
 ```
 
-The 2026-11-28 Windows workspace run passed 137 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
+The 2026-11-30 Windows workspace run passed 165 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
 
 ## Security
 

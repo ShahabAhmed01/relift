@@ -32,6 +32,8 @@ pub struct ScanConfig {
     pub include_live: Option<bool>,
     pub carve: Option<bool>,
     pub max_candidates: Option<usize>,
+    /// Restrict carving to these registered format names (all when unset).
+    pub carve_formats: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -153,6 +155,19 @@ fn validate(config: &Config) -> anyhow::Result<()> {
     }
     if config.scan.max_candidates == Some(0) {
         anyhow::bail!("scan.max_candidates must be greater than zero");
+    }
+    if let Some(formats) = config.scan.carve_formats.as_ref() {
+        for format in formats {
+            if format.trim().is_empty() {
+                anyhow::bail!("scan.carve_formats entries must not be empty");
+            }
+            if !relift_core::carve::is_registered_format(format) {
+                anyhow::bail!(
+                    "scan.carve_formats entry {format:?} is not a registered carve format; \
+                     run `relift formats` to list them"
+                );
+            }
+        }
     }
     for (field, values) in [
         ("filter.ext", config.filter.ext.as_ref()),

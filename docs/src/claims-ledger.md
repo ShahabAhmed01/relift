@@ -45,7 +45,7 @@ retracted or corrected when the code or tests no longer support it.
 
 | ID | Claim | Evidence | Level | Location | Verified |
 |---|---|---|---|---|---|
-| C1 | 153 unique format identifiers are registered; some entries are marker-only and cannot emit candidates | `registered_format_count_is_stable` asserts the registry count; the dispatch path emits only when a validator returns a result | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
+| C1 | 154 unique format identifiers are registered; some entries are marker-only and cannot emit candidates | `registered_format_count_is_stable` asserts the registry count; the dispatch path emits only when a validator returns a result | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 | C2 | Fixed noise patterns produce no candidates in the tested fixtures | Unit tests: `random_bytes_rejects_new_carvers`, `random_mz_is_rejected`; this is not a general false-positive rate | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 | C3 | MPEG-TS requires >=4 consecutive valid 188-byte packets | Unit test: `mpegts_rejects_random_sync_bytes` | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 | C4 | Valid MPEG-TS is still carved | Unit test: `valid_mpegts_is_carved` | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
@@ -102,7 +102,7 @@ retracted or corrected when the code or tests no longer support it.
 
 If any of the following change, the corresponding documentation must be updated at the same time:
 
-- The number of registered carve identifiers (153): `registered_format_count_is_stable` test, `docs/src/formats.md`, `docs/src/support-matrix.md`, README, `llms.txt`, `llms-full.txt`.
+- The number of registered carve identifiers (154): `registered_format_count_is_stable` test, `docs/src/formats.md`, `docs/src/support-matrix.md`, README, `llms.txt`, `llms-full.txt`.
 - The test count: README badge and text, `docs/TEST_RESULTS.md`, `docs/src/VERIFICATION.md`.
 - Filesystem support levels: `docs/src/support-matrix.md`, `docs/src/limitations.md`, README.
 - Exit codes: `docs/src/CLI.md`, README, `crates/relift-cli/src/main.rs`.

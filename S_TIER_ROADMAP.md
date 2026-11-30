@@ -9,7 +9,7 @@ This is an aspirational engineering roadmap, not a ranking or a claim of parity.
 | Area | Relift status today |
 |------|----------------------|
 | Source protection | Read-only source abstraction. Raw-device recovery checks for a different physical disk; image-file recovery checks only that output is not the image file, so users must choose another physical volume. |
-| Carving | 153 identifiers are registered, including marker-only entries. Only validator-backed formats can emit candidates; validation maturity differs. |
+| Carving | 154 identifiers are registered, including marker-only entries. Only validator-backed formats can emit candidates; validation maturity differs. |
 | Filesystem recovery | Fixture-tested metadata recovery for FAT, exFAT, NTFS, and ext2/3/4. Other parsers are experimental or detection-only. |
 | Partition handling | Reads existing MBR/GPT/APM tables and scans for lost-partition signatures. It does not repair a partition table or restore one to disk. |
 | Virtual/forensic images | Some virtual-disk formats have inspection code, but scanning is not integrated. QCOW reads and DMG, Parallels, E01, and AFF/AFF4 support are not implemented. |

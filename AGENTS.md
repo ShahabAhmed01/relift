@@ -10,7 +10,7 @@ SD). It uses:
 
 - **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext4
   inodes, APFS B-trees) for original names/paths/timestamps
-- **Signature carving** (153 registered format identifiers; some are markers
+- **Signature carving** (154 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
 - **Strict read-only** on source; recovery only to a different physical volume
 
@@ -67,6 +67,10 @@ relift recover ./session --dest /mnt/recovery
 relift scan /dev/sdX --session ./session --mode deep
 relift recover ./session --dest /mnt/recovery --dry-run
 relift recover ./session --dest /mnt/recovery
+
+# Carve only selected formats (names from `relift formats`; repeatable)
+relift scan image.dd --session ./session --mode deep \
+  --carve-format jpg --carve-format png --carve-format pdf
 ```
 
 ### 3. Recover only specific files (by extension, confidence, path)
@@ -117,6 +121,9 @@ mode = "deep"
 include_live = false
 carve = true
 max_candidates = 1000000
+# Optional: restrict carving to these registered format names (all when unset).
+# Unknown names are rejected. CLI --carve-format overrides this list.
+carve_formats = ["jpg", "png", "pdf"]
 
 [recover]
 verify = true
@@ -211,7 +218,7 @@ Tools:
 | `relift_capabilities` | Version, filesystems, safety policy, limitations |
 | `relift_devices` | Enumerate volumes and readable disks |
 | `relift_doctor` | Self-tests for hashing, carving, storage, raw access |
-| `relift_formats` | Registered carve formats and count |
+| `relift_formats` | Registered carve formats and count (usable with `relift scan --carve-format`) |
 | `relift_scan` | Read-only scan into a session |
 | `relift_list` | Filter and page candidates |
 | `relift_session_info` | Session header and candidate count |

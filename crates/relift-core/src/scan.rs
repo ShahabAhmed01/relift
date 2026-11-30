@@ -25,6 +25,8 @@ pub struct ScanRequest {
     pub manual_volume: Option<ManualVolume>,
     pub max_candidates: usize,
     pub cancelled: Arc<AtomicBool>,
+    /// Restrict carving to these registered format names; `None` scans all.
+    pub carve_formats: Option<Vec<String>>,
     /// Continue an interrupted session instead of creating a new one. The
     /// session's recorded options are used; `session_dir` must exist.
     pub resume: bool,
@@ -40,6 +42,7 @@ impl ScanRequest {
             manual_volume: None,
             max_candidates: 1_000_000,
             cancelled: Arc::new(AtomicBool::new(false)),
+            carve_formats: None,
             resume: false,
         }
     }
@@ -84,6 +87,7 @@ fn create_scan(
         max_candidates: request.max_candidates.max(1),
         volume_indices: request.volume_indices.clone(),
         manual_volume: request.manual_volume,
+        carve_formats: request.carve_formats.clone(),
     };
     let identity = src.identity();
     ensure_raw_device_identified(&identity)?;
@@ -150,6 +154,7 @@ fn resume_scan(
         manual_volume: stored.manual_volume,
         max_candidates: stored.max_candidates.max(1),
         cancelled: request.cancelled.clone(),
+        carve_formats: stored.carve_formats.clone(),
         resume: true,
     };
     finish_scan(src, &effective, &mut session, progress)
@@ -307,6 +312,7 @@ fn scan_inner(
                     max_candidates: remaining,
                     min_size: 512,
                     cancelled: request.cancelled.clone(),
+                    formats: request.carve_formats.clone(),
                 };
                 let mut carve_progress = |done: u64, total: u64| {
                     progress(ScanProgress {

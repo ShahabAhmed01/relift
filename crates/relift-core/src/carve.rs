@@ -8,15 +8,20 @@
 //!
 //! ZIP64 is not separately handled: it shares the `PK\x03\x04` local-header
 //! magic with ZIP and is validated by the existing ZIP validator. MOV is
-//! classified as MP4/ISO-BMFF and WebM as MKV. The registry includes
-//! marker-only entries; candidates are emitted only when an available format
-//! validator accepts their structure.
+//! classified as MP4/ISO-BMFF and WebM as MKV. Signatures shared by several
+//! formats (`PK\x03\x04`, `RIFF`, `ftyp`, the OLE compound magic) are matched
+//! once with a single Aho-Corasick pass; every matching format is validated at
+//! that offset and the candidate with the strongest evidence (score, then
+//! signature length) wins, so e.g. a DOCX is not misreported as a generic ZIP.
+//! The registry includes marker-only entries; candidates are emitted only when
+//! an available format validator accepts their structure.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use serde::{Deserialize, Serialize};
 
 use crate::candidate::{
@@ -52,6 +57,7 @@ const MAX_PST: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_LNK: u64 = 1024 * 1024;
 const MAX_EVTX: u64 = 1024 * 1024 * 1024;
 const MAX_WEBP: u64 = 1024 * 1024 * 1024;
+const MAX_AVI: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_TAR: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_BZIP2: u64 = 1024 * 1024 * 1024;
 const MAX_XZ: u64 = 1024 * 1024 * 1024;
@@ -189,6 +195,9 @@ pub struct CarveOptions {
     pub max_candidates: usize,
     pub min_size: u64,
     pub cancelled: Arc<AtomicBool>,
+    /// Restrict carving to these registered format names (case-insensitive).
+    /// `None` scans every registered format. An empty list matches nothing.
+    pub formats: Option<Vec<String>>,
 }
 
 impl Default for CarveOptions {
@@ -197,6 +206,7 @@ impl Default for CarveOptions {
             max_candidates: 1_000_000,
             min_size: 512,
             cancelled: Arc::new(AtomicBool::new(false)),
+            formats: None,
         }
     }
 }
@@ -205,6 +215,66 @@ impl CarveOptions {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
+
+    /// Marker indices selected by `formats`, or every marker when unrestricted.
+    fn selected_markers(&self) -> Vec<usize> {
+        match self.formats.as_deref() {
+            None => MARKERS
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.magic.is_empty())
+                .map(|(i, _)| i)
+                .collect(),
+            Some(names) => MARKERS
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    !m.magic.is_empty()
+                        && names
+                            .iter()
+                            .any(|n| m.format.eq_ignore_ascii_case(n.trim()))
+                })
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
+}
+
+/// True when `name` is a registered carve format (case-insensitive).
+pub fn is_registered_format(name: &str) -> bool {
+    let name = name.trim();
+    MARKERS.iter().any(|m| m.format.eq_ignore_ascii_case(name))
+}
+
+/// Normalize a user-supplied format selection.
+///
+/// Returns `Ok(None)` when the selection is empty (meaning "all formats") and
+/// rejects unknown names so a typo cannot silently scan nothing.
+pub fn parse_format_selection(names: &[String]) -> Result<Option<Vec<String>>> {
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for name in names {
+        let normalized = name.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(crate::error::Error::invalid(
+                "carve format names must not be empty",
+            ));
+        }
+        if !is_registered_format(&normalized) {
+            let mut known = registered_formats();
+            known.sort_unstable();
+            return Err(crate::error::Error::invalid(format!(
+                "unknown carve format {name:?}; registered formats: {}",
+                known.join(", ")
+            )));
+        }
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(Some(out))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -437,6 +507,12 @@ const MARKERS: &[Marker] = &[
     Marker {
         format: "webp",
         ext: "webp",
+        magic: b"RIFF",
+        adjust: 0,
+    },
+    Marker {
+        format: "avi",
+        ext: "avi",
         magic: b"RIFF",
         adjust: 0,
     },
@@ -1308,6 +1384,18 @@ const fn max_signature_len() -> usize {
 
 const OVERLAP: u64 = (max_signature_len() - 1) as u64;
 
+/// How far into an archive the OOXML/iWork brand probes (`word/`, `xl/`,
+/// `[Content_Types].xml`, …) may search. These entries sit near the front of
+/// real documents; capping the window keeps shared-signature groups (every
+/// `PK\x03\x04` hit runs every ZIP-based validator) from reading whole
+/// multi-gigabyte archives once per format.
+const ZIP_BRAND_PROBE: u64 = 16 * 1024 * 1024;
+
+/// Bounded end offset for brand probes inside a validated ZIP range.
+fn brand_probe_end(start: u64, length: u64) -> u64 {
+    start.saturating_add(length.min(ZIP_BRAND_PROBE))
+}
+
 struct Validated {
     length: u64,
     score: u8,
@@ -1354,6 +1442,23 @@ pub fn scan_volume(
         return Ok(summary);
     }
     let total = end - start;
+    let selected = options.selected_markers();
+    if selected.is_empty() {
+        summary.note("no carve formats selected; nothing to scan");
+        return Ok(summary);
+    }
+    // One automaton replaces one memmem pass per registered signature: the
+    // whole chunk is scanned once and every pattern hit is reported, including
+    // hits of different patterns that share a start offset (PK\x03\x04, RIFF,
+    // ftyp, OLE). Those shared starts are resolved below by validation.
+    let patterns: Vec<&[u8]> = selected.iter().map(|&i| MARKERS[i].magic).collect();
+    let automaton = AhoCorasick::builder()
+        .match_kind(MatchKind::Standard)
+        .build(patterns)
+        .map_err(|e| {
+            crate::error::Error::invalid(format!("could not build signature automaton: {e}"))
+        })?;
+
     let mut pos = 0u64;
     let mut seen_starts = std::collections::HashSet::new();
 
@@ -1367,28 +1472,19 @@ pub fn scan_volume(
         let new_len = remaining.min(CHUNK);
         let scan_len = (new_len + OVERLAP).min(remaining);
         let buf = src.read_vec(start + pos, scan_len)?;
-        let mut hits: Vec<(usize, usize)> = Vec::new();
-        for (mi, marker) in MARKERS.iter().enumerate() {
-            if marker.magic.is_empty() {
-                continue; // No signature to search for; would match at every position
+        // (adjusted absolute start, marker index). Hits are grouped by start so
+        // that formats sharing a signature compete on validation evidence
+        // instead of the first marker winning by position.
+        let mut hits: Vec<(u64, usize)> = Vec::new();
+        // find_overlapping_iter (not find_iter) so a signature that overlaps a
+        // shorter earlier hit — e.g. RAR5's magic inside RAR4's prefix — is
+        // still reported.
+        for m in automaton.find_overlapping_iter(&buf) {
+            let hit = m.start() as u64;
+            if hit >= new_len {
+                continue; // belongs to the overlap; found again in the next chunk
             }
-            for hit in memchr::memmem::find_iter(&buf, marker.magic) {
-                if (hit as u64) < new_len {
-                    hits.push((hit, mi));
-                }
-            }
-        }
-        hits.sort_unstable();
-        for (hit, mi) in hits {
-            if options.is_cancelled() {
-                summary.truncated = true;
-                break;
-            }
-            if summary.emitted as usize >= options.max_candidates {
-                summary.truncated = true;
-                summary.note("candidate limit reached during carving");
-                break;
-            }
+            let mi = selected[m.pattern().as_usize()];
             let marker = &MARKERS[mi];
             let adjusted = hit as i64 + marker.adjust;
             if adjusted < 0 {
@@ -1403,21 +1499,64 @@ pub fn scan_volume(
             {
                 continue;
             }
-            summary.signature_hits += 1;
-            let Some(validated) = validate(src, abs_start, end, marker) else {
+            hits.push((abs_start, mi));
+        }
+        hits.sort_unstable();
+
+        let mut i = 0usize;
+        while i < hits.len() {
+            if options.is_cancelled() {
+                summary.truncated = true;
+                break;
+            }
+            if summary.emitted as usize >= options.max_candidates {
+                summary.truncated = true;
+                summary.note("candidate limit reached during carving");
+                break;
+            }
+            let abs_start = hits[i].0;
+            // Validate every format that matches at this start and keep the
+            // best evidence: highest score, then the longest (most specific)
+            // signature, then the earliest registered marker for determinism.
+            // This is what stops a generic ZIP/OLE/RIFF/MP4 handler from
+            // masking DOCX/XLSX/PPTX/WebP/AVI/HEIC at the same offset.
+            let mut best: Option<(u8, usize, usize, Validated)> = None;
+            let mut tried_formats: Vec<&str> = Vec::new();
+            let mut j = i;
+            while j < hits.len() && hits[j].0 == abs_start {
+                let mi = hits[j].1;
+                let marker = &MARKERS[mi];
+                if !tried_formats.contains(&marker.format) {
+                    tried_formats.push(marker.format);
+                    summary.signature_hits += 1;
+                    if let Some(validated) = validate(src, abs_start, end, marker) {
+                        if validated.length >= options.min_size.max(16)
+                            && abs_start
+                                .checked_add(validated.length)
+                                .map(|e| e <= end)
+                                .unwrap_or(false)
+                            && validated.length <= marker_max(marker.format)
+                        {
+                            let better = match &best {
+                                None => true,
+                                Some((score, magic_len, best_mi, _)) => {
+                                    (validated.score, marker.magic.len(), std::cmp::Reverse(mi))
+                                        > (*score, *magic_len, std::cmp::Reverse(*best_mi))
+                                }
+                            };
+                            if better {
+                                best = Some((validated.score, marker.magic.len(), mi, validated));
+                            }
+                        }
+                    }
+                }
+                j += 1;
+            }
+            i = j;
+            let Some((_, _, mi, validated)) = best else {
                 continue;
             };
-            if validated.length < options.min_size.max(16)
-                || abs_start
-                    .checked_add(validated.length)
-                    .map(|e| e > end)
-                    .unwrap_or(true)
-            {
-                continue;
-            }
-            if validated.length > marker_max(marker.format) {
-                continue;
-            }
+            let marker = &MARKERS[mi];
             if !seen_starts.insert(abs_start) {
                 continue;
             }
@@ -1474,6 +1613,7 @@ fn marker_max(format: &str) -> u64 {
         "tiff" => MAX_TIFF,
         "mp4" => MAX_MP4,
         "wav" => MAX_RIFF,
+        "avi" => MAX_AVI,
         "mp3" => MAX_MP3,
         "ogg" => MAX_OGG,
         "gz" => MAX_GZIP,
@@ -1704,6 +1844,7 @@ fn validate(
         "mp4" => validate_mp4(src, start, limit),
         "sqlite" => validate_sqlite(src, start, limit),
         "wav" => validate_riff(src, start, limit),
+        "avi" => validate_avi(src, start, limit),
         "mp3" => validate_mp3(src, start, limit),
         "ogg" => validate_ogg(src, start, limit),
         "gz" => validate_gzip(src, start, limit),
@@ -2536,13 +2677,16 @@ fn validate_sqlite(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<V
     Some(Validated::new(size, 96).note("SQLite header, page size and page count validated"))
 }
 
+/// RIFF/WAVE only. The generic `RIFF` magic is shared by WAVE, AVI and WebP;
+/// each subtype has its own marker and validator (`validate_avi`,
+/// `validate_webp`), and this validator must not accept their subtypes, or a
+/// WebP/AVI file would be emitted as `wav`.
 fn validate_riff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     let h = read_bounded(src, start, 12, limit)?;
-    if &h[0..4] != b"RIFF" {
+    if &h[0..4] != b"RIFF" || &h[8..12] != b"WAVE" {
         return None;
     }
     let size = u32_le(&h, 4)? as u64;
-    let kind = &h[8..12];
     let end = start.checked_add(size)?.checked_add(8)?;
     if size < 4 || end > limit || end - start > MAX_RIFF {
         return None;
@@ -2550,7 +2694,6 @@ fn validate_riff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     let mut pos = start + 12;
     let mut saw_fmt = false;
     let mut saw_data = false;
-    let mut saw_codec = false;
     let mut chunks = 0u32;
     while pos + 8 <= end {
         let ch = read_bounded(src, pos, 8, end)?;
@@ -2563,13 +2706,6 @@ fn validate_riff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
         match id {
             b"fmt " => saw_fmt = true,
             b"data" => saw_data = true,
-            b"VP8 " | b"VP8L" | b"VP8X" => saw_codec = true,
-            b"LIST" if csize >= 4 => {
-                let list_type = read_bounded(src, pos + 8, 4, end)?;
-                if &list_type == b"hdrl" {
-                    saw_fmt = true;
-                }
-            }
             _ => {}
         }
         pos = next + (csize & 1);
@@ -2581,15 +2717,81 @@ fn validate_riff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
             return None;
         }
     }
-    let ok = match kind {
-        b"WAVE" => saw_fmt && saw_data,
-        b"AVI " => saw_fmt,
-        b"WEBP" => saw_codec,
-        _ => false,
-    };
-    if ok {
-        let label = String::from_utf8_lossy(kind).to_string();
-        Some(Validated::new(end - start, 90).note(format!("RIFF/{label} chunks validated")))
+    if saw_fmt && saw_data {
+        Some(Validated::new(end - start, 90).note("RIFF/WAVE fmt+data chunks validated"))
+    } else {
+        None
+    }
+}
+
+/// RIFF/AVI: requires the `AVI ` form type, a `LIST hdrl` containing an
+/// `avih` main header, and a `movi` list or `idx1` index so random `RIFF`
+/// data is not accepted.
+fn validate_avi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 12, limit)?;
+    if &h[0..4] != b"RIFF" || &h[8..12] != b"AVI " {
+        return None;
+    }
+    let size = u32_le(&h, 4)? as u64;
+    let end = start.checked_add(size)?.checked_add(8)?;
+    if size < 4 || end > limit || end - start > MAX_AVI {
+        return None;
+    }
+    let mut pos = start + 12;
+    let mut saw_hdrl_avih = false;
+    let mut saw_movi = false;
+    let mut saw_idx1 = false;
+    let mut chunks = 0u32;
+    while pos + 8 <= end {
+        let ch = read_bounded(src, pos, 8, end)?;
+        let id = &ch[0..4];
+        let csize = u32_le(&ch, 4)? as u64;
+        let next = pos.checked_add(8)?.checked_add(csize)?;
+        if next > end {
+            return None;
+        }
+        match id {
+            b"LIST" if csize >= 4 => {
+                let list_type = read_bounded(src, pos + 8, 4, end)?;
+                match &list_type[..] {
+                    b"hdrl" => {
+                        // The header list must contain an avih chunk.
+                        let mut sub = pos + 12;
+                        let list_end = next;
+                        while sub + 8 <= list_end {
+                            let sch = read_bounded(src, sub, 8, end)?;
+                            let sid = &sch[0..4];
+                            let ssize = u32_le(&sch, 4)? as u64;
+                            if sub.checked_add(8)?.checked_add(ssize)? > list_end {
+                                return None;
+                            }
+                            if sid == b"avih" && ssize >= 56 {
+                                saw_hdrl_avih = true;
+                            }
+                            sub = sub + 8 + ssize + (ssize & 1);
+                        }
+                    }
+                    b"movi" => saw_movi = true,
+                    _ => {}
+                }
+            }
+            b"idx1" => saw_idx1 = true,
+            _ => {}
+        }
+        pos = next + (csize & 1);
+        if pos > end {
+            return None;
+        }
+        chunks += 1;
+        if chunks > 1_000_000 {
+            return None;
+        }
+    }
+    if saw_hdrl_avih && (saw_movi || saw_idx1) {
+        Some(
+            Validated::new(end - start, 90)
+                .note("RIFF/AVI hdrl/avih plus movi or idx1 chunks validated"),
+        )
     } else {
         None
     }
@@ -3142,9 +3344,9 @@ fn validate_docx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
         return None;
     }
     // Check for [Content_Types].xml with word/ prefix
-    let has_word = find_from(src, start, start + validated.length, b"word/").is_some();
-    let has_content_types =
-        find_from(src, start, start + validated.length, b"[Content_Types].xml").is_some();
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_word = find_from(src, start, probe_end, b"word/").is_some();
+    let has_content_types = find_from(src, start, probe_end, b"[Content_Types].xml").is_some();
     if has_word && has_content_types {
         Some(Validated::new(validated.length, 95).note("DOCX: ZIP with word/ content validated"))
     } else {
@@ -3157,9 +3359,9 @@ fn validate_xlsx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     if validated.length > MAX_XLSX {
         return None;
     }
-    let has_xl = find_from(src, start, start + validated.length, b"xl/").is_some();
-    let has_content_types =
-        find_from(src, start, start + validated.length, b"[Content_Types].xml").is_some();
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_xl = find_from(src, start, probe_end, b"xl/").is_some();
+    let has_content_types = find_from(src, start, probe_end, b"[Content_Types].xml").is_some();
     if has_xl && has_content_types {
         Some(Validated::new(validated.length, 95).note("XLSX: ZIP with xl/ content validated"))
     } else {
@@ -3172,9 +3374,9 @@ fn validate_pptx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     if validated.length > MAX_PPTX {
         return None;
     }
-    let has_ppt = find_from(src, start, start + validated.length, b"ppt/").is_some();
-    let has_content_types =
-        find_from(src, start, start + validated.length, b"[Content_Types].xml").is_some();
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_ppt = find_from(src, start, probe_end, b"ppt/").is_some();
+    let has_content_types = find_from(src, start, probe_end, b"[Content_Types].xml").is_some();
     if has_ppt && has_content_types {
         Some(Validated::new(validated.length, 95).note("PPTX: ZIP with ppt/ content validated"))
     } else {
@@ -3801,8 +4003,9 @@ fn validate_pages(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Va
     if validated.length > MAX_PAGES {
         return None;
     }
-    let has_pages = find_from(src, start, start + validated.length, b"index.apxl").is_some()
-        || find_from(src, start, start + validated.length, b"catalog.plist").is_some();
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_pages = find_from(src, start, probe_end, b"index.apxl").is_some()
+        || find_from(src, start, probe_end, b"catalog.plist").is_some();
     if has_pages {
         Some(Validated::new(validated.length, 90).note("Pages: ZIP with index.apxl validated"))
     } else {
@@ -3815,8 +4018,9 @@ fn validate_numbers(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<
     if validated.length > MAX_NUMBERS {
         return None;
     }
-    let has_numbers = find_from(src, start, start + validated.length, b"index.apxl").is_some()
-        || find_from(src, start, start + validated.length, b"catalog.plist").is_some();
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_numbers = find_from(src, start, probe_end, b"index.apxl").is_some()
+        || find_from(src, start, probe_end, b"catalog.plist").is_some();
     if has_numbers {
         Some(Validated::new(validated.length, 90).note("Numbers: ZIP with index.apxl validated"))
     } else {
@@ -3829,8 +4033,9 @@ fn validate_key(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     if validated.length > MAX_KEY {
         return None;
     }
-    let has_key = find_from(src, start, start + validated.length, b"index.apxl").is_some()
-        || find_from(src, start, start + validated.length, b"catalog.plist").is_some();
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_key = find_from(src, start, probe_end, b"index.apxl").is_some()
+        || find_from(src, start, probe_end, b"catalog.plist").is_some();
     if has_key {
         Some(Validated::new(validated.length, 90).note("Keynote: ZIP with index.apxl validated"))
     } else {
@@ -5270,7 +5475,7 @@ mod tests {
         formats.dedup();
         assert_eq!(
             formats.len(),
-            153,
+            154,
             "registered carve formats changed; update docs/src/formats.md, docs/src/support-matrix.md, README.md, and llms*.txt: {formats:?}"
         );
     }
@@ -5538,5 +5743,255 @@ mod tests {
             summary.emitted
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a minimal stored (uncompressed) ZIP with the given entry names.
+    /// The carver's ZIP validator checks structure and offsets, not CRCs.
+    fn build_zip(entries: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for name in entries {
+            let name_b = name.as_bytes();
+            let local_start = out.len() as u32;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0u16.to_le_bytes()); // date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&0u32.to_le_bytes()); // compressed size
+            out.extend_from_slice(&0u32.to_le_bytes()); // uncompressed size
+            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_b);
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_start.to_le_bytes());
+            central.extend_from_slice(name_b);
+        }
+        let cd_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out
+    }
+
+    fn scan_bytes(data: &[u8], options: &CarveOptions) -> (CarveSummary, VecSink) {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-carve-shared-{}-{}",
+            std::process::id(),
+            data.len()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img.bin");
+        std::fs::write(&path, data).unwrap();
+        let src = FileSource::open(&path).unwrap();
+        let volume = VolumeRef::new(0, src.len());
+        let mut sink = VecSink::default();
+        let mut progress = |_a: u64, _b: u64| {};
+        let summary = scan_volume(&src, &volume, options, &mut sink, &mut progress).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (summary, sink)
+    }
+
+    #[test]
+    fn shared_zip_signature_prefers_docx_over_generic_zip() {
+        let docx = build_zip(&["[Content_Types].xml", "word/document.xml"]);
+        let options = CarveOptions {
+            min_size: 16,
+            ..Default::default()
+        };
+        let (summary, sink) = scan_bytes(&docx, &options);
+        assert_eq!(summary.emitted, 1, "exactly one candidate: {summary:?}");
+        assert_eq!(
+            sink.items[0].format, "docx",
+            "DOCX must not be masked by ZIP"
+        );
+        assert!(!sink.items.iter().any(|c| c.format == "zip"));
+
+        // A plain ZIP with no OOXML brand content is still reported as zip.
+        let plain = build_zip(&["data.bin"]);
+        let (_summary, sink) = scan_bytes(&plain, &options);
+        assert!(
+            sink.items.iter().any(|c| c.format == "zip"),
+            "plain ZIP should be emitted as zip: {:?}",
+            sink.items.iter().map(|c| &c.format).collect::<Vec<_>>()
+        );
+        assert!(!sink.items.iter().any(|c| c.format == "docx"));
+    }
+
+    #[test]
+    fn riff_subtypes_are_not_misclassified_as_wav() {
+        // WAVE
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 16]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 4]);
+
+        // WebP
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&16u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8L");
+        webp.extend_from_slice(&4u32.to_le_bytes());
+        webp.extend_from_slice(&[0u8; 4]);
+
+        // AVI: LIST hdrl with avih (56 bytes), then LIST movi.
+        let mut avi = Vec::new();
+        avi.extend_from_slice(b"RIFF");
+        avi.extend_from_slice(&96u32.to_le_bytes());
+        avi.extend_from_slice(b"AVI ");
+        avi.extend_from_slice(b"LIST");
+        avi.extend_from_slice(&68u32.to_le_bytes());
+        avi.extend_from_slice(b"hdrl");
+        avi.extend_from_slice(b"avih");
+        avi.extend_from_slice(&56u32.to_le_bytes());
+        avi.extend_from_slice(&[0u8; 56]);
+        avi.extend_from_slice(b"LIST");
+        avi.extend_from_slice(&8u32.to_le_bytes());
+        avi.extend_from_slice(b"movi");
+        avi.extend_from_slice(&[0u8; 4]);
+
+        let mut data = vec![0u8; 64];
+        data.extend_from_slice(&wav);
+        data.extend_from_slice(&[0u8; 16]);
+        data.extend_from_slice(&webp);
+        data.extend_from_slice(&[0u8; 16]);
+        data.extend_from_slice(&avi);
+        let options = CarveOptions {
+            min_size: 16,
+            ..Default::default()
+        };
+        let (summary, sink) = scan_bytes(&data, &options);
+        let mut formats: Vec<&str> = sink.items.iter().map(|c| c.format.as_str()).collect();
+        formats.sort_unstable();
+        assert_eq!(
+            formats,
+            vec!["avi", "wav", "webp"],
+            "RIFF subtypes must keep their own format: {summary:?} {formats:?}"
+        );
+    }
+
+    #[test]
+    fn ftyp_brand_selects_heic_over_generic_mp4() {
+        let mut heic = vec![0u8; 32];
+        heic[0..4].copy_from_slice(&16u32.to_be_bytes());
+        heic[4..8].copy_from_slice(b"ftyp");
+        heic[8..12].copy_from_slice(b"heic");
+        heic[16..20].copy_from_slice(&8u32.to_be_bytes());
+        heic[20..24].copy_from_slice(b"moov");
+        heic[24..28].copy_from_slice(&8u32.to_be_bytes());
+        heic[28..32].copy_from_slice(b"mdat");
+        let options = CarveOptions {
+            min_size: 16,
+            ..Default::default()
+        };
+        let (_summary, sink) = scan_bytes(&heic, &options);
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(
+            sink.items[0].format, "heic",
+            "HEIC must not be masked by MP4"
+        );
+
+        let mut mp4 = heic.clone();
+        mp4[8..12].copy_from_slice(b"isom");
+        let (_summary, sink) = scan_bytes(&mp4, &options);
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].format, "mp4");
+    }
+
+    #[test]
+    fn format_selection_restricts_what_is_carved() {
+        // SQLite header at offset 0, RAR5 block at offset 4096.
+        let mut data = vec![0u8; 8192];
+        data[..16].copy_from_slice(b"SQLite format 3\0");
+        data[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        data[18] = 1;
+        data[19] = 1;
+        data[21] = 64;
+        data[22] = 32;
+        data[23] = 32;
+        data[28..32].copy_from_slice(&2u32.to_be_bytes());
+        data[4096..4104].copy_from_slice(b"Rar!\x1A\x07\x01\x00");
+        data[4104..4106].copy_from_slice(&1u16.to_le_bytes());
+        data[4106..4108].copy_from_slice(&0x8000u16.to_le_bytes());
+        data[4108..4112].copy_from_slice(&12u32.to_le_bytes());
+        data[4112..4116].copy_from_slice(&0u32.to_le_bytes());
+
+        let sqlite_only = CarveOptions {
+            min_size: 16,
+            formats: Some(vec!["sqlite".to_string()]),
+            ..Default::default()
+        };
+        let (_s, sink) = scan_bytes(&data, &sqlite_only);
+        assert!(
+            sink.items.iter().all(|c| c.format == "sqlite") && !sink.items.is_empty(),
+            "only sqlite should be carved: {:?}",
+            sink.items.iter().map(|c| &c.format).collect::<Vec<_>>()
+        );
+
+        let rar5_only = CarveOptions {
+            min_size: 16,
+            formats: Some(vec!["RAR5".to_string()]), // case-insensitive
+            ..Default::default()
+        };
+        let (_s, sink) = scan_bytes(&data, &rar5_only);
+        assert!(
+            sink.items.iter().all(|c| c.format == "rar5") && !sink.items.is_empty(),
+            "only rar5 should be carved"
+        );
+
+        let jpg_only = CarveOptions {
+            min_size: 16,
+            formats: Some(vec!["jpg".to_string()]),
+            ..Default::default()
+        };
+        let (summary, sink) = scan_bytes(&data, &jpg_only);
+        assert_eq!(summary.emitted, 0);
+        assert!(sink.items.is_empty());
+    }
+
+    #[test]
+    fn parse_format_selection_normalizes_and_rejects_unknown_names() {
+        assert_eq!(parse_format_selection(&[]).unwrap(), None);
+        assert_eq!(
+            parse_format_selection(&["JPG".to_string(), " png ".to_string(), "jpg".to_string()])
+                .unwrap(),
+            Some(vec!["jpg".to_string(), "png".to_string()])
+        );
+        let err = parse_format_selection(&["not-a-format".to_string()]).unwrap_err();
+        assert!(err.to_string().contains("unknown carve format"), "{err}");
+        assert!(parse_format_selection(&["".to_string()]).is_err());
+        assert!(is_registered_format("DOCX"));
+        assert!(!is_registered_format("docxx"));
     }
 }

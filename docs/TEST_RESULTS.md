@@ -1,20 +1,21 @@
 # Test Results — Relift
 
-## Current audit run (2026-11-28)
+## Current audit run (2026-11-30)
 
-Command: `cargo test --workspace --all-targets` (working tree with audit fixes)
+Command: `cargo test --workspace --all-targets` (working tree with carver, recovery-cancellation, and GUI responsiveness fixes)
 
 | Crate | Target | Result | Count |
 |-------|--------|--------|-------|
-| relift-core | lib tests, including end-to-end fixtures | PASS | 117 |
-| relift-cli | lib unit tests | PASS | 8 |
+| relift-core | lib tests, including end-to-end fixtures | PASS | 131 |
+| relift-cli | lib unit tests | PASS | 18 |
 | relift-cli | contract integration | PASS | 5 |
-| relift-gui | lib unit tests | PASS | 5 |
+| relift-cli | MCP stdio integration | PASS | 3 |
+| relift-gui | lib unit tests | PASS | 6 |
 | relift-gui | main binary | PASS | 0 |
 | relift-testkit | lib unit tests | PASS | 2 |
 | relift-bench | main binary | PASS | 0 |
 
-**Total: 137 tests passed, 0 failed, 0 ignored.** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo doc --workspace --no-deps` also passed. Pagination tests cover global search/filter/sort, cursor navigation, invalid cursors, and a 250-row backend cap; selection tests cover streamed global rules, manual additions, and exclusions. Regression tests cover moved image paths, raw-device identity mismatch, and refusal to create session, report, imaging, or recovery output on the image source volume. The GUI recovery preflight also refuses a destination on the currently opened image volume before creating output directories. Image source volume identity and sampled fingerprint are captured from the opened read-only handle, and older session JSON remains readable. Imaging tests also cover resume after interruption with a torn map tail, changed-source refusal, unsampled source-prefix changes, modified partial-prefix refusal, hard-link alias refusals for the source and output files, and finishing the manifest after an interrupted final rename. Synthetic workflows use a test-only source adapter to model separate volumes; the real same-volume resolver is exercised on host paths. The fixtures remain synthetic; this run does not validate recovery accuracy on real media.
+**Total: 165 tests passed, 0 failed, 0 ignored.** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo doc --workspace --no-deps` also passed. Pagination tests cover global search/filter/sort, cursor navigation, invalid cursors, and a 250-row backend cap; selection tests cover streamed global rules, manual additions, and exclusions. Regression tests cover moved image paths, raw-device identity mismatch, and refusal to create session, report, imaging, or recovery output on the image source volume. The GUI recovery preflight also refuses a destination on the currently opened image volume before creating output directories. Image source volume identity and sampled fingerprint are captured from the opened read-only handle, and older session JSON remains readable. Imaging tests also cover resume after interruption with a torn map tail, changed-source refusal, unsampled source-prefix changes, modified partial-prefix refusal, hard-link alias refusals for the source and output files, and finishing the manifest after an interrupted final rename. Synthetic workflows use a test-only source adapter to model separate volumes; the real same-volume resolver is exercised on host paths. The fixtures remain synthetic; this run does not validate recovery accuracy on real media. New carver regression tests cover single-pass shared-signature resolution (DOCX not masked by ZIP, RIFF WAVE/WebP/AVI classified separately, HEIC not masked by MP4), carve-format selection, and format-name validation; a recovery test covers mid-file cancellation leaving partial (not failed) output; a GUI test covers the cancel-slot concurrency guard.
 
 `npm run check` and `npm run build` passed. `npm run tauri build` produced Windows x64 MSI and NSIS installers; they were built but not installed.
 

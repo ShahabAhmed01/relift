@@ -500,6 +500,7 @@ mod tests {
                 max_candidates: 10,
                 volume_indices: vec![],
                 manual_volume: None,
+                carve_formats: None,
             },
         )
         .unwrap();
