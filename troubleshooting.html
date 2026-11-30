@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">5.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">6.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">7.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">8.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html" class="active"><strong aria-hidden="true">9.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">10.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">11.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">12.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">13.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">14.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">15.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">16.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">17.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">18.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">8.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">9.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html" class="active"><strong aria-hidden="true">10.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">11.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">12.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">13.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">14.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">15.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">16.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">17.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">18.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">19.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -208,16 +208,21 @@ volume from its start, discarding candidates written after the last completed
 volume. The GUI's stop action cancels scanning and keeps the results already
 recorded; it has no resume control.</p>
 <h3 id="the-source-changes-before-recovery"><a class="header" href="#the-source-changes-before-recovery">The source changes before recovery</a></h3>
-<p>Relift compares source size and fingerprint with the session. If they differ,
-re-scan the current image into a new session. The <code>--source</code> option can select
-the intended source path, but does not bypass the identity check.</p>
+<p>Relift compares source kind and size/fingerprint with the session. Raw-device
+identity must also match the OS device identifier. If identity differs,
+re-scan the source into a new session. Image files can be moved without
+changing their identity. The <code>--source</code> option can select the intended source
+path, but does not bypass the identity check.</p>
 <h2 id="recovery-problems"><a class="header" href="#recovery-problems">Recovery problems</a></h2>
 <h3 id="the-destination-is-rejected"><a class="header" href="#the-destination-is-rejected">The destination is rejected</a></h3>
-<p>Choose a directory on a different physical volume. Some virtual, stacked, or
-multi-device destinations are refused when Relift cannot prove their physical
-backing. Use an ordinary local volume or a raw image as the source.</p>
-<p>Run recovery with <code>--dry-run</code> first. Confirm the destination is a separate
-physical volume before writing.</p>
+<p>For a raw-device source, choose a directory on a different physical disk;
+Relift rejects known same-disk destinations and refuses ambiguous backing.
+For an image-file source, choose a different storage volume for the session or
+destination. Relift checks this and refuses when it cannot identify the
+volumes. It does not determine whether distinct volumes share one physical
+disk. Use an ordinary local volume when possible.</p>
+<p>Run recovery with <code>--dry-run</code> first. Confirm the destination matches the
+storage policy for the source before writing.</p>
 <h3 id="a-recovered-file-is-partial-or-will-not-open"><a class="header" href="#a-recovered-file-is-partial-or-will-not-open">A recovered file is partial or will not open</a></h3>
 <p>Content can be incomplete if the original file was fragmented, overwritten,
 truncated, or only partially validated. Confidence labels describe the

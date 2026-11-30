@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">5.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">6.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">7.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">8.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">9.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">10.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">11.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html" class="active"><strong aria-hidden="true">12.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">13.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">14.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">15.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">16.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">17.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">18.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">8.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">9.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">10.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">11.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">12.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html" class="active"><strong aria-hidden="true">13.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">14.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">15.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">16.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">17.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">18.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">19.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -198,10 +198,15 @@ avoid unbounded result accumulation where the session writer can stream data.</l
 <li>Imaging and recovery use explicit destination writers. Destination paths are
 opened component-by-component, without following links, and retained as
 handles while output is created. Output files use collision-safe creation.</li>
-<li>Source identity is recorded in the session; recovery refuses a source whose
-size or fingerprint differs from the recorded source.</li>
-<li>Platform-specific physical-device checks reject known same-device recovery
-destinations. When backing cannot be proven, supported paths fail closed.</li>
+<li>Source identity is recorded in the session; recovery requires matching
+source kind, size, sampled fingerprint, and raw-device identifier. Raw scans
+stop before creating a session when the OS cannot provide a device ID.</li>
+<li>For raw-device sources, platform-specific physical-disk checks reject
+same-disk session and recovery destinations and fail closed when backing
+cannot be proven. For image files, the program checks that session, report,
+image, and recovery outputs use a different storage volume from the source
+image. It fails closed when it cannot identify a volume. It does not
+determine whether different image-workflow volumes share one physical disk.</li>
 <li>Recovered output is SHA-256 checked by default. The user can disable the
 post-write read-back check with <code>--no-verify</code>.</li>
 </ul>
@@ -228,8 +233,8 @@ source configuration.</li>
 <h2 id="remaining-threats-and-evidence-gaps"><a class="header" href="#remaining-threats-and-evidence-gaps">Remaining threats and evidence gaps</a></h2>
 <ul>
 <li>Synthetic tests do not prove safety against every malformed image or real
-device behavior. No comprehensive fuzz harness or 24-hour fuzz campaign is
-checked in.</li>
+device behavior. Limited <code>cargo-fuzz</code> harnesses exist and CI runs bounded
+fuzzing; no 24-hour fuzz campaign or crash-minimized corpus is recorded.</li>
 <li>The Linux device-ancestry tests are synthetic; there has been no same-device
 refusal test against mounted physical disks.</li>
 <li>Raw-device behavior and physical destination checks are not validated on
@@ -237,6 +242,9 @@ actual media. macOS raw-device access is untested and destination checks fail
 closed.</li>
 <li>Resource behavior on multi-terabyte images and very large candidate sets has
 not been profiled. There is no <code>--max-mem</code> or <code>--timeout</code> option.</li>
+<li>Although candidates are streamed to the session JSONL file during scanning,
+the desktop results command loads the full list into Rust and browser memory.
+Large sessions may stall or exhaust memory.</li>
 <li>Scan resume is volume-level: an interrupted volume is rescanned from its
 start, and candidates written after the last completed volume are discarded.
 The source fingerprint samples head/tail bytes rather than hashing the whole
@@ -246,8 +254,9 @@ platform.</li>
 <li>A local process with write access to the destination can alter output or
 cause denial of service.</li>
 <li>No signed release artifacts or notarized GUI bundles exist. The published
-v0.1.0 preview has unsigned assets; its SHA256SUMS file does not authenticate
-the publisher.</li>
+v1.0.0 release has unsigned assets; its SHA256SUMS file detects byte
+mismatches but does not authenticate the publisher. The release tag and
+embedded application version also differ (<code>v1.0.0</code> versus <code>0.1.0</code>).</li>
 </ul>
 <h2 id="forensic-limits"><a class="header" href="#forensic-limits">Forensic limits</a></h2>
 <p>Relift is a recovery utility, not an evidence-acquisition or chain-of-custody

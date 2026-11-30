@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="GUI.html" class="active"><strong aria-hidden="true">5.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">6.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">7.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">8.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">9.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">10.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">11.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">12.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">13.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">14.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">15.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">16.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">17.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">18.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html" class="active"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">8.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">9.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">10.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">11.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">12.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">13.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">14.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">15.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">16.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">17.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">18.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">19.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -183,8 +183,12 @@ label when available, accessibility status, and any OS-provided note. It does
 not inspect SMART health or reliably determine SSD TRIM status. Only raw image
 files are supported directly.</p>
 <p>The safety notice recommends stopping use of the source and recovering to a
-different physical drive. If the source is failing, consider professional
-recovery or image it before scanning.</p>
+different volume. Raw-device output separation is checked against physical
+disks. For image-file scans, the core checks that the session and recovery
+destination use a different storage volume from the image and refuses when it
+cannot identify the volumes. The image check does not determine whether two
+volumes share one physical disk. If the source is failing, consider
+professional recovery or image it before scanning.</p>
 <p>Advanced options currently include:</p>
 <ul>
 <li>Quick scan: filesystem metadata.</li>
@@ -203,10 +207,18 @@ checkpoint-resume workflow.</p>
 <p>Candidates are reviewed after the scan finishes or is stopped. The GUI does
 not preview or recover candidates while scanning.</p>
 <h2 id="review-and-recover"><a class="header" href="#review-and-recover">Review and recover</a></h2>
-<p>The results screen supports text search, type and confidence filters, sorting,
-selecting visible rows, and selecting Verified/Likely candidates. Its preview
-shows candidate metadata and validator notes; it does not render the recovered
-file contents.</p>
+<p>The results screen loads 100 candidates per page. Text search, type and
+confidence filters, and sorting apply across the full session. “Select all
+matching” captures the active filters; Verified+ selection uses its own global
+rule. The backend streams the JSONL file and retains at most 250 full candidate
+records while building a page. Bulk-selection totals are streamed; IDs are
+stored only for manual additions and exclusions. Each query reads the full
+candidate file. A generated 500,000-row local benchmark measured 585 ms for a
+global page query and 542 ms for a selection summary. These timings do not
+measure full Tauri screen response, process memory, or memory for manual
+selection exceptions.
+The preview shows candidate metadata and validator notes; it does not render the
+recovered file contents.</p>
 <p>The user selects a destination folder and starts recovery. The shared recovery
 engine validates the destination and verifies output hashes by default. The GUI
 shows recovered, partial, failed, and byte counts when the operation finishes.
@@ -216,7 +228,7 @@ Recovery destination safety is still subject to the platform limits in
 <ul>
 <li>No imaging workflow in the GUI; use <code>relift image</code> from the CLI.</li>
 <li>No report format picker in the GUI; use <code>relift report</code> from the CLI.</li>
-<li>No content viewer, folder-tree view, or 500,000-row performance claim.</li>
+<li>No content viewer or folder-tree view.</li>
 <li>No pause/resume for a running scan, and no resume control in the GUI; the
 backend supports <code>relift scan --resume</code> from the CLI.</li>
 <li>No device-health, SMART, or TRIM diagnosis.</li>
@@ -230,7 +242,7 @@ measured as release gates. See <a href="VERIFICATION.html"><code>VERIFICATION.md
 
                     <nav class="nav-wrapper" aria-label="Page navigation">
                         <!-- Mobile navigation buttons -->
-                            <a rel="prev" href="CLI.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                            <a rel="prev" href="mcp.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                                 <i class="fa fa-angle-left"></i>
                             </a>
 
@@ -244,7 +256,7 @@ measured as release gates. See <a href="VERIFICATION.html"><code>VERIFICATION.md
             </div>
 
             <nav class="nav-wide-wrapper" aria-label="Page navigation">
-                    <a rel="prev" href="CLI.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                    <a rel="prev" href="mcp.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
                         <i class="fa fa-angle-left"></i>
                     </a>
 

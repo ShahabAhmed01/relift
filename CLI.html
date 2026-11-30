@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html" class="active"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">5.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">6.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">7.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">8.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">9.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">10.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">11.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">12.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">13.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">14.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">15.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">16.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">17.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">18.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html" class="active"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">8.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">9.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">10.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">11.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">12.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">13.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">14.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">15.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">16.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">17.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">18.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">19.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -211,6 +211,12 @@ min_confidence = &quot;likely&quot;
 </code></pre>
 <h3 id="relift-scan"><a class="header" href="#relift-scan"><code>relift scan</code></a></h3>
 <p>Probe filesystems and write deleted-file candidates to a session directory.</p>
+<p>Keep the session directory off the evidence storage. Raw-device scans enforce
+physical-disk separation before creating or reopening the session. For an
+image-file source, Relift checks that the session volume differs from the image
+volume and fails closed when it cannot identify either volume. A raw-device
+scan also stops before creating a session if the OS does not provide a device
+identifier that can be checked again during resume and recovery.</p>
 <pre><code>relift scan &lt;SOURCE&gt; --session &lt;DIR&gt; [OPTIONS]
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
@@ -253,8 +259,9 @@ The session's recorded options (carving, live entries, volume selection, manual
 range, candidate limit) are reused. The source is re-opened read-only and its
 size and sampled fingerprint must match the session, otherwise resume is
 refused with exit code 4. Live pause/resume is not supported. Interrupted image
-copies can continue with <code>relift image --resume</code>; unreadable-sector retries and
-multi-pass recovery are not implemented.</p>
+copies can continue with <code>relift image --resume</code>; a normal image run retries
+unreadable sectors and re-reads still-bad ranges with <code>--retry-passes</code>, but
+resume does not re-run those passes.</p>
 <h3 id="relift-list"><a class="header" href="#relift-list"><code>relift list</code></a></h3>
 <p>List candidates saved in a session without writing anything.</p>
 <pre><code>relift list &lt;SESSION&gt; [OPTIONS]
@@ -287,12 +294,15 @@ relift list ./session --json
 </code></pre>
 <h3 id="relift-recover"><a class="header" href="#relift-recover"><code>relift recover</code></a></h3>
 <p>Recover candidates from a session into a destination directory. The source's
-identity must still match the session record; a changed image is refused.</p>
+identity must still match the session record; a changed image is refused.
+For raw-device sources, Relift checks physical-disk separation. For image-file
+sources, Relift checks that the destination volume differs from the source
+image volume and fails closed if it cannot identify either volume.</p>
 <pre><code>relift recover &lt;SESSION&gt; --dest &lt;DIR&gt; [OPTIONS]
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SESSION&gt;</code></td><td>Session directory produced by <code>relift scan</code></td></tr>
-<tr><td><code>--dest &lt;DIR&gt;</code></td><td>Destination directory (must be on a different physical device); can come from <code>[output].dest</code></td></tr>
+<tr><td><code>--dest &lt;DIR&gt;</code></td><td>Destination directory; image sources require a different storage volume, raw-device sources require a different physical disk. Can come from <code>[output].dest</code>.</td></tr>
 <tr><td><code>--source &lt;PATH&gt;</code></td><td>Re-open this source instead of the path recorded in the session</td></tr>
 <tr><td><code>--filter &lt;EXPR&gt;</code></td><td>Filter candidates (repeatable): same expressions as <code>relift list</code></td></tr>
 <tr><td><code>--dry-run</code></td><td>Plan only: validate source and destination, list what would be written. No files are written and the session is not modified.</td></tr>
@@ -337,14 +347,19 @@ revalidates the source identity and checks the saved image prefix against the
 current source bytes before continuing. This re-reads the checkpointed prefix.
 Checkpoints are synced every 256 MiB by default; an interruption may require
 recopying bytes since the last checkpoint. <code>--resume</code> only applies to a Relift
-partial image and its matching map file. It does not retry unreadable sectors
-or provide ddrescue-style multi-pass recovery.</p>
+partial image and its matching map file. A normal run retries unreadable
+sectors and re-reads still-bad ranges with <code>--retry-passes</code>; resume does not
+re-run those passes. Relift does not import an existing ddrescue mapfile or
+implement the full trim/scrape state machine.</p>
 <h3 id="relift-doctor"><a class="header" href="#relift-doctor"><code>relift doctor</code></a></h3>
 <p>Run self-tests for hashing, carving, storage and raw access.</p>
 <pre><code>relift doctor [--json]
 </code></pre>
 <h3 id="relift-report"><a class="header" href="#relift-report"><code>relift report</code></a></h3>
-<p>Render a saved session as JSON, HTML or CSV.</p>
+<p>Render a saved session as JSON, HTML or CSV.
+For image-file sessions, Relift reopens the recorded source read-only and checks
+its identity and storage volume before writing the report. The recorded source
+path must still be accessible and match the session.</p>
 <pre><code>relift report &lt;SESSION&gt; [OPTIONS]
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
@@ -389,15 +404,35 @@ relift session ./session --full
 <p>These commands inspect container metadata only. They do not make a container
 scannable through <code>relift scan</code>; several formats and virtual-disk readers remain
 incomplete. Convert the input to a raw image before scanning.</p>
-<h3 id="relift-self-update-and-relift-mcp"><a class="header" href="#relift-self-update-and-relift-mcp"><code>relift self-update</code> and <code>relift mcp</code></a></h3>
-<p>These are status stubs. <code>self-update</code> does not query or install releases, and
-<code>mcp</code> does not start a server.</p>
+<h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
+<p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
+2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
+<code>2025-06-18</code>, and exposes ten tools: <code>relift_capabilities</code>, <code>relift_devices</code>,
+<code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>, <code>relift_list</code>,
+<code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>, and
+<code>relift_partitions</code>.</p>
+<pre><code class="language-json">{
+  &quot;mcpServers&quot;: {
+    &quot;relift&quot;: {
+      &quot;command&quot;: &quot;/usr/local/bin/relift&quot;,
+      &quot;args&quot;: [&quot;mcp&quot;]
+    }
+  }
+}
+</code></pre>
+<p>Safety gates are part of the protocol, not just documentation: raw-device
+operations require <code>allow_raw_device: true</code>; recovery is a dry run unless
+<code>dry_run: false</code> and <code>confirm: true</code> are both supplied; imaging a raw device
+requires <code>confirm: true</code>. <code>relift-core</code> still enforces destination separation.
+Only <code>stdio</code> is implemented; <code>--transport tcp</code> exits with code 2.</p>
+<h3 id="relift-self-update"><a class="header" href="#relift-self-update"><code>relift self-update</code></a></h3>
+<p>This command is a status stub. It does not query or install releases.</p>
 <h2 id="exit-codes"><a class="header" href="#exit-codes">Exit codes</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Code</th><th>Constant</th><th>Meaning</th></tr></thead><tbody>
 <tr><td>0</td><td><code>EXIT_OK</code></td><td>Success</td></tr>
 <tr><td>1</td><td><code>EXIT_RUNTIME</code></td><td>Runtime error</td></tr>
 <tr><td>2</td><td><code>EXIT_USAGE</code></td><td>Usage/argument error</td></tr>
-<tr><td>3</td><td><code>EXIT_UNSAFE</code></td><td>Destination safety refusal (same physical device)</td></tr>
+<tr><td>3</td><td><code>EXIT_UNSAFE</code></td><td>Destination is invalid or safety could not be proven</td></tr>
 <tr><td>4</td><td><code>EXIT_MISMATCH</code></td><td>Source mismatch (session source != actual source)</td></tr>
 <tr><td>5</td><td><code>EXIT_PARTIAL</code></td><td>Partial (some files failed or were incomplete)</td></tr>
 </tbody></table>
@@ -408,10 +443,11 @@ incomplete. Convert the input to a raw image before scanning.</p>
 <li><code>--mode formatted</code>, <code>--mode lost-partition</code></li>
 <li><code>--quiet</code>, <code>--dry-run</code> on <code>scan</code></li>
 <li><code>--preserve-paths</code>, <code>--preserve-times</code>, <code>--on-conflict</code> on <code>recover</code></li>
-<li><code>--map</code>, <code>--passes</code>, <code>--rate-limit</code> on <code>image</code></li>
+<li><code>--map</code>, <code>--rate-limit</code> on <code>image</code>, and ddrescue mapfile import</li>
 <li>Filter expressions: <code>mime:</code>, <code>size:</code>, <code>date:</code>, <code>conf:</code>, <code>hash:</code></li>
 <li>JSON Schema files (<code>docs/schemas/</code>)</li>
-<li>Bad-sector-aware image maps, retry passes, and ddrescue map import/export</li>
+<li>Full ddrescue trim/scrape state machine (retries, retry passes, and mapfile
+export are implemented)</li>
 </ul>
 
                     </main>
@@ -422,7 +458,7 @@ incomplete. Convert the input to a raw image before scanning.</p>
                                 <i class="fa fa-angle-left"></i>
                             </a>
 
-                            <a rel="next prefetch" href="GUI.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="mcp.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <i class="fa fa-angle-right"></i>
                             </a>
 
@@ -436,7 +472,7 @@ incomplete. Convert the input to a raw image before scanning.</p>
                         <i class="fa fa-angle-left"></i>
                     </a>
 
-                    <a rel="next prefetch" href="GUI.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="mcp.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <i class="fa fa-angle-right"></i>
                     </a>
             </nav>
