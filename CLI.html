@@ -232,6 +232,7 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Manual volume offset in bytes (requires <code>--length</code>)</td></tr>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Manual volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--max-candidates &lt;N&gt;</code></td><td>Stop after this many candidates (default: config value or 1,000,000)</td></tr>
+<tr><td><code>--carve-format &lt;FORMAT&gt;</code></td><td>Restrict carving to this format (repeatable); see <code>relift formats</code>. Overrides config <code>scan.carve_formats</code>. Default: all registered formats</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
@@ -241,6 +242,9 @@ relift scan /dev/sdb --session ./session
 
 # Deep scan with validating signature carving
 relift scan image.dd --session ./session --mode deep
+
+# Deep scan carving only photos and PDFs
+relift scan image.dd --session ./session --mode deep --carve-format jpg --carve-format png --carve-format pdf
 
 # Continue a cancelled or crashed scan (the source must be unchanged)
 relift scan image.dd --session ./session --resume
@@ -354,6 +358,14 @@ implement the full trim/scrape state machine.</p>
 <h3 id="relift-doctor"><a class="header" href="#relift-doctor"><code>relift doctor</code></a></h3>
 <p>Run self-tests for hashing, carving, storage and raw access.</p>
 <pre><code>relift doctor [--json]
+</code></pre>
+<h3 id="relift-formats"><a class="header" href="#relift-formats"><code>relift formats</code></a></h3>
+<p>List the registered carve formats and their count. A registered identifier is
+not a guarantee of emission: marker-only entries never emit, and every emitted
+candidate must pass a format-specific structural validator. Use these names with
+<code>relift scan --carve-format &lt;FORMAT&gt;</code> (repeatable), config <code>scan.carve_formats</code>,
+or the MCP <code>relift_scan</code> <code>carve_formats</code> array.</p>
+<pre><code>relift formats [--json]
 </code></pre>
 <h3 id="relift-report"><a class="header" href="#relift-report"><code>relift report</code></a></h3>
 <p>Render a saved session as JSON, HTML or CSV.

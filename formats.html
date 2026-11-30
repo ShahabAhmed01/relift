@@ -178,8 +178,11 @@ is evidence about its container structure; it is not proof that the file is
 complete, uncorrupted, or openable in every application.</p>
 <p>The implementation is in
 <a href="https://github.com/ShahabAhmed01/relift/blob/main/crates/relift-core/src/carve.rs"><code>crates/relift-core/src/carve.rs</code></a>.
-The 153 identifiers below are registered for carving; marker-only entries
-without a working validator are not emitted.</p>
+The 154 identifiers below are registered for carving; marker-only entries
+without a working validator are not emitted. Signatures are matched in a single
+pass over each chunk; when several formats share one start offset (ZIP/OOXML,
+RIFF subtypes, <code>ftyp</code> brands, OLE), every matching validator runs and the
+candidate with the strongest evidence wins.</p>
 <h2 id="registered-formats"><a class="header" href="#registered-formats">Registered formats</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Group</th><th>Formats</th></tr></thead><tbody>
 <tr><td>Images</td><td>JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF, TGA, PCX, PBM, PGM, PPM, ICO, ICNS, CUR, EMF, WMF, PSD, XCF, CDR, AI, EPS, PS, EXR, HDR, ORF, RW2, X3F, CRW, CR3, RAF, MRW, DDS</td></tr>
@@ -197,8 +200,11 @@ without a working validator are not emitted.</p>
 </tbody></table>
 </div>
 <p>The MP4/ISO-BMFF validator does not separately classify MOV. WebM is handled by
-the MKV/Matroska validator. DOCX/XLSX/PPTX are checked as ZIP containers with
-expected package entries. Relift does not extract archive members.</p>
+the MKV/Matroska validator. RIFF subtypes are validated separately: WAVE needs
+<code>fmt </code>+<code>data</code>, WebP needs a VP8/VP8L/VP8X chunk, and AVI needs a <code>LIST hdrl</code>
+with <code>avih</code> plus <code>movi</code>/<code>idx1</code>. DOCX/XLSX/PPTX are checked as ZIP containers
+with expected package entries (brand probed within the first 16 MiB).
+Relift does not extract archive members.</p>
 <h2 id="not-emitted"><a class="header" href="#not-emitted">Not emitted</a></h2>
 <ul>
 <li>Shn (Shorten), NSF (Lotus Notes), EML, VFD, ROM, N64, GBA, SFC, BIN have no
