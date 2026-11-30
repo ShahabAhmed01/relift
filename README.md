@@ -64,10 +64,12 @@ the safety of the evidence over the speed of the recovery.
   after the source identity is revalidated.
 - **Interrupted imaging can resume.** `relift image --resume` validates the
   source identity and checks the last durable output checkpoint against both
-  the saved image prefix and the current source bytes before continuing. It
-  does not retry unreadable sectors.
+  the saved image prefix and the current source bytes before continuing. A
+  normal run also retries unreadable sectors and re-reads still-bad ranges with
+  `--retry-passes`; `--resume` continues a copied prefix and does not re-run
+  those passes.
 - **Offline by default.** Relift contains no network client and sends no
-  telemetry.
+  telemetry. The optional MCP server is local stdio only and opens no port.
 
 ## What it does
 
@@ -77,7 +79,8 @@ the safety of the evidence over the speed of the recovery.
 | Filesystem detection | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | HFS+/APFS/Btrfs/XFS have probe fixtures; the rest are detection-only |
 | Signature carving | 153 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
-| CLI | scan, recover, image, devices, doctor, report, completions | Process-level contract tests |
+| CLI | scan, recover, image, devices, doctor, report, completions, mcp | Process-level contract tests |
+| MCP server | stdio JSON-RPC with 10 tools; raw-device and write gates | Process-level contract tests |
 | GUI | source selection, scan progress, filtering, preview, recovery | Tauri 2 + Svelte 5; see [GUI docs](docs/src/GUI.md) |
 
 HFS+, APFS, Btrfs, and XFS parsers are implemented and wired into scanning, but metadata-based deleted-file recovery on those filesystems is experimental. Only probe detection has deterministic fixtures. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.

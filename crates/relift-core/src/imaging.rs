@@ -25,6 +25,7 @@ const COPY_BLOCK: usize = 8 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_INTERVAL: u64 = 256 * 1024 * 1024;
 const IMAGE_MAP_SCHEMA: u32 = 1;
 const DEFAULT_RETRIES: u32 = 3;
+const DEFAULT_RETRY_PASSES: u32 = 2;
 
 /// Status of a block in a ddrescue-compatible mapfile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,10 @@ pub struct ImageOptions {
     pub checkpoint_interval_bytes: u64,
     /// Number of retries for a read that fails before marking a sector bad.
     pub retries: u32,
+    /// Extra passes over bad ranges after the copy finishes. Each pass re-reads
+    /// only the ranges that are still unreadable and patches any bytes that
+    /// become readable. Zero disables the retry passes.
+    pub retry_passes: u32,
     /// Optional path to a ddrescue-compatible mapfile recording good/bad sectors.
     pub mapfile: Option<PathBuf>,
     pub cancelled: Arc<AtomicBool>,
@@ -74,6 +79,7 @@ impl Default for ImageOptions {
             resume: false,
             checkpoint_interval_bytes: DEFAULT_CHECKPOINT_INTERVAL,
             retries: DEFAULT_RETRIES,
+            retry_passes: DEFAULT_RETRY_PASSES,
             mapfile: None,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -92,6 +98,9 @@ pub struct ImageManifest {
     pub sha256: String,
     pub verified: bool,
     pub resumed: bool,
+    pub retry_passes: u32,
+    /// Bytes that became readable during the post-copy retry passes.
+    pub recovered_bytes: u64,
     pub verification: String,
     pub warnings: Vec<String>,
 }
@@ -107,6 +116,8 @@ pub struct ImageResult {
     pub elapsed_seconds: f64,
     /// Number of bytes that could not be read after all retries.
     pub bad_bytes: u64,
+    /// Bytes that became readable during the post-copy retry passes.
+    pub recovered_bytes: u64,
     /// Number of distinct bad-sector runs recorded.
     pub bad_runs: usize,
     /// Path to the written mapfile, if `--mapfile` was requested.
@@ -308,7 +319,7 @@ pub fn create_image(
                 .map_err(|source| Error::Io { offset: at, source })?;
             out.sync_all()
                 .map_err(|source| Error::Io { offset: at, source })?;
-            save_checkpoint(map_file, at, &hasher, &mut checkpoint_at)?;
+            save_checkpoint(map_file, at, &hasher.snapshot_hex(), &mut checkpoint_at)?;
             return Err(Error::Cancelled);
         }
         let want = ((total - at) as usize).min(buf.len());
@@ -318,13 +329,10 @@ pub fn create_image(
         let mut unreadable: Vec<(u64, u64)> = Vec::new();
         let mut fast_ok = false;
         for _ in 0..=options.retries {
-            match src.read_at(at, &mut buf[..want]) {
-                Ok(m) => {
-                    n = m;
-                    fast_ok = true;
-                    break;
-                }
-                Err(_) => {} // retry
+            if let Ok(m) = src.read_at(at, &mut buf[..want]) {
+                n = m;
+                fast_ok = true;
+                break;
             }
         }
 
@@ -375,7 +383,7 @@ pub fn create_image(
                 .map_err(|source| Error::Io { offset: at, source })?;
             out.sync_all()
                 .map_err(|source| Error::Io { offset: at, source })?;
-            save_checkpoint(map_file, at, &hasher, &mut checkpoint_at)?;
+            save_checkpoint(map_file, at, &hasher.snapshot_hex(), &mut checkpoint_at)?;
         }
         if at % (256 * 1024 * 1024) < COPY_BLOCK as u64 {
             out.flush().map_err(|e| Error::Io {
@@ -388,36 +396,46 @@ pub fn create_image(
         offset: at,
         source: e,
     })?;
+    // Multi-pass retry: re-read only the ranges that are still unreadable and
+    // patch any bytes that have become readable. This mirrors ddrescue's
+    // trimming/retrying phase without rewriting good data.
+    let recovered_bytes =
+        retry_bad_runs(src, &mut out, &mut bad_runs, options.retry_passes, &mut buf)?;
+    out.flush().map_err(|e| Error::Io {
+        offset: at,
+        source: e,
+    })?;
     out.sync_all().map_err(|e| Error::Io {
         offset: at,
         source: e,
     })?;
-    save_checkpoint(map_file, at, &hasher, &mut checkpoint_at)?;
-    let digest = hasher.finish_hex();
+    if recovered_bytes > 0 {
+        warnings.push(format!(
+            "{recovered_bytes} bytes became readable during {} retry pass(es)",
+            options.retry_passes
+        ));
+    }
+    let digest = if recovered_bytes > 0 {
+        // The copy-stream hasher is stale after patching. Recompute the digest
+        // from the finished file and publish a fresh checkpoint so a resume
+        // cannot accept the pre-retry prefix.
+        let digest = hash_reader(&mut out)?;
+        checkpoint_at = 0;
+        save_checkpoint(map_file, at, &digest, &mut checkpoint_at)?;
+        digest
+    } else {
+        let snapshot = hasher.snapshot_hex();
+        save_checkpoint(map_file, at, &snapshot, &mut checkpoint_at)?;
+        hasher.finish_hex()
+    };
 
     // Write the ddrescue-compatible bad-sector mapfile if requested.
     let mut bad_bytes: u64 = 0;
-    let mut merged: Vec<MapRun> = Vec::new();
+    let merged: Vec<MapRun> = merge_runs(std::mem::take(&mut bad_runs));
+    for run in &merged {
+        bad_bytes = bad_bytes.saturating_add(run.length);
+    }
     let mapfile_path = if let Some(map_path) = &options.mapfile {
-        bad_runs.sort_by_key(|r| r.start);
-        for run in bad_runs {
-            if let Some(last) = merged.last_mut() {
-                if run.start <= last.start.saturating_add(last.length) {
-                    last.length = last
-                        .start
-                        .saturating_add(last.length)
-                        .max(run.start.saturating_add(run.length))
-                        .saturating_sub(last.start);
-                } else {
-                    merged.push(run);
-                }
-            } else {
-                merged.push(run);
-            }
-        }
-        for run in &merged {
-            bad_bytes = bad_bytes.saturating_add(run.length);
-        }
         write_mapfile(map_path, &merged, total)?;
         Some(map_path.clone())
     } else {
@@ -481,6 +499,8 @@ pub fn create_image(
         sha256: digest.clone(),
         verified,
         resumed,
+        retry_passes: options.retry_passes,
+        recovered_bytes,
         verification,
         warnings: warnings.clone(),
     };
@@ -500,6 +520,7 @@ pub fn create_image(
         manifest_path: Some(manifest_path),
         elapsed_seconds: started.elapsed().as_secs_f64(),
         bad_bytes,
+        recovered_bytes,
         bad_runs: merged.len(),
         mapfile_path,
     })
@@ -577,6 +598,8 @@ fn resume_finalized_image(
         sha256: digest.clone(),
         verified: true,
         resumed: true,
+        retry_passes: 0,
+        recovered_bytes: 0,
         verification: "SHA-256 of the finished image matches the durable checkpoint".to_string(),
         warnings: Vec::new(),
     };
@@ -593,6 +616,7 @@ fn resume_finalized_image(
         manifest_path: Some(manifest_path),
         elapsed_seconds: started.elapsed().as_secs_f64(),
         bad_bytes: 0,
+        recovered_bytes: 0,
         bad_runs: 0,
         mapfile_path: None,
     })
@@ -725,7 +749,7 @@ fn load_map(
 fn save_checkpoint(
     file: &mut File,
     offset: u64,
-    hasher: &Hasher,
+    sha256: &str,
     previous_offset: &mut u64,
 ) -> Result<()> {
     if offset == *previous_offset {
@@ -733,7 +757,7 @@ fn save_checkpoint(
     }
     let record = ImageMapRecord::Checkpoint {
         offset,
-        sha256: hasher.snapshot_hex(),
+        sha256: sha256.to_string(),
     };
     serde_json::to_writer(&mut *file, &record)?;
     file.write_all(b"\n")
@@ -796,14 +820,87 @@ fn suffixed_name(name: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(result)
 }
 
+/// Sort and merge overlapping or adjacent bad ranges.
+fn merge_runs(mut runs: Vec<MapRun>) -> Vec<MapRun> {
+    runs.retain(|run| run.length > 0);
+    runs.sort_by_key(|run| run.start);
+    let mut merged: Vec<MapRun> = Vec::with_capacity(runs.len());
+    for run in runs {
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.start.saturating_add(last.length);
+            if run.start <= last_end {
+                let run_end = run.start.saturating_add(run.length);
+                last.length = last_end.max(run_end).saturating_sub(last.start);
+                continue;
+            }
+        }
+        merged.push(run);
+    }
+    merged
+}
+
+/// Re-read the still-bad ranges for up to `passes` passes and patch any bytes
+/// that become readable. Returns the number of newly readable bytes.
+fn retry_bad_runs(
+    src: &dyn ReadOnlySource,
+    out: &mut File,
+    bad_runs: &mut Vec<MapRun>,
+    passes: u32,
+    buf: &mut [u8],
+) -> Result<u64> {
+    if passes == 0 || bad_runs.is_empty() {
+        return Ok(0);
+    }
+    let mut recovered = 0u64;
+    let mut current = merge_runs(std::mem::take(bad_runs));
+    for _ in 0..passes {
+        if current.is_empty() {
+            break;
+        }
+        let mut remaining = Vec::new();
+        for run in current {
+            let end = run.start.saturating_add(run.length);
+            let mut offset = run.start;
+            while offset < end {
+                let want = ((end - offset) as usize).min(buf.len());
+                let (done, unreadable) = src.read_at_tolerant(offset, &mut buf[..want])?;
+                if done == 0 {
+                    remaining.push(MapRun {
+                        start: offset,
+                        length: end - offset,
+                        status: MapStatus::Bad,
+                    });
+                    break;
+                }
+                out.seek(SeekFrom::Start(offset))
+                    .map_err(|source| Error::Io { offset, source })?;
+                out.write_all(&buf[..done])
+                    .map_err(|source| Error::Io { offset, source })?;
+                let bad_in_chunk: u64 = unreadable.iter().map(|(_, length)| *length).sum();
+                recovered = recovered.saturating_add((done as u64).saturating_sub(bad_in_chunk));
+                for (start, length) in unreadable {
+                    remaining.push(MapRun {
+                        start,
+                        length,
+                        status: MapStatus::Bad,
+                    });
+                }
+                offset = offset.saturating_add(done as u64);
+            }
+        }
+        current = merge_runs(remaining);
+    }
+    *bad_runs = current;
+    Ok(recovered)
+}
+
 /// Write a ddrescue-compatible mapfile.
 ///
 /// Each line covers a contiguous run of the image with a status character:
 /// `+` for known-good, `-` for known-bad, `?` for never-attempted.
 /// Positions and lengths are hexadecimal with a `0x` prefix.
 fn write_mapfile(path: &Path, bad_runs: &[MapRun], total: u64) -> Result<()> {
-    let mut file = std::fs::File::create(path)
-        .map_err(|source| Error::Io { offset: 0, source })?;
+    let mut file = std::fs::File::create(path).map_err(|source| Error::Io { offset: 0, source })?;
 
     // Build a complete coverage of [0, total) by merging bad runs with
     // implicit good gaps between them.
@@ -1108,7 +1205,13 @@ mod tests {
         let map_file = map.file.as_mut().unwrap();
         write_map_header(map_file, &source.identity()).unwrap();
         let mut checkpoint_at = 0;
-        save_checkpoint(map_file, checkpoint_offset, &hasher, &mut checkpoint_at).unwrap();
+        save_checkpoint(
+            map_file,
+            checkpoint_offset,
+            &hasher.snapshot_hex(),
+            &mut checkpoint_at,
+        )
+        .unwrap();
         drop(map);
 
         let options = ImageOptions {
@@ -1281,7 +1384,13 @@ mod tests {
         let mut hasher = Hasher::new();
         hasher.update(&data);
         let mut checkpoint_at = 0;
-        save_checkpoint(map_file, data.len() as u64, &hasher, &mut checkpoint_at).unwrap();
+        save_checkpoint(
+            map_file,
+            data.len() as u64,
+            &hasher.snapshot_hex(),
+            &mut checkpoint_at,
+        )
+        .unwrap();
         drop(map);
 
         // Model a process stopping after publication of the image but before
@@ -1352,10 +1461,8 @@ mod tests {
 
     #[test]
     fn image_tolerant_read_zero_fills_bad_sectors() {
-        let dir = std::env::temp_dir().join(format!(
-            "relift-image-bad-sector-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("relift-image-bad-sector-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("src.img");
@@ -1382,8 +1489,8 @@ mod tests {
 
         // The image should contain zeroes where the source had bad sectors.
         let imaged = fs::read(&dest).unwrap();
-        for i in (64 * 1024)..(64 * 1024 + 8 * 1024) {
-            assert_eq!(imaged[i], 0, "byte {i} should be zero-filled");
+        for (i, byte) in imaged.iter().enumerate().skip(64 * 1024).take(8 * 1024) {
+            assert_eq!(*byte, 0, "byte {i} should be zero-filled");
         }
         // And correct data elsewhere.
         assert_eq!(&imaged[0..64], &data[0..64]);
@@ -1394,8 +1501,14 @@ mod tests {
 
         // Verify mapfile content
         let map_content = fs::read_to_string(&mapfile).unwrap();
-        assert!(map_content.contains("0x00010000"), "mapfile should cover 64KiB");
-        assert!(map_content.contains("-\n"), "mapfile should mark bad sectors");
+        assert!(
+            map_content.contains("0x00010000"),
+            "mapfile should cover 64KiB"
+        );
+        assert!(
+            map_content.contains("-\n"),
+            "mapfile should mark bad sectors"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1405,10 +1518,7 @@ mod tests {
         use std::io;
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        let dir = std::env::temp_dir().join(format!(
-            "relift-image-retry-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("relift-image-retry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("src.img");
@@ -1458,11 +1568,77 @@ mod tests {
     }
 
     #[test]
+    fn image_retry_passes_recover_transient_bad_sectors() {
+        use std::io;
+        use std::sync::atomic::{AtomicI32, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("relift-image-retry-pass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.img");
+        let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        fs::write(&src_path, &data).unwrap();
+
+        let bad_start = 64 * 1024;
+        let bad_len = 512u64;
+
+        struct TransientSource {
+            inner: FileSource,
+            failures_left: AtomicI32,
+            bad_start: u64,
+            bad_end: u64,
+        }
+        impl ReadOnlySource for TransientSource {
+            fn len(&self) -> u64 {
+                self.inner.len()
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                let overlaps = offset < self.bad_end
+                    && offset.saturating_add(buf.len() as u64) > self.bad_start;
+                let failed = overlaps && self.failures_left.fetch_sub(1, Ordering::SeqCst) > 0;
+                if failed {
+                    return Err(io::Error::other("transient sector error").into());
+                }
+                self.inner.read_at(offset, buf)
+            }
+            fn identity(&self) -> SourceIdentity {
+                let mut identity = self.inner.identity();
+                identity.path = format!("test-volume://{}", identity.path);
+                identity
+            }
+        }
+        let source = TransientSource {
+            inner: FileSource::open(&src_path).unwrap(),
+            failures_left: AtomicI32::new(2),
+            bad_start,
+            bad_end: bad_start + bad_len,
+        };
+        let dest = dir.join("copy.img");
+        let mut progress = |_a: u64, _b: u64| {};
+        let options = ImageOptions {
+            retries: 0,
+            retry_passes: 2,
+            ..ImageOptions::default()
+        };
+        let result = create_image(&source, &dest, &options, &mut progress).unwrap();
+
+        assert!(result.verified);
+        assert_eq!(result.bad_runs, 0, "retry passes should clear the bad run");
+        assert_eq!(result.bad_bytes, 0);
+        assert_eq!(result.recovered_bytes, bad_len);
+        let imaged = fs::read(&dest).unwrap();
+        assert_eq!(
+            &imaged[bad_start as usize..(bad_start + bad_len) as usize],
+            &data[bad_start as usize..(bad_start + bad_len) as usize]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn image_mapfile_records_bad_runs() {
-        let dir = std::env::temp_dir().join(format!(
-            "relift-image-mapfile-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("relift-image-mapfile-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src_path = dir.join("src.img");
@@ -1491,9 +1667,15 @@ mod tests {
         let map_content = fs::read_to_string(&mapfile).unwrap();
         // Each bad region should appear with `-` status
         let bad_count = map_content.matches("-\n").count();
-        assert!(bad_count >= 2, "expected at least 2 bad runs in mapfile, got {bad_count}");
+        assert!(
+            bad_count >= 2,
+            "expected at least 2 bad runs in mapfile, got {bad_count}"
+        );
         // Good regions should appear with `+` status
-        assert!(map_content.contains("+\n"), "mapfile should mark good sectors");
+        assert!(
+            map_content.contains("+\n"),
+            "mapfile should mark good sectors"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

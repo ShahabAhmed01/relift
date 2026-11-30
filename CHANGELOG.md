@@ -12,8 +12,20 @@ Notable changes to Relift are recorded here.
   start. Candidate IDs are dense and `candidates.jsonl` is byte-identical to an
   uninterrupted run.
 - Resumable imaging: `relift image --resume` continues from a durable,
-  SHA-256-checked prefix checkpoint after verifying source identity. It does not
-  retry unreadable sectors or implement multi-pass recovery.
+  SHA-256-checked prefix checkpoint after verifying source identity. A normal
+  run retries unreadable sectors and re-reads still-bad ranges with
+  `--retry-passes`; resume continues the copied prefix and does not re-run
+  those passes.
+- Bad-sector-aware imaging: unreadable sectors are isolated per sector,
+  zero-filled, recorded, and re-read by bounded `--retry-passes` passes that
+  patch bytes which become readable (reported as `recovered_bytes` in the
+  manifest). `--mapfile` writes a ddrescue-compatible good/bad-sector map.
+- MCP server: `relift mcp` serves a read-only Model Context Protocol stdio
+  server with 10 tools (capabilities, devices, doctor, formats, scan, list,
+  session info, recover, image, partitions). Recovery defaults to dry run and
+  refuses to write without `confirm=true`; raw-device operations require
+  `allow_raw_device=true`, and imaging a raw device additionally requires
+  `confirm=true`.
 - Fuzz harnesses for the carving validator and filesystem scanner in `fuzz/`.
 - Benchmark results and methodology in `docs/benches/results/`.
 - Release metadata validation and release-target safety checks to prevent

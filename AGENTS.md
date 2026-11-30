@@ -182,27 +182,66 @@ relift completions powershell > relift.ps1
 
 The following are tracked in `docs/src/GAP_REPORT.md`:
 
-- **MCP server** (`relift mcp`): no MCP server is implemented. The Claude
-  Desktop config shown below does not work yet.
-- **TUI**: no terminal user interface; CLI and GUI are the supported interfaces.
+- **TUI**: no terminal user interface; CLI, GUI and MCP are the supported interfaces.
 - **Self-update** (`relift self-update`): status stub; no update check or install.
-- **MCP** (`relift mcp`): status stub; no server starts.
 - **Scanning virtual/forensic images**: VHD, VHDX, QCOW2, and VDI images are
   auto-detected by extension and scanned through `VirtualDiskReader` via
   `relift scan`. E01/AFF4/DMG/Parallels remain stubs; convert those to raw
   before scanning.
 - **Lost-partition recovery**: `relift partitions-scan` reports signature-based
   candidate ranges but does not repair a partition table or scan those ranges.
-- **Bad-sector-aware imaging**: `relift image` now tolerates unreadable sectors
-  with retries, zero-fills bad sectors, and writes a ddrescue-compatible
-  `--mapfile`. Multi-pass trim/scrape and `--mapfile` guided scraping are not
-  yet implemented.
+- **Bad-sector-aware imaging**: `relift image` tolerates unreadable sectors
+  with bounded retries, zero-fills them, writes a ddrescue-compatible
+  `--mapfile`, and runs `--retry-passes` over still-unreadable ranges. It does
+  not import an existing ddrescue mapfile or implement the full trim/scrape
+  state machine.
 - **Code signing / notarization**: release artifacts are unsigned.
 
-### MCP server (planned, not implemented)
+### MCP server (implemented, stdio)
 
-Relift plans to include an MCP server exposing read-only recovery tools, but it
-is not implemented yet. Do not configure `relift mcp` in Claude Desktop.
+`relift mcp` starts a read-only Model Context Protocol server on stdin/stdout.
+It speaks newline-delimited JSON-RPC 2.0 and supports protocol versions
+`2024-11-05`, `2025-03-26`, and `2025-06-18`. Diagnostics go to stderr; stdout
+carries protocol messages only.
+
+Tools:
+
+| Tool | Purpose |
+|------|---------|
+| `relift_capabilities` | Version, filesystems, safety policy, limitations |
+| `relift_devices` | Enumerate volumes and readable disks |
+| `relift_doctor` | Self-tests for hashing, carving, storage, raw access |
+| `relift_formats` | Registered carve formats and count |
+| `relift_scan` | Read-only scan into a session |
+| `relift_list` | Filter and page candidates |
+| `relift_session_info` | Session header and candidate count |
+| `relift_recover` | Dry run by default; writing needs `dry_run:false` + `confirm:true` |
+| `relift_image` | Create a verified image; raw devices need `confirm:true` |
+| `relift_partitions` | MBR/GPT/APM table and filesystem probe |
+
+Safety gates enforced by the server:
+
+- raw-device operations require `allow_raw_device: true`;
+- recovery defaults to `dry_run: true` and refuses to write without
+  `confirm: true`;
+- imaging a raw device requires `confirm: true`;
+- destination separation remains enforced by `relift-core`.
+
+Example Claude Desktop or compatible MCP client configuration (Windows path
+shown; use the real absolute path):
+
+```json
+{
+  "mcpServers": {
+    "relift": {
+      "command": "C:\\\\path\\\\to\\\\relift.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 
 ## Limitations agents must communicate
 

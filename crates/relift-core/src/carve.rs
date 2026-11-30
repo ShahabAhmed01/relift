@@ -1268,6 +1268,24 @@ const MARKERS: &[Marker] = &[
     },
 ];
 
+/// Every registered carve format, sorted and de-duplicated.
+///
+/// This is the public, machine-readable view of [`MARKERS`]. It is used by the
+/// MCP server and by documentation checks. A registered format is not a
+/// guarantee: a candidate is only emitted when the matching validator accepts
+/// the structure it finds.
+pub fn registered_formats() -> Vec<&'static str> {
+    let mut formats: Vec<&'static str> = MARKERS.iter().map(|m| m.format).collect();
+    formats.sort_unstable();
+    formats.dedup();
+    formats
+}
+
+/// Number of distinct registered carve formats.
+pub fn registered_format_count() -> usize {
+    registered_formats().len()
+}
+
 /// The overlap between consecutive scan chunks, in bytes.
 ///
 /// It is derived from the longest registered signature so that a signature

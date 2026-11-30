@@ -60,9 +60,11 @@ are supported directly.
 
 Stop using it. If it is clicking, beeping, disconnecting, or returning repeated
 read errors, consider professional recovery. Relift's `image` command can
-resume from durable checkpoints, but it does not provide unreadable-sector
-maps, retries, or multi-pass recovery. Image to a different physical volume
-before scanning when the device is stable enough to read.
+resume from durable checkpoints, retry unreadable sectors, re-read still-bad
+ranges with `--retry-passes`, and export a ddrescue-compatible mapfile. It does
+not import an existing ddrescue mapfile or implement the full trim/scrape state
+machine. Image to a different physical volume before scanning when the device
+is stable enough to read.
 
 ### Can I pause or resume a scan?
 

@@ -21,11 +21,12 @@ This roadmap lists open work only. The authoritative support and release gaps ar
 ## Priority 3: Product scope
 
 - Add checkpoint-based scan resume.
-- Add unreadable-range tracking, bounded retries, multi-pass imaging, and
-  ddrescue map interoperability (prefix checkpoint resume is implemented).
+- Add ddrescue mapfile import and full trim/scrape passes (retries, retry
+  passes, and mapfile export are implemented).
 - Consider E01/AFF4/VHD/VMDK/QCOW2/DMG input after format-specific validation.
 - Add additional carvers only with structural validation and deterministic fixtures.
 - Consider GUI report export, pause/resume, accessibility review, and large-result testing.
-- Reassess TUI or MCP work only when there is a concrete supported use case.
+- MCP is implemented over stdio (`relift mcp`). Reassess a TUI only when there
+  is a concrete supported use case.
 
 Do not represent a roadmap item as implemented until its tests and evidence are added to the support matrix and verification record.

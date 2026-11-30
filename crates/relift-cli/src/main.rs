@@ -29,6 +29,7 @@ use relift_core::{SCHEMA_VERSION, VERSION};
 use serde::Serialize;
 
 mod config;
+mod mcp;
 
 /// Stable process exit codes. These are part of the CLI contract and are
 /// documented in `docs/CLI.md`.
@@ -245,6 +246,10 @@ struct ImageArgs {
     /// Number of retries for a read that fails before marking a sector bad.
     #[arg(long, default_value = "3")]
     retries: u32,
+
+    /// Extra passes over still-unreadable ranges after the copy finishes.
+    #[arg(long, default_value = "2")]
+    retry_passes: u32,
 
     /// Write a ddrescue-compatible mapfile recording good/bad sectors.
     #[arg(long, value_name = "FILE")]
@@ -545,6 +550,7 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
         verify: !args.no_verify,
         resume: args.resume,
         retries: args.retries,
+        retry_passes: args.retry_passes,
         mapfile: args.mapfile,
         ..ImageOptions::default()
     };
@@ -577,6 +583,13 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
                 "bad_sectors: {} runs, {} bytes unrecovered",
                 result.bad_runs,
                 human_bytes(result.bad_bytes)
+            );
+        }
+        if result.recovered_bytes > 0 {
+            println!(
+                "recovered: {} during {} retry pass(es)",
+                human_bytes(result.recovered_bytes),
+                args.retry_passes
             );
         }
         if let Some(mapfile) = &result.mapfile_path {
@@ -1260,28 +1273,16 @@ fn cmd_self_update(args: SelfUpdateArgs, json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
-fn cmd_mcp(args: McpArgs, json: bool) -> anyhow::Result<u8> {
-    // MCP server is a planned feature (tracked in docs/GAP_REPORT.md). This
-    // build intentionally ships with no network/MCP server to keep Relift
-    // offline-by-default and auditable. The command reports the planned
-    // configuration instead of opening a listener.
-    let result = serde_json::json!({
-        "transport": args.transport,
-        "listen": args.listen,
-        "available": false,
-        "planned": true,
-        "note": "MCP server not yet implemented; see docs/GAP_REPORT.md. Relift remains offline-by-default.",
-    });
-    if json {
-        print_json(&result)?;
-    } else {
-        println!("transport:     {}", args.transport);
-        println!("listen:        {}", args.listen);
-        println!("available:     no");
-        println!("planned:       yes");
-        println!("note:          MCP server not yet implemented; Relift stays offline-by-default.");
+fn cmd_mcp(args: McpArgs, _json: bool) -> anyhow::Result<u8> {
+    if args.transport != "stdio" {
+        eprintln!(
+            "relift: unsupported MCP transport {:?}; only \"stdio\" is implemented \
+             (--listen {} is reserved for a future TCP transport)",
+            args.transport, args.listen
+        );
+        return Ok(EXIT_USAGE);
     }
-    Ok(EXIT_OK)
+    mcp::serve(&args.transport, &args.listen)
 }
 
 fn cmd_list(args: ListArgs, json: bool, config: &config::Config) -> anyhow::Result<u8> {
@@ -1520,7 +1521,7 @@ fn print_recovery_summary(summary: &RecoverySummary) {
     }
 }
 
-fn parse_confidence(value: &str) -> anyhow::Result<ConfidenceLabel> {
+pub(crate) fn parse_confidence(value: &str) -> anyhow::Result<ConfidenceLabel> {
     match value.trim().to_ascii_lowercase().as_str() {
         "verified" => Ok(ConfidenceLabel::Verified),
         "likely" => Ok(ConfidenceLabel::Likely),
@@ -1533,7 +1534,7 @@ fn parse_confidence(value: &str) -> anyhow::Result<ConfidenceLabel> {
     }
 }
 
-fn parse_bytes(value: &str, what: &str) -> anyhow::Result<u64> {
+pub(crate) fn parse_bytes(value: &str, what: &str) -> anyhow::Result<u64> {
     let text = value.trim();
     let (digits, multiplier) = match text.rsplit_once(['K', 'k', 'M', 'm', 'G', 'g']) {
         Some((digits, suffix)) => {

@@ -1,0 +1,816 @@
+//! Read-only Model Context Protocol (MCP) server over stdio.
+//!
+//! The server speaks newline-delimited JSON-RPC 2.0, as required by the MCP
+//! stdio transport. Nothing is ever printed to stdout except protocol
+//! messages; diagnostics go to stderr.
+//!
+//! Safety is enforced here as well as in the core:
+//! * sources are always opened read-only;
+//! * a raw device requires `allow_raw_device: true`, which an agent should only
+//!   set after the human confirms the device path;
+//! * recovery is a dry run unless `dry_run: false` and `confirm: true`;
+//! * imaging a raw device requires `confirm: true`;
+//! * destination separation is still enforced by `relift-core`.
+
+use std::io::{BufRead, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context};
+use relift_core::carve::{registered_format_count, registered_formats};
+use relift_core::devices::{doctor, list_devices};
+use relift_core::filter::CandidateFilter;
+use relift_core::imaging::{create_image, ImageOptions};
+use relift_core::partitions::read_partition_table;
+use relift_core::recover::{confidence_rank, run_recovery, RecoverOptions};
+use relift_core::scan::{run_scan, ScanRequest};
+use relift_core::session::{load_header, CandidateReader, ManualVolume};
+use relift_core::source::{open_source, ReadOnlySource, SourceKind};
+use relift_core::{SCHEMA_VERSION, VERSION};
+use serde_json::{json, Value};
+
+use crate::{parse_bytes, parse_confidence};
+
+const SUPPORTED_PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+const LATEST_PROTOCOL: &str = "2025-06-18";
+
+/// Serve MCP requests until stdin closes.
+pub(crate) fn serve(transport: &str, listen: &str) -> anyhow::Result<u8> {
+    if transport != "stdio" {
+        bail!(
+            "unsupported MCP transport {transport:?}; only \"stdio\" is implemented. \
+             Point the client at the relift process and let it use stdin/stdout. \
+             (--listen {listen} is reserved for a future TCP transport.)"
+        );
+    }
+    eprintln!("relift MCP server {VERSION} (stdio) ready");
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    for line in stdin.lock().lines() {
+        let line = line.context("read MCP request")?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(response) = handle_line(trimmed) {
+            serde_json::to_writer(&mut out, &response).context("serialize MCP response")?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+        }
+    }
+    Ok(0)
+}
+
+/// Handle one JSON-RPC line. Returns `None` for notifications.
+fn handle_line(line: &str) -> Option<Value> {
+    let request: Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(error) => {
+            return Some(error_response(
+                Value::Null,
+                -32700,
+                &format!("parse error: {error}"),
+            ))
+        }
+    };
+    let id = request.get("id").cloned();
+    let method = match request.get("method").and_then(Value::as_str) {
+        Some(method) => method,
+        None => {
+            return id.map(|id| error_response(id, -32600, "invalid request: missing method"));
+        }
+    };
+    // Notifications (including notifications/initialized and
+    // notifications/cancelled) never receive a response.
+    let id = id?;
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+    let outcome = match method {
+        "initialize" => Ok(initialize(&params)),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => call_tool(&params),
+        "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+        "resources/read" => read_resource(&params),
+        other => Err(McpError::method_not_found(other)),
+    };
+    Some(match outcome {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(error) => error_response(id, error.code, &error.message),
+    })
+}
+
+struct McpError {
+    code: i64,
+    message: String,
+}
+
+impl McpError {
+    fn invalid_params(message: impl Into<String>) -> Self {
+        Self {
+            code: -32602,
+            message: message.into(),
+        }
+    }
+
+    fn method_not_found(method: &str) -> Self {
+        Self {
+            code: -32601,
+            message: format!("method not found: {method}"),
+        }
+    }
+}
+
+fn error_response(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+fn initialize(params: &Value) -> Value {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(LATEST_PROTOCOL);
+    let protocol = if SUPPORTED_PROTOCOLS.contains(&requested) {
+        requested
+    } else {
+        LATEST_PROTOCOL
+    };
+    json!({
+        "protocolVersion": protocol,
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "listChanged": false }
+        },
+        "serverInfo": {
+            "name": "relift",
+            "title": "Relift read-only recovery engine",
+            "version": VERSION
+        },
+        "instructions": "Relift recovers deleted files from disk images and raw devices. \
+            Scanning is read-only. Start with relift_scan, inspect results with relift_list, \
+            then run relift_recover with dry_run=true (the default) and show the plan to the \
+            human. Only call relift_recover with dry_run=false and confirm=true after the \
+            human approves the destination and selection. Never recover onto the source \
+            device."
+    })
+}
+
+fn call_tool(params: &Value) -> Result<Value, McpError> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| McpError::invalid_params("tools/call requires a tool name"))?;
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !arguments.is_object() {
+        return Err(McpError::invalid_params(
+            "tools/call arguments must be a JSON object",
+        ));
+    }
+    Ok(match dispatch_tool(name, &arguments) {
+        Ok(value) => tool_success(value),
+        Err(error) => tool_failure(&error),
+    })
+}
+
+fn tool_success(value: Value) -> Value {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
+    let mut result = json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    });
+    if value.is_object() {
+        result["structuredContent"] = value;
+    }
+    result
+}
+
+fn tool_failure(error: &anyhow::Error) -> Value {
+    let message = format!("{error:#}");
+    json!({
+        "content": [{ "type": "text", "text": format!("relift error: {message}") }],
+        "structuredContent": {
+            "error": message,
+            "kind": error_kind(error)
+        },
+        "isError": true
+    })
+}
+
+fn error_kind(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<relift_core::error::Error>() {
+        Some(relift_core::error::Error::UnsafeDestination(_)) => "unsafe_destination",
+        Some(relift_core::error::Error::SourceMismatch(_)) => "source_mismatch",
+        Some(relift_core::error::Error::Cancelled) => "cancelled",
+        Some(_) => "runtime",
+        None => "invalid_request",
+    }
+}
+
+fn dispatch_tool(name: &str, args: &Value) -> anyhow::Result<Value> {
+    match name {
+        "relift_capabilities" => Ok(capabilities()),
+        "relift_devices" => Ok(serde_json::to_value(list_devices())?),
+        "relift_doctor" => Ok(serde_json::to_value(doctor())?),
+        "relift_formats" => Ok(json!({
+            "count": registered_format_count(),
+            "formats": registered_formats(),
+            "note": "A registered format is not a guarantee. Candidates are emitted only when the \
+                     format-specific structural validator accepts them."
+        })),
+        "relift_scan" => tool_scan(args),
+        "relift_list" => tool_list(args),
+        "relift_session_info" => tool_session_info(args),
+        "relift_recover" => tool_recover(args),
+        "relift_image" => tool_image(args),
+        "relift_partitions" => tool_partitions(args),
+        other => bail!("unknown tool {other:?}; call tools/list to discover available tools"),
+    }
+}
+
+fn capabilities() -> Value {
+    json!({
+        "tool": "relift",
+        "version": VERSION,
+        "schema_version": SCHEMA_VERSION,
+        "mcp_protocols": SUPPORTED_PROTOCOLS,
+        "filesystems": ["ntfs", "fat12/16/32", "exfat", "ext2/3/4", "hfs+", "apfs", "btrfs", "xfs"],
+        "carve_formats": registered_format_count(),
+        "safety": {
+            "source_access": "read-only",
+            "destination_rule": "recovery output must be on a different physical volume; enforced by relift-core",
+            "recover_default": "dry_run",
+            "recover_write_gate": "dry_run=false requires confirm=true",
+            "raw_device_gate": "scan, recover and image require allow_raw_device=true for a raw device",
+            "raw_image_gate": "imaging a raw device additionally requires confirm=true"
+        },
+        "limitations": [
+            "SSD TRIM normally makes deleted content unrecoverable",
+            "full-format or overwritten sectors cannot be recovered",
+            "BitLocker/LUKS/FileVault need credentials; Relift does not crack encryption",
+            "fragmented files may be partial; confidence reflects the evidence",
+            "validation evidence currently comes from deterministic synthetic fixtures, not real media"
+        ]
+    })
+}
+
+fn tool_scan(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let session = required_str(args, "session")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "scan")?;
+
+    let mode = optional_str(args, "mode").unwrap_or("quick");
+    if !mode.eq_ignore_ascii_case("quick") && !mode.eq_ignore_ascii_case("deep") {
+        bail!("mode must be \"quick\" or \"deep\"");
+    }
+    let mut request = ScanRequest::new(session);
+    request.include_live = optional_bool(args, "include_live").unwrap_or(false);
+    request.carve =
+        optional_bool(args, "carve").unwrap_or(false) || mode.eq_ignore_ascii_case("deep");
+    request.max_candidates = optional_u64(args, "max_candidates")
+        .unwrap_or(1_000_000)
+        .clamp(1, usize::MAX as u64) as usize;
+    request.resume = optional_bool(args, "resume").unwrap_or(false);
+    request.manual_volume = match (optional_str(args, "offset"), optional_str(args, "length")) {
+        (Some(offset), Some(length)) => Some(ManualVolume {
+            offset: parse_bytes(offset, "offset")?,
+            length: parse_bytes(length, "length")?,
+        }),
+        (None, None) => None,
+        _ => bail!("offset and length must be supplied together"),
+    };
+
+    let mut progress = |_progress: relift_core::scan::ScanProgress| {};
+    let header = run_scan(src.as_ref(), &request, &mut progress)?;
+    Ok(json!({
+        "session": session,
+        "status": header.status,
+        "source": header.source,
+        "filesystems": header.filesystems,
+        "summary": header.summary,
+        "warnings": header.warnings,
+        "schema": header.schema
+    }))
+}
+
+fn tool_list(args: &Value) -> anyhow::Result<Value> {
+    let session = required_str(args, "session")?;
+    let limit = optional_u64(args, "limit").unwrap_or(100).clamp(1, 1000) as usize;
+    let offset = optional_u64(args, "offset").unwrap_or(0);
+    let min_confidence = optional_str(args, "min_confidence")
+        .map(parse_confidence)
+        .transpose()?;
+    let filter = CandidateFilter::parse_all(&optional_str_array(args, "filter")?)?;
+
+    let mut reader = CandidateReader::open(session)?;
+    let mut total = 0u64;
+    let mut shown = Vec::new();
+    while let Some(candidate) = reader.next_candidate() {
+        let candidate = candidate?;
+        if let Some(minimum) = min_confidence {
+            if confidence_rank(candidate.confidence.label) < confidence_rank(minimum) {
+                continue;
+            }
+        }
+        if filter
+            .as_ref()
+            .is_some_and(|filter| !filter.matches(&candidate))
+        {
+            continue;
+        }
+        if total >= offset && shown.len() < limit {
+            shown.push(serde_json::to_value(&candidate)?);
+        }
+        total = total.saturating_add(1);
+    }
+    Ok(json!({
+        "session": session,
+        "total_matching": total,
+        "offset": offset,
+        "shown": shown.len(),
+        "has_more": total > offset.saturating_add(shown.len() as u64),
+        "candidates": shown
+    }))
+}
+
+fn tool_session_info(args: &Value) -> anyhow::Result<Value> {
+    let session = required_str(args, "session")?;
+    let header = load_header(session)?;
+    let mut reader = CandidateReader::open(session)?;
+    let mut candidate_count = 0u64;
+    while let Some(candidate) = reader.next_candidate() {
+        candidate?;
+        candidate_count = candidate_count.saturating_add(1);
+    }
+    Ok(json!({
+        "header": header,
+        "candidate_count": candidate_count
+    }))
+}
+
+fn tool_recover(args: &Value) -> anyhow::Result<Value> {
+    let dry_run = optional_bool(args, "dry_run").unwrap_or(true);
+    if !dry_run && !optional_bool(args, "confirm").unwrap_or(false) {
+        bail!(
+            "recover with dry_run=false writes files; pass confirm=true only after the human \
+             approves the destination and selection"
+        );
+    }
+    let session = required_str(args, "session")?;
+    let destination = required_str(args, "dest")?;
+    let header = load_header(session)?;
+    let source_path = optional_str(args, "source")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&header.source.path));
+    let src = open_source(&source_path)?;
+    gate_raw_device(src.as_ref(), args, "recover")?;
+
+    let mut options = RecoverOptions::new(destination);
+    options.dry_run = dry_run;
+    options.verify = optional_bool(args, "verify").unwrap_or(true);
+    options.min_confidence = optional_str(args, "min_confidence")
+        .map(parse_confidence)
+        .transpose()?;
+    options.ids = optional_u64_array(args, "ids")?.map(|ids| ids.into_iter().collect());
+    options.filter = CandidateFilter::parse_all(&optional_str_array(args, "filter")?)?;
+
+    let mut progress = |_progress: relift_core::recover::RecoveryProgress| {};
+    let summary = run_recovery(Path::new(session), src.as_ref(), &options, &mut progress)?;
+    Ok(serde_json::to_value(summary)?)
+}
+
+fn tool_image(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let destination = required_str(args, "dest")?;
+    let src = open_source(source)?;
+    let is_raw = src.identity().kind == SourceKind::RawDevice;
+    gate_raw_device(src.as_ref(), args, "image")?;
+    if is_raw && !optional_bool(args, "confirm").unwrap_or(false) {
+        bail!(
+            "imaging a raw device requires confirm=true only after the human confirms the \
+             device path and the destination volume"
+        );
+    }
+    let options = ImageOptions {
+        verify: optional_bool(args, "verify").unwrap_or(true),
+        retries: optional_u64(args, "retries").unwrap_or(3).min(100) as u32,
+        retry_passes: optional_u64(args, "retry_passes").unwrap_or(2).min(100) as u32,
+        mapfile: optional_str(args, "mapfile").map(PathBuf::from),
+        ..ImageOptions::default()
+    };
+    let mut progress = |_done: u64, _total: u64| {};
+    let result = create_image(
+        src.as_ref(),
+        Path::new(destination),
+        &options,
+        &mut progress,
+    )?;
+    Ok(serde_json::to_value(result)?)
+}
+
+fn tool_partitions(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "partitions")?;
+    let table = read_partition_table(src.as_ref())?;
+    Ok(serde_json::to_value(table)?)
+}
+
+fn gate_raw_device(src: &dyn ReadOnlySource, args: &Value, operation: &str) -> anyhow::Result<()> {
+    if src.identity().kind == SourceKind::RawDevice
+        && !optional_bool(args, "allow_raw_device").unwrap_or(false)
+    {
+        bail!(
+            "{operation} source is a raw device. Relift opens it read-only, but pass \
+             allow_raw_device=true only after the human confirms the exact device path, that \
+             it is the intended evidence device, and that it is not mounted."
+        );
+    }
+    Ok(())
+}
+
+fn resource_definitions() -> Value {
+    json!([
+        {
+            "uri": "relift://capabilities",
+            "name": "Relift capabilities",
+            "description": "Version, supported filesystems, carve-format count and safety policy.",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "relift://formats",
+            "name": "Relift carve formats",
+            "description": "Every registered signature-carving format.",
+            "mimeType": "application/json"
+        }
+    ])
+}
+
+fn read_resource(params: &Value) -> Result<Value, McpError> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| McpError::invalid_params("resources/read requires a uri"))?;
+    let value = match uri {
+        "relift://capabilities" => capabilities(),
+        "relift://formats" => json!({
+            "count": registered_format_count(),
+            "formats": registered_formats()
+        }),
+        other => {
+            return Err(McpError::invalid_params(format!(
+                "unknown resource {other:?}; call resources/list to discover available resources"
+            )))
+        }
+    };
+    let text = serde_json::to_string_pretty(&value)
+        .map_err(|error| McpError::invalid_params(format!("serialize resource: {error}")))?;
+    Ok(json!({
+        "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+    }))
+}
+
+fn optional_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+fn optional_bool(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+
+fn optional_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(Value::as_u64)
+}
+
+fn required_str<'a>(args: &'a Value, key: &str) -> anyhow::Result<&'a str> {
+    optional_str(args, key)
+        .ok_or_else(|| anyhow::anyhow!("missing required string argument {key:?}"))
+}
+
+fn optional_str_array(args: &Value, key: &str) -> anyhow::Result<Vec<String>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow::anyhow!("{key} must contain only strings"))
+            })
+            .collect(),
+        Some(_) => bail!("{key} must be an array of strings"),
+    }
+}
+
+fn optional_u64_array(args: &Value, key: &str) -> anyhow::Result<Option<Vec<u64>>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                ids.push(
+                    item.as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("{key} must contain only integers"))?,
+                );
+            }
+            Ok(Some(ids))
+        }
+        Some(_) => bail!("{key} must be an array of integers"),
+    }
+}
+
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        tool(
+            "relift_capabilities",
+            "Report Relift version, supported filesystems, carve-format count, safety policy and known limitations.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool(
+            "relift_devices",
+            "List volumes and readable disks exposed by the operating system. Read-only.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool(
+            "relift_doctor",
+            "Run Relift self-tests for hashing, carving, storage and raw access.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool(
+            "relift_formats",
+            "List every registered signature-carving format and its count.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool(
+            "relift_scan",
+            "Scan a disk image or raw device read-only and persist deleted-file candidates in a session directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Disk image or raw device path." },
+                    "session": { "type": "string", "description": "New or empty session directory." },
+                    "mode": { "type": "string", "enum": ["quick", "deep"], "default": "quick" },
+                    "carve": { "type": "boolean", "default": false, "description": "Enable signature carving. deep implies true." },
+                    "include_live": { "type": "boolean", "default": false, "description": "Include files that are not marked deleted." },
+                    "max_candidates": { "type": "integer", "minimum": 1, "default": 1000000 },
+                    "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length." },
+                    "length": { "type": "string", "description": "Manual volume length, for example 512MiB. Requires offset." },
+                    "resume": { "type": "boolean", "default": false },
+                    "allow_raw_device": { "type": "boolean", "default": false, "description": "Required for a raw device, after human confirmation." }
+                },
+                "required": ["source", "session"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_list",
+            "Page through candidates in a session with confidence and path/extension filters.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "min_confidence": { "type": "string", "enum": ["verified", "likely", "partial", "unverified"] },
+                    "filter": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Filter expressions such as ext:jpg,png, format:pdf, name:IMG_, path:DCIM."
+                    }
+                },
+                "required": ["session"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_session_info",
+            "Read a session header and count its candidates.",
+            json!({
+                "type": "object",
+                "properties": { "session": { "type": "string" } },
+                "required": ["session"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_recover",
+            "Recover selected candidates. Dry run by default; writing requires dry_run=false and confirm=true.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "dest": { "type": "string", "description": "Recovery directory on a different physical volume." },
+                    "source": { "type": "string", "description": "Override the source recorded in the session." },
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm": { "type": "boolean", "default": false, "description": "Required when dry_run is false." },
+                    "verify": { "type": "boolean", "default": true },
+                    "ids": { "type": "array", "items": { "type": "integer" } },
+                    "min_confidence": { "type": "string", "enum": ["verified", "likely", "partial", "unverified"] },
+                    "filter": { "type": "array", "items": { "type": "string" } },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["session", "dest"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_image",
+            "Copy a source to a new image file with SHA-256 manifest and optional ddrescue-compatible mapfile.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "dest": { "type": "string" },
+                    "verify": { "type": "boolean", "default": true },
+                    "retries": { "type": "integer", "minimum": 0, "maximum": 100, "default": 3 },
+                    "retry_passes": { "type": "integer", "minimum": 0, "maximum": 100, "default": 2, "description": "Extra passes over still-unreadable ranges." },
+                    "mapfile": { "type": "string", "description": "Write a ddrescue-compatible mapfile here." },
+                    "allow_raw_device": { "type": "boolean", "default": false },
+                    "confirm": { "type": "boolean", "default": false, "description": "Required for a raw-device source." }
+                },
+                "required": ["source", "dest"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_partitions",
+            "Read the MBR/GPT/APM partition table and probe filesystems. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+    ]
+}
+
+fn tool(name: &str, description: &str, input_schema: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(id: u64, method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    #[test]
+    fn initialize_negotiates_a_supported_protocol() {
+        let response = handle_line(
+            &request(
+                1,
+                "initialize",
+                json!({ "protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }),
+            )
+            .to_string(),
+        )
+        .expect("initialize must respond");
+        assert_eq!(response["result"]["protocolVersion"], "2024-11-05");
+        assert_eq!(response["result"]["serverInfo"]["name"], "relift");
+        assert!(response["result"]["capabilities"]["tools"].is_object());
+    }
+
+    #[test]
+    fn unknown_protocol_falls_back_to_latest() {
+        let response = handle_line(
+            &request(1, "initialize", json!({ "protocolVersion": "1999-01-01" })).to_string(),
+        )
+        .unwrap();
+        assert_eq!(response["result"]["protocolVersion"], LATEST_PROTOCOL);
+    }
+
+    #[test]
+    fn notifications_get_no_response() {
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        assert!(handle_line(&notification.to_string()).is_none());
+    }
+
+    #[test]
+    fn unknown_method_is_a_protocol_error() {
+        let response = handle_line(&request(7, "does/not/exist", json!({})).to_string()).unwrap();
+        assert_eq!(response["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn tools_list_exposes_ten_schemas() {
+        let response = handle_line(&request(2, "tools/list", json!({})).to_string()).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10);
+        for tool in tools {
+            assert!(tool["name"].is_string());
+            assert_eq!(tool["inputSchema"]["type"], "object");
+        }
+    }
+
+    #[test]
+    fn formats_tool_matches_the_core_registry() {
+        let response = handle_line(
+            &request(
+                3,
+                "tools/call",
+                json!({ "name": "relift_formats", "arguments": {} }),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(response["result"]["isError"], false);
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(
+            structured["count"].as_u64().unwrap() as usize,
+            registered_format_count()
+        );
+        assert!(registered_format_count() >= 153);
+    }
+
+    #[test]
+    fn recover_refuses_to_write_without_confirmation() {
+        let response = handle_line(
+            &request(
+                4,
+                "tools/call",
+                json!({
+                    "name": "relift_recover",
+                    "arguments": {
+                        "session": "does-not-exist",
+                        "dest": "also-does-not-exist",
+                        "dry_run": false
+                    }
+                }),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(response["result"]["isError"], true);
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("confirm=true"), "unexpected error: {text}");
+    }
+
+    #[test]
+    fn recover_dry_run_is_the_default() {
+        let response = handle_line(
+            &request(
+                5,
+                "tools/call",
+                json!({
+                    "name": "relift_recover",
+                    "arguments": { "session": "does-not-exist", "dest": "also-does-not-exist" }
+                }),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        // The failure is about the missing session, not about a write gate.
+        assert_eq!(response["result"]["isError"], true);
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!text.contains("confirm=true"), "unexpected gate: {text}");
+    }
+
+    #[test]
+    fn resources_are_listed_and_readable() {
+        let list = handle_line(&request(6, "resources/list", json!({})).to_string()).unwrap();
+        let resources = list["result"]["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 2);
+        let read = handle_line(
+            &request(
+                7,
+                "resources/read",
+                json!({ "uri": "relift://capabilities" }),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(text.contains("read-only"));
+    }
+
+    #[test]
+    fn malformed_json_is_a_parse_error() {
+        let response = handle_line("{not json").unwrap();
+        assert_eq!(response["error"]["code"], -32700);
+    }
+}

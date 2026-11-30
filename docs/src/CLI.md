@@ -106,8 +106,9 @@ The session's recorded options (carving, live entries, volume selection, manual
 range, candidate limit) are reused. The source is re-opened read-only and its
 size and sampled fingerprint must match the session, otherwise resume is
 refused with exit code 4. Live pause/resume is not supported. Interrupted image
-copies can continue with `relift image --resume`; unreadable-sector retries and
-multi-pass recovery are not implemented.
+copies can continue with `relift image --resume`; a normal image run retries
+unreadable sectors and re-reads still-bad ranges with `--retry-passes`, but
+resume does not re-run those passes.
 
 ### `relift list`
 
@@ -219,8 +220,10 @@ revalidates the source identity and checks the saved image prefix against the
 current source bytes before continuing. This re-reads the checkpointed prefix.
 Checkpoints are synced every 256 MiB by default; an interruption may require
 recopying bytes since the last checkpoint. `--resume` only applies to a Relift
-partial image and its matching map file. It does not retry unreadable sectors
-or provide ddrescue-style multi-pass recovery.
+partial image and its matching map file. A normal run retries unreadable
+sectors and re-reads still-bad ranges with `--retry-passes`; resume does not
+re-run those passes. Relift does not import an existing ddrescue mapfile or
+implement the full trim/scrape state machine.
 
 ### `relift doctor`
 
@@ -305,10 +308,35 @@ These commands inspect container metadata only. They do not make a container
 scannable through `relift scan`; several formats and virtual-disk readers remain
 incomplete. Convert the input to a raw image before scanning.
 
-### `relift self-update` and `relift mcp`
+### `relift mcp`
 
-These are status stubs. `self-update` does not query or install releases, and
-`mcp` does not start a server.
+Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
+2.0, supports MCP protocol versions `2024-11-05`, `2025-03-26`, and
+`2025-06-18`, and exposes ten tools: `relift_capabilities`, `relift_devices`,
+`relift_doctor`, `relift_formats`, `relift_scan`, `relift_list`,
+`relift_session_info`, `relift_recover`, `relift_image`, and
+`relift_partitions`.
+
+```json
+{
+  "mcpServers": {
+    "relift": {
+      "command": "/usr/local/bin/relift",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Safety gates are part of the protocol, not just documentation: raw-device
+operations require `allow_raw_device: true`; recovery is a dry run unless
+`dry_run: false` and `confirm: true` are both supplied; imaging a raw device
+requires `confirm: true`. `relift-core` still enforces destination separation.
+Only `stdio` is implemented; `--transport tcp` exits with code 2.
+
+### `relift self-update`
+
+This command is a status stub. It does not query or install releases.
 
 ## Exit codes
 
@@ -328,7 +356,8 @@ The following options and services are not part of the current CLI:
 - `--mode formatted`, `--mode lost-partition`
 - `--quiet`, `--dry-run` on `scan`
 - `--preserve-paths`, `--preserve-times`, `--on-conflict` on `recover`
-- `--map`, `--passes`, `--rate-limit` on `image`
+- `--map`, `--rate-limit` on `image`, and ddrescue mapfile import
 - Filter expressions: `mime:`, `size:`, `date:`, `conf:`, `hash:`
 - JSON Schema files (`docs/schemas/`)
-- Bad-sector-aware image maps, retry passes, and ddrescue map import/export
+- Full ddrescue trim/scrape state machine (retries, retry passes, and mapfile
+  export are implemented)

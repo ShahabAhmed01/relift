@@ -7,6 +7,7 @@
 
 ## User Guides
 - [CLI Reference](CLI.md)
+- [MCP Server](mcp.md)
 - [GUI Usage](GUI.md)
 - [Filesystem Support](filesystems.md)
 - [Supported Formats](formats.md)

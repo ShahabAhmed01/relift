@@ -90,7 +90,7 @@ retracted or corrected when the code or tests no longer support it.
 | ID | Claim | Status | Location |
 |---|---|---|---|
 | G1 | E01/AFF4/VHD/VMDK/QCOW2/DMG container support | Not implemented; convert to raw first | `docs/src/GAP_REPORT.md` |
-| G2 | Bad-sector map, retry passes, and ddrescue map interoperability | Not implemented; prefix resume does not salvage unreadable sectors | `docs/src/GAP_REPORT.md` |
+| G2 | ddrescue mapfile import and full trim/scrape passes | Not implemented; retries, retry passes, and mapfile export are implemented | `docs/src/GAP_REPORT.md` |
 | G3 | TUI (ratatui) | Not implemented | `docs/src/GAP_REPORT.md` |
 | G4 | RAID assembly | Not implemented | `docs/src/GAP_REPORT.md` |
 | G5 | Encryption unlock (BitLocker/LUKS/VeraCrypt/FileVault) | Not implemented | `docs/src/GAP_REPORT.md` |

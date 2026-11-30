@@ -21,6 +21,12 @@ This replaces the original planning draft, which described features that were no
 
 ## Deferred product work
 
-Checkpoint resume for scans is implemented at volume granularity. Multi-pass imaging maps, GUI report export, and additional image/container formats remain unimplemented. Any new carver or filesystem parser needs deterministic fixtures and a documented evidence level. TUI and MCP support remain deferred.
+Checkpoint resume for scans is implemented at volume granularity. The MCP
+server is implemented over stdio. Imaging retries bad sectors, runs bounded
+retry passes, and exports a ddrescue-compatible mapfile; mapfile import and the
+full trim/scrape state machine remain unimplemented. GUI report export and
+additional image/container formats remain unimplemented. Any new carver or
+filesystem parser needs deterministic fixtures and a documented evidence
+level. TUI support remains deferred.
 
 Do not run scans or recovery against a person's physical device without their explicit confirmation of source and destination. Always start with a dry run and keep recovery output on a different physical volume.

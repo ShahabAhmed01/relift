@@ -44,8 +44,10 @@ deliberate, and tracked.
   DMG/UDIF must be converted to raw before scanning.
 - Imaging can resume from a versioned JSONL checkpoint map at durable prefix
   boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
-  after interruption. Bad-sector retries, unreadable-range maps, multi-pass
-  recovery, and ddrescue mapfile import/export are not implemented.
+  after interruption. Unreadable sectors are retried, still-bad ranges are
+  re-read with `--retry-passes`, and a ddrescue-compatible mapfile can be
+  exported. Importing an existing ddrescue mapfile and the full trim/scrape
+  state machine are not implemented.
 
 ## Platform gaps
 

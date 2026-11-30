@@ -101,7 +101,8 @@ changes, so this table cannot drift silently.
 | Destination safety | ✓ | ✓ | Raw-device same-disk session/recovery destinations are blocked; image-file session, report, image, and recovery output must use a different storage volume |
 | Disk imaging | ✓ | ✗ | CLI only |
 | Lost-partition signature scan | ✓ | ✗ | `relift partitions-scan`; estimated candidates for review, no table repair |
-| Bad-sector map, retry passes, ddrescue map import/export | ✗ | ✗ | Unreadable reads stop the current run; use a dedicated bad-sector-aware imager for failing media |
+| Bad-sector retries and retry passes | ✓ | ✗ | `--retries` and `--retry-passes`; unreadable ranges are zero-filled |
+| ddrescue mapfile import | ✗ | ✗ | Export is implemented; import is not |
 | TOML config defaults | ✓ | ✗ | `--config` applies to scan, list, and recover; CLI values override config |
 | JSON output | ✓ | ✗ | `--json` |
 | JSON/CSV/HTML reports | ✓ | ✗ | `relift report` |
@@ -111,7 +112,7 @@ changes, so this table cannot drift silently.
 | `relift verify` (SHA-256 audit of recovered files) | ✓ | ✗ | Re-reads outputs against stored hashes |
 | `relift session` (session inspection) | ✓ | ✗ | Full session header and summary |
 | `relift self-update` (update status) | ✓ | ✗ | Offline-by-default; `--check` only |
-| `relift mcp` (MCP server status) | ✓ | ✗ | Planned; offline-by-default |
+| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 10 tools; raw-device and write gates enforced |
 
 ## Known limitations
 

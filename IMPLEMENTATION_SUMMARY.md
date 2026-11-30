@@ -177,11 +177,12 @@ The GUI does not expose several CLI features:
 - Signature sweep: 3.74-4.00 GiB/s (target: >=4 GB/s)
 - Memory: <350 MB RSS for 4 TB scan (target)
 
-## Phase 10: Ecosystem & Community - PLANNED
+## Phase 10: Ecosystem & Community - IN PROGRESS
 
 ### 10.1 MCP Server
-- Read-only recovery tools for AI agents
-- Session query, candidate listing, recovery planning
+- Implemented over stdio (`relift mcp`): 10 read-only tools, resources, and
+  explicit write gates for recovery and raw-device imaging.
+- Session query, candidate listing, recovery planning, and dry-run recovery.
 
 ### 10.2 Plugin Architecture
 - Dynamic carver plugins (Rust/CDylib)

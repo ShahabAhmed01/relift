@@ -30,7 +30,7 @@ current safety instructions take precedence over aspirational alternatives.
 | Other filesystems | Detection only or unsupported | See `docs/src/support-matrix.md` and `docs/src/GAP_REPORT.md` |
 | Carving | Emit only formats with structural validators | Validated formats and unimplemented formats are listed in `docs/src/support-matrix.md` |
 | Container images | Scanning accepts raw images and raw devices | Virtual/forensic image inspection is partial and not integrated with scan; convert supported container images to raw before scanning |
-| In-progress resume | Implemented for scans and CLI imaging; no live pause | `relift scan --resume` uses volume checkpoints. `relift image --resume` verifies the checkpointed output against the current source before continuing; bad-sector retries and multi-pass recovery are not implemented |
+| In-progress resume | Implemented for scans and CLI imaging; no live pause | `relift scan --resume` uses volume checkpoints. `relift image --resume` verifies the checkpointed output against the current source before continuing. Bad-sector retries, retry passes, and mapfile export are implemented; ddrescue map import and full trim/scrape passes are not |
 
 ## Decision records
 
