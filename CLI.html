@@ -403,6 +403,93 @@ table. <code>--session</code> writes a catalog-only session and does not scan fi
 <pre><code class="language-sh">relift partitions image.dd --probe
 relift partitions-scan image.dd --max-bytes 500G --session ./partition-catalog
 </code></pre>
+<h3 id="relift-strings"><a class="header" href="#relift-strings"><code>relift strings</code></a></h3>
+<p>Stream printable ASCII and UTF-16LE strings from an image or raw device with
+absolute byte offsets. Read-only.</p>
+<pre><code class="language-sh">relift strings image.dd --offsets --min-length 8 --limit 0
+relift strings image.dd --utf16_only --offset 1MiB --length 512MiB
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start scanning at this byte offset (supports K/M/G suffixes)</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Stop after this many bytes (default: to end of source)</td></tr>
+<tr><td><code>--min-length &lt;N&gt;</code></td><td>Minimum string length (default: 4)</td></tr>
+<tr><td><code>--max-length &lt;N&gt;</code></td><td>Split strings longer than this (default: 4096)</td></tr>
+<tr><td><code>--ascii_only</code></td><td>Scan only ASCII strings</td></tr>
+<tr><td><code>--utf16_only</code></td><td>Scan only UTF-16LE strings</td></tr>
+<tr><td><code>--offsets</code></td><td>Prefix each line with its byte offset</td></tr>
+<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum hits to print (0 means unlimited; default: 1000)</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-artifacts"><a class="header" href="#relift-artifacts"><code>relift artifacts</code></a></h3>
+<p>Extract unique indicators — email addresses, URLs, IPv4 addresses, MAC
+addresses, payment-card numbers (Luhn-validated), Bitcoin addresses, AWS and
+Google API keys, private keys, and JWTs — each with its first-occurrence offset
+and occurrence count. Read-only.</p>
+<pre><code class="language-sh">relift artifacts image.dd --type email,url,credit_card --limit 500
+relift artifacts image.dd --min-length 8
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start scanning at this byte offset</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Stop after this many bytes</td></tr>
+<tr><td><code>--type &lt;KIND&gt;</code></td><td>Artifact kind to extract (repeatable or comma-separated); omit for all</td></tr>
+<tr><td><code>--min-length &lt;N&gt;</code></td><td>Minimum string length considered (default: 4)</td></tr>
+<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum unique artifacts to keep (default: 10,000)</td></tr>
+</tbody></table>
+</div>
+<p>Known kinds: <code>email</code>, <code>url</code>, <code>ipv4</code>, <code>mac_address</code>, <code>credit_card</code>,
+<code>bitcoin_address</code>, <code>aws_access_key</code>, <code>google_api_key</code>, <code>private_key</code>, <code>jwt</code>.</p>
+<h3 id="relift-hex"><a class="header" href="#relift-hex"><code>relift hex</code></a></h3>
+<p>Hex-dump a byte range of an image or device, capped at 16 MiB per invocation.</p>
+<pre><code class="language-sh">relift hex image.dd --offset 0 --length 256
+relift hex image.dd --offset 0x1000 --length 4K --json
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start offset (supports K/M/G and 0x hex suffixes; default: 0)</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Bytes to dump (supports K/M/G; default: 256, capped at 16 MiB)</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-exif"><a class="header" href="#relift-exif"><code>relift exif</code></a></h3>
+<p>Read EXIF metadata (camera make/model, capture date/time, GPS coordinates,
+pixel dimensions) from a JPEG or TIFF file, or from a byte offset inside an
+image. Read-only.</p>
+<pre><code class="language-sh">relift exif recovered.jpg
+relift exif image.dd --offset 0x1234000 --length 4M --json
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>JPEG/TIFF file or disk image</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Byte offset of the JPEG/TIFF data (default: 0)</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Maximum bytes to read when locating EXIF (default: 4M)</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-timeline"><a class="header" href="#relift-timeline"><code>relift timeline</code></a></h3>
+<p>Build a chronological forensic timeline — one row per timestamp per file
+(created, modified, accessed, deleted) — from a saved scan session. Read-only.</p>
+<pre><code class="language-sh">relift timeline ./session --format csv --out timeline.csv
+relift timeline ./session --format jsonl --include-undated --json
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SESSION&gt;</code></td><td>Session directory produced by <code>relift scan</code></td></tr>
+<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Output format: <code>csv</code> or <code>jsonl</code> (default: <code>csv</code>)</td></tr>
+<tr><td><code>--out &lt;FILE&gt;</code></td><td>Output file (default: stdout)</td></tr>
+<tr><td><code>--include-undated</code></td><td>Include candidates that have no timestamps</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-hash"><a class="header" href="#relift-hash"><code>relift hash</code></a></h3>
+<p>Hash files with MD5, SHA-1, and/or SHA-256, and optionally mark known-good
+matches against an NSRL RDS export or a plain hash list.</p>
+<pre><code class="language-sh">relift hash recovered/ --algorithm md5,sha1,sha256 --recursive
+relift hash recovered/ --nsrl known-good.txt --json
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;PATHS...&gt;</code></td><td>Files or directories to hash</td></tr>
+<tr><td><code>--algorithm &lt;LIST&gt;</code></td><td>Comma-separated algorithms: <code>md5</code>, <code>sha1</code>, <code>sha256</code> (default: <code>sha256</code>)</td></tr>
+<tr><td><code>--recursive</code></td><td>Recurse into directories</td></tr>
+<tr><td><code>--nsrl &lt;FILE&gt;</code></td><td>NSRL RDS export (CSV) or plain list of known-good hashes</td></tr>
+</tbody></table>
+</div>
 <h3 id="relift-info-relift-verify-and-relift-session"><a class="header" href="#relift-info-relift-verify-and-relift-session"><code>relift info</code>, <code>relift verify</code>, and <code>relift session</code></a></h3>
 <p><code>info</code> prints source or session identity information. <code>verify</code> streams the
 recovered outputs and checks their SHA-256 values against the session log;
@@ -419,10 +506,11 @@ incomplete. Convert the input to a raw image before scanning.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
-<code>2025-06-18</code>, and exposes ten tools: <code>relift_capabilities</code>, <code>relift_devices</code>,
-<code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>, <code>relift_list</code>,
-<code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>, and
-<code>relift_partitions</code>.</p>
+<code>2025-06-18</code>, and exposes fifteen tools: <code>relift_capabilities</code>,
+<code>relift_devices</code>, <code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>,
+<code>relift_list</code>, <code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>,
+<code>relift_partitions</code>, <code>relift_strings</code>, <code>relift_artifacts</code>, <code>relift_exif</code>,
+<code>relift_timeline</code>, and <code>relift_hash</code>.</p>
 <pre><code class="language-json">{
   &quot;mcpServers&quot;: {
     &quot;relift&quot;: {
