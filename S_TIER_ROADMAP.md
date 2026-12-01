@@ -12,7 +12,7 @@ This is an aspirational engineering roadmap, not a ranking or a claim of parity.
 | Carving | 154 identifiers are registered, including marker-only entries. Only validator-backed formats can emit candidates; validation maturity differs. |
 | Filesystem recovery | Fixture-tested metadata recovery for FAT, exFAT, NTFS, and ext2/3/4. Other parsers are experimental or detection-only. |
 | Partition handling | Reads existing MBR/GPT/APM tables and scans for lost-partition signatures. It does not repair a partition table or restore one to disk. |
-| Virtual/forensic images | Some virtual-disk formats have inspection code, but scanning is not integrated. QCOW reads and DMG, Parallels, E01, and AFF/AFF4 support are not implemented. |
+| Virtual/forensic images | Some virtual-disk formats have inspection code, but scanning is not integrated. QCOW reads and DMG, Parallels, and AFF/AFF4 support are not implemented. Native EnCase E01/S01 (multi-segment) is supported directly by `relift scan`. |
 | Recovery workflow | Scan sessions resume at volume checkpoints. CLI imaging resumes from durable prefix checkpoints after checking the saved prefix against the current source. Recovery reports SHA-256 when verification is enabled; recovery itself is not resumable. |
 | Distribution and validation | Preview release is unsigned. Evidence is synthetic; no representative real-media corpus has been validated. |
 
@@ -36,7 +36,7 @@ This is an aspirational engineering roadmap, not a ranking or a claim of parity.
 
 ### 1.3 Forensic Image Formats
 **Priority: HIGH** - Professional requirement
-- E01/Ex01 (EnCase) - with compression/segmentation
+- E01/Ex01 (EnCase) - with compression/segmentation — IMPLEMENTED (native reader, multi-segment `.E01..E99`, `.EAA..EZZ`, `.FAA..ZZZ`)
 - AFF4
 - AFF/AFM/AFD
 - RDR (R-Studio format)
@@ -305,7 +305,7 @@ Priority additions:
 |------|-------|-------------|
 | 1-2 | Partition Recovery | `relift partitions` command, lost partition scan |
 | 3-4 | Virtual Disks | VHDX, VMDK, QCOW2, VDI read support |
-| 5-6 | Forensic Images | E01/Ex01 reader |
+| 5-6 | Forensic Images | E01/Ex01 reader — IMPLEMENTED; AFF4 next |
 | 7-8 | Multi-pass Imaging | Bad sector map, resume |
 | 9-10 | HFS+/APFS Recovery | Full metadata recovery |
 | 11-12 | Btrfs/XFS Recovery | Full metadata recovery |

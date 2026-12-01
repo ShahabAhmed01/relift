@@ -38,10 +38,46 @@ deliberate, and tracked.
 - Every emitted carve must pass a structural validator; unvalidated carves are
   never emitted.
 
+## Triage gaps
+
+- `relift strings` streams ASCII and UTF-16LE strings with absolute byte
+  offsets and spans block boundaries without unbounded memory growth.
+- `relift artifacts` extracts unique indicators (email, URL/domain, IPv4, MAC,
+  credit card with Luhn validation, Bitcoin address, AWS/Google API keys,
+  private keys, JWTs) with first-occurrence offset and occurrence count.
+- `relift exif` reads JPEG/TIFF EXIF (make, model, orientation, capture
+  datetime, pixel dimensions, GPS coordinates) and attaches provenance notes to
+  carved JPEGs/TIFFs during signature carving.
+- EXIF parsing is bounds-checked with a 512-entry IFD cap and no allocation
+  proportional to attacker-supplied counts.
+- Keyword/string search across whole volumes is available via `relift strings`;
+  dedicated artifact scanners (email, URL, IPv4, credit card, BTC, keys) are
+  available via `relift artifacts`.
+
+## Timeline gaps
+
+- `relift timeline` exports a saved session as CSV or JSONL, one row per
+  timestamp per file (created, modified, accessed, deleted), sorted
+  chronologically. Undated candidates are omitted unless `--include-undated`.
+- Timeline export reads candidates from the session JSONL; it does not rescan
+  the evidence.
+
+## Hash/NSRL gaps
+
+- `relift hash` hashes files with MD5, SHA-1, and/or SHA-256 and optionally
+  marks known-good matches against an NSRL RDS export (CSV) or a plain hash
+  list. NSRL matching is case-insensitive on SHA-1/MD5 columns.
+- ddrescue mapfile import and the full trim/scrape state machine are not
+  implemented.
+
 ## Image format gaps
 
-- Only raw images are supported. E01/Ex01, AFF4, VHD/VHDX, VMDK, QCOW2 and
-  DMG/UDIF must be converted to raw before scanning.
+- Raw images and native EnCase E01/S01 (multi-segment `.E01..E99`, `.EAA..EZZ`,
+  `.FAA..ZZZ`) are supported directly; `relift scan evidence.E01` works without
+  conversion. `.Ex01` (EWF2) and `.L01` (logical evidence) are rejected with an
+  actionable message rather than scanned raw.
+- AFF4, VHD/VHDX, VMDK, QCOW2 and DMG/UDIF must still be converted to raw before
+  scanning.
 - Imaging can resume from a versioned JSONL checkpoint map at durable prefix
   boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
   after interruption. Unreadable sectors are retried, still-bad ranges are

@@ -1586,6 +1586,13 @@ pub fn scan_volume(
                 marker.format, validated.length, abs_start
             )];
             c.notes.extend(validated.notes);
+            if matches!(marker.format, "jpg" | "tiff") {
+                if let Ok(Some(metadata)) = crate::exif::read(src, abs_start, 4 << 20) {
+                    if let Some(summary) = metadata.summary() {
+                        c.notes.push(summary);
+                    }
+                }
+            }
             sink.emit(c)?;
             summary.emitted += 1;
             *summary

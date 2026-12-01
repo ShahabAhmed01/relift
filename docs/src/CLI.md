@@ -305,6 +305,118 @@ relift partitions image.dd --probe
 relift partitions-scan image.dd --max-bytes 500G --session ./partition-catalog
 ```
 
+### `relift strings`
+
+Stream printable ASCII and UTF-16LE strings from an image or raw device with
+absolute byte offsets. Read-only.
+
+```sh
+relift strings image.dd --offsets --min-length 8 --limit 0
+relift strings image.dd --utf16_only --offset 1MiB --length 512MiB
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | Disk image path or raw device |
+| `--offset <BYTES>` | Start scanning at this byte offset (supports K/M/G suffixes) |
+| `--length <BYTES>` | Stop after this many bytes (default: to end of source) |
+| `--min-length <N>` | Minimum string length (default: 4) |
+| `--max-length <N>` | Split strings longer than this (default: 4096) |
+| `--ascii_only` | Scan only ASCII strings |
+| `--utf16_only` | Scan only UTF-16LE strings |
+| `--offsets` | Prefix each line with its byte offset |
+| `--limit <N>` | Maximum hits to print (0 means unlimited; default: 1000) |
+
+### `relift artifacts`
+
+Extract unique indicators — email addresses, URLs, IPv4 addresses, MAC
+addresses, payment-card numbers (Luhn-validated), Bitcoin addresses, AWS and
+Google API keys, private keys, and JWTs — each with its first-occurrence offset
+and occurrence count. Read-only.
+
+```sh
+relift artifacts image.dd --type email,url,credit_card --limit 500
+relift artifacts image.dd --min-length 8
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | Disk image path or raw device |
+| `--offset <BYTES>` | Start scanning at this byte offset |
+| `--length <BYTES>` | Stop after this many bytes |
+| `--type <KIND>` | Artifact kind to extract (repeatable or comma-separated); omit for all |
+| `--min-length <N>` | Minimum string length considered (default: 4) |
+| `--limit <N>` | Maximum unique artifacts to keep (default: 10,000) |
+
+Known kinds: `email`, `url`, `ipv4`, `mac_address`, `credit_card`,
+`bitcoin_address`, `aws_access_key`, `google_api_key`, `private_key`, `jwt`.
+
+### `relift hex`
+
+Hex-dump a byte range of an image or device, capped at 16 MiB per invocation.
+
+```sh
+relift hex image.dd --offset 0 --length 256
+relift hex image.dd --offset 0x1000 --length 4K --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | Disk image path or raw device |
+| `--offset <BYTES>` | Start offset (supports K/M/G and 0x hex suffixes; default: 0) |
+| `--length <BYTES>` | Bytes to dump (supports K/M/G; default: 256, capped at 16 MiB) |
+
+### `relift exif`
+
+Read EXIF metadata (camera make/model, capture date/time, GPS coordinates,
+pixel dimensions) from a JPEG or TIFF file, or from a byte offset inside an
+image. Read-only.
+
+```sh
+relift exif recovered.jpg
+relift exif image.dd --offset 0x1234000 --length 4M --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | JPEG/TIFF file or disk image |
+| `--offset <BYTES>` | Byte offset of the JPEG/TIFF data (default: 0) |
+| `--length <BYTES>` | Maximum bytes to read when locating EXIF (default: 4M) |
+
+### `relift timeline`
+
+Build a chronological forensic timeline — one row per timestamp per file
+(created, modified, accessed, deleted) — from a saved scan session. Read-only.
+
+```sh
+relift timeline ./session --format csv --out timeline.csv
+relift timeline ./session --format jsonl --include-undated --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SESSION>` | Session directory produced by `relift scan` |
+| `--format <FORMAT>` | Output format: `csv` or `jsonl` (default: `csv`) |
+| `--out <FILE>` | Output file (default: stdout) |
+| `--include-undated` | Include candidates that have no timestamps |
+
+### `relift hash`
+
+Hash files with MD5, SHA-1, and/or SHA-256, and optionally mark known-good
+matches against an NSRL RDS export or a plain hash list.
+
+```sh
+relift hash recovered/ --algorithm md5,sha1,sha256 --recursive
+relift hash recovered/ --nsrl known-good.txt --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `<PATHS...>` | Files or directories to hash |
+| `--algorithm <LIST>` | Comma-separated algorithms: `md5`, `sha1`, `sha256` (default: `sha256`) |
+| `--recursive` | Recurse into directories |
+| `--nsrl <FILE>` | NSRL RDS export (CSV) or plain list of known-good hashes |
+
 ### `relift info`, `relift verify`, and `relift session`
 
 `info` prints source or session identity information. `verify` streams the
@@ -328,10 +440,11 @@ incomplete. Convert the input to a raw image before scanning.
 
 Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions `2024-11-05`, `2025-03-26`, and
-`2025-06-18`, and exposes ten tools: `relift_capabilities`, `relift_devices`,
-`relift_doctor`, `relift_formats`, `relift_scan`, `relift_list`,
-`relift_session_info`, `relift_recover`, `relift_image`, and
-`relift_partitions`.
+`2025-06-18`, and exposes fifteen tools: `relift_capabilities`,
+`relift_devices`, `relift_doctor`, `relift_formats`, `relift_scan`,
+`relift_list`, `relift_session_info`, `relift_recover`, `relift_image`,
+`relift_partitions`, `relift_strings`, `relift_artifacts`, `relift_exif`,
+`relift_timeline`, and `relift_hash`.
 
 ```json
 {

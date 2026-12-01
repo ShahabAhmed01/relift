@@ -16,14 +16,21 @@ use relift_core::candidate::ConfidenceLabel;
 use relift_core::carve::{parse_format_selection, registered_format_count, registered_formats};
 use relift_core::devices::{doctor, list_devices, CheckStatus};
 use relift_core::error::Error;
+use relift_core::exif;
 use relift_core::filter::CandidateFilter;
+use relift_core::hash::{hash_file_with, HashAlgorithm};
+use relift_core::hashdb::HashDb;
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::partitions::{read_partition_table, scan_lost_partitions};
 use relift_core::recover::{run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary};
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{load_header, ManualVolume, SessionHeader, SessionStatus};
-use relift_core::source::open_source;
+use relift_core::source::{hex, open_source};
+use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
+use relift_core::triage::{
+    scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
+};
 use relift_core::util::{human_bytes, human_duration};
 use relift_core::virtual_disk::{open_forensic_image, open_virtual_disk};
 use relift_core::{SCHEMA_VERSION, VERSION};
@@ -81,6 +88,18 @@ enum Command {
     Doctor,
     /// List the registered carve formats usable with --carve-format.
     Formats,
+    /// Extract printable strings from a source (ASCII and UTF-16LE).
+    Strings(StringsArgs),
+    /// Extract indicators (emails, URLs, IPs, cards, keys) from a source.
+    Artifacts(ArtifactsArgs),
+    /// Hex-dump a byte range of a source.
+    Hex(HexArgs),
+    /// Export a session as a chronological forensic timeline.
+    Timeline(TimelineArgs),
+    /// Read EXIF metadata from a JPEG or TIFF (file or image offset).
+    Exif(ExifArgs),
+    /// Hash files and optionally match them against an NSRL hash set.
+    Hash(HashArgs),
     /// Render a saved session as JSON, HTML or CSV.
     Report(ReportArgs),
     /// Generate shell completions.
@@ -283,6 +302,134 @@ struct ReportArgs {
 }
 
 #[derive(Debug, Args)]
+struct StringsArgs {
+    /// Disk image or raw device path.
+    source: PathBuf,
+
+    /// Start offset (supports K/M/G suffixes).
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to scan (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Minimum string length.
+    #[arg(long, default_value_t = 4)]
+    min_length: usize,
+
+    /// Maximum string length before a hit is split.
+    #[arg(long, default_value_t = 4096)]
+    max_length: usize,
+
+    /// Only scan ASCII strings.
+    #[arg(long, conflicts_with = "utf16_only")]
+    ascii_only: bool,
+
+    /// Only scan UTF-16LE strings.
+    #[arg(long, conflicts_with = "ascii_only")]
+    utf16_only: bool,
+
+    /// Prefix each line with its source offset.
+    #[arg(long)]
+    offsets: bool,
+
+    /// Maximum hits to print (0 means unlimited).
+    #[arg(long, default_value_t = 1000)]
+    limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct ArtifactsArgs {
+    /// Disk image or raw device path.
+    source: PathBuf,
+
+    /// Start offset (supports K/M/G suffixes).
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to scan (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Artifact kinds to extract (repeatable or comma-separated).
+    #[arg(long = "type", value_name = "KIND")]
+    kinds: Vec<String>,
+
+    /// Minimum string length considered.
+    #[arg(long, default_value_t = 4)]
+    min_length: usize,
+
+    /// Maximum unique artifacts to keep (0 means the default cap).
+    #[arg(long, default_value_t = 10_000)]
+    limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct HexArgs {
+    /// Disk image or raw device path.
+    source: PathBuf,
+
+    /// Byte offset to start at.
+    #[arg(long, default_value = "0", value_name = "BYTES")]
+    offset: String,
+
+    /// Number of bytes to dump.
+    #[arg(long, default_value = "256", value_name = "BYTES")]
+    length: String,
+}
+
+#[derive(Debug, Args)]
+struct TimelineArgs {
+    /// Session directory produced by `relift scan`.
+    session: PathBuf,
+
+    /// Output format: csv or jsonl.
+    #[arg(long, default_value = "csv", value_name = "FORMAT")]
+    format: String,
+
+    /// Output file. Defaults to stdout.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+
+    /// Include candidates that have no timestamps.
+    #[arg(long)]
+    include_undated: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExifArgs {
+    /// JPEG/TIFF file or disk image.
+    source: PathBuf,
+
+    /// Byte offset of the JPEG/TIFF data inside the source.
+    #[arg(long, default_value = "0", value_name = "BYTES")]
+    offset: String,
+
+    /// Maximum bytes to read when locating EXIF.
+    #[arg(long, default_value = "4M", value_name = "BYTES")]
+    length: String,
+}
+
+#[derive(Debug, Args)]
+struct HashArgs {
+    /// Files or directories to hash.
+    paths: Vec<PathBuf>,
+
+    /// Comma-separated algorithms: md5, sha1, sha256.
+    #[arg(long, default_value = "sha256", value_name = "LIST")]
+    algorithm: String,
+
+    /// Recurse into directories.
+    #[arg(long)]
+    recursive: bool,
+
+    /// NSRL RDS export (CSV) or a plain list of known-good hashes.
+    #[arg(long, value_name = "FILE")]
+    nsrl: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct PartitionsArgs {
     /// Disk image or raw device path.
     source: PathBuf,
@@ -403,6 +550,12 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Devices => cmd_devices(cli.json),
         Command::Doctor => cmd_doctor(cli.json),
         Command::Formats => cmd_formats(cli.json),
+        Command::Strings(args) => cmd_strings(args, cli.json),
+        Command::Artifacts(args) => cmd_artifacts(args, cli.json),
+        Command::Hex(args) => cmd_hex(args, cli.json),
+        Command::Timeline(args) => cmd_timeline(args, cli.json),
+        Command::Exif(args) => cmd_exif(args, cli.json),
+        Command::Hash(args) => cmd_hash(args, cli.json),
         Command::Report(args) => cmd_report(args, cli.json),
         Command::Completions(args) => cmd_completions(args),
         Command::Version => cmd_version(cli.json),
@@ -755,6 +908,421 @@ fn cmd_formats(json: bool) -> anyhow::Result<u8> {
         }
     }
     Ok(EXIT_OK)
+}
+
+fn cmd_strings(args: StringsArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let options = StringsOptions {
+        offset: args
+            .offset
+            .as_deref()
+            .map(|value| parse_bytes(value, "offset"))
+            .transpose()?
+            .unwrap_or(0),
+        length: args
+            .length
+            .as_deref()
+            .map(|value| parse_bytes(value, "length"))
+            .transpose()?,
+        min_length: args.min_length.max(1),
+        max_length: args.max_length.max(args.min_length.max(1)),
+        ascii: !args.utf16_only,
+        utf16le: !args.ascii_only,
+    };
+
+    if json {
+        let mut hits = Vec::new();
+        let summary = scan_strings(&*src, &options, &mut |hit| {
+            if args.limit == 0 || hits.len() < args.limit {
+                hits.push(hit);
+            }
+        })?;
+        let shown = hits.len() as u64;
+        print_json(&serde_json::json!({
+            "summary": summary,
+            "shown": shown,
+            "truncated": args.limit != 0 && summary.hits > shown,
+            "hits": hits,
+        }))?;
+        return Ok(EXIT_OK);
+    }
+
+    let mut shown = 0usize;
+    let summary = scan_strings(&*src, &options, &mut |hit| {
+        if args.limit != 0 && shown >= args.limit {
+            return;
+        }
+        shown += 1;
+        if args.offsets {
+            println!("0x{:08x}  {}", hit.offset, hit.text);
+        } else {
+            println!("{}", hit.text);
+        }
+    })?;
+    eprintln!(
+        "{} strings ({} bytes scanned){}",
+        summary.hits,
+        summary.bytes_scanned,
+        if args.limit != 0 && summary.hits > shown as u64 {
+            format!("; showing first {shown}, use --limit 0 for all")
+        } else {
+            String::new()
+        }
+    );
+    Ok(EXIT_OK)
+}
+
+fn cmd_artifacts(args: ArtifactsArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let kinds = ArtifactKind::parse_list(&args.kinds)?;
+    let options = ArtifactOptions {
+        strings: StringsOptions {
+            offset: args
+                .offset
+                .as_deref()
+                .map(|value| parse_bytes(value, "offset"))
+                .transpose()?
+                .unwrap_or(0),
+            length: args
+                .length
+                .as_deref()
+                .map(|value| parse_bytes(value, "length"))
+                .transpose()?,
+            min_length: args.min_length.max(4),
+            ..StringsOptions::default()
+        },
+        kinds,
+        limit: args.limit,
+    };
+    let summary = scan_artifacts(&*src, &options)?;
+    if json {
+        print_json(&summary)?;
+        return Ok(EXIT_OK);
+    }
+    for artifact in &summary.artifacts {
+        println!(
+            "0x{:08x}  {:<18} {}{}",
+            artifact.offset,
+            artifact.kind,
+            artifact.value,
+            if artifact.count > 1 {
+                format!("  ({} occurrences)", artifact.count)
+            } else {
+                String::new()
+            }
+        );
+    }
+    eprintln!(
+        "{} artifacts from {} strings ({} bytes scanned){}",
+        summary.artifacts.len(),
+        summary.strings_scanned,
+        summary.bytes_scanned,
+        if summary.truncated {
+            "; artifact limit reached"
+        } else {
+            ""
+        }
+    );
+    Ok(EXIT_OK)
+}
+
+fn cmd_hex(args: HexArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let offset = parse_bytes(&args.offset, "offset")?;
+    let length = parse_bytes(&args.length, "length")?.min(src.len().saturating_sub(offset));
+    if length > 16 * 1024 * 1024 {
+        bail!("--length is capped at 16 MiB for hex dumps");
+    }
+    let bytes = src.read_vec(offset, length)?;
+    if json {
+        let ascii: String = bytes
+            .iter()
+            .map(|&byte| {
+                if (0x20..=0x7E).contains(&byte) {
+                    byte as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        print_json(&serde_json::json!({
+            "source": args.source,
+            "offset": offset,
+            "length": bytes.len(),
+            "hex": hex(&bytes),
+            "ascii": ascii,
+        }))?;
+        return Ok(EXIT_OK);
+    }
+    for (row, chunk) in bytes.chunks(16).enumerate() {
+        let at = offset + (row * 16) as u64;
+        let mut line = format!("{at:08x}  ");
+        for index in 0..16 {
+            if let Some(byte) = chunk.get(index) {
+                line.push_str(&format!("{byte:02x} "));
+            } else {
+                line.push_str("   ");
+            }
+            if index == 7 {
+                line.push(' ');
+            }
+        }
+        line.push_str(" |");
+        for &byte in chunk {
+            line.push(if (0x20..=0x7E).contains(&byte) {
+                byte as char
+            } else {
+                '.'
+            });
+        }
+        line.push('|');
+        println!("{line}");
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_timeline(args: TimelineArgs, json: bool) -> anyhow::Result<u8> {
+    let format = TimelineFormat::parse(&args.format).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown timeline format {:?}; use csv or jsonl",
+            args.format
+        )
+    })?;
+    let options = TimelineOptions {
+        include_undated: args.include_undated,
+    };
+    let (summary, rows) = build_timeline(&args.session, options)
+        .with_context(|| format!("could not read session {}", args.session.display()))?;
+    if json {
+        print_json(&serde_json::json!({
+            "summary": summary,
+            "rows": rows,
+        }))?;
+        return Ok(EXIT_OK);
+    }
+    match &args.out {
+        Some(path) => {
+            let mut file = std::fs::File::create(path)
+                .with_context(|| format!("could not create {}", path.display()))?;
+            write_rows(&mut file, &rows, format)?;
+            println!(
+                "timeline:   {} rows from {} candidates ({})",
+                summary.rows,
+                summary.candidates,
+                path.display()
+            );
+        }
+        None => {
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            write_rows(&mut lock, &rows, format)?;
+            eprintln!(
+                "{} timeline rows from {} candidates",
+                summary.rows, summary.candidates
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+#[derive(Serialize)]
+struct FileHashes {
+    path: String,
+    size: u64,
+    md5: Option<String>,
+    sha1: Option<String>,
+    sha256: Option<String>,
+    known_good: Option<bool>,
+}
+
+fn cmd_exif(args: ExifArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let offset = parse_bytes(&args.offset, "offset")?;
+    let length = parse_bytes(&args.length, "length")?;
+    let metadata = exif::read(&*src, offset, length)?
+        .ok_or_else(|| anyhow::anyhow!("no EXIF metadata found at offset {offset}"))?;
+    if json {
+        print_json(&metadata)?;
+        return Ok(EXIT_OK);
+    }
+    let field = |name: &str, value: Option<String>| {
+        if let Some(value) = value {
+            println!("{name:<18} {value}");
+        }
+    };
+    println!("offset             {offset}");
+    field("make", metadata.make.clone());
+    field("model", metadata.model.clone());
+    field(
+        "orientation",
+        metadata.orientation.map(|value| value.to_string()),
+    );
+    field("datetime", metadata.datetime.clone());
+    field("datetime_original", metadata.datetime_original.clone());
+    field(
+        "pixels",
+        match (metadata.pixel_width, metadata.pixel_height) {
+            (Some(width), Some(height)) => Some(format!("{width} x {height}")),
+            (Some(width), None) => Some(format!("{width} px wide")),
+            (None, Some(height)) => Some(format!("{height} px high")),
+            (None, None) => None,
+        },
+    );
+    field(
+        "gps",
+        match (metadata.latitude, metadata.longitude) {
+            (Some(latitude), Some(longitude)) => Some(format!("{latitude:.6}, {longitude:.6}")),
+            _ => None,
+        },
+    );
+    field(
+        "altitude",
+        metadata.altitude.map(|value| format!("{value:.1} m")),
+    );
+    Ok(EXIT_OK)
+}
+
+fn cmd_hash(args: HashArgs, json: bool) -> anyhow::Result<u8> {
+    let mut algorithms = Vec::new();
+    for item in args.algorithm.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let algorithm = HashAlgorithm::parse(item).ok_or_else(|| {
+            anyhow::anyhow!("unknown hash algorithm {item:?}; use md5, sha1 or sha256")
+        })?;
+        if !algorithms.contains(&algorithm) {
+            algorithms.push(algorithm);
+        }
+    }
+    if algorithms.is_empty() {
+        algorithms.push(HashAlgorithm::Sha256);
+    }
+    let mut hash_set = None;
+    if let Some(path) = &args.nsrl {
+        let (db, stats) = HashDb::load(path)
+            .with_context(|| format!("could not load hash set {}", path.display()))?;
+        if db.is_empty() {
+            bail!("hash set {} contains no usable digests", path.display());
+        }
+        // NSRL exports carry SHA-1 and MD5; compute both so a match is possible.
+        for algorithm in [HashAlgorithm::Sha1, HashAlgorithm::Md5] {
+            if !algorithms.contains(&algorithm) {
+                algorithms.push(algorithm);
+            }
+        }
+        hash_set = Some((db, stats));
+    }
+
+    let mut files = Vec::new();
+    collect_files(&args.paths, args.recursive, &mut files)?;
+    if files.is_empty() {
+        bail!("no files to hash");
+    }
+
+    let mut records = Vec::with_capacity(files.len());
+    for path in files {
+        let metadata = std::fs::metadata(&path)
+            .with_context(|| format!("could not stat {}", path.display()))?;
+        let mut record = FileHashes {
+            path: path.display().to_string(),
+            size: metadata.len(),
+            md5: None,
+            sha1: None,
+            sha256: None,
+            known_good: None,
+        };
+        for algorithm in &algorithms {
+            let digest = hash_file_with(*algorithm, &path)
+                .with_context(|| format!("could not hash {}", path.display()))?;
+            let known = hash_set
+                .as_ref()
+                .map(|(db, _)| db.contains(&digest))
+                .unwrap_or(false);
+            match algorithm {
+                HashAlgorithm::Md5 => record.md5 = Some(digest),
+                HashAlgorithm::Sha1 => record.sha1 = Some(digest),
+                HashAlgorithm::Sha256 => record.sha256 = Some(digest),
+            }
+            if known {
+                record.known_good = Some(true);
+            }
+        }
+        if hash_set.is_some() && record.known_good.is_none() {
+            record.known_good = Some(false);
+        }
+        records.push(record);
+    }
+
+    if json {
+        print_json(&serde_json::json!({
+            "algorithms": algorithms.iter().map(|algorithm| algorithm.as_str()).collect::<Vec<_>>(),
+            "hash_set": hash_set.as_ref().map(|(_, stats)| stats),
+            "files": records,
+        }))?;
+        return Ok(EXIT_OK);
+    }
+    if let Some((_, stats)) = &hash_set {
+        println!(
+            "hash set:   {} digests ({:?}) from {} lines",
+            stats.hashes, stats.format, stats.lines
+        );
+    }
+    for record in &records {
+        let mut parts = Vec::new();
+        if let Some(value) = &record.md5 {
+            parts.push(format!("md5={value}"));
+        }
+        if let Some(value) = &record.sha1 {
+            parts.push(format!("sha1={value}"));
+        }
+        if let Some(value) = &record.sha256 {
+            parts.push(format!("sha256={value}"));
+        }
+        let known = match record.known_good {
+            Some(true) => "  [known good]",
+            Some(false) => "  [not in hash set]",
+            None => "",
+        };
+        println!("{}{}  {}", record.path, known, parts.join(" "));
+    }
+    Ok(EXIT_OK)
+}
+
+fn collect_files(paths: &[PathBuf], recursive: bool, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
+    for path in paths {
+        let metadata = std::fs::symlink_metadata(path)
+            .with_context(|| format!("could not stat {}", path.display()))?;
+        let file_type = metadata.file_type();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if !recursive {
+                bail!(
+                    "{} is a directory; pass --recursive to hash its files",
+                    path.display()
+                );
+            }
+            let entries = std::fs::read_dir(path)
+                .with_context(|| format!("could not read directory {}", path.display()))?;
+            let mut children = Vec::new();
+            for entry in entries {
+                let entry = entry.with_context(|| format!("could not read {}", path.display()))?;
+                children.push(entry.path());
+            }
+            children.sort();
+            collect_files(&children, recursive, out)?;
+        } else if file_type.is_file() {
+            out.push(path.clone());
+        }
+    }
+    Ok(())
 }
 
 fn cmd_partitions(args: PartitionsArgs, json: bool) -> anyhow::Result<u8> {
@@ -1581,17 +2149,17 @@ pub(crate) fn parse_confidence(value: &str) -> anyhow::Result<ConfidenceLabel> {
 
 pub(crate) fn parse_bytes(value: &str, what: &str) -> anyhow::Result<u64> {
     let text = value.trim();
-    let (digits, multiplier) = match text.rsplit_once(['K', 'k', 'M', 'm', 'G', 'g']) {
-        Some((digits, suffix)) => {
-            let multiplier = match suffix.to_ascii_lowercase().as_str() {
-                "k" => 1024u64,
-                "m" => 1024 * 1024,
-                "g" => 1024 * 1024 * 1024,
+    let (digits, multiplier) = match text.chars().last() {
+        Some(suffix @ ('K' | 'k' | 'M' | 'm' | 'G' | 'g')) => {
+            let multiplier = match suffix.to_ascii_lowercase() {
+                'k' => 1024u64,
+                'm' => 1024 * 1024,
+                'g' => 1024 * 1024 * 1024,
                 _ => 1,
             };
-            (digits, multiplier)
+            (&text[..text.len() - 1], multiplier)
         }
-        None => (text, 1),
+        _ => (text, 1),
     };
     let base = if let Some(hex) = digits
         .strip_prefix("0x")
@@ -1748,6 +2316,17 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_suffixes_scale_values() {
+        assert_eq!(parse_bytes("512", "offset").unwrap(), 512);
+        assert_eq!(parse_bytes("4K", "offset").unwrap(), 4 * 1024);
+        assert_eq!(parse_bytes("4k", "offset").unwrap(), 4 * 1024);
+        assert_eq!(parse_bytes("4M", "offset").unwrap(), 4 * 1024 * 1024);
+        assert_eq!(parse_bytes("2G", "offset").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_bytes("0x10", "offset").unwrap(), 16);
+        assert!(parse_bytes("12X", "offset").is_err());
+    }
 
     #[test]
     fn error_exit_codes_are_stable() {

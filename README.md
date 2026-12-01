@@ -16,7 +16,7 @@ Relift scans disk images and raw devices without writing to them, records what i
 [![Release](https://img.shields.io/badge/release-v1.0.0%20stable-blue)](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![MSRV](https://img.shields.io/badge/rust-1.90%2B-blue)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-123%20passing-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-190%20passing-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
 
 <p align="center">
   <img src="docs/assets/demo/verified-2026-11-28/walkthrough.gif" alt="Real Relift desktop app scan, results, and recovery safety screens using a synthetic FAT32 image" width="960" />
@@ -79,8 +79,8 @@ the safety of the evidence over the speed of the recovery.
 | Filesystem detection | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | HFS+/APFS/Btrfs/XFS have probe fixtures; the rest are detection-only |
 | Signature carving | 154 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
-| CLI | scan, recover, image, devices, doctor, report, completions, mcp | Process-level contract tests |
-| MCP server | stdio JSON-RPC with 10 tools; raw-device and write gates | Process-level contract tests |
+| CLI | scan, recover, image, strings, artifacts, hex, exif, timeline, hash, devices, doctor, report, completions, mcp | Process-level contract tests |
+| MCP server | stdio JSON-RPC with 15 tools including `relift_strings`, `relift_artifacts`, `relift_exif`, `relift_timeline`, `relift_hash`; raw-device and write gates | Process-level contract tests |
 | GUI | source selection, scan progress, filtering, preview, recovery | Tauri 2 + Svelte 5; see [GUI docs](docs/src/GUI.md) |
 
 HFS+, APFS, Btrfs, and XFS parsers are implemented and wired into scanning, but metadata-based deleted-file recovery on those filesystems is experimental. Only probe detection has deterministic fixtures. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
@@ -154,6 +154,12 @@ Other commands:
 ```sh
 relift devices      # list visible devices and access status
 relift doctor       # run local self-tests
+relift strings image.dd --offsets --min-length 8
+relift artifacts image.dd --type email,url,credit_card
+relift hex image.dd --offset 0 --length 256
+relift exif recovered.jpg
+relift timeline ./session --format csv --out timeline.csv
+relift hash recovered/ --algorithm md5,sha1,sha256 --recursive
 relift partitions-scan image.dd --session ./partition-catalog
 relift verify ./session --json
 relift report ./session --format html --out report.html
@@ -209,7 +215,7 @@ product features.
 ## Evidence and limitations
 
 - **Validation boundary:** FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. HFS+/APFS/Btrfs/XFS detection is proven on probe fixtures. No physical media has been validated.
-- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, RAID/multi-device volumes, E01/AFF4/VHD/VMDK/QCOW2/DMG containers, and real-world fragmentation.
+- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, RAID/multi-device volumes, AFF4/VHD/VMDK/QCOW2/DMG containers, and real-world fragmentation.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.
 
@@ -260,7 +266,7 @@ cargo test --workspace --all-targets
 cargo doc --workspace --no-deps
 ```
 
-The 2026-11-30 Windows workspace run passed 165 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
+The 2026-12-01 Windows workspace run passed 190 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
 
 ## Security
 

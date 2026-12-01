@@ -24,6 +24,10 @@ pub enum VirtualDiskFormat {
     Vdi,
     Dmg,
     Parallels,
+    /// EnCase Expert Witness Format (`.E01`/`.S01` segment sets).
+    Ewf,
+    /// Advanced Forensic Format 4 (not yet implemented).
+    Aff4,
 }
 
 impl VirtualDiskFormat {
@@ -38,6 +42,8 @@ impl VirtualDiskFormat {
             "vdi" => Some(Self::Vdi),
             "dmg" | "sparsebundle" | "sparseimage" => Some(Self::Dmg),
             "hdd" | "hds" => Some(Self::Parallels),
+            "e01" | "ex01" | "s01" | "l01" => Some(Self::Ewf),
+            "aff" | "afm" | "afd" | "aff4" => Some(Self::Aff4),
             "img" | "dd" | "raw" | "001" => Some(Self::Raw),
             _ => None,
         }
@@ -53,6 +59,8 @@ impl VirtualDiskFormat {
             Self::Vdi => &["vdi"],
             Self::Dmg => &["dmg", "sparsebundle", "sparseimage"],
             Self::Parallels => &["hdd", "hds"],
+            Self::Ewf => &["e01", "ex01", "s01", "l01"],
+            Self::Aff4 => &["aff", "afm", "afd", "aff4"],
             Self::Raw => &["img", "dd", "raw", "001"],
         }
     }
@@ -233,6 +241,13 @@ pub fn open_virtual_disk(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
         )),
         VirtualDiskFormat::Parallels => Err(Error::NotImplemented(
             "Parallels support not yet implemented".into(),
+        )),
+        VirtualDiskFormat::Ewf => {
+            crate::ewf::EwfReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
+        }
+        VirtualDiskFormat::Aff4 => return Err(Error::NotImplemented(
+            "AFF/AFF4 support not yet implemented; convert to raw with `aff4imager` or `affuse`"
+                .into(),
         )),
         VirtualDiskFormat::Raw => {
             RawDiskReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
@@ -2341,7 +2356,7 @@ impl VirtualDiskReader for VdiReader {
 }
 
 // ============================================================================
-// Forensic Image Formats (E01/Ex01, AFF4) - Placeholders
+// Forensic Image Formats (E01/Ex01, AFF4)
 // ============================================================================
 
 /// Open forensic image formats (E01/Ex01, AFF4)
@@ -2358,15 +2373,13 @@ pub fn open_forensic_image(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
     }
 }
 
-fn open_ewf(_path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
-    Err(Error::NotImplemented(
-        "E01/Ex01 (EnCase) support not yet implemented".into(),
-    ))
+fn open_ewf(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
+    crate::ewf::EwfReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
 }
 
 fn open_aff(_path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
     Err(Error::NotImplemented(
-        "AFF/AFF4 support not yet implemented".into(),
+        "AFF/AFF4 support not yet implemented; convert to raw with `aff4imager` or `affuse`".into(),
     ))
 }
 

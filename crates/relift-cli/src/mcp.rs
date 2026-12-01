@@ -18,13 +18,20 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use relift_core::carve::{registered_format_count, registered_formats};
 use relift_core::devices::{doctor, list_devices};
+use relift_core::exif;
 use relift_core::filter::CandidateFilter;
+use relift_core::hash::{hash_file_with, HashAlgorithm};
+use relift_core::hashdb::HashDb;
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::partitions::read_partition_table;
 use relift_core::recover::{confidence_rank, run_recovery, RecoverOptions};
 use relift_core::scan::{run_scan, ScanRequest};
 use relift_core::session::{load_header, CandidateReader, ManualVolume};
 use relift_core::source::{open_source, ReadOnlySource, SourceKind};
+use relift_core::timeline::{build_timeline, TimelineOptions};
+use relift_core::triage::{
+    scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
+};
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde_json::{json, Value};
 
@@ -229,6 +236,11 @@ fn dispatch_tool(name: &str, args: &Value) -> anyhow::Result<Value> {
         "relift_recover" => tool_recover(args),
         "relift_image" => tool_image(args),
         "relift_partitions" => tool_partitions(args),
+        "relift_strings" => tool_strings(args),
+        "relift_artifacts" => tool_artifacts(args),
+        "relift_exif" => tool_exif(args),
+        "relift_timeline" => tool_timeline(args),
+        "relift_hash" => tool_hash(args),
         other => bail!("unknown tool {other:?}; call tools/list to discover available tools"),
     }
 }
@@ -423,6 +435,173 @@ fn tool_partitions(args: &Value) -> anyhow::Result<Value> {
     gate_raw_device(src.as_ref(), args, "partitions")?;
     let table = read_partition_table(src.as_ref())?;
     Ok(serde_json::to_value(table)?)
+}
+
+fn tool_strings(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "strings")?;
+    let limit = optional_u64(args, "limit").unwrap_or(1000).min(10_000) as usize;
+    let options = StringsOptions {
+        offset: optional_str(args, "offset")
+            .map(|value| parse_bytes(value, "offset"))
+            .transpose()?
+            .unwrap_or(0),
+        length: optional_str(args, "length")
+            .map(|value| parse_bytes(value, "length"))
+            .transpose()?,
+        min_length: optional_u64(args, "min_length").unwrap_or(4).clamp(1, 4096) as usize,
+        max_length: optional_u64(args, "max_length")
+            .unwrap_or(4096)
+            .clamp(4, 65536) as usize,
+        ascii: !optional_bool(args, "utf16_only").unwrap_or(false),
+        utf16le: !optional_bool(args, "ascii_only").unwrap_or(false),
+    };
+    let mut hits = Vec::new();
+    let summary = scan_strings(&*src, &options, &mut |hit| {
+        if hits.len() < limit {
+            hits.push(hit);
+        }
+    })?;
+    Ok(json!({
+        "source": source,
+        "summary": summary,
+        "shown": hits.len(),
+        "truncated": summary.hits > hits.len() as u64,
+        "strings": hits
+    }))
+}
+
+fn tool_artifacts(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "artifacts")?;
+    let kinds = ArtifactKind::parse_list(&optional_str_array(args, "types")?)?;
+    let options = ArtifactOptions {
+        strings: StringsOptions {
+            offset: optional_str(args, "offset")
+                .map(|value| parse_bytes(value, "offset"))
+                .transpose()?
+                .unwrap_or(0),
+            length: optional_str(args, "length")
+                .map(|value| parse_bytes(value, "length"))
+                .transpose()?,
+            min_length: optional_u64(args, "min_length").unwrap_or(4).clamp(4, 4096) as usize,
+            ..StringsOptions::default()
+        },
+        kinds,
+        limit: optional_u64(args, "limit").unwrap_or(10_000).min(100_000) as usize,
+    };
+    Ok(serde_json::to_value(scan_artifacts(&*src, &options)?)?)
+}
+
+fn tool_exif(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "exif")?;
+    let offset = optional_str(args, "offset")
+        .map(|value| parse_bytes(value, "offset"))
+        .transpose()?
+        .unwrap_or(0);
+    let length = optional_str(args, "length")
+        .map(|value| parse_bytes(value, "length"))
+        .transpose()?
+        .unwrap_or(4 << 20);
+    let metadata = exif::read(&*src, offset, length)?;
+    Ok(json!({
+        "source": source,
+        "offset": offset,
+        "found": metadata.is_some(),
+        "metadata": metadata
+    }))
+}
+
+fn tool_timeline(args: &Value) -> anyhow::Result<Value> {
+    let session = required_str(args, "session")?;
+    let options = TimelineOptions {
+        include_undated: optional_bool(args, "include_undated").unwrap_or(false),
+    };
+    let (summary, rows) = build_timeline(session, options)?;
+    Ok(json!({ "session": session, "summary": summary, "rows": rows }))
+}
+
+fn tool_hash(args: &Value) -> anyhow::Result<Value> {
+    let paths = optional_str_array(args, "paths")?;
+    if paths.is_empty() {
+        bail!("hash requires a non-empty paths array");
+    }
+    let mut algorithms = Vec::new();
+    for item in optional_str(args, "algorithm")
+        .unwrap_or("sha256")
+        .split(',')
+    {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let algorithm = HashAlgorithm::parse(item)
+            .ok_or_else(|| anyhow::anyhow!("unknown hash algorithm {item:?}"))?;
+        if !algorithms.contains(&algorithm) {
+            algorithms.push(algorithm);
+        }
+    }
+    if algorithms.is_empty() {
+        algorithms.push(HashAlgorithm::Sha256);
+    }
+    let hash_set = match optional_str(args, "nsrl") {
+        Some(path) => {
+            let (db, stats) = HashDb::load(path)?;
+            if db.is_empty() {
+                bail!("hash set {path} contains no usable digests");
+            }
+            for algorithm in [HashAlgorithm::Sha1, HashAlgorithm::Md5] {
+                if !algorithms.contains(&algorithm) {
+                    algorithms.push(algorithm);
+                }
+            }
+            Some((db, stats))
+        }
+        None => None,
+    };
+
+    let mut files = Vec::new();
+    let pathbufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    crate::collect_files(
+        &pathbufs,
+        optional_bool(args, "recursive").unwrap_or(false),
+        &mut files,
+    )?;
+    let mut records = Vec::new();
+    for path in files {
+        let size = std::fs::metadata(&path)
+            .with_context(|| format!("could not stat {}", path.display()))?
+            .len();
+        let mut record = json!({
+            "path": path.display().to_string(),
+            "size": size,
+            "known_good": Value::Null,
+        });
+        let mut known_good = None;
+        for algorithm in &algorithms {
+            let digest = hash_file_with(*algorithm, &path)?;
+            if hash_set
+                .as_ref()
+                .is_some_and(|(db, _)| db.contains(&digest))
+            {
+                known_good = Some(true);
+            }
+            record[algorithm.as_str()] = Value::String(digest);
+        }
+        if hash_set.is_some() {
+            record["known_good"] = Value::Bool(known_good.unwrap_or(false));
+        }
+        records.push(record);
+    }
+    Ok(json!({
+        "algorithms": algorithms.iter().map(|algorithm| algorithm.as_str()).collect::<Vec<_>>(),
+        "hash_set": hash_set.as_ref().map(|(_, stats)| stats),
+        "files": records
+    }))
 }
 
 fn gate_raw_device(src: &dyn ReadOnlySource, args: &Value, operation: &str) -> anyhow::Result<()> {
@@ -659,6 +838,91 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }),
         ),
+        tool(
+            "relift_strings",
+            "Stream printable ASCII and UTF-16LE strings from an image or device with absolute byte offsets. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "description": "Start offset, for example 1MiB." },
+                    "length": { "type": "string", "description": "Bytes to scan; default is to end of source." },
+                    "min_length": { "type": "integer", "minimum": 1, "default": 4 },
+                    "max_length": { "type": "integer", "minimum": 4, "default": 4096 },
+                    "ascii_only": { "type": "boolean", "default": false },
+                    "utf16_only": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_artifacts",
+            "Extract unique indicators (email, URL, IPv4, MAC, payment card, Bitcoin, API keys, private keys, JWT) with offsets. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string" },
+                    "length": { "type": "string" },
+                    "types": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Artifact kinds; omit for all. Example: [\"email\", \"url\", \"credit_card\"]."
+                    },
+                    "min_length": { "type": "integer", "minimum": 4, "default": 4 },
+                    "limit": { "type": "integer", "minimum": 1, "default": 10000 },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_exif",
+            "Read EXIF (capture time, camera, GPS) from a JPEG/TIFF file or a byte offset inside an image. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "default": "0" },
+                    "length": { "type": "string", "default": "4M" },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_timeline",
+            "Build a chronological timeline (created/modified/accessed/deleted) from a saved session. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "include_undated": { "type": "boolean", "default": false }
+                },
+                "required": ["session"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_hash",
+            "Hash files with MD5/SHA-1/SHA-256 and optionally mark known-good matches against an NSRL RDS export or plain hash list.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "algorithm": { "type": "string", "default": "sha256", "description": "Comma-separated: md5, sha1, sha256." },
+                    "recursive": { "type": "boolean", "default": false },
+                    "nsrl": { "type": "string", "description": "NSRL CSV export or plain hash list." }
+                },
+                "required": ["paths"],
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -719,10 +983,36 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_ten_schemas() {
+    fn tools_list_exposes_all_schemas() {
         let response = handle_line(&request(2, "tools/list", json!({})).to_string()).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert!(tools.len() >= 15);
+        let names: Vec<String> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect();
+        for expected in [
+            "relift_capabilities",
+            "relift_devices",
+            "relift_doctor",
+            "relift_formats",
+            "relift_scan",
+            "relift_list",
+            "relift_session_info",
+            "relift_recover",
+            "relift_image",
+            "relift_partitions",
+            "relift_strings",
+            "relift_artifacts",
+            "relift_exif",
+            "relift_timeline",
+            "relift_hash",
+        ] {
+            assert!(
+                names.contains(&expected.to_string()),
+                "missing tool {expected}; have {names:?}"
+            );
+        }
         for tool in tools {
             assert!(tool["name"].is_string());
             assert_eq!(tool["inputSchema"]["type"], "object");
