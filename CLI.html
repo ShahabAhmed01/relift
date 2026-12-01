@@ -254,6 +254,9 @@ relift scan /dev/sdb --session ./session --volume 2
 
 # Manual volume range
 relift scan image.dd --session ./session --offset 1048576 --length 1000000000
+
+# Carve only unallocated (free) space, skipping live files
+relift scan image.dd --session ./session --mode deep --carve --unallocated
 </code></pre>
 <p><strong>Resume semantics.</strong> The checkpoint advances only after a whole volume has
 been scanned and its candidates have been flushed to disk. <code>--resume</code> skips
@@ -283,9 +286,19 @@ resume does not re-run those passes.</p>
 format:pdf               # by recorded candidate format
 name:IMG_                # case-insensitive filename substring
 path:DCIM                # case-insensitive path substring
+size:&gt;=1M                # byte size, comparators &gt; &gt;= &lt; &lt;= =, suffixes K/M/G/T
+size:100K-10M            # inclusive byte range
+entropy:7.0-8.0          # Shannon entropy range of carved content prefix
+state:deleted|live|carved # how the candidate was found
+method:carved|fat-directory|ext-inode|ntfs-mft-resident|... # recovery method
+modified-after:2026-01-01 # ISO date/datetime comparison
+modified-before:2026-06-01
+created-after:2026-01-01T00:00:00
+accessed-before:2026-12-31
 </code></pre>
 <p>Multiple <code>--filter</code> expressions are ANDed; comma-separated values within one
-expression are ORed.</p>
+expression are ORed. Two <code>size:</code> expressions intersect. <code>entropy:</code> only matches
+candidates that recorded an entropy (carved ones).</p>
 <p><strong>Examples:</strong></p>
 <pre><code class="language-sh"># List all candidates (first 100)
 relift list ./session
@@ -353,8 +366,27 @@ Checkpoints are synced every 256 MiB by default; an interruption may require
 recopying bytes since the last checkpoint. <code>--resume</code> only applies to a Relift
 partial image and its matching map file. A normal run retries unreadable
 sectors and re-reads still-bad ranges with <code>--retry-passes</code>; resume does not
-re-run those passes. Relift does not import an existing ddrescue mapfile or
-implement the full trim/scrape state machine.</p>
+re-run those passes. Relift can import an existing ddrescue mapfile and
+implements the copy → trim → sweep → scrape → retry rescue state machine with
+<code>--rescue</code> on <code>relift image</code>, plus <code>relift mapfile</code> to inspect or import
+mapfiles.</p>
+<h3 id="relift-mapfile"><a class="header" href="#relift-mapfile"><code>relift mapfile</code></a></h3>
+<p>Inspect or import a ddrescue-compatible bad-sector mapfile. Prints good/bad/
+unknown byte coverage, run counts, and (with <code>--validate</code>) contiguity
+coverage for a given rescue-domain size.</p>
+<pre><code>relift mapfile &lt;MAPFILE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;MAPFILE&gt;</code></td><td>ddrescue/Relift mapfile path</td></tr>
+<tr><td><code>--summary</code></td><td>Print a human-readable good/bad/unknown summary</td></tr>
+<tr><td><code>--validate</code></td><td>Require runs to be contiguous and cover [0, size)</td></tr>
+<tr><td><code>--size &lt;BYTES&gt;</code></td><td>Rescue-domain size for <code>--validate</code> (e.g. 500G, 2TiB)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
+<p><strong>Example:</strong></p>
+<pre><code class="language-sh">relift mapfile copy.map --summary --validate --size 500G
+</code></pre>
 <h3 id="relift-doctor"><a class="header" href="#relift-doctor"><code>relift doctor</code></a></h3>
 <p>Run self-tests for hashing, carving, storage and raw access.</p>
 <pre><code>relift doctor [--json]
