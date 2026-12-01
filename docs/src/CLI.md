@@ -100,6 +100,9 @@ relift scan /dev/sdb --session ./session --volume 2
 
 # Manual volume range
 relift scan image.dd --session ./session --offset 1048576 --length 1000000000
+
+# Carve only unallocated (free) space, skipping live files
+relift scan image.dd --session ./session --mode deep --carve --unallocated
 ```
 
 **Resume semantics.** The checkpoint advances only after a whole volume has
@@ -137,10 +140,20 @@ ext:jpg,png,mp4          # by file extension or filename extension
 format:pdf               # by recorded candidate format
 name:IMG_                # case-insensitive filename substring
 path:DCIM                # case-insensitive path substring
+size:>=1M                # byte size, comparators > >= < <= =, suffixes K/M/G/T
+size:100K-10M            # inclusive byte range
+entropy:7.0-8.0          # Shannon entropy range of carved content prefix
+state:deleted|live|carved # how the candidate was found
+method:carved|fat-directory|ext-inode|ntfs-mft-resident|... # recovery method
+modified-after:2026-01-01 # ISO date/datetime comparison
+modified-before:2026-06-01
+created-after:2026-01-01T00:00:00
+accessed-before:2026-12-31
 ```
 
 Multiple `--filter` expressions are ANDed; comma-separated values within one
-expression are ORed.
+expression are ORed. Two `size:` expressions intersect. `entropy:` only matches
+candidates that recorded an entropy (carved ones).
 
 **Examples:**
 
@@ -226,8 +239,34 @@ Checkpoints are synced every 256 MiB by default; an interruption may require
 recopying bytes since the last checkpoint. `--resume` only applies to a Relift
 partial image and its matching map file. A normal run retries unreadable
 sectors and re-reads still-bad ranges with `--retry-passes`; resume does not
-re-run those passes. Relift does not import an existing ddrescue mapfile or
-implement the full trim/scrape state machine.
+re-run those passes. Relift can import an existing ddrescue mapfile and
+implements the copy → trim → sweep → scrape → retry rescue state machine with
+`--rescue` on `relift image`, plus `relift mapfile` to inspect or import
+mapfiles.
+
+### `relift mapfile`
+
+Inspect or import a ddrescue-compatible bad-sector mapfile. Prints good/bad/
+unknown byte coverage, run counts, and (with `--validate`) contiguity
+coverage for a given rescue-domain size.
+
+```
+relift mapfile <MAPFILE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<MAPFILE>` | ddrescue/Relift mapfile path |
+| `--summary` | Print a human-readable good/bad/unknown summary |
+| `--validate` | Require runs to be contiguous and cover [0, size) |
+| `--size <BYTES>` | Rescue-domain size for `--validate` (e.g. 500G, 2TiB) |
+| `--json` | Machine-readable JSON output |
+
+**Example:**
+
+```sh
+relift mapfile copy.map --summary --validate --size 500G
+```
 
 ### `relift doctor`
 

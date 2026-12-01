@@ -67,8 +67,10 @@ deliberate, and tracked.
 - `relift hash` hashes files with MD5, SHA-1, and/or SHA-256 and optionally
   marks known-good matches against an NSRL RDS export (CSV) or a plain hash
   list. NSRL matching is case-insensitive on SHA-1/MD5 columns.
-- ddrescue mapfile import and the full trim/scrape state machine are not
-  implemented.
+- ddrescue mapfile import and inspection are implemented via `relift mapfile`
+  (`--summary`, `--validate`, `--json`). `relift image --rescue` runs the full
+  copy → trim → sweep → scrape → retry rescue state machine, imports an existing
+  mapfile, and exports a ddrescue-compatible mapfile.
 
 ## Image format gaps
 
@@ -82,8 +84,8 @@ deliberate, and tracked.
   boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
   after interruption. Unreadable sectors are retried, still-bad ranges are
   re-read with `--retry-passes`, and a ddrescue-compatible mapfile can be
-  exported. Importing an existing ddrescue mapfile and the full trim/scrape
-  state machine are not implemented.
+  exported. `relift image --rescue` adds the full copy → trim → sweep → scrape →
+  retry state machine and imports existing ddrescue/Relift mapfiles.
 
 ## Platform gaps
 

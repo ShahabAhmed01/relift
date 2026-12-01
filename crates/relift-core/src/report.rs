@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::candidate::DataLocation;
+use crate::candidate::{Candidate, DataLocation};
 use crate::error::{Error, Result};
 use crate::safety::{ensure_destination_directory, DestinationDirectory};
 use crate::session::{load_header, now_iso, CandidateReader, SessionHeader};
@@ -24,6 +24,9 @@ pub enum ReportFormat {
     Json,
     Html,
     Csv,
+    /// Digital Forensics XML (DFXML) — byte-run provenance export for
+    /// forensic toolchains (Autopsy, Sleuth Kit, bulk_extractor, etc.).
+    Dfxml,
 }
 
 impl ReportFormat {
@@ -32,6 +35,7 @@ impl ReportFormat {
             "json" => Some(Self::Json),
             "html" => Some(Self::Html),
             "csv" => Some(Self::Csv),
+            "dfxml" => Some(Self::Dfxml),
             _ => None,
         }
     }
@@ -41,6 +45,7 @@ impl ReportFormat {
             Self::Json => "json",
             Self::Html => "html",
             Self::Csv => "csv",
+            Self::Dfxml => "dfxml",
         }
     }
 }
@@ -141,6 +146,17 @@ pub fn write_report(
                 &header,
                 &mut reader,
                 limit,
+                &mut listed,
+                &mut truncated,
+            )?;
+        }
+        ReportFormat::Dfxml => {
+            write_dfxml(
+                &mut writer,
+                &header,
+                &mut reader,
+                limit,
+                &generated,
                 &mut listed,
                 &mut truncated,
             )?;
@@ -442,6 +458,147 @@ fn location_desc(data: &DataLocation) -> String {
     }
 }
 
+/// Write one DFXML `fileobject` element for a candidate.
+fn write_dfxml_fileobject(
+    w: &mut BufWriter<File>,
+    c: &crate::candidate::Candidate,
+    source_path: &str,
+) -> Result<()> {
+    w.write_all(b"    <fileobject>\n")?;
+    writeln!(w, "      <filename>{}</filename>", esc(&c.name))?;
+    if !c.path.is_empty() {
+        writeln!(w, "      <filepath>{}</filepath>", esc(&c.path))?;
+    }
+    writeln!(w, "      <filesize>{}</filesize>", c.size)?;
+    writeln!(w, "      <type>{}</type>", esc(&c.format))?;
+    writeln!(w, "      <category>{}</category>", esc(c.category.as_str()))?;
+    writeln!(w, "      <method>{}</method>", esc(c.method.as_str()))?;
+    writeln!(
+        w,
+        "      <confidence>{}</confidence>",
+        esc(c.confidence.label.as_str())
+    )?;
+    writeln!(w, "      <score>{}</score>", c.confidence.score)?;
+    writeln!(w, "      <state>{}</state>", esc(c.state.as_str()))?;
+    if c.complete {
+        w.write_all(b"      <complete>true</complete>\n")?;
+    }
+    if let Some(ts) = &c.created {
+        writeln!(w, "      <crtime>{}</crtime>", esc(ts))?;
+    }
+    if let Some(ts) = &c.modified {
+        writeln!(w, "      <mtime>{}</mtime>", esc(ts))?;
+    }
+    if let Some(ts) = &c.accessed {
+        writeln!(w, "      <atime>{}</atime>", esc(ts))?;
+    }
+    if let Some(ts) = &c.deleted {
+        writeln!(w, "      <dtime>{}</dtime>", esc(ts))?;
+    }
+    if let Some(sha) = &c.content_sha256 {
+        writeln!(w, "      <sha256>{}</sha256>", esc(sha))?;
+    }
+    // Byte-run provenance: where the bytes live in the source image.
+    w.write_all(b"      <byte_runs>\n")?;
+    match &c.data {
+        DataLocation::Extents { extents } => {
+            for e in extents {
+                writeln!(
+                    w,
+                    "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"0\"/>",
+                    e.offset, e.length
+                )?;
+            }
+        }
+        DataLocation::Segments { segments } => {
+            let mut file_off = 0u64;
+            for seg in segments {
+                match seg {
+                    crate::candidate::Segment::Data { offset, length } => {
+                        writeln!(
+                            w,
+                            "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"{}\"/>",
+                            offset, length, file_off
+                        )?;
+                        file_off = file_off.saturating_add(*length);
+                    }
+                    crate::candidate::Segment::Zero { length } => {
+                        writeln!(
+                            w,
+                            "        <byte_run len=\"{}\" fileoffset=\"{}\" sparse=\"true\"/>",
+                            length, file_off
+                        )?;
+                        file_off = file_off.saturating_add(*length);
+                    }
+                }
+            }
+        }
+        DataLocation::Raw { offset, length } => {
+            writeln!(
+                w,
+                "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"0\"/>",
+                offset, length
+            )?;
+        }
+        DataLocation::Resident { bytes } => {
+            writeln!(w, "        <byte_run len=\"{}\" fileoffset=\"0\" resident=\"true\"/>", bytes.len())?;
+        }
+        DataLocation::None => {}
+    }
+    w.write_all(b"      </byte_runs>\n")?;
+    for note in &c.notes {
+        writeln!(w, "      <note>{}</note>", esc(note))?;
+    }
+    for reason in &c.confidence.reasons {
+        writeln!(w, "      <confidence_reason>{}</confidence_reason>", esc(reason))?;
+    }
+    writeln!(w, "      <source>{}</source>", esc(source_path))?;
+    w.write_all(b"    </fileobject>\n")?;
+    Ok(())
+}
+
+fn write_dfxml(
+    w: &mut BufWriter<File>,
+    header: &SessionHeader,
+    reader: &mut CandidateReader,
+    limit: usize,
+    _generated: &str,
+    listed: &mut u64,
+    truncated: &mut bool,
+) -> Result<()> {
+    w.write_all(
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <dfxml xmlns=\"http://www.forensicswiki.org/wiki/Schema/XML_Extensions-20090727\"\n\
+         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n\
+         xsi:schemaLocation=\"http://www.forensicswiki.org/wiki/Schema/XML_Extensions-20090727 https://github.com/dfxml-working-group/dfxml_schema/raw/master/dfxml.xsd\">\n\
+         <metadata>\n",
+    )?;
+    writeln!(w, "  <tool>relift</tool>")?;
+    writeln!(w, "  <tool_version>{}</tool_version>", esc(VERSION))?;
+    writeln!(w, "  <source>{}</source>", esc(&header.source.path))?;
+    writeln!(w, "  <session_id>{}</session_id>", esc(&header.session_id))?;
+    writeln!(w, "  <status>{:?}</status>", header.status)?;
+    w.write_all(b"  </metadata>\n")?;
+
+    let mut count = 0u64;
+    while let Some(c) = reader.next_candidate() {
+        let c = c?;
+        if limit > 0 && *listed >= limit as u64 {
+            *truncated = true;
+            break;
+        }
+        write_dfxml_fileobject(w, &c, &header.source.path)?;
+        *listed += 1;
+        count += 1;
+    }
+    writeln!(
+        w,
+        "  <report><files>{}</files></report>\n</dfxml>",
+        count
+    )?;
+    Ok(())
+}
+
 fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -515,7 +672,12 @@ mod tests {
         );
         CandidateSink::emit(&mut s, c).unwrap();
         s.finish(SessionStatus::Complete).unwrap();
-        for fmt in [ReportFormat::Json, ReportFormat::Html, ReportFormat::Csv] {
+        for fmt in [
+            ReportFormat::Json,
+            ReportFormat::Html,
+            ReportFormat::Csv,
+            ReportFormat::Dfxml,
+        ] {
             let out = base.join(format!("report.{}", fmt.as_str()));
             write_report(&session, fmt, &out, 0).unwrap();
             let text = std::fs::read_to_string(&out).unwrap();
@@ -523,6 +685,13 @@ mod tests {
             if fmt == ReportFormat::Html {
                 assert!(!text.contains("<script>alert(1)</script>"));
                 assert!(text.contains("&lt;script&gt;"));
+            }
+            if fmt == ReportFormat::Dfxml {
+                assert!(text.contains("<dfxml"));
+                assert!(text.contains("<fileobject>"));
+                assert!(text.contains("<byte_runs>"));
+                assert!(text.contains("&lt;script&gt;"));
+                assert!(!text.contains("<script>alert(1)</script>"));
             }
         }
         let _ = std::fs::remove_dir_all(&base);

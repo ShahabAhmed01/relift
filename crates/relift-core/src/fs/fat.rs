@@ -871,6 +871,27 @@ impl ClusterCheck for DirEntry {
     }
 }
 
+/// Build an allocation bitmap for a FAT volume: bit `i` (cluster `i + 2`) is
+/// 1 when the cluster is allocated (nonzero FAT entry), 0 when free.
+pub fn allocation_bitmap(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Result<Option<(Vec<u8>, u64)>> {
+    let boot = FatBoot::parse(src, volume)?;
+    let fat = Fat::read(src, volume, &boot)?;
+    let cluster_count = boot.cluster_count as usize;
+    let mut bitmap = vec![0u8; cluster_count.div_ceil(8)];
+    for cluster in 2usize..=cluster_count.saturating_add(1) {
+        let bit_index = cluster - 2;
+        if let Some(entry) = fat.entry(cluster as u32) {
+            if !fat.is_free(entry) {
+                bitmap[bit_index / 8] |= 1u8 << (bit_index % 8);
+            }
+        }
+    }
+    Ok(Some((bitmap, boot.cluster_size)))
+}
+
 /// Recovery entry point.
 pub fn scan(
     src: &dyn ReadOnlySource,

@@ -726,6 +726,9 @@ fn identify_mcp_bytes(buf: &[u8]) -> IdentifiedMcp {
         cancelled: Arc::new(AtomicBool::new(false)),
         formats: None,
         custom_carvers: None,
+        allocation_map: None,
+        block_size: 512,
+        block_offset: 0,
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};

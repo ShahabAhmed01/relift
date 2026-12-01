@@ -1143,6 +1143,58 @@ impl<'a> ExtScan<'a> {
     }
 }
 
+/// Build an allocation bitmap for an ext2/3/4 volume from the group-descriptor
+/// block bitmaps. Bit `i` (block `i`) is 1 when the block is allocated, 0 when
+/// free.
+pub fn allocation_bitmap(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Result<Option<(Vec<u8>, u64)>> {
+    let boot = ExtBoot::parse(src, volume)?;
+    let block_count = boot.blocks_count as usize;
+    let mut bitmap = vec![0u8; block_count.div_ceil(8)];
+    let gdt_abs = volume
+        .offset
+        .checked_add(boot.gdt_offset)
+        .ok_or_else(|| Error::Corrupt("ext group descriptor offset overflow".into()))?;
+    let gdt_len = boot.group_count as u64 * boot.desc_size as u64;
+    let table = src.read_vec(gdt_abs, gdt_len)?;
+    let block_size = boot.block_size as usize;
+    for group in 0..boot.group_count as usize {
+        let at = group * boot.desc_size as usize;
+        let desc = &table[at..at + boot.desc_size as usize];
+        let block_bitmap = u32_le(desc, 0).unwrap_or(0) as u64;
+        if block_bitmap == 0 || block_bitmap >= boot.blocks_count {
+            continue;
+        }
+        let block_offset = block_bitmap
+            .checked_mul(boot.block_size)
+            .ok_or_else(|| Error::Corrupt(format!("ext group {group} block bitmap offset overflow")))?;
+        let abs = volume.offset.checked_add(block_offset).ok_or_else(|| {
+            Error::Corrupt(format!("ext group {group} block bitmap absolute offset overflow"))
+        })?;
+        let len = block_size.min(boot.block_size as usize);
+        let data = src.read_vec(abs, len as u64)?;
+        let group_start_block = group * boot.blocks_per_group as usize;
+        for (byte_i, &byte) in data.iter().enumerate() {
+            if byte == 0 {
+                continue;
+            }
+            for bit in 0..8u32 {
+                if byte >> bit & 1 == 0 {
+                    continue;
+                }
+                let block_index = group_start_block + byte_i * 8 + bit as usize;
+                if block_index >= block_count {
+                    continue;
+                }
+                bitmap[block_index / 8] |= 1u8 << (block_index % 8);
+            }
+        }
+    }
+    Ok(Some((bitmap, boot.block_size)))
+}
+
 /// Identify an ext2/3/4 volume.
 pub fn probe(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Option<FsInfo> {
     ExtBoot::parse(src, volume).ok().map(|b| b.info())

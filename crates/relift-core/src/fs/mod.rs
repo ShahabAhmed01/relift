@@ -323,6 +323,31 @@ pub(crate) fn read_at_volume(
     src.read_vec(abs, max)
 }
 
+/// Build an allocation bitmap for `volume` when the filesystem is one we can
+/// read allocation metadata for. Returns `Ok(None)` when the kind is not
+/// supported for allocation mapping (so `--unallocated` carving can report a
+/// clear error instead of silently carving everything).
+///
+/// Bit `i` of the returned `Vec<u8>` is 1 when block `i` (starting at
+/// `volume.offset`, each `block_size` bytes) is currently allocated, 0 when
+/// free. Callers use this to skip allocated blocks during unallocated-space
+/// carving so live files aren't re-carved.
+pub fn allocation_bitmap(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+    kind: FsKind,
+) -> Result<Option<(Vec<u8>, u64)>> {
+    match kind {
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => {
+            fat::allocation_bitmap(src, volume)
+        }
+        FsKind::ExFat => exfat::allocation_bitmap(src, volume),
+        FsKind::Ntfs => ntfs::allocation_bitmap(src, volume),
+        FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 => ext::allocation_bitmap(src, volume),
+        _ => Ok(None),
+    }
+}
+
 /// Compute cluster size from BPB values with sanity bounds.
 pub(crate) fn cluster_size(bytes_per_sector: u32, sectors_per_cluster: u32) -> Option<u64> {
     if !(128..=4096).contains(&bytes_per_sector)

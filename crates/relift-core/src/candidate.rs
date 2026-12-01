@@ -495,6 +495,11 @@ pub struct Candidate {
     pub content_sha256: Option<String>,
     #[serde(default)]
     pub mode: Option<u16>,
+    /// Shannon entropy (bits/byte, 0.0..=8.0) of a sampled prefix of the
+    /// candidate's content. Set for carved candidates; a heuristic hint for
+    /// spotting overwritten/random junk, never proof of anything.
+    #[serde(default)]
+    pub entropy: Option<f64>,
 }
 
 impl Candidate {
@@ -531,6 +536,7 @@ impl Candidate {
             notes: Vec::new(),
             content_sha256: None,
             mode: None,
+            entropy: None,
         }
     }
 

@@ -10,7 +10,7 @@ SD). It uses:
 
 - **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext4
   inodes, APFS B-trees) for original names/paths/timestamps
-- **Signature carving** (154 registered format identifiers; some are markers
+- **Signature carving** (250 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
 - **Strict read-only** on source; recovery only to a different physical volume
 
@@ -104,6 +104,39 @@ relift scan /dev/sdX --session ./session --carve --json > scan.json
 
 # Recover selected IDs
 relift recover ./session --dest /mnt/recovery --id 123 --id 456 --json
+```
+
+### 6. Carve only unallocated (free) space
+
+```bash
+# Skip live files; carve only blocks the filesystem marks free
+relift scan image.dd --session ./session --mode deep --carve --unallocated
+```
+
+### 7. Advanced candidate filters
+
+```bash
+# Size range + high entropy + carved only
+relift list ./session --filter 'size:100K-50M' --filter 'entropy:7.0-8.0' \
+  --filter 'state:carved'
+
+# Recent deletions only
+relift list ./session --filter 'modified-after:2026-01-01'
+```
+
+### 8. Damaged-drive rescue (copy → trim → sweep → scrape → retry)
+
+```bash
+# Rescue a failing drive, importing any existing mapfile and exporting a new one
+relift image /dev/sdX --dest /mnt/backup/rescue.img --rescue \
+  --rescue-mapfile /mnt/backup/rescue.map --mapfile /mnt/backup/rescue.map
+relift mapfile /mnt/backup/rescue.map --summary --validate --size 500G
+```
+
+### 9. DFXML forensic report
+
+```bash
+relift report ./session --format dfxml --out ./report.dfxml
 ```
 
 ## Machine-readable interfaces

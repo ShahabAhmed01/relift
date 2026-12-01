@@ -211,6 +211,61 @@ pub fn exfat_datetime_to_iso(raw: u32) -> Option<String> {
     fat_datetime_to_iso(date, time)
 }
 
+/// Shannon entropy of a byte buffer, in bits per byte (0.0..=8.0).
+///
+/// Used as a heuristic signal for carved candidates: unrecognized content
+/// with entropy near 8.0 is usually random (overwritten or compressed), while
+/// structured/text-like content sits lower. Recognized formats short-circuit
+/// this check because legitimately compressed/encrypted files are also
+/// near 8.0. This is a hint, never proof.
+pub fn shannon_entropy(buf: &[u8]) -> f64 {
+    if buf.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in buf {
+        counts[b as usize] += 1;
+    }
+    let total = buf.len() as f64;
+    let mut entropy = 0.0;
+    for count in counts {
+        if count == 0 {
+            continue;
+        }
+        let p = count as f64 / total;
+        entropy -= p * p.log2();
+    }
+    entropy
+}
+
+/// Parse a byte size with optional binary suffix: `512`, `4K`, `16MiB`,
+/// `2G`, `1TiB` (case-insensitive, `KB`/`KiB`/`K` all mean 1024).
+pub fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim().to_ascii_lowercase();
+    if text.is_empty() {
+        return None;
+    }
+    let (digits, mult) = if let Some(stripped) = text.strip_suffix("tib").or_else(|| text.strip_suffix('t')) {
+        (stripped, 1u64 << 40)
+    } else if let Some(stripped) = text.strip_suffix("gib").or_else(|| text.strip_suffix('g')) {
+        (stripped, 1u64 << 30)
+    } else if let Some(stripped) = text.strip_suffix("mib").or_else(|| text.strip_suffix('m')) {
+        (stripped, 1u64 << 20)
+    } else if let Some(stripped) = text.strip_suffix("kib").or_else(|| text.strip_suffix('k')) {
+        (stripped, 1u64 << 10)
+    } else if let Some(stripped) = text.strip_suffix("b") {
+        (stripped, 1u64)
+    } else {
+        (text.as_str(), 1u64)
+    };
+    let digits = digits.trim_end_matches("ib").trim();
+    if digits.is_empty() {
+        return None;
+    }
+    let value: u64 = digits.parse().ok()?;
+    value.checked_mul(mult)
+}
+
 /// Human-readable byte count.
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];

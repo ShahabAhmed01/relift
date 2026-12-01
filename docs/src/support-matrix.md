@@ -56,7 +56,7 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 ## Carved format support
 
 Every emitted carve must pass a structural validator. The registry contains
-154 format identifiers, including marker-only entries that cannot emit
+250 format identifiers, including marker-only entries that cannot emit
 candidates yet. This count is not the number of equally mature, fixture-tested,
 or end-to-end-validated formats.
 
@@ -85,6 +85,17 @@ per scan; every matching format is validated at that offset and the strongest
 result wins, so DOCX/XLSX/PPTX are not reported as generic ZIP, WebP and AVI are
 not reported as WAV, and HEIC/AVIF are not reported as generic MP4.
 
+**Unallocated-space carving.** `relift scan --mode deep --carve --unallocated`
+restricts carving to blocks the filesystem's allocation metadata (FAT, exFAT,
+NTFS, ext2/3/4) marks as free, so live files are not re-carved. Unsupported
+filesystems are refused with a clear error.
+
+**Entropy hint.** Carved candidates record a Shannon-entropy sample of their
+content prefix (`entropy` field), usable with the `entropy:7.0-8.0` filter to
+spot overwritten or random junk. Recognized formats short-circuit this because
+legitimately compressed/encrypted files are also high-entropy; it is a hint,
+never proof.
+
 The `registered_format_count_is_stable` unit test fails when the marker set
 changes, so this table cannot drift silently.
 
@@ -95,28 +106,32 @@ changes, so this table cannot drift silently.
 | Device enumeration | ✓ | ✓ | `relift devices` |
 | Quick scan (metadata) | ✓ | ✓ | `--mode quick` |
 | Deep scan (carve) | ✓ | ✓ | `--mode deep` / `--carve` |
+| Unallocated-space carving | ✓ | ✗ | `--unallocated`; FAT/exFAT/NTFS/ext only |
 | Keep partial results after stopping a scan | ✓ | ✓ | Scan cancellation preserves candidates already written to the session |
 | Resume an interrupted scan from a checkpoint | ✓ | ✗ | CLI `--resume`; volume-level checkpoint. Completed volumes are skipped and the interrupted volume is rescanned from its start. Source kind, size, sampled fingerprint, and raw-device ID must match |
 | Resume interrupted imaging | ✓ | ✗ | CLI `relift image --resume` validates source identity and the saved prefix; checkpoints are 256 MiB by default |
 | Live file listing | ✓ | ✓ | `--live` |
 | Filter by extension/confidence | ✓ | ✓ | Filter expressions |
+| Advanced filters (size, entropy, state, method, dates) | ✓ | ✗ | `size:>=1M`, `entropy:7.0-8.0`, `state:carved`, `method:fat-directory`, `modified-after:2026-01-01` |
 | Preview (text/hex/metadata) | ✗ | ✓ | Results pane |
 | SHA-256 verification | ✓ | ✓ | Default on |
 | Destination safety | ✓ | ✓ | Raw-device same-disk session/recovery destinations are blocked; image-file session, report, image, and recovery output must use a different storage volume |
 | Disk imaging | ✓ | ✗ | CLI only |
 | Lost-partition signature scan | ✓ | ✗ | `relift partitions-scan`; estimated candidates for review, no table repair |
 | Bad-sector retries and retry passes | ✓ | ✗ | `--retries` and `--retry-passes`; unreadable ranges are zero-filled |
-| ddrescue mapfile import | ✗ | ✗ | Export is implemented; import is not |
+| Damaged-media rescue state machine | ✓ | ✗ | `relift image --rescue`: copy → trim → sweep → scrape → retry; mapfile import/export |
+| ddrescue mapfile import | ✓ | ✗ | `relift mapfile --summary|--validate|--json`; `--rescue-mapfile` on `relift image` |
 | TOML config defaults | ✓ | ✗ | `--config` applies to scan, list, and recover; CLI values override config |
 | JSON output | ✓ | ✗ | `--json` |
 | JSON/CSV/HTML reports | ✓ | ✗ | `relift report` |
+| DFXML forensic report | ✓ | ✗ | `relift report --format dfxml` byte-run provenance |
 | Shell completions | ✓ | ✗ | `relift completions` |
 | Self-tests (`doctor`) | ✓ | ✓ | Permission and device checks |
 | `relift info` (source/session inspection) | ✓ | ✗ | `--json` supported |
 | `relift verify` (SHA-256 audit of recovered files) | ✓ | ✗ | Re-reads outputs against stored hashes |
 | `relift session` (session inspection) | ✓ | ✗ | Full session header and summary |
 | `relift self-update` (update status) | ✓ | ✗ | Offline-by-default; `--check` only |
-| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 10 tools; raw-device and write gates enforced |
+| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 17 tools; raw-device and write gates enforced |
 
 ## Known limitations
 

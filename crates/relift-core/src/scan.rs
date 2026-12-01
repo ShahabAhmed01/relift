@@ -32,6 +32,10 @@ pub struct ScanRequest {
     /// Continue an interrupted session instead of creating a new one. The
     /// session's recorded options are used; `session_dir` must exist.
     pub resume: bool,
+    /// Only carve unallocated (free) space, skipping blocks that the
+    /// filesystem's allocation metadata marks as live. Only supported for
+    /// FAT/exFAT/NTFS/ext; other filesystems are refused with a clear error.
+    pub unallocated: bool,
 }
 
 impl ScanRequest {
@@ -47,6 +51,7 @@ impl ScanRequest {
             carve_formats: None,
             custom_carvers: None,
             resume: false,
+            unallocated: false,
         }
     }
 
@@ -160,6 +165,7 @@ fn resume_scan(
         carve_formats: stored.carve_formats.clone(),
         custom_carvers: None,
         resume: true,
+        unallocated: request.unallocated,
     };
     finish_scan(src, &effective, &mut session, progress)
 }
@@ -312,13 +318,34 @@ fn scan_inner(
                     ..Default::default()
                 });
             } else {
-                let carve_options = CarveOptions {
+                let mut carve_options = CarveOptions {
                     max_candidates: remaining,
                     min_size: 512,
                     cancelled: request.cancelled.clone(),
                     formats: request.carve_formats.clone(),
                     custom_carvers: request.custom_carvers.clone(),
+                    allocation_map: None,
+                    block_size: 512,
+                    block_offset: volume.offset,
                 };
+                if request.unallocated {
+                    let kind = info
+                        .as_ref()
+                        .map(|i| i.kind)
+                        .unwrap_or(crate::fs::FsKind::Unknown);
+                    match crate::fs::allocation_bitmap(src, &vol_ref, kind)? {
+                        Some((map, block_size)) => {
+                            carve_options.allocation_map = Some(map);
+                            carve_options.block_size = block_size;
+                            carve_options.block_offset = volume.offset;
+                        }
+                        None => {
+                            return Err(crate::error::Error::Unsupported(format!(
+                                "unallocated-space carving is not supported for {kind:?}; use deep carving instead"
+                            )));
+                        }
+                    }
+                }
                 let mut carve_progress = |done: u64, total: u64| {
                     progress(ScanProgress {
                         phase: "carve",

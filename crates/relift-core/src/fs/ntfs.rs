@@ -1077,6 +1077,19 @@ struct RecordSummary {
     sequence: u16,
 }
 
+/// Build an allocation bitmap for an NTFS volume from `$Bitmap` (MFT record 6).
+/// Bit `i` (LCN `i`) is 1 when the cluster is allocated, 0 when free.
+pub fn allocation_bitmap(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Result<Option<(Vec<u8>, u64)>> {
+    let boot = NtfsBoot::parse(src, volume)?;
+    let Some(bitmap) = read_volume_bitmap(src, volume, &boot)? else {
+        return Ok(None);
+    };
+    Ok(Some((bitmap, boot.cluster_size)))
+}
+
 /// Identify an NTFS volume.
 pub fn probe(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Option<FsInfo> {
     NtfsBoot::parse(src, volume).ok().map(|b| b.info())

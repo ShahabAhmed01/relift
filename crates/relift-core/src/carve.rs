@@ -277,6 +277,15 @@ pub struct CarveOptions {
     /// User-defined custom carvers compiled from declarative JSON specs.
     /// These are scanned in addition to the registered formats.
     pub custom_carvers: Option<Vec<CustomCarver>>,
+    /// When set, only carve blocks that are free according to this bit map:
+    /// bit `i` == 1 means block `i` (at `block_offset + i * block_size`) is
+    /// allocated and must be skipped; bit `i` == 0 means free. This enables
+    /// `--unallocated` carving which avoids duplicating live files.
+    pub allocation_map: Option<Vec<u8>>,
+    /// Size of each block tracked by `allocation_map`, in bytes.
+    pub block_size: u64,
+    /// Absolute byte offset where block `0` begins (normally the volume start).
+    pub block_offset: u64,
 }
 
 impl Default for CarveOptions {
@@ -287,6 +296,9 @@ impl Default for CarveOptions {
             cancelled: Arc::new(AtomicBool::new(false)),
             formats: None,
             custom_carvers: None,
+            allocation_map: None,
+            block_size: 512,
+            block_offset: 0,
         }
     }
 }
@@ -2274,6 +2286,21 @@ pub fn scan_volume(
             {
                 continue;
             }
+            // When carving unallocated space only, skip any signature whose
+            // start falls on an allocated block so we don't re-carve live files.
+            if let Some(alloc) = &options.allocation_map {
+                let block_index = match abs_start.checked_sub(options.block_offset) {
+                    None => continue,
+                    Some(delta) => delta.checked_div(options.block_size.max(1)),
+                };
+                if let Some(idx) = block_index {
+                    let byte_idx = idx / 8;
+                    let bit = idx % 8;
+                    if (byte_idx as usize) < alloc.len() && (alloc[byte_idx as usize] >> bit) & 1 == 1 {
+                        continue;
+                    }
+                }
+            }
             hits.push((abs_start, mi));
         }
         hits.sort_unstable();
@@ -2361,6 +2388,20 @@ pub fn scan_volume(
                 marker.format, validated.length, abs_start
             )];
             c.notes.extend(validated.notes);
+            // Sample a prefix for a Shannon-entropy hint. Only carved candidates
+            // carry entropy; metadata candidates leave it None.
+            let sample_len = validated.length.min(64 * 1024);
+            if sample_len > 0 {
+                if let Ok(mut buf) = src.read_vec(abs_start, sample_len) {
+                    // read_vec may return fewer bytes than requested near EOF;
+                    // entropy over whatever we have is still a valid hint.
+                    let actual = buf.len();
+                    if actual > 0 {
+                        buf.truncate(actual);
+                        c.entropy = Some(crate::util::shannon_entropy(&buf));
+                    }
+                }
+            }
             if matches!(marker.format, "jpg" | "tiff") {
                 if let Ok(Some(metadata)) = crate::exif::read(src, abs_start, 4 << 20) {
                     if let Some(summary) = metadata.summary() {

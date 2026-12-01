@@ -34,7 +34,9 @@ use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, Timeline
 use relift_core::triage::{
     scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
 };
-use relift_core::util::{human_bytes, human_duration};
+use relift_core::util::{human_bytes, human_duration, parse_size};
+use relift_core::rescue::{rescue_acquire, RescueOptions};
+use relift_core::mapfile::load_mapfile;
 use relift_core::virtual_disk::{open_forensic_image, open_virtual_disk};
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde::Serialize;
@@ -132,6 +134,8 @@ enum Command {
     SelfUpdate(SelfUpdateArgs),
     /// Run a read-only MCP server exposing recovery tools.
     Mcp(McpArgs),
+    /// Inspect or import a ddrescue-compatible bad-sector mapfile.
+    Mapfile(MapfileArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -201,6 +205,11 @@ struct ScanArgs {
     /// the custom carver documentation for the spec format.
     #[arg(long = "custom-carver", value_name = "JSON")]
     custom_carver: Vec<String>,
+
+    /// Only carve unallocated (free) space, skipping blocks the filesystem's
+    /// allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext.
+    #[arg(long)]
+    unallocated: bool,
 }
 
 #[derive(Debug, Args)]
@@ -294,6 +303,36 @@ struct ImageArgs {
     /// Write a ddrescue-compatible mapfile recording good/bad sectors.
     #[arg(long, value_name = "FILE")]
     mapfile: Option<PathBuf>,
+
+    /// Use the full damaged-media rescue state machine (copy, trim, sweep,
+    /// scrape, retry) instead of the simple copy pass. Recovers the most data
+    /// from failing drives, importing any existing mapfile.
+    #[arg(long, conflicts_with = "resume")]
+    rescue: bool,
+
+    /// Import an existing ddrescue/Relift mapfile to skip already-rescued
+    /// blocks. Requires --rescue.
+    #[arg(long, value_name = "FILE", requires = "rescue")]
+    rescue_mapfile: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct MapfileArgs {
+    /// Mapfile to inspect or import.
+    mapfile: PathBuf,
+
+    /// Print a human-readable summary (good/bad/unknown byte counts).
+    #[arg(long)]
+    summary: bool,
+
+    /// When set with --summary, also validate that runs are contiguous and
+    /// cover the full rescue domain. Requires --size.
+    #[arg(long)]
+    validate: bool,
+
+    /// Rescue-domain size in bytes (e.g. 500G, 2TiB) for validation.
+    #[arg(long, value_name = "BYTES")]
+    size: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -301,7 +340,7 @@ struct ReportArgs {
     /// Session directory produced by `relift scan`.
     session: PathBuf,
 
-    /// Report format: json, html or csv.
+    /// Report format: json, html, csv or dfxml (Digital Forensics XML byte-run export).
     #[arg(long, default_value = "json", value_name = "FORMAT")]
     format: String,
 
@@ -603,6 +642,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Session(args) => cmd_session(args, cli.json),
         Command::SelfUpdate(args) => cmd_self_update(args, cli.json),
         Command::Mcp(args) => cmd_mcp(args, cli.json),
+        Command::Mapfile(args) => cmd_mapfile(args, cli.json),
     }
 }
 
@@ -676,6 +716,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         request.custom_carvers = Some(carvers);
     }
     request.resume = args.resume;
+    request.unallocated = args.unallocated;
     if args.resume && !args.carve_format.is_empty() {
         eprintln!(
             "note: --resume uses the carve formats recorded in the session; --carve-format is ignored"
@@ -769,6 +810,89 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
     let src = open_source(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let mut printer = Progress::new(!json);
+    if args.rescue {
+        let existing_map = args
+            .rescue_mapfile
+            .as_ref()
+            .and_then(|p| load_mapfile(p).ok());
+        let rescue_opts = RescueOptions {
+            block_size: 128 * 1024,
+            sector_size: 512,
+            read_timeout: std::time::Duration::from_secs(30),
+            max_bad_blocks: 0,
+            retry_passes: args.retry_passes,
+            reverse: false,
+            sub_block_size: 4 * 1024,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut mapfile_out = args.mapfile.clone();
+        if mapfile_out.is_none() {
+            // Default mapfile next to the image.
+            mapfile_out = Some(args.dest.with_extension("relift-map"));
+        }
+        let result = {
+            let mut progress = |p: relift_core::rescue::RescuePhaseSummary| {
+                printer.update(
+                    p.phase.as_str(),
+                    p.bytes,
+                    src.len().max(1),
+                );
+            };
+            rescue_acquire(
+                src.as_ref(),
+                &args.dest,
+                &rescue_opts,
+                &mut progress,
+                existing_map.as_ref(),
+                mapfile_out.as_deref(),
+            )?
+        };
+        printer.finish();
+
+        if json {
+            let value = serde_json::json!({
+                "path": args.dest.display().to_string(),
+                "bytes": result.total,
+                "bytes_human": human_bytes(result.total),
+                "good_bytes": result.good_bytes,
+                "bad_bytes": result.bad_bytes,
+                "unknown_bytes": result.unknown_bytes,
+                "verified": false,
+                "rescued": true,
+                "mapfile_path": result.mapfile_path.map(|p| p.display().to_string()),
+                "phases": result.phases.iter().map(|ph| serde_json::json!({
+                    "phase": ph.phase.as_str(),
+                    "pass": ph.pass,
+                    "bytes": ph.bytes,
+                    "elapsed_seconds": ph.elapsed_seconds,
+                })).collect::<Vec<_>>(),
+            });
+            print_json(&value)?;
+        } else {
+            println!("image:     {}", args.dest.display());
+            println!(
+                "bytes:     {} ({})",
+                result.total,
+                human_bytes(result.total)
+            );
+            println!("good:      {} bytes", human_bytes(result.good_bytes));
+            println!("bad:       {} bytes", human_bytes(result.bad_bytes));
+            println!("unknown:   {} bytes", human_bytes(result.unknown_bytes));
+            for ph in &result.phases {
+                println!(
+                    "phase {}: {} bytes in {:.2}s",
+                    ph.phase.as_str(),
+                    human_bytes(ph.bytes),
+                    ph.elapsed_seconds
+                );
+            }
+            if let Some(mapfile) = &result.mapfile_path {
+                println!("mapfile:   {}", mapfile.display());
+            }
+        }
+        return Ok(EXIT_OK);
+    }
+
     let options = ImageOptions {
         verify: !args.no_verify,
         resume: args.resume,
@@ -824,6 +948,62 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
     } else {
         EXIT_PARTIAL
     })
+}
+
+fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
+    let mf = relift_core::mapfile::load_mapfile(&args.mapfile)
+        .with_context(|| format!("could not read mapfile {}", args.mapfile.display()))?;
+    if json {
+        let value = serde_json::json!({
+            "mapfile": args.mapfile.display().to_string(),
+            "total_size": mf.total_size(),
+            "total_size_human": human_bytes(mf.total_size()),
+            "run_count": mf.run_count(),
+            "bad_run_count": mf.bad_run_count(),
+            "good_bytes": mf.good_bytes(),
+            "bad_bytes": mf.bad_bytes(),
+            "unknown_bytes": mf.unknown_bytes(),
+            "good_percent": if mf.total_size() > 0 { mf.good_bytes() as f64 / mf.total_size() as f64 * 100.0 } else { 0.0 },
+            "bad_percent": if mf.total_size() > 0 { mf.bad_bytes() as f64 / mf.total_size() as f64 * 100.0 } else { 0.0 },
+            "unknown_percent": if mf.total_size() > 0 { mf.unknown_bytes() as f64 / mf.total_size() as f64 * 100.0 } else { 0.0 },
+            "status_line": mf.status_line.as_ref().map(|s| serde_json::json!({ "pos": s.pos, "status": s.status, "pass": s.pass })),
+            "runs": mf.runs.iter().map(|r| serde_json::json!({ "pos": r.pos, "size": r.size, "status": r.status.as_char() })).collect::<Vec<_>>(),
+            "comments": mf.comments,
+        });
+        print_json(&value)?;
+        return Ok(EXIT_OK);
+    }
+    if args.summary || args.validate || args.size.is_some() {
+        if args.size.is_some() && !args.validate {
+            anyhow::bail!("--size requires --validate");
+        }
+        if args.validate {
+            let size = args
+                .size
+                .as_deref()
+                .and_then(|s| parse_size(s))
+                .ok_or_else(|| anyhow::anyhow!("invalid --size value"))?;
+            relift_core::mapfile::validate_runs(&mf.runs, size)
+                .with_context(|| format!("mapfile {} failed validation", args.mapfile.display()))?;
+        }
+        println!("{}", relift_core::mapfile::summarize(&mf));
+        return Ok(EXIT_OK);
+    }
+    // Default: print the raw parsed runs.
+    println!("Mapfile: {}", args.mapfile.display());
+    println!(
+        "  total size: {} bytes ({})",
+        mf.total_size(),
+        human_bytes(mf.total_size())
+    );
+    println!("  runs: {} ({} bad)", mf.run_count(), mf.bad_run_count());
+    println!("  good: {} bytes", mf.good_bytes());
+    println!("  bad: {} bytes", mf.bad_bytes());
+    println!("  unknown: {} bytes", mf.unknown_bytes());
+    if let Some(sl) = &mf.status_line {
+        println!("  status line: pos={} status={} pass={}", sl.pos, sl.status, sl.pass);
+    }
+    Ok(EXIT_OK)
 }
 
 fn cmd_devices(json: bool) -> anyhow::Result<u8> {
@@ -2623,6 +2803,9 @@ use std::sync::atomic::AtomicBool;
         cancelled: Arc::new(AtomicBool::new(false)),
         formats: None,
         custom_carvers: None,
+        allocation_map: None,
+        block_size: 512,
+        block_offset: 0,
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};
