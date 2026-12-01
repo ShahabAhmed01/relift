@@ -34,6 +34,8 @@ pub struct ScanConfig {
     pub max_candidates: Option<usize>,
     /// Restrict carving to these registered format names (all when unset).
     pub carve_formats: Option<Vec<String>>,
+    /// Skip carved candidates whose content SHA-256 was already emitted.
+    pub dedup: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -793,6 +793,7 @@ mod tests {
                 volume_indices: vec![],
                 manual_volume: None,
                 carve_formats: None,
+                dedup: false,
             },
         )
         .unwrap();
@@ -887,6 +888,7 @@ mod tests {
                 volume_indices: vec![],
                 manual_volume: None,
                 carve_formats: None,
+                dedup: false,
             },
         )
         .unwrap();

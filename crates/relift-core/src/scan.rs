@@ -36,6 +36,8 @@ pub struct ScanRequest {
     /// filesystem's allocation metadata marks as live. Only supported for
     /// FAT/exFAT/NTFS/ext; other filesystems are refused with a clear error.
     pub unallocated: bool,
+    /// Skip carved candidates whose content SHA-256 was already emitted.
+    pub dedup: bool,
 }
 
 impl ScanRequest {
@@ -52,6 +54,7 @@ impl ScanRequest {
             custom_carvers: None,
             resume: false,
             unallocated: false,
+            dedup: false,
         }
     }
 
@@ -96,6 +99,7 @@ fn create_scan(
         volume_indices: request.volume_indices.clone(),
         manual_volume: request.manual_volume,
         carve_formats: request.carve_formats.clone(),
+        dedup: request.dedup,
     };
     let identity = src.identity();
     ensure_raw_device_identified(&identity)?;
@@ -166,6 +170,7 @@ fn resume_scan(
         custom_carvers: None,
         resume: true,
         unallocated: request.unallocated,
+        dedup: stored.dedup,
     };
     finish_scan(src, &effective, &mut session, progress)
 }
@@ -327,6 +332,7 @@ fn scan_inner(
                     allocation_map: None,
                     block_size: 512,
                     block_offset: volume.offset,
+                    dedup: request.dedup,
                 };
                 if request.unallocated {
                     let kind = info

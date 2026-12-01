@@ -729,6 +729,7 @@ fn identify_mcp_bytes(buf: &[u8]) -> IdentifiedMcp {
         allocation_map: None,
         block_size: 512,
         block_offset: 0,
+        dedup: false,
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};

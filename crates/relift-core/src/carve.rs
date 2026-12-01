@@ -16,13 +16,14 @@
 //! The registry includes marker-only entries; candidates are emitted only when
 //! an available format validator accepts their structure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod,
@@ -38,6 +39,7 @@ const MAX_JPEG: u64 = 1024 * 1024 * 1024;
 const MAX_PNG: u64 = 1024 * 1024 * 1024;
 const MAX_PDF: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ZIP: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_ZIP64: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_GIF: u64 = 1024 * 1024 * 1024;
 const MAX_TIFF: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_MP4: u64 = 16 * 1024 * 1024 * 1024;
@@ -286,6 +288,9 @@ pub struct CarveOptions {
     pub block_size: u64,
     /// Absolute byte offset where block `0` begins (normally the volume start).
     pub block_offset: u64,
+    /// When true, skip carved candidates whose content SHA-256 has already been
+    /// emitted (content deduplication). Metadata candidates are not deduped.
+    pub dedup: bool,
 }
 
 impl Default for CarveOptions {
@@ -299,6 +304,7 @@ impl Default for CarveOptions {
             allocation_map: None,
             block_size: 512,
             block_offset: 0,
+            dedup: false,
         }
     }
 }
@@ -375,6 +381,9 @@ pub struct CarveSummary {
     pub signature_hits: u64,
     pub validated: u64,
     pub bytes_scanned: u64,
+    /// Candidates skipped because their content SHA-256 was already seen
+    /// (content deduplication via `--dedup`).
+    pub dedup_skipped: u64,
     pub truncated: bool,
     pub by_format: BTreeMap<String, u64>,
     pub warnings: Vec<String>,
@@ -419,6 +428,12 @@ const MARKERS: &[Marker] = &[
     Marker {
         format: "zip",
         ext: "zip",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "zip64",
+        ext: "zip64",
         magic: b"PK\x03\x04",
         adjust: 0,
     },
@@ -2229,6 +2244,11 @@ pub fn scan_volume(
         return Ok(summary);
     }
     let total = end - start;
+    let mut seen_hashes: Option<HashSet<[u8; 32]>> = if options.dedup {
+        Some(HashSet::new())
+    } else {
+        None
+    };
     let selected = options.selected_markers();
     if selected.is_empty() {
         summary.note("no carve formats selected; nothing to scan");
@@ -2409,6 +2429,27 @@ pub fn scan_volume(
                     }
                 }
             }
+            // Content deduplication: hash the validated content and skip if we
+            // already emitted an identical byte range.
+            if let Some(seen) = &mut seen_hashes {
+                let mut hasher = Sha256::new();
+                let mut remaining = validated.length;
+                let mut off = abs_start;
+                while remaining > 0 {
+                    let chunk = remaining.min(crate::source::MAX_BUFFERED_READ);
+                    let buf = src.read_vec(off, chunk)?;
+                    hasher.update(&buf);
+                    off += buf.len() as u64;
+                    remaining -= buf.len() as u64;
+                }
+                let digest = hasher.finalize();
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&digest);
+                if !seen.insert(arr) {
+                    summary.dedup_skipped += 1;
+                    continue;
+                }
+            }
             sink.emit(c)?;
             summary.emitted += 1;
             *summary
@@ -2492,6 +2533,26 @@ pub fn scan_volume(
                                 carver.name, file_len, file_start
                             )];
                             c.notes.extend(validated.notes);
+                            if let Some(seen) = &mut seen_hashes {
+                                let mut hasher = Sha256::new();
+                                let mut remaining = file_len;
+                                let mut off = file_start;
+                                while remaining > 0 {
+                                    let chunk = remaining.min(crate::source::MAX_BUFFERED_READ);
+                                    let buf = src.read_vec(off, chunk)?;
+                                    hasher.update(&buf);
+                                    off += buf.len() as u64;
+                                    remaining -= buf.len() as u64;
+                                }
+                                let digest = hasher.finalize();
+                                let mut arr = [0u8; 32];
+                                arr.copy_from_slice(&digest);
+                                if !seen.insert(arr) {
+                                    summary.dedup_skipped += 1;
+                                    search_pos = abs_start.checked_add(1).unwrap_or(end);
+                                    continue;
+                                }
+                            }
                             sink.emit(c)?;
                             summary.emitted += 1;
                             custom_emitted += 1;
@@ -2516,6 +2577,7 @@ fn marker_max(format: &str) -> u64 {
         "png" => MAX_PNG,
         "pdf" => MAX_PDF,
         "zip" => MAX_ZIP,
+        "zip64" => MAX_ZIP64,
         "gif" => MAX_GIF,
         "tiff" => MAX_TIFF,
         "mp4" => MAX_MP4,
@@ -2852,6 +2914,7 @@ fn validate(
         "png" => validate_png(src, start, limit),
         "pdf" => validate_pdf(src, start, limit),
         "zip" => validate_zip(src, start, limit),
+        "zip64" => validate_zip64(src, start, limit),
         "gif" => validate_gif(src, start, limit),
         "bmp" => validate_bmp(src, start, limit),
         "tiff" => validate_tiff(src, start, limit),
@@ -3483,6 +3546,184 @@ fn validate_zip(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
                     return None;
                 }
                 return Some(Validated::new(end - start, 88).note("empty ZIP archive (EOCD only)"));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Validate a ZIP64 archive. ZIP64 shares the `PK\x03\x04` local-header magic
+/// with ZIP, so this validator is tried alongside `validate_zip` and wins the
+/// evidence competition only when it can confirm ZIP64-specific structures
+/// (version-needed >= 45, 0xFFFF size placeholders, ZIP64 extra fields, the
+/// ZIP64 end-of-central-directory record, or its locator). A regular ZIP with
+/// no ZIP64 features returns `None` so the ZIP validator claims it instead.
+fn validate_zip64(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    const ZIP64_EXTRA_ID: u16 = 0x0001;
+    const CD_SIG: &[u8] = b"PK\x01\x02";
+    const ZIP64_EOCD_SIG: &[u8] = b"PK\x06\x06";
+    const ZIP64_LOCATOR_SIG: &[u8] = b"PK\x07\x08";
+
+    let mut pos = start;
+    let mut local_entries = 0u64;
+    let mut saw_zip64_feature = false;
+    let mut encrypted = false;
+
+    // Helper: scan an extra-field buffer for the ZIP64 extra field (0x0001)
+    // and return any 64-bit sizes/offsets present.
+    fn zip64_extra(extra: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let mut i = 0usize;
+        let mut orig = None;
+        let mut comp = None;
+        let mut rhoff = None;
+        while i + 4 <= extra.len() {
+            let id = u16_le(extra, i).unwrap_or(0);
+            let sz = u16_le(extra, i + 2).unwrap_or(0) as usize;
+            i += 4;
+            if i + sz > extra.len() {
+                break;
+            }
+            let data = &extra[i..i + sz];
+            if id == ZIP64_EXTRA_ID {
+                let mut p = 0usize;
+                // Each field is present only if its 32-bit counterpart was
+                // 0xFFFF_FFFF; the extra field is variable-length.
+                let take64 = |buf: &[u8], p: &mut usize| -> Option<u64> {
+                    if buf.len() < *p + 8 {
+                        return None;
+                    }
+                    let v = u64_le(buf, *p)?;
+                    *p += 8;
+                    Some(v)
+                };
+                orig = take64(data, &mut p);
+                comp = take64(data, &mut p);
+                rhoff = take64(data, &mut p);
+                // disk start number (4 bytes) is skipped; not needed for size.
+            }
+            i += sz;
+        }
+        (orig, comp, rhoff)
+    }
+
+    loop {
+        if local_entries > 1_000_000 {
+            return None;
+        }
+        let sig = read_bounded(src, pos, 4, limit)?;
+        match sig.as_slice() {
+            b"PK\x03\x04" => {
+                let h = read_bounded(src, pos, 30, limit)?;
+                let version = u16_le(&h, 4)?;
+                let flags = u16_le(&h, 6)?;
+                if flags & 0x0008 != 0 || flags & 0x0040 != 0 {
+                    return None;
+                }
+                if version >= 45 {
+                    saw_zip64_feature = true;
+                }
+                if flags & 0x0001 != 0 {
+                    encrypted = true;
+                }
+                let comp32 = u32_le(&h, 18)? as u64;
+                let uncomp32 = u32_le(&h, 22)? as u64;
+                let name_len = u16_le(&h, 26)? as u64;
+                let extra_len = u16_le(&h, 28)? as u64;
+                if comp32 == 0xFFFF_FFFF || uncomp32 == 0xFFFF_FFFF {
+                    saw_zip64_feature = true;
+                }
+                let extra_start = pos.checked_add(30)?;
+                let extra = read_bounded(src, extra_start, extra_len, limit)?;
+                let (orig64, comp64, _rhoff64) = zip64_extra(&extra);
+                let _ = orig64;
+                let comp_size = comp64.unwrap_or(comp32);
+                let next = pos
+                    .checked_add(30)?
+                    .checked_add(name_len)?
+                    .checked_add(extra_len)?
+                    .checked_add(comp_size)?;
+                if next > limit || next <= pos {
+                    return None;
+                }
+                pos = next;
+                local_entries += 1;
+            }
+            CD_SIG => {
+                // Central directory: walk entries, honoring ZIP64 extra fields
+                // for 64-bit sizes and relative header offsets.
+                let cd_start = pos;
+                let mut cd_entries = 0u64;
+                loop {
+                    let s = read_bounded(src, pos, 4, limit)?;
+                    if s.as_slice() != CD_SIG {
+                        break;
+                    }
+                    let h = read_bounded(src, pos, 46, limit)?;
+                    let version = u16_le(&h, 6)?;
+                    if version >= 45 {
+                        saw_zip64_feature = true;
+                    }
+                    let _comp32 = u32_le(&h, 20)? as u64;
+                    let _uncomp32 = u32_le(&h, 24)? as u64;
+                    let name_len = u16_le(&h, 28)? as u64;
+                    let extra_len = u16_le(&h, 30)? as u64;
+                    let comment_len = u16_le(&h, 32)? as u64;
+                    let extra_start = pos.checked_add(46)?;
+                    let extra = read_bounded(src, extra_start, extra_len, limit)?;
+                    let (_orig64, _comp64, _rhoff64) = zip64_extra(&extra);
+                    let _ = (_orig64, _comp64, _rhoff64);
+                    pos = pos
+                        .checked_add(46)?
+                        .checked_add(name_len)?
+                        .checked_add(extra_len)?
+                        .checked_add(comment_len)?;
+                    if pos > limit {
+                        return None;
+                    }
+                    cd_entries += 1;
+                    if cd_entries > 1_000_000 {
+                        return None;
+                    }
+                }
+                // After the central directory, expect ZIP64 EOCD (PK\x06\x06)
+                // optionally preceded by a ZIP64 locator (PK\x07\x08) at the
+                // very end. We look for the ZIP64 EOCD signature.
+                let eocd_pos = find_from(src, pos, limit, ZIP64_EOCD_SIG)?;
+                let eocd = read_bounded(src, eocd_pos, 56, limit)?;
+                // eocd[4..6] version made by, [6..8] version needed
+                let _z64_version = u16_le(&eocd, 6)?;
+                let _disk = u32_le(&eocd, 8)? as u64;
+                let _cd_disk = u32_le(&eocd, 12)? as u64;
+                let _entries_disk = u64_le(&eocd, 16)?;
+                let _entries_total = u64_le(&eocd, 24)?;
+                let _cd_size = u64_le(&eocd, 32)?;
+                let cd_offset = u64_le(&eocd, 40)?;
+                // ZIP64 EOCD fixed portion is 48 bytes; extensible data follows.
+                let end = eocd_pos.checked_add(48)?;
+                if end > limit || cd_offset != cd_start - start {
+                    return None;
+                }
+                // Confirm the ZIP64 locator (PK\x07\x08) follows, if space allows.
+                if end + 20 <= limit {
+                    if let Some(loc) = find_from(src, end, limit, ZIP64_LOCATOR_SIG) {
+                        let _ = loc;
+                        saw_zip64_feature = true;
+                    }
+                }
+                if !saw_zip64_feature {
+                    return None;
+                }
+                let mut v = Validated::new(end - start, 96);
+                v = v.note("ZIP64 local headers, central directory and EOCD validated");
+                if encrypted {
+                    v = v.note(
+                        "at least one ZIP64 entry is encrypted; bytes were carved, not decrypted",
+                    );
+                }
+                if end - start > MAX_ZIP64 {
+                    return None;
+                }
+                return Some(v);
             }
             _ => return None,
         }
@@ -7875,7 +8116,7 @@ mod tests {
         formats.dedup();
         assert_eq!(
             formats.len(),
-            250,
+            251,
             "registered carve formats changed; update docs/src/formats.md, docs/src/support-matrix.md, README.md, and llms*.txt: {formats:?}"
         );
     }
@@ -7900,6 +8141,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(summary.emitted, 0, "noise should produce no valid carves");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_skips_identical_carved_content() {
+        let dir = std::env::temp_dir().join(format!("relift-carve-dedup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dup.img");
+        // Two identical 100-byte records, each prefixed by magic "AB".
+        let record = [0x41u8, 0x42u8]; // "AB"
+        let mut data = vec![0u8; 2000];
+        for chunk in data.chunks_mut(1000) {
+            chunk[0..2].copy_from_slice(&record);
+            for b in &mut chunk[2..] {
+                *b = 0x41;
+            }
+        }
+        std::fs::write(&path, &data).unwrap();
+        let src = FileSource::open(&path).unwrap();
+        let volume = VolumeRef::new(0, src.len());
+        let carver = CustomCarverConfig {
+            name: "ABrec".into(),
+            ext: "abr".into(),
+            magic: "4142".into(),
+            magic_offset: 0,
+            max_size: 100,
+            length: LengthStrategy::Fixed { size: 100 },
+            secondary: None,
+        }
+        .compile()
+        .unwrap();
+        let mut progress = |_a: u64, _b: u64| {};
+
+        // Without dedup: both records are emitted.
+        let mut sink = VecSink::default();
+        let summary = scan_volume(
+            &src,
+            &volume,
+            &CarveOptions {
+                custom_carvers: Some(vec![carver.clone()]),
+                dedup: false,
+                min_size: 1,
+                ..CarveOptions::default()
+            },
+            &mut sink,
+            &mut progress,
+        )
+        .unwrap();
+        assert_eq!(summary.emitted, 2, "without dedup both records emit");
+        assert_eq!(summary.dedup_skipped, 0);
+
+        // With dedup: only the first is emitted; the second is skipped.
+        let mut sink = VecSink::default();
+        let summary = scan_volume(
+            &src,
+            &volume,
+            &CarveOptions {
+                custom_carvers: Some(vec![carver]),
+                dedup: true,
+                min_size: 1,
+                ..CarveOptions::default()
+            },
+            &mut sink,
+            &mut progress,
+        )
+        .unwrap();
+        assert_eq!(summary.emitted, 1, "with dedup only one record emits");
+        assert_eq!(summary.dedup_skipped, 1, "one duplicate skipped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8393,5 +8702,166 @@ mod tests {
         assert!(parse_format_selection(&["".to_string()]).is_err());
         assert!(is_registered_format("DOCX"));
         assert!(!is_registered_format("docxx"));
+    }
+
+    #[test]
+    fn zip64_validator_accepts_zip64_and_rejects_regular_zip() {
+        let dir = std::env::temp_dir().join(format!("relift-zip64-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // ----- Build a minimal valid ZIP64 archive -----
+        // Local file header: PK\x03\x04, version=45 (ZIP64), stored "hello"
+        let mut zip64 = Vec::new();
+
+        // Local header (30 bytes)
+        zip64.extend_from_slice(b"PK\x03\x04");          // sig
+        zip64.extend_from_slice(&45u16.to_le_bytes());  // version needed = 45 (ZIP64)
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // flag
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // method = store
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // mod time
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // mod date
+        zip64.extend_from_slice(&0u32.to_le_bytes());   // crc32
+        zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comp size placeholder
+        zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // uncomp size placeholder
+        zip64.extend_from_slice(&5u16.to_le_bytes());   // name len
+        zip64.extend_from_slice(&20u16.to_le_bytes());  // extra len (ZIP64 extra field)
+
+        // ZIP64 extra field (0x0001): original size + compressed size
+        zip64.extend_from_slice(&0x0001u16.to_le_bytes()); // header id
+        zip64.extend_from_slice(&16u16.to_le_bytes());     // data size
+        zip64.extend_from_slice(&5u64.to_le_bytes());      // original size
+        zip64.extend_from_slice(&5u64.to_le_bytes());      // compressed size
+
+        zip64.extend_from_slice(b"hello"); // file name
+        zip64.extend_from_slice(b"hello"); // file data
+
+        // Central directory header (46 bytes)
+        let cd_start = zip64.len() as u64;
+        zip64.extend_from_slice(b"PK\x01\x02");          // sig
+        zip64.extend_from_slice(&45u16.to_le_bytes());   // version made by
+        zip64.extend_from_slice(&45u16.to_le_bytes());   // version needed
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // flag
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // method
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // mod time
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // mod date
+        zip64.extend_from_slice(&0u32.to_le_bytes());   // crc32
+        zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comp size placeholder
+        zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // uncomp size placeholder
+        zip64.extend_from_slice(&5u16.to_le_bytes());   // name len
+        zip64.extend_from_slice(&28u16.to_le_bytes());  // extra len (ZIP64 extra field: orig+comp+rhoff)
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // comment len
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // disk start
+        zip64.extend_from_slice(&0u16.to_le_bytes());   // int attr
+        zip64.extend_from_slice(&0u32.to_le_bytes());   // ext attr
+        zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // local header offset placeholder
+
+        // ZIP64 extra field in central directory: orig + comp + rhoff
+        zip64.extend_from_slice(&0x0001u16.to_le_bytes()); // header id
+        zip64.extend_from_slice(&24u16.to_le_bytes());     // data size
+        zip64.extend_from_slice(&5u64.to_le_bytes());      // original size
+        zip64.extend_from_slice(&5u64.to_le_bytes());      // compressed size
+        zip64.extend_from_slice(&0u64.to_le_bytes());      // relative header offset
+
+        zip64.extend_from_slice(b"hello"); // name
+
+        // ZIP64 end of central directory (PK\x06\x06, 48 bytes fixed)
+        let eocd_start = zip64.len() as u64;
+        zip64.extend_from_slice(b"PK\x06\x06"); // sig
+        zip64.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        zip64.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip64.extend_from_slice(&0u32.to_le_bytes());  // this disk
+        zip64.extend_from_slice(&0u32.to_le_bytes());  // cd disk
+        zip64.extend_from_slice(&1u64.to_le_bytes());  // entries on disk
+        zip64.extend_from_slice(&1u64.to_le_bytes());  // total entries
+        let cd_size = (zip64.len() - cd_start as usize) as u64;
+        zip64.extend_from_slice(&cd_size.to_le_bytes());   // cd size
+        zip64.extend_from_slice(&cd_start.to_le_bytes());  // cd offset
+
+        // ZIP64 end of central directory locator (PK\x07\x08, 20 bytes)
+        zip64.extend_from_slice(b"PK\x07\x08"); // sig
+        zip64.extend_from_slice(&0u32.to_le_bytes());  // disk with eocd
+        zip64.extend_from_slice(&eocd_start.to_le_bytes()); // relative offset of eocd
+        zip64.extend_from_slice(&1u32.to_le_bytes());  // total disks
+
+        let zip64_path = dir.join("archive.zip64");
+        std::fs::write(&zip64_path, &zip64).unwrap();
+        let zip64_src = FileSource::open(&zip64_path).unwrap();
+
+        // validate_zip64 should accept the ZIP64 archive with a high score.
+        let v = validate_zip64(&zip64_src, 0, zip64_src.len())
+            .expect("ZIP64 archive should be validated");
+        assert!(v.score >= 90, "ZIP64 score should be high, got {}", v.score);
+        assert!(v.length > 100, "ZIP64 length should be substantial, got {}", v.length);
+
+        // ----- Regular ZIP (no ZIP64 features) should be rejected by zip64 -----
+        // Build a regular ZIP with real (non-0xFFFF) sizes and version < 45.
+        let mut regular_zip = Vec::new();
+        let reg_local_start = 0u64;
+
+        regular_zip.extend_from_slice(b"PK\x03\x04");          // sig
+        regular_zip.extend_from_slice(&20u16.to_le_bytes());   // version 2.0 (not ZIP64)
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // flag
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // method = store
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // mod time
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // mod date
+        regular_zip.extend_from_slice(&0u32.to_le_bytes());    // crc32
+        regular_zip.extend_from_slice(&5u32.to_le_bytes());    // comp size (real)
+        regular_zip.extend_from_slice(&5u32.to_le_bytes());    // uncomp size (real)
+        regular_zip.extend_from_slice(&5u16.to_le_bytes());    // name len
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // extra len
+        regular_zip.extend_from_slice(b"hello");               // name
+        regular_zip.extend_from_slice(b"hello");               // data
+
+        // Central directory header
+        let reg_cd_start = regular_zip.len() as u64;
+        regular_zip.extend_from_slice(b"PK\x01\x02");
+        regular_zip.extend_from_slice(&20u16.to_le_bytes());
+        regular_zip.extend_from_slice(&20u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u32.to_le_bytes());
+        regular_zip.extend_from_slice(&5u32.to_le_bytes());
+        regular_zip.extend_from_slice(&5u32.to_le_bytes());
+        regular_zip.extend_from_slice(&5u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());
+        regular_zip.extend_from_slice(&0u32.to_le_bytes());
+        regular_zip.extend_from_slice(&(reg_local_start as u32).to_le_bytes()); // local header offset
+        regular_zip.extend_from_slice(b"hello");               // name
+
+        // End of central directory (PK\x05\x06)
+        let reg_cd_size = (regular_zip.len() - reg_cd_start as usize) as u32;
+        regular_zip.extend_from_slice(b"PK\x05\x06");
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // disk
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // cd disk
+        regular_zip.extend_from_slice(&1u16.to_le_bytes());    // entries on disk
+        regular_zip.extend_from_slice(&1u16.to_le_bytes());    // total entries
+        regular_zip.extend_from_slice(&reg_cd_size.to_le_bytes()); // cd size
+        regular_zip.extend_from_slice(&(reg_cd_start as u32).to_le_bytes()); // cd offset
+        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // comment len
+
+        let reg_path = dir.join("regular.zip");
+        std::fs::write(&reg_path, &regular_zip).unwrap();
+        let reg_src = FileSource::open(&reg_path).unwrap();
+
+        // Regular ZIP should NOT be accepted as ZIP64 (no ZIP64 features).
+        assert!(
+            validate_zip64(&reg_src, 0, reg_src.len()).is_none(),
+            "regular ZIP should not be ZIP64"
+        );
+
+        // But regular ZIP validator should accept it.
+        let vz = validate_zip(&reg_src, 0, reg_src.len());
+        eprintln!("DEBUG regular zip len={}, validate_zip result={:?}", reg_src.len(), vz.is_some());
+        assert!(
+            validate_zip(&reg_src, 0, reg_src.len()).is_some(),
+            "regular ZIP should be validated by ZIP validator"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

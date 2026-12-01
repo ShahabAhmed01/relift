@@ -10,7 +10,7 @@ SD). It uses:
 
 - **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext4
   inodes, APFS B-trees) for original names/paths/timestamps
-- **Signature carving** (250 registered format identifiers; some are markers
+- **Signature carving** (251 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
 - **Strict read-only** on source; recovery only to a different physical volume
 

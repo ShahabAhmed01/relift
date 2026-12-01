@@ -61,6 +61,9 @@ pub struct SessionOptions {
     /// Restrict carving to these registered format names; `None` scans all.
     #[serde(default)]
     pub carve_formats: Option<Vec<String>>,
+    /// Skip carved candidates whose content SHA-256 was already emitted.
+    #[serde(default)]
+    pub dedup: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1141,6 +1144,7 @@ mod tests {
                     volume_indices: vec![],
                     manual_volume: None,
                     carve_formats: None,
+                    dedup: false,
                 },
             )
             .unwrap();
@@ -1181,6 +1185,7 @@ mod tests {
                 volume_indices: vec![],
                 manual_volume: None,
                 carve_formats: None,
+                dedup: false,
             },
         )
         .unwrap_err();
@@ -1196,6 +1201,7 @@ mod tests {
             volume_indices: vec![],
             manual_volume: None,
             carve_formats: None,
+            dedup: false,
         }
     }
 

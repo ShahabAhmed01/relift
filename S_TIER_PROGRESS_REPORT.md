@@ -6,7 +6,7 @@ Relift has been significantly upgraded from a preview-grade recovery tool to an 
 
 ## What Was Implemented
 
-### 1. Carving Format Expansion: 154 → 250+ Formats
+### 1. Carving Format Expansion: 154 → 251 Formats
 Added 100+ new carve format registrations with structural validators, covering every major competitor's format set:
 
 **New images**: MNG, JNG, Sun Raster, JPEG 2000, glTF, USD Crate, ANI, KTX, KTX2, OpenEXR, QOI, farbfeld, ASTC, PVR, BLP, TIFF, and 20+ camera RAW formats (CR2, NEF, ARW, DNG, RWL, PEF, 3FR, BAY, CAP, CS1, DCR, DCS, K25, KDC, MDC, MOS, NRW, PTX, PXN, R3D, SR2, SRW)
@@ -91,14 +91,13 @@ Added `relift_identify` and `relift_triage` tools to the MCP server (16 tools to
 
 ## Remaining S-Tier Work (Prioritized)
 
-### P0 — Beat Ghost Recover's 315 formats (currently 250)
+### P0 — Beat Ghost Recover's 315 formats (currently 251)
 Add remaining formats: MJ2, JPX, ICNS (already have), more camera RAWs, additional video/audio containers.
 
-### P0 — Content Deduplication + Entropy Screening
-Ghost Recover deduplicates carved results by SHA-256 and entropy-screens junk false positives. Relift should:
-- Deduplicate carved candidates against metadata results by content hash
-- Add entropy analysis to reject random-data false positives
-- `--dedup` flag on scan/recover
+### P0 — Content Deduplication + Entropy Screening (DONE)
+Ghost Recover deduplicates carved results by SHA-256 and entropy-screens junk false positives. Relift now:
+- Deduplicates carved candidates (both registered-format and custom carvers) by content SHA-256 via `--dedup` / `scan.dedup`
+- Records Shannon entropy on carved candidates for `entropy:7.0-8.0` filtering
 
 ### P0 — Free-Space-Only Carving
 Carve only unallocated space using filesystem allocation maps (FAT, exFAT, NTFS, ext, HFS+). `--unallocated` flag.

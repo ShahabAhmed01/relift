@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -25,11 +25,12 @@ use relift_core::hash::{hash_file_with, HashAlgorithm};
 use relift_core::hashdb::HashDb;
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::partitions::{read_partition_table, scan_lost_partitions};
+use relift_core::raid::{RaidLevel, RaidSource};
 use relift_core::recover::{run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary};
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{load_header, ManualVolume, SessionHeader, SessionStatus};
-use relift_core::source::{hex, open_source, ReadOnlySource};
+use relift_core::source::{hex, FileSource, open_source, ReadOnlySource};
 use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
 use relift_core::triage::{
     scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
@@ -136,6 +137,8 @@ enum Command {
     Mcp(McpArgs),
     /// Inspect or import a ddrescue-compatible bad-sector mapfile.
     Mapfile(MapfileArgs),
+    /// Assemble Linux MD RAID arrays read-only from component images/devices.
+    Raid(RaidArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -210,6 +213,11 @@ struct ScanArgs {
     /// allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext.
     #[arg(long)]
     unallocated: bool,
+
+    /// Skip carved candidates whose content SHA-256 was already emitted
+    /// (content deduplication).
+    #[arg(long)]
+    dedup: bool,
 }
 
 #[derive(Debug, Args)]
@@ -333,6 +341,46 @@ struct MapfileArgs {
     /// Rescue-domain size in bytes (e.g. 500G, 2TiB) for validation.
     #[arg(long, value_name = "BYTES")]
     size: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RaidArgs {
+    /// Action: detect (find md superblocks on members), assemble (build a
+    /// read-only virtual array and report geometry), or image (copy the
+    /// virtual array to a destination file).
+    #[arg(value_enum)]
+    action: RaidAction,
+
+    /// Component device or image paths (repeatable).
+    #[arg(value_name = "MEMBER")]
+    member: Vec<PathBuf>,
+
+    /// RAID level for blind assembly: linear, 0, 1, 4, 5, 6, 10.
+    #[arg(long, value_name = "LEVEL")]
+    level: Option<String>,
+
+    /// Chunk size in bytes for blind assembly (default 65536).
+    #[arg(long, value_name = "BYTES")]
+    chunk: Option<String>,
+
+    /// Assemble without an md superblock (blind geometry detection).
+    #[arg(long)]
+    blind: bool,
+
+    /// Rebuild missing/failed members from parity (RAID 5/6 only).
+    #[arg(long)]
+    rebuild_parity: bool,
+
+    /// Destination image file (required for the `image` action).
+    #[arg(long, value_name = "PATH")]
+    dest: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum RaidAction {
+    Detect,
+    Assemble,
+    Image,
 }
 
 #[derive(Debug, Args)]
@@ -643,6 +691,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::SelfUpdate(args) => cmd_self_update(args, cli.json),
         Command::Mcp(args) => cmd_mcp(args, cli.json),
         Command::Mapfile(args) => cmd_mapfile(args, cli.json),
+        Command::Raid(args) => cmd_raid(args, cli.json),
     }
 }
 
@@ -717,6 +766,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     }
     request.resume = args.resume;
     request.unallocated = args.unallocated;
+    request.dedup = args.dedup || config.scan.dedup.unwrap_or(false);
     if args.resume && !args.carve_format.is_empty() {
         eprintln!(
             "note: --resume uses the carve formats recorded in the session; --carve-format is ignored"
@@ -2786,7 +2836,7 @@ fn identify_bytes(buf: &[u8]) -> IdentifiedFile {
     use relift_core::carve::{scan_volume, CarveOptions};
     use relift_core::source::FileSource;
     use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
     let tmp = std::env::temp_dir().join(format!("relift-identify-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
@@ -2806,6 +2856,7 @@ use std::sync::atomic::AtomicBool;
         allocation_map: None,
         block_size: 512,
         block_offset: 0,
+        dedup: false,
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};
@@ -2874,5 +2925,170 @@ fn category_from_format(format: &str) -> String {
         "ufs" | "hfsplus" | "reiserfs" | "uimage" | "dtb" | "trx" | "simg" | "npy" | "h5" |
         "hdf5" | "md2" => "system".to_string(),
         _ => "unknown".to_string(),
+    }
+}
+
+fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
+    if args.member.is_empty() {
+        anyhow::bail!("raid: at least one --member is required");
+    }
+    let members: Vec<String> = args
+        .member
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    match args.action {
+        RaidAction::Detect => {
+            let mut sources: Vec<Box<dyn ReadOnlySource>> = Vec::new();
+            for p in &members {
+                let src = FileSource::open(p)
+                    .with_context(|| format!("raid: cannot open member {p}"))?;
+                sources.push(Box::new(src));
+            }
+            let hits = relift_core::raid::discover_superblocks(&sources)?;
+            if json {
+                let value = serde_json::json!({
+                    "members": members,
+                    "superblock_count": hits.len(),
+                    "superblocks": hits.iter().map(|h| serde_json::json!({
+                        "device_index": h.device_index,
+                        "path": h.path,
+                        "version": format!("{:?}", h.superblock.version),
+                        "level": format!("{:?}", h.superblock.level),
+                        "raid_disks": h.superblock.raid_disks,
+                        "chunk_bytes": h.superblock.chunk_bytes,
+                        "size_sectors": h.superblock.size_sectors,
+                        "position": format!("{:?}", h.superblock.position),
+                        "set_uuid": relift_core::source::hex(&h.superblock.set_uuid),
+                    })).collect::<Vec<_>>(),
+                });
+                print_json(&value)?;
+                return Ok(EXIT_OK);
+            }
+            println!("RAID superblock detection");
+            println!("  members scanned: {}", members.len());
+            println!("  superblocks found: {}", hits.len());
+            for h in &hits {
+                println!(
+                    "  member[{}] {}: level={:?} raid_disks={} chunk={}B position={:?}",
+                    h.device_index,
+                    h.path,
+                    h.superblock.level,
+                    h.superblock.raid_disks,
+                    h.superblock.chunk_bytes,
+                    h.superblock.position,
+                );
+            }
+            return Ok(EXIT_OK);
+        }
+
+        RaidAction::Assemble | RaidAction::Image => {
+            let level: Option<RaidLevel> = match args.level.as_deref() {
+                Some("linear") => Some(RaidLevel::Linear),
+                Some("0") => Some(RaidLevel::Raid0),
+                Some("1") => Some(RaidLevel::Raid1),
+                Some("4") => Some(RaidLevel::Raid4),
+                Some("5") => Some(RaidLevel::Raid5),
+                Some("6") => Some(RaidLevel::Raid6),
+                Some("10") => Some(RaidLevel::Raid10),
+                Some(s) => anyhow::bail!("raid: unknown level {s}"),
+                None => None,
+            };
+            let chunk = args
+                .chunk
+                .as_deref()
+                .and_then(|s| parse_size(s))
+                .unwrap_or(65536);
+
+            let raid = if args.blind {
+                if members.len() < 2 {
+                    anyhow::bail!("raid: blind assembly needs at least two members");
+                }
+                RaidSource::assemble_blind(
+                    &members,
+                    level,
+                    Some(chunk),
+                    cancelled.clone(),
+                )?
+            } else {
+                RaidSource::assemble(&members, args.rebuild_parity, cancelled.clone())?
+            };
+
+            if json {
+                let value = serde_json::json!({
+                    "action": format!("{:?}", args.action),
+                    "level": format!("{:?}", raid.geometry().level),
+                    "raid_disks": raid.geometry().raid_disks,
+                    "chunk_bytes": raid.geometry().chunk_bytes,
+                    "array_len": raid.array_len(),
+                    "members": raid.member_paths(),
+                    "failures": raid.failures().iter().map(|f| serde_json::json!({
+                        "device": f.device,
+                        "offset": f.offset,
+                        "len": f.len,
+                        "reason": f.reason,
+                    })).collect::<Vec<_>>(),
+                });
+                print_json(&value)?;
+            } else {
+                println!("RAID assembly");
+                println!("  level: {:?}", raid.geometry().level);
+                println!("  raid_disks: {}", raid.geometry().raid_disks);
+                println!("  chunk_bytes: {}", raid.geometry().chunk_bytes);
+                println!("  array_len: {} ({})", raid.array_len(), human_bytes(raid.array_len()));
+                println!("  members: {}", raid.member_paths().len());
+                for p in raid.member_paths() {
+                    println!("    - {p}");
+                }
+                let failures = raid.failures();
+                if !failures.is_empty() {
+                    println!("  member failures: {}", failures.len());
+                    for f in &failures {
+                        println!("    member {} offset {:#x} len {}: {}", f.device, f.offset, f.len, f.reason);
+                    }
+                }
+            }
+
+            if matches!(args.action, RaidAction::Image) {
+                let dest = args
+                    .dest
+                    .ok_or_else(|| anyhow::anyhow!("raid: --dest is required for the image action"))?;
+                let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+                let canonical_parent = relift_core::safety::validate_destination(
+                    &raid.identity(),
+                    parent,
+                )?;
+                if dest.exists() {
+                    anyhow::bail!("raid: destination {} already exists; refusing to overwrite", dest.display());
+                }
+                let dest_display = dest.display().to_string();
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(dest)?;
+                let mut buf = [0u8; 1024 * 1024];
+                let mut offset = 0u64;
+                let total = raid.array_len();
+                while offset < total {
+                    if cancelled.load(Ordering::Relaxed) {
+                        anyhow::bail!("raid: cancelled");
+                    }
+                    let n = raid.read_at(offset, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    out.write_all(&buf[..n])?;
+                    offset += n as u64;
+                }
+                out.flush()?;
+                if !json {
+                    println!("  imaged {} bytes to {}", offset, dest_display);
+                }
+            }
+            return Ok(EXIT_OK);
+        }
     }
 }

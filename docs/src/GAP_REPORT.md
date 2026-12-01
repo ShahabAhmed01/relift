@@ -32,9 +32,7 @@ deliberate, and tracked.
 
 ## Carving gaps
 
-- ZIP64: shares the PK\\x03\\x04 local-header magic with ZIP and is handled by
-  the existing ZIP validator rather than a separate carver. A dedicated ZIP64
-  end-of-central-directory validator is not yet implemented.
+- ZIP64 is now a dedicated registered format (`zip64`) with an end-of-central-directory validator (fixes the previous gap where it shared the ZIP validator only).
 - Every emitted carve must pass a structural validator; unvalidated carves are
   never emitted.
 
