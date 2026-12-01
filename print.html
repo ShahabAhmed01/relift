@@ -853,7 +853,7 @@ is evidence about its container structure; it is not proof that the file is
 complete, uncorrupted, or openable in every application.</p>
 <p>The implementation is in
 <a href="https://github.com/ShahabAhmed01/relift/blob/main/crates/relift-core/src/carve.rs"><code>crates/relift-core/src/carve.rs</code></a>.
-The 250 identifiers below are registered for carving; marker-only entries
+The 251 identifiers below are registered for carving; marker-only entries
 without a working validator are not emitted. Signatures are matched in a single
 pass over each chunk; when several formats share one start offset (ZIP/OOXML,
 RIFF subtypes, <code>ftyp</code> brands, OLE), every matching validator runs and the
@@ -862,7 +862,7 @@ candidate with the strongest evidence wins.</p>
 <div class="table-wrapper"><table><thead><tr><th>Group</th><th>Formats</th></tr></thead><tbody>
 <tr><td>Images</td><td>JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF, TGA, PCX, PBM, PGM, PPM, ICO, ICNS, CUR, EMF, WMF, PSD, XCF, CDR, AI, EPS, PS, EXR, HDR, ORF, RW2, X3F, CRW, CR3, RAF, MRW, DDS</td></tr>
 <tr><td>Documents</td><td>PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, PUB, WPD, WPS, XLR, ODP, ODS, ODT, RTF, EPUB, TEX, LYX, FB2, PAGES, NUMBERS, KEY</td></tr>
-<tr><td>Archives and containers</td><td>ZIP, 7z, RAR4, RAR5, gzip, bzip2, xz, zstd, TAR, ISO 9660, CAB, ACE, ARJ, LZH, LZO, PAR2, RPM, XAR, DEB, BKF, ARC, ZOO, WIM, APK</td></tr>
+<tr><td>Archives and containers</td><td>ZIP, ZIP64, 7z, RAR4, RAR5, gzip, bzip2, xz, zstd, TAR, ISO 9660, CAB, ACE, ARJ, LZH, LZO, PAR2, RPM, XAR, DEB, BKF, ARC, ZOO, WIM, APK</td></tr>
 <tr><td>Video</td><td>MP4/ISO-BMFF, MKV, MPEG-TS, FLV, SWF, MXF, DPX, VOB, ASF, AVI</td></tr>
 <tr><td>Audio</td><td>MP3, WAV/RIFF, Ogg, FLAC, AMR, AAC, M4A, WMA, AIFF, AU, MID, IT, XM, S3M, MOD, APE, VOC, SPX, WV, TTA</td></tr>
 <tr><td>Databases</td><td>SQLite, MDB, ACCDB, IBd</td></tr>
@@ -884,9 +884,7 @@ Relift does not extract archive members.</p>
 <ul>
 <li>Shn (Shorten), NSF (Lotus Notes), EML, VFD, ROM, N64, GBA, SFC, BIN have no
 working validator in this build and are not emitted despite having markers.</li>
-<li>ZIP64: shares the <code>PK\x03\x04</code> local-header magic with ZIP and is handled by
-the existing ZIP validator. A dedicated ZIP64 end-of-central-directory
-validator is not implemented.</li>
+<li>Formats without a registered validator are likewise not emitted.</li>
 </ul>
 <p>See <a href="support-matrix.html"><code>support-matrix.md</code></a> and
 <a href="GAP_REPORT.html"><code>GAP_REPORT.md</code></a> for the current support boundary.</p>
@@ -1777,9 +1775,7 @@ implemented; output is experimental and identified-only.</li>
 </ul>
 <h2 id="carving-gaps"><a class="header" href="#carving-gaps">Carving gaps</a></h2>
 <ul>
-<li>ZIP64: shares the PK\x03\x04 local-header magic with ZIP and is handled by
-the existing ZIP validator rather than a separate carver. A dedicated ZIP64
-end-of-central-directory validator is not yet implemented.</li>
+<li>ZIP64 is now a dedicated registered format (<code>zip64</code>) with an end-of-central-directory validator (fixes the previous gap where it shared the ZIP validator only).</li>
 <li>Every emitted carve must pass a structural validator; unvalidated carves are
 never emitted.</li>
 </ul>
