@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::carve::{scan_volume, CarveOptions, CarveSummary};
+use crate::carve::{scan_volume, CarveOptions, CarveSummary, CustomCarver};
 use crate::error::{Error, Result};
 use crate::fs::{probe, scan_metadata, FsScanOptions, FsSummary, VolumeRef};
 use crate::partitions::{read_partition_table, PartitionTable, Volume};
@@ -27,6 +27,8 @@ pub struct ScanRequest {
     pub cancelled: Arc<AtomicBool>,
     /// Restrict carving to these registered format names; `None` scans all.
     pub carve_formats: Option<Vec<String>>,
+    /// User-defined custom carvers compiled from declarative JSON specs.
+    pub custom_carvers: Option<Vec<CustomCarver>>,
     /// Continue an interrupted session instead of creating a new one. The
     /// session's recorded options are used; `session_dir` must exist.
     pub resume: bool,
@@ -43,6 +45,7 @@ impl ScanRequest {
             max_candidates: 1_000_000,
             cancelled: Arc::new(AtomicBool::new(false)),
             carve_formats: None,
+            custom_carvers: None,
             resume: false,
         }
     }
@@ -155,6 +158,7 @@ fn resume_scan(
         max_candidates: stored.max_candidates.max(1),
         cancelled: request.cancelled.clone(),
         carve_formats: stored.carve_formats.clone(),
+        custom_carvers: None,
         resume: true,
     };
     finish_scan(src, &effective, &mut session, progress)
@@ -313,6 +317,7 @@ fn scan_inner(
                     min_size: 512,
                     cancelled: request.cancelled.clone(),
                     formats: request.carve_formats.clone(),
+                    custom_carvers: request.custom_carvers.clone(),
                 };
                 let mut carve_progress = |done: u64, total: u64| {
                     progress(ScanProgress {

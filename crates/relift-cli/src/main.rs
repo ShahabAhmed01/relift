@@ -5,9 +5,12 @@
 //! into a session directory, `recover` writes only below an explicitly chosen
 //! destination, and `image` writes a new file with `create_new`.
 
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{bail, Context};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -26,7 +29,7 @@ use relift_core::recover::{run_recovery, RecoverOptions, RecoveryStatus, Recover
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{load_header, ManualVolume, SessionHeader, SessionStatus};
-use relift_core::source::{hex, open_source};
+use relift_core::source::{hex, open_source, ReadOnlySource};
 use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
 use relift_core::triage::{
     scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
@@ -35,6 +38,7 @@ use relift_core::util::{human_bytes, human_duration};
 use relift_core::virtual_disk::{open_forensic_image, open_virtual_disk};
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde::Serialize;
+use serde_json;
 
 mod config;
 mod mcp;
@@ -118,6 +122,10 @@ enum Command {
     Info(InfoArgs),
     /// Verify a session's recovered files against stored SHA-256 hashes.
     Verify(VerifyArgs),
+    /// Identify a file's type from its contents.
+    Identify(IdentifyArgs),
+    /// Summarize a directory of recovered files.
+    Triage(TriageArgs),
     /// Manage and inspect recovery sessions.
     Session(SessionArgs),
     /// Check for and apply updates from GitHub releases.
@@ -188,6 +196,11 @@ struct ScanArgs {
     /// Overrides config scan.carve_formats. Default: all registered formats.
     #[arg(long = "carve-format", value_name = "FORMAT")]
     carve_format: Vec<String>,
+
+    /// Add a user-defined custom carver from a JSON spec (repeatable). See
+    /// the custom carver documentation for the spec format.
+    #[arg(long = "custom-carver", value_name = "JSON")]
+    custom_carver: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -500,6 +513,26 @@ struct SessionArgs {
 }
 
 #[derive(Debug, Args)]
+struct IdentifyArgs {
+    /// File(s) to identify by contents.
+    paths: Vec<PathBuf>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct TriageArgs {
+    /// Directory of recovered files to summarize.
+    dir: PathBuf,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct SelfUpdateArgs {
     /// Check for updates without applying.
     #[arg(long)]
@@ -565,6 +598,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::ForensicImage(args) => cmd_forensic_image(args, cli.json),
         Command::Info(args) => cmd_info(args, cli.json),
         Command::Verify(args) => cmd_verify(args, cli.json),
+        Command::Identify(args) => cmd_identify(args),
+        Command::Triage(args) => cmd_triage(args),
         Command::Session(args) => cmd_session(args, cli.json),
         Command::SelfUpdate(args) => cmd_self_update(args, cli.json),
         Command::Mcp(args) => cmd_mcp(args, cli.json),
@@ -628,6 +663,18 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     };
     request.carve_formats =
         parse_format_selection(&format_names).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    // Compile user-defined custom carvers from JSON specs.
+    if !args.custom_carver.is_empty() {
+        let mut carvers: Vec<relift_core::carve::CustomCarver> = Vec::new();
+        for spec in &args.custom_carver {
+            let config: relift_core::carve::CustomCarverConfig =
+                serde_json::from_str(spec)
+                    .with_context(|| format!("could not parse custom carver spec: {spec}"))?;
+            carvers.push(config.compile().map_err(|e| anyhow::anyhow!("{e}"))?);
+        }
+        request.custom_carvers = Some(carvers);
+    }
     request.resume = args.resume;
     if args.resume && !args.carve_format.is_empty() {
         eprintln!(
@@ -2379,5 +2426,270 @@ mod tests {
         assert!(confined_output_path(&root, &outside).is_err());
         assert!(confined_output_path(&root, Path::new("missing.bin")).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Identify a file's type from its contents by running the carve validators.
+fn cmd_identify(args: IdentifyArgs) -> anyhow::Result<u8> {
+    use std::io::Read;
+
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    for path in &args.paths {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("could not stat {}", path.display()))?;
+        if !metadata.is_file() {
+            let entry = serde_json::json!({
+                "path": path.display().to_string(),
+                "error": "not a regular file",
+            });
+            results.push(entry);
+            continue;
+        }
+        let size = metadata.len();
+        let mut file = std::fs::File::open(path)
+            .with_context(|| format!("could not open {}", path.display()))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .with_context(|| format!("could not read {}", path.display()))?;
+
+        let identified = identify_bytes(&buf);
+
+        let entry = serde_json::json!({
+            "path": path.display().to_string(),
+            "size": size,
+            "format": identified.format,
+            "category": identified.category,
+            "confidence": identified.confidence,
+        });
+        results.push(entry);
+    }
+
+    if args.json {
+        print_json(&results)?;
+    } else {
+        for entry in &results {
+            if let Some(error) = entry.get("error") {
+                println!("{}: {}", entry["path"], error);
+                continue;
+            }
+            println!(
+                "{} ({} bytes): {} [{}] confidence={}",
+                entry["path"], entry["size"], entry["format"],
+                entry["category"], entry["confidence"]
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// Summarize a directory of recovered files: counts per type, duplicates, mismatches.
+fn cmd_triage(args: TriageArgs) -> anyhow::Result<u8> {
+    use std::collections::BTreeMap;
+
+    let dir = &args.dir;
+    let mut files: Vec<(PathBuf, u64, String)> = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("could not read directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        let size = metadata.len();
+        let mut file = std::fs::File::open(&path)
+            .with_context(|| format!("could not open {}", path.display()))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let identified = identify_bytes(&buf);
+        files.push((path, size, identified.format));
+    }
+
+    let mut per_type: BTreeMap<String, usize> = BTreeMap::new();
+    let mut per_size: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
+    let mut mismatches: Vec<(PathBuf, String, String)> = Vec::new();
+
+    for (path, size, format) in &files {
+        *per_type.entry(format.clone()).or_default() += 1;
+        per_size.entry(*size).or_default().push(path.clone());
+
+        // Check extension mismatch: if the file has an extension that doesn't
+        // match the identified format.
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if ext_lower != *format && !format.is_empty() {
+                // Allow common aliases.
+                let aliases = [("jpeg", "jpg"), ("mov", "mp4"), ("htm", "html")];
+                let is_alias = aliases.iter().any(|(a, b)| {
+                    (ext_lower == *a && format == *b) || (ext_lower == *b && format == *a)
+                });
+                if !is_alias {
+                    mismatches.push((path.clone(), ext_lower.to_string(), format.clone()));
+                }
+            }
+        }
+    }
+
+    let total = files.len();
+    let mut total_bytes: u64 = 0;
+    for (_, size, _) in &files {
+        total_bytes += size;
+    }
+
+    // Find duplicate content by SHA-256.
+    let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for (path, _, _) in &files {
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let mut hasher = relift_core::hash::Hasher::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            hasher.update(&buf[..n]);
+        }
+        let digest = hasher.finish_hex();
+        by_hash.entry(digest).or_default().push(path.clone());
+    }
+    let duplicates: Vec<Vec<PathBuf>> = by_hash
+        .into_values()
+        .filter(|paths| paths.len() > 1)
+        .collect();
+
+    let summary = serde_json::json!({
+        "total_files": total,
+        "total_bytes": total_bytes,
+        "per_type": per_type,
+        "duplicates": duplicates,
+        "mismatches": mismatches.iter().map(|(p, ext, fmt)| {
+            serde_json::json!({ "path": p.display().to_string(), "extension": ext, "identified": fmt })
+        }).collect::<Vec<_>>(),
+    });
+
+    if args.json {
+        print_json(&summary)?;
+    } else {
+        println!("total files:   {}", total);
+        println!("total bytes:   {} ({})", total_bytes, human_bytes(total_bytes));
+        println!("\nper type:");
+        for (fmt, count) in &per_type {
+            println!("  {:<12} {}", fmt, count);
+        }
+        if !duplicates.is_empty() {
+            println!("\nduplicate content groups: {}", duplicates.len());
+            for group in &duplicates {
+                println!("  {} files:", group.len());
+                for p in group {
+                    println!("    {}", p.display());
+                }
+            }
+        }
+        if !mismatches.is_empty() {
+            println!("\ncontent/extension mismatches:");
+            for (p, ext, fmt) in &mismatches {
+                println!("  {} (extension={}, identified={})", p.display(), ext, fmt);
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// Identify a file's format from its bytes using the carve validators.
+fn identify_bytes(buf: &[u8]) -> IdentifiedFile {
+    use relift_core::carve::{scan_volume, CarveOptions};
+    use relift_core::source::FileSource;
+    use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+    let tmp = std::env::temp_dir().join(format!("relift-identify-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let path = tmp.join("probe.bin");
+    let _ = std::fs::write(&path, buf);
+    let src = match FileSource::open(&path) {
+        Ok(s) => s,
+        Err(_) => return IdentifiedFile::unknown(),
+    };
+    let volume = relift_core::fs::VolumeRef::new(0, src.len());
+    let options = CarveOptions {
+        min_size: 1,
+        max_candidates: 10,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        formats: None,
+        custom_carvers: None,
+    };
+    let mut sink = relift_core::fs::VecSink::default();
+    let mut progress = |_a: u64, _b: u64| {};
+    let _ = scan_volume(&src, &volume, &options, &mut sink, &mut progress);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    if let Some(best) = sink.items.first() {
+        IdentifiedFile {
+            format: best.format.clone(),
+            category: category_from_format(&best.format),
+            confidence: best.confidence.score,
+        }
+    } else {
+        IdentifiedFile::unknown()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IdentifiedFile {
+    format: String,
+    category: String,
+    confidence: u8,
+}
+
+impl IdentifiedFile {
+    fn unknown() -> Self {
+        Self {
+            format: "unknown".to_string(),
+            category: "unknown".to_string(),
+            confidence: 0,
+        }
+    }
+}
+
+fn category_from_format(format: &str) -> String {
+    let lower = format.to_ascii_lowercase();
+    match lower.as_str() {
+        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "heic" | "avif" | "tga" | "pcx" |
+        "pbm" | "pgm" | "ppm" | "ico" | "icns" | "cur" | "emf" | "wmf" | "cdr" | "ai" |
+        "eps" | "ps" | "indd" | "xcf" | "psd" | "kra" | "afd" | "mng" | "jng" | "ras" |
+        "jp2" | "j2k" | "glb" | "usdc" | "ani" | "ktx" | "qoi" | "ff" | "ktx2" | "astc" |
+        "pvr" | "blp" | "tif" | "cr2" | "nef" | "arw" | "dng" | "rwl" | "pef" | "3fr" |
+        "bay" | "cap" | "cs1" | "dcr" | "dcs" | "k25" | "kdc" | "mdc" | "mos" | "nrw" |
+        "ptx" | "pxn" | "r3d" | "raw" | "sr2" | "srw" | "dds" | "exr" => "image".to_string(),
+        "pdf" | "djvu" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" |
+        "pub" | "wpd" | "wps" | "xlr" | "mdb" | "accdb" | "one" | "pages" | "numbers" |
+        "key" | "fb2" | "tex" | "lyx" => "document".to_string(),
+        "zip" | "7z" | "rar" | "rar5" | "gz" | "bz2" | "xz" | "zst" | "tar" | "cab" |
+        "ace" | "arj" | "lzh" | "lzo" | "par2" | "rpm" | "xar" | "deb" | "bkf" | "arc" |
+        "zoo" | "wim" | "lz4" | "ar" | "cpio" | "avro" | "pak" | "zim" | "unity3d" | "vpk" |
+        "pck" | "gguf" => "archive".to_string(),
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "exr" |
+        "hdr" | "asf" | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" =>
+            "video".to_string(),
+        "mp3" | "wav" | "ogg" | "flac" | "amr" | "aac" | "m4a" | "wma" | "aiff" | "au" |
+        "mid" | "it" | "xm" | "s3m" | "mod" | "ape" | "voc" | "shn" | "spx" | "wv" |
+        "tta" | "rf64" | "sf2" | "qoa" => "audio".to_string(),
+        "exe" | "dll" | "sys" | "com" | "macho" | "class" | "dex" | "pdb" | "psexe" =>
+            "executable".to_string(),
+        "ttf" | "otf" | "woff" | "woff2" | "pfb" | "pcf" => "font".to_string(),
+        "sqlite" | "mdf" | "ldf" | "ibd" | "dbf" | "cdx" | "fpt" | "par" => "database".to_string(),
+        "ost" | "dbx" | "msg" | "nsf" | "mbx" | "eml" | "pst" => "email".to_string(),
+        "e01" | "gho" | "dar" | "vhd" | "vhdx" | "vmdk" | "qcow" | "qcow2" | "vdi" |
+        "dmg" | "iso" | "squashfs" | "erofs" | "romfs" | "cramfs" | "jfs" | "befs" |
+        "ufs" | "hfsplus" | "reiserfs" | "uimage" | "dtb" | "trx" | "simg" | "npy" | "h5" |
+        "hdf5" | "md2" => "system".to_string(),
+        _ => "unknown".to_string(),
     }
 }

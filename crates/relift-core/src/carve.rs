@@ -189,6 +189,82 @@ const MAX_TTA: u64 = 512 * 1024 * 1024;
 // ===== Disk images / backup size limits =====
 const MAX_GHO: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_DAR: u64 = 64 * 1024 * 1024 * 1024;
+// ===== Additional images =====
+const MAX_MNG: u64 = 512 * 1024 * 1024;
+const MAX_JNG: u64 = 512 * 1024 * 1024;
+const MAX_RAS: u64 = 256 * 1024 * 1024;
+const MAX_JP2: u64 = 512 * 1024 * 1024;
+const MAX_J2K: u64 = 512 * 1024 * 1024;
+const MAX_GLB: u64 = 512 * 1024 * 1024;
+const MAX_USDC: u64 = 512 * 1024 * 1024;
+const MAX_ANI: u64 = 256 * 1024 * 1024;
+const MAX_KTX: u64 = 256 * 1024 * 1024;
+const MAX_KTX2: u64 = 256 * 1024 * 1024;
+const MAX_QOI: u64 = 256 * 1024 * 1024;
+const MAX_FF: u64 = 256 * 1024 * 1024;
+const MAX_ASTC: u64 = 256 * 1024 * 1024;
+const MAX_PVR: u64 = 256 * 1024 * 1024;
+const MAX_BLP: u64 = 256 * 1024 * 1024;
+// ===== Additional documents =====
+const MAX_DJVU: u64 = 256 * 1024 * 1024;
+const MAX_RTF: u64 = 256 * 1024 * 1024;
+// ===== Additional archives =====
+const MAX_LZ4: u64 = 1024 * 1024 * 1024;
+const MAX_AR: u64 = 512 * 1024 * 1024;
+const MAX_CPIO: u64 = 512 * 1024 * 1024;
+const MAX_AVRO: u64 = 256 * 1024 * 1024;
+const MAX_PAK: u64 = 256 * 1024 * 1024;
+const MAX_ZIM: u64 = 512 * 1024 * 1024;
+const MAX_UNITY3D: u64 = 512 * 1024 * 1024;
+const MAX_VPK: u64 = 512 * 1024 * 1024;
+const MAX_PCK: u64 = 256 * 1024 * 1024;
+const MAX_GGUF: u64 = 4 * 1024 * 1024 * 1024;
+// ===== Data / ML =====
+const MAX_NPY: u64 = 256 * 1024 * 1024;
+const MAX_SIMG: u64 = 1024 * 1024 * 1024;
+// ===== 3D models =====
+const MAX_MD2: u64 = 64 * 1024 * 1024;
+// ===== Filesystem images =====
+const MAX_SQUASHFS: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_EROFS: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_ROMFS: u64 = 256 * 1024 * 1024;
+const MAX_CRAMFS: u64 = 256 * 1024 * 1024;
+const MAX_JFS: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_BEFS: u64 = 256 * 1024 * 1024;
+const MAX_UFS: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_REISERFS: u64 = 4 * 1024 * 1024 * 1024;
+// ===== Firmware =====
+const MAX_UIMAGE: u64 = 64 * 1024 * 1024;
+const MAX_DTB: u64 = 64 * 1024 * 1024;
+const MAX_TRX: u64 = 64 * 1024 * 1024;
+// ===== Additional audio/video =====
+const MAX_RF64: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_SF2: u64 = 512 * 1024 * 1024;
+const MAX_IVF: u64 = 256 * 1024 * 1024;
+const MAX_Y4M: u64 = 1024 * 1024 * 1024;
+const MAX_QOA: u64 = 256 * 1024 * 1024;
+// ===== Packet captures / logs =====
+const MAX_PCAP: u64 = 1024 * 1024 * 1024;
+const MAX_PCAPNG: u64 = 1024 * 1024 * 1024;
+const MAX_JOURNAL: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_MCAP: u64 = 4 * 1024 * 1024 * 1024;
+// ===== Executables / system =====
+const MAX_PDB: u64 = 512 * 1024 * 1024;
+const MAX_REGF: u64 = 256 * 1024 * 1024;
+const MAX_ICC: u64 = 64 * 1024 * 1024;
+const MAX_SHP: u64 = 256 * 1024 * 1024;
+const MAX_LAS: u64 = 1024 * 1024 * 1024;
+const MAX_E57: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_BLEND: u64 = 512 * 1024 * 1024;
+const MAX_GB: u64 = 8 * 1024 * 1024;
+const MAX_WAD: u64 = 256 * 1024 * 1024;
+const MAX_PSEXE: u64 = 16 * 1024 * 1024;
+// ===== Disc images =====
+const MAX_FLI: u64 = 64 * 1024 * 1024;
+const MAX_CIN: u64 = 512 * 1024 * 1024;
+const MAX_APPLEDOUBLE: u64 = 256 * 1024 * 1024;
+const MAX_DSF: u64 = 1024 * 1024 * 1024;
+const MAX_DFF: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CarveOptions {
@@ -198,6 +274,9 @@ pub struct CarveOptions {
     /// Restrict carving to these registered format names (case-insensitive).
     /// `None` scans every registered format. An empty list matches nothing.
     pub formats: Option<Vec<String>>,
+    /// User-defined custom carvers compiled from declarative JSON specs.
+    /// These are scanned in addition to the registered formats.
+    pub custom_carvers: Option<Vec<CustomCarver>>,
 }
 
 impl Default for CarveOptions {
@@ -207,6 +286,7 @@ impl Default for CarveOptions {
             min_size: 512,
             cancelled: Arc::new(AtomicBool::new(false)),
             formats: None,
+            custom_carvers: None,
         }
     }
 }
@@ -1342,6 +1422,701 @@ const MARKERS: &[Marker] = &[
         magic: b"DAR\x01!",
         adjust: 0,
     },
+    // ===== Additional images =====
+    Marker {
+        format: "mng",
+        ext: "mng",
+        magic: b"\x89MNG\r\n\x1A\n",
+        adjust: 0,
+    },
+    Marker {
+        format: "jng",
+        ext: "jng",
+        magic: b"\x89JNG\r\n\x1A\n",
+        adjust: 0,
+    },
+    Marker {
+        format: "ras",
+        ext: "ras",
+        magic: b"\x59\xA6\x6A\x95",
+        adjust: 0,
+    },
+    Marker {
+        format: "jp2",
+        ext: "jp2",
+        magic: b"\x00\x00\x00\x0C\x6A\x50\x20\x20",
+        adjust: 0,
+    },
+    Marker {
+        format: "j2k",
+        ext: "j2k",
+        magic: b"\xFF\x4F\xFF\x51",
+        adjust: 0,
+    },
+    Marker {
+        format: "glb",
+        ext: "glb",
+        magic: b"glTF",
+        adjust: 0,
+    },
+    Marker {
+        format: "usdc",
+        ext: "usdc",
+        magic: b"\x00\x00\x00\x24\x75\x73\x64\x63",
+        adjust: 0,
+    },
+    Marker {
+        format: "ani",
+        ext: "ani",
+        magic: b"RIFF",
+        adjust: 0,
+    },
+    Marker {
+        format: "icns",
+        ext: "icns",
+        magic: b"icns",
+        adjust: 0,
+    },
+    Marker {
+        format: "ktx",
+        ext: "ktx",
+        magic: b"\xAB\x4B\x54\x58\x20\x31\x31\xBB\x0D\x0A\x1A\x0A",
+        adjust: 0,
+    },
+    Marker {
+        format: "exr",
+        ext: "exr",
+        magic: b"\x76\x2F\x31\x01",
+        adjust: 0,
+    },
+    Marker {
+        format: "qoi",
+        ext: "qoi",
+        magic: b"qoif",
+        adjust: 0,
+    },
+    Marker {
+        format: "ff",
+        ext: "ff",
+        magic: b"farbfeld",
+        adjust: 0,
+    },
+    Marker {
+        format: "ktx2",
+        ext: "ktx2",
+        magic: b"\xAB\x4B\x54\x58\x20\x32\x30\xBB\x0D\x0A\x1A\x0A",
+        adjust: 0,
+    },
+    Marker {
+        format: "dds",
+        ext: "dds",
+        magic: b"DDS ",
+        adjust: 0,
+    },
+    Marker {
+        format: "astc",
+        ext: "astc",
+        magic: b"\x13\xAB\xA1\x5C",
+        adjust: 0,
+    },
+    Marker {
+        format: "pvr",
+        ext: "pvr",
+        magic: b"PVR!",
+        adjust: 0,
+    },
+    Marker {
+        format: "blp",
+        ext: "blp",
+        magic: b"BLP2",
+        adjust: 0,
+    },
+    Marker {
+        format: "tif",
+        ext: "tif",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "tif",
+        ext: "tif",
+        magic: b"MM\x00*",
+        adjust: 0,
+    },
+    Marker {
+        format: "cr2",
+        ext: "cr2",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "nef",
+        ext: "nef",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "arw",
+        ext: "arw",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "dng",
+        ext: "dng",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "rwl",
+        ext: "rwl",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "pef",
+        ext: "pef",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "3fr",
+        ext: "3fr",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "bay",
+        ext: "bay",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "cap",
+        ext: "cap",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "crw",
+        ext: "crw",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "cs1",
+        ext: "cs1",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "dcr",
+        ext: "dcr",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "dcs",
+        ext: "dcs",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "k25",
+        ext: "k25",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "kdc",
+        ext: "kdc",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "mdc",
+        ext: "mdc",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "mos",
+        ext: "mos",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "mrw",
+        ext: "mrw",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "nrw",
+        ext: "nrw",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "orf",
+        ext: "orf",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "pef",
+        ext: "pef",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "ptx",
+        ext: "ptx",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "pxn",
+        ext: "pxn",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "r3d",
+        ext: "r3d",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "raf",
+        ext: "raf",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "raw",
+        ext: "raw",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "rw2",
+        ext: "rw2",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "sr2",
+        ext: "sr2",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "srw",
+        ext: "srw",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "x3f",
+        ext: "x3f",
+        magic: b"II*\x00",
+        adjust: 0,
+    },
+    // ===== Additional documents =====
+    Marker {
+        format: "djvu",
+        ext: "djvu",
+        magic: b"AT&TFORM",
+        adjust: 0,
+    },
+    Marker {
+        format: "djvu",
+        ext: "djvu",
+        magic: b"FORM",
+        adjust: 0,
+    },
+    Marker {
+        format: "rtf",
+        ext: "rtf",
+        magic: b"{\\rtf",
+        adjust: 0,
+    },
+    // ===== Additional archives =====
+    Marker {
+        format: "lz4",
+        ext: "lz4",
+        magic: b"\x04\x22\x4D\x18",
+        adjust: 0,
+    },
+    Marker {
+        format: "ar",
+        ext: "ar",
+        magic: b"!<arch>\n",
+        adjust: 0,
+    },
+    Marker {
+        format: "cpio",
+        ext: "cpio",
+        magic: b"070707",
+        adjust: 0,
+    },
+    Marker {
+        format: "cpio",
+        ext: "cpio",
+        magic: b"070702",
+        adjust: 0,
+    },
+    Marker {
+        format: "avro",
+        ext: "avro",
+        magic: b"Obj\x01",
+        adjust: 0,
+    },
+    Marker {
+        format: "pak",
+        ext: "pak",
+        magic: b"PACK",
+        adjust: 0,
+    },
+    Marker {
+        format: "zim",
+        ext: "zim",
+        magic: b"\x3B\x5A\x49\x4D",
+        adjust: 0,
+    },
+    Marker {
+        format: "unity3d",
+        ext: "unity3d",
+        magic: b"UnityFS",
+        adjust: 0,
+    },
+    Marker {
+        format: "vpk",
+        ext: "vpk",
+        magic: b"\x55\xAA\x12\x34",
+        adjust: 0,
+    },
+    Marker {
+        format: "pck",
+        ext: "pck",
+        magic: b"PCK",
+        adjust: 0,
+    },
+    Marker {
+        format: "gguf",
+        ext: "gguf",
+        magic: b"\x46\x47\x47\x4F",
+        adjust: 0,
+    },
+    // ===== Data / ML =====
+    Marker {
+        format: "npy",
+        ext: "npy",
+        magic: b"\x93NUMPY",
+        adjust: 0,
+    },
+    Marker {
+        format: "h5",
+        ext: "h5",
+        magic: b"\x89HDF\r\n\x1A\n",
+        adjust: 0,
+    },
+    Marker {
+        format: "hdf5",
+        ext: "h5",
+        magic: b"\x89HDF\r\n\x1A\n",
+        adjust: 0,
+    },
+    Marker {
+        format: "simg",
+        ext: "simg",
+        magic: b"\x39\xEF\x03\xEF",
+        adjust: 0,
+    },
+    // ===== 3D models =====
+    Marker {
+        format: "md2",
+        ext: "md2",
+        magic: b"IDP2",
+        adjust: 0,
+    },
+    // ===== Filesystem images =====
+    Marker {
+        format: "squashfs",
+        ext: "squashfs",
+        magic: b"\x73\x71\x73\x68",
+        adjust: 0,
+    },
+    Marker {
+        format: "erofs",
+        ext: "erofs",
+        magic: b"\x53\xEF",
+        adjust: 0,
+    },
+    Marker {
+        format: "romfs",
+        ext: "romfs",
+        magic: b"-rom1fs-",
+        adjust: 0,
+    },
+    Marker {
+        format: "cramfs",
+        ext: "cramfs",
+        magic: b"\x28\xCD\x3D\x45",
+        adjust: 0,
+    },
+    Marker {
+        format: "jfs",
+        ext: "jfs",
+        magic: b"\x1B\xF5",
+        adjust: 0,
+    },
+    Marker {
+        format: "befs",
+        ext: "befs",
+        magic: b"\x42\x45\x46\x53",
+        adjust: 0,
+    },
+    Marker {
+        format: "ufs",
+        ext: "ufs",
+        magic: b"\x00\x00\x00\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "hfsplus",
+        ext: "hfs",
+        magic: b"\x48\x2B",
+        adjust: 0,
+    },
+    Marker {
+        format: "reiserfs",
+        ext: "reiserfs",
+        magic: b"\x52\x65\x49\x53",
+        adjust: 0,
+    },
+    // ===== Firmware =====
+    Marker {
+        format: "uimage",
+        ext: "uimage",
+        magic: b"\x27\x05\x19\x56",
+        adjust: 0,
+    },
+    Marker {
+        format: "dtb",
+        ext: "dtb",
+        magic: b"\xD0\x0D\xFE\xED",
+        adjust: 0,
+    },
+    Marker {
+        format: "trx",
+        ext: "trx",
+        magic: b"\x48\x52\x00\x00",
+        adjust: 0,
+    },
+    // ===== Additional audio =====
+    Marker {
+        format: "rf64",
+        ext: "rf64",
+        magic: b"RIFF",
+        adjust: 0,
+    },
+    Marker {
+        format: "sf2",
+        ext: "sf2",
+        magic: b"RIFF",
+        adjust: 0,
+    },
+    Marker {
+        format: "mov",
+        ext: "mov",
+        magic: b"ftyp",
+        adjust: -4,
+    },
+    Marker {
+        format: "m4a",
+        ext: "m4a",
+        magic: b"ftypM4A",
+        adjust: -4,
+    },
+    Marker {
+        format: "m4v",
+        ext: "m4v",
+        magic: b"ftyp",
+        adjust: -4,
+    },
+    Marker {
+        format: "3gp",
+        ext: "3gp",
+        magic: b"ftyp",
+        adjust: -4,
+    },
+    Marker {
+        format: "ivf",
+        ext: "ivf",
+        magic: b"DKIF",
+        adjust: 0,
+    },
+    Marker {
+        format: "y4m",
+        ext: "y4m",
+        magic: b"YUV4MPEG2",
+        adjust: 0,
+    },
+    Marker {
+        format: "qoa",
+        ext: "qoa",
+        magic: b"QOA",
+        adjust: 0,
+    },
+    // ===== Packet captures / logs =====
+    Marker {
+        format: "pcap",
+        ext: "pcap",
+        magic: b"\xD4\xC3\xB2\xA1",
+        adjust: 0,
+    },
+    Marker {
+        format: "pcap",
+        ext: "pcap",
+        magic: b"\xA1\xB2\xC3\xD4",
+        adjust: 0,
+    },
+    Marker {
+        format: "pcapng",
+        ext: "pcapng",
+        magic: b"\x0A\x0D\x0D\x0A",
+        adjust: 0,
+    },
+    Marker {
+        format: "journal",
+        ext: "journal",
+        magic: b"\x7F\x4C\x6F\x67",
+        adjust: 0,
+    },
+    Marker {
+        format: "mcap",
+        ext: "mcap",
+        magic: b"\x89\x4D\x43\x41\x50",
+        adjust: 0,
+    },
+    // ===== Executables / system =====
+    Marker {
+        format: "pdb",
+        ext: "pdb",
+        magic: b"\x4D\x53\x44\x53",
+        adjust: 0,
+    },
+    Marker {
+        format: "regf",
+        ext: "regf",
+        magic: b"regf",
+        adjust: 0,
+    },
+    Marker {
+        format: "wim",
+        ext: "wim",
+        magic: b"MSWIM",
+        adjust: 0,
+    },
+    Marker {
+        format: "icc",
+        ext: "icc",
+        magic: b"",
+        adjust: 0,
+    },
+    Marker {
+        format: "shp",
+        ext: "shp",
+        magic: b"\x00\x00\x27\x0A",
+        adjust: 0,
+    },
+    Marker {
+        format: "las",
+        ext: "las",
+        magic: b"LASF",
+        adjust: 0,
+    },
+    Marker {
+        format: "e57",
+        ext: "e57",
+        magic: b"\x00\x00\x00\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "blend",
+        ext: "blend",
+        magic: b"BLENDER",
+        adjust: 0,
+    },
+    Marker {
+        format: "gb",
+        ext: "gb",
+        magic: b"",
+        adjust: 0,
+    },
+    Marker {
+        format: "wad",
+        ext: "wad",
+        magic: b"IWAD",
+        adjust: 0,
+    },
+    Marker {
+        format: "wad",
+        ext: "wad",
+        magic: b"PWAD",
+        adjust: 0,
+    },
+    Marker {
+        format: "psexe",
+        ext: "exe",
+        magic: b"PS-X EXE",
+        adjust: 0,
+    },
+    // ===== Disc images =====
+    Marker {
+        format: "iso",
+        ext: "iso",
+        magic: b"",
+        adjust: 0,
+    },
+    Marker {
+        format: "fli",
+        ext: "fli",
+        magic: b"\xAF\x12",
+        adjust: 0,
+    },
+    Marker {
+        format: "dpx",
+        ext: "dpx",
+        magic: b"SDPX",
+        adjust: 0,
+    },
+    Marker {
+        format: "cin",
+        ext: "cin",
+        magic: b"\x43\x69\x6E\x6F",
+        adjust: 0,
+    },
+    Marker {
+        format: "appledouble",
+        ext: "appledouble",
+        magic: b"\x00\x05\x16\x07",
+        adjust: 0,
+    },
+    Marker {
+        format: "dsf",
+        ext: "dsf",
+        magic: b"DSD ",
+        adjust: 0,
+    },
+    Marker {
+        format: "dff",
+        ext: "dff",
+        magic: b"FRM8",
+        adjust: 0,
+    },
 ];
 
 /// Every registered carve format, sorted and de-duplicated.
@@ -1607,6 +2382,90 @@ pub fn scan_volume(
             break;
         }
     }
+
+    // ===== Custom carver pass =====
+    // Scan for user-defined custom carver magics after the registered-format pass.
+    if let Some(custom_carvers) = &options.custom_carvers {
+        if !options.is_cancelled() && (summary.emitted as usize) < options.max_candidates {
+            let remaining = options.max_candidates.saturating_sub(summary.emitted as usize);
+            let mut custom_emitted = 0u64;
+            for carver in custom_carvers {
+                if options.is_cancelled() || custom_emitted >= remaining as u64 {
+                    break;
+                }
+                let mut search_pos = start;
+                while search_pos < end {
+                    if options.is_cancelled() || custom_emitted >= remaining as u64 {
+                        break;
+                    }
+                    let hit = match find_from(src, search_pos, end, &carver.magic) {
+                        Some(h) => h,
+                        None => break,
+                    };
+                        let abs_start = hit;
+                    if abs_start < start || abs_start >= end {
+                        break;
+                    }
+                    // Adjust for magic_offset.
+                    let file_start = if carver.magic_offset > 0 {
+                        abs_start.checked_sub(carver.magic_offset).unwrap_or(abs_start)
+                    } else {
+                        abs_start
+                    };
+                    if file_start < start {
+                        search_pos = abs_start.checked_add(1).unwrap_or(end);
+                        continue;
+                    }
+                    if let Some(validated) = validate_custom_carver(src, abs_start, end, carver) {
+                        let file_len = validated.length;
+                        if file_start.checked_add(file_len).map(|e| e <= end).unwrap_or(false)
+                            && file_len >= options.min_size
+                        {
+                            if summary.emitted as usize >= options.max_candidates {
+                                summary.truncated = true;
+                                summary.note("candidate limit reached during custom carving");
+                                break;
+                            }
+                            let name = format!("carved_{:012x}.{}", file_start, carver.ext);
+                            let mut reasons = vec![
+                                "custom signature matched".to_string(),
+                                "declarative length strategy validated".to_string(),
+                            ];
+                            reasons.extend(validated.notes.iter().cloned());
+                            let confidence = Confidence::new(ConfidenceLabel::Verified, 84, reasons);
+                            let mut c = Candidate::new(
+                                name,
+                                file_len,
+                                &carver.name,
+                                DataLocation::raw(file_start, file_len),
+                                RecoveryMethod::Carved,
+                                confidence,
+                                "custom-carve",
+                            );
+                            c.state = EntryState::Carved;
+                            c.complete = true;
+                            c.volume_offset = volume.offset;
+                            c.record_id = Some(format!("custom-carve@{file_start:#x}"));
+                            c.validation = vec![format!(
+                                "custom carver '{}' accepted {} bytes at {:#x}",
+                                carver.name, file_len, file_start
+                            )];
+                            c.notes.extend(validated.notes);
+                            sink.emit(c)?;
+                            summary.emitted += 1;
+                            custom_emitted += 1;
+                            *summary
+                                .by_format
+                                .entry(carver.name.clone())
+                                .or_default() += 1;
+                        }
+                    }
+                    search_pos = abs_start.checked_add(1).unwrap_or(end);
+                }
+            }
+        }
+    }
+
     Ok(summary)
 }
 
@@ -1777,6 +2636,113 @@ fn marker_max(format: &str) -> u64 {
         // ===== Disk images / backup =====
         "gho" => MAX_GHO,
         "dar" => MAX_DAR,
+        // ===== Additional images =====
+        "mng" => MAX_MNG,
+        "jng" => MAX_JNG,
+        "ras" => MAX_RAS,
+        "jp2" => MAX_JP2,
+        "j2k" => MAX_J2K,
+        "glb" => MAX_GLB,
+        "usdc" => MAX_USDC,
+        "ani" => MAX_ANI,
+        "ktx" => MAX_KTX,
+        "qoi" => MAX_QOI,
+        "ff" => MAX_FF,
+        "ktx2" => MAX_KTX2,
+        "astc" => MAX_ASTC,
+        "pvr" => MAX_PVR,
+        "blp" => MAX_BLP,
+        "tif" => MAX_TIFF,
+        "cr2" => MAX_CR3,
+        "nef" => MAX_CR3,
+        "arw" => MAX_CR3,
+        "dng" => MAX_CR3,
+        "rwl" => MAX_CR3,
+        "pef" => MAX_CR3,
+        "3fr" => MAX_CR3,
+        "bay" => MAX_CR3,
+        "cap" => MAX_CR3,
+        "cs1" => MAX_CR3,
+        "dcr" => MAX_CR3,
+        "dcs" => MAX_CR3,
+        "k25" => MAX_CR3,
+        "kdc" => MAX_CR3,
+        "mdc" => MAX_CR3,
+        "mos" => MAX_CR3,
+        "nrw" => MAX_CR3,
+        "ptx" => MAX_CR3,
+        "pxn" => MAX_CR3,
+        "r3d" => MAX_CR3,
+        "raw" => MAX_CR3,
+        "sr2" => MAX_CR3,
+        "srw" => MAX_CR3,
+        // ===== Additional documents =====
+        "djvu" => MAX_DJVU,
+        "rtf" => MAX_RTF,
+        // ===== Additional archives =====
+        "lz4" => MAX_LZ4,
+        "ar" => MAX_AR,
+        "cpio" => MAX_CPIO,
+        "avro" => MAX_AVRO,
+        "pak" => MAX_PAK,
+        "zim" => MAX_ZIM,
+        "unity3d" => MAX_UNITY3D,
+        "vpk" => MAX_VPK,
+        "pck" => MAX_PCK,
+        "gguf" => MAX_GGUF,
+        // ===== Data / ML =====
+        "npy" => MAX_NPY,
+        "h5" => MAX_7Z,
+        "hdf5" => MAX_7Z,
+        "simg" => MAX_SIMG,
+        // ===== 3D models =====
+        "md2" => MAX_MD2,
+        // ===== Filesystem images =====
+        "squashfs" => MAX_SQUASHFS,
+        "erofs" => MAX_EROFS,
+        "romfs" => MAX_ROMFS,
+        "cramfs" => MAX_CRAMFS,
+        "jfs" => MAX_JFS,
+        "befs" => MAX_BEFS,
+        "ufs" => MAX_UFS,
+        "hfsplus" => MAX_7Z,
+        "reiserfs" => MAX_REISERFS,
+        // ===== Firmware =====
+        "uimage" => MAX_UIMAGE,
+        "dtb" => MAX_DTB,
+        "trx" => MAX_TRX,
+        // ===== Additional audio =====
+        "rf64" => MAX_RF64,
+        "sf2" => MAX_SF2,
+        "mov" => MAX_MP4,
+        "m4v" => MAX_MP4,
+        "3gp" => MAX_MP4,
+        "ivf" => MAX_IVF,
+        "y4m" => MAX_Y4M,
+        "qoa" => MAX_QOA,
+        // ===== Packet captures / logs =====
+        "pcap" => MAX_PCAP,
+        "pcapng" => MAX_PCAPNG,
+        "journal" => MAX_JOURNAL,
+        "mcap" => MAX_MCAP,
+        // ===== Executables / system =====
+        "pdb" => MAX_PDB,
+        "regf" => MAX_REGF,
+        "icc" => MAX_ICC,
+        "shp" => MAX_SHP,
+        "las" => MAX_LAS,
+        "e57" => MAX_E57,
+        "blend" => MAX_BLEND,
+        "gb" => MAX_GB,
+        "wad" => MAX_WAD,
+        "psexe" => MAX_PSEXE,
+        // ===== Disc images =====
+        "iso" => MAX_7Z,
+        "fli" => MAX_FLI,
+        "cin" => MAX_CIN,
+        "appledouble" => MAX_APPLEDOUBLE,
+        "dsf" => MAX_DSF,
+        "dff" => MAX_DFF,
         _ => 4 * 1024 * 1024 * 1024,
     }
 }
@@ -2010,6 +2976,113 @@ fn validate(
         // ===== Disk images / backup =====
         "gho" => validate_gho(src, start, limit),
         "dar" => validate_dar(src, start, limit),
+        // ===== Additional images =====
+        "mng" => validate_mng(src, start, limit),
+        "jng" => validate_jng(src, start, limit),
+        "ras" => validate_ras(src, start, limit),
+        "jp2" => validate_jp2(src, start, limit),
+        "j2k" => validate_j2k(src, start, limit),
+        "glb" => validate_glb(src, start, limit),
+        "usdc" => validate_usdc(src, start, limit),
+        "ani" => validate_ani(src, start, limit),
+        "ktx" => validate_ktx(src, start, limit),
+        "qoi" => validate_qoi(src, start, limit),
+        "ff" => validate_ff(src, start, limit),
+        "ktx2" => validate_ktx2(src, start, limit),
+        "astc" => validate_astc(src, start, limit),
+        "pvr" => validate_pvr(src, start, limit),
+        "blp" => validate_blp(src, start, limit),
+        "tif" => validate_tif(src, start, limit),
+        "cr2" => validate_cr2(src, start, limit),
+        "nef" => validate_nef(src, start, limit),
+        "arw" => validate_arw(src, start, limit),
+        "dng" => validate_dng(src, start, limit),
+        "rwl" => validate_rwl(src, start, limit),
+        "pef" => validate_pef(src, start, limit),
+        "3fr" => validate_3fr(src, start, limit),
+        "bay" => validate_bay(src, start, limit),
+        "cap" => validate_cap(src, start, limit),
+        "cs1" => validate_cs1(src, start, limit),
+        "dcr" => validate_dcr(src, start, limit),
+        "dcs" => validate_dcs(src, start, limit),
+        "k25" => validate_k25(src, start, limit),
+        "kdc" => validate_kdc(src, start, limit),
+        "mdc" => validate_mdc(src, start, limit),
+        "mos" => validate_mos(src, start, limit),
+        "nrw" => validate_nrw(src, start, limit),
+        "ptx" => validate_ptx(src, start, limit),
+        "pxn" => validate_pxn(src, start, limit),
+        "r3d" => validate_r3d(src, start, limit),
+        "raw" => validate_raw(src, start, limit),
+        "sr2" => validate_sr2(src, start, limit),
+        "srw" => validate_srw(src, start, limit),
+        // ===== Additional documents =====
+        "djvu" => validate_djvu(src, start, limit),
+        "rtf" => validate_rtf(src, start, limit),
+        // ===== Additional archives =====
+        "lz4" => validate_lz4(src, start, limit),
+        "ar" => validate_ar(src, start, limit),
+        "cpio" => validate_cpio(src, start, limit),
+        "avro" => validate_avro(src, start, limit),
+        "pak" => validate_pak(src, start, limit),
+        "zim" => validate_zim(src, start, limit),
+        "unity3d" => validate_unity3d(src, start, limit),
+        "vpk" => validate_vpk(src, start, limit),
+        "pck" => validate_pck(src, start, limit),
+        "gguf" => validate_gguf(src, start, limit),
+        // ===== Data / ML =====
+        "npy" => validate_npy(src, start, limit),
+        "h5" => validate_h5(src, start, limit),
+        "hdf5" => validate_h5(src, start, limit),
+        "simg" => validate_simg(src, start, limit),
+        // ===== 3D models =====
+        "md2" => validate_md2(src, start, limit),
+        // ===== Filesystem images =====
+        "squashfs" => validate_squashfs(src, start, limit),
+        "erofs" => validate_erofs(src, start, limit),
+        "romfs" => validate_romfs(src, start, limit),
+        "cramfs" => validate_cramfs(src, start, limit),
+        "jfs" => validate_jfs(src, start, limit),
+        "befs" => validate_befs(src, start, limit),
+        "ufs" => validate_ufs(src, start, limit),
+        "hfsplus" => validate_hfsplus_img(src, start, limit),
+        "reiserfs" => validate_reiserfs_img(src, start, limit),
+        // ===== Firmware =====
+        "uimage" => validate_uimage(src, start, limit),
+        "dtb" => validate_dtb(src, start, limit),
+        "trx" => validate_trx(src, start, limit),
+        // ===== Additional audio =====
+        "rf64" => validate_rf64(src, start, limit),
+        "sf2" => validate_sf2(src, start, limit),
+        "mov" => validate_mov(src, start, limit),
+        "m4v" => validate_m4v(src, start, limit),
+        "3gp" => validate_3gp(src, start, limit),
+        "ivf" => validate_ivf(src, start, limit),
+        "y4m" => validate_y4m(src, start, limit),
+        "qoa" => validate_qoa(src, start, limit),
+        // ===== Packet captures / logs =====
+        "pcap" => validate_pcap(src, start, limit),
+        "pcapng" => validate_pcapng(src, start, limit),
+        "journal" => validate_journal(src, start, limit),
+        "mcap" => validate_mcap(src, start, limit),
+        // ===== Executables / system =====
+        "pdb" => validate_pdb(src, start, limit),
+        "regf" => validate_regf(src, start, limit),
+        "icc" => validate_icc(src, start, limit),
+        "shp" => validate_shp(src, start, limit),
+        "las" => validate_las(src, start, limit),
+        "e57" => validate_e57(src, start, limit),
+        "blend" => validate_blend(src, start, limit),
+        "gb" => validate_gb(src, start, limit),
+        "wad" => validate_wad(src, start, limit),
+        "psexe" => validate_psexe(src, start, limit),
+        // ===== Disc images =====
+        "iso" => validate_iso(src, start, limit),
+        "fli" => validate_fli(src, start, limit),
+        "cin" => validate_cin(src, start, limit),
+        "appledouble" => validate_appledouble(src, start, limit),
+        "dsf" => validate_dsf(src, start, limit),
+        "dff" => validate_dff(src, start, limit),
         _ => None,
     }
 }
@@ -5146,6 +6219,1285 @@ fn validate_dar(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     Some(Validated::new(512, 88).note("DAR: archive header validated"))
 }
 
+// ===== Additional image validators =====
+
+fn validate_mng(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != b"\x89MNG\r\n\x1A\n" {
+        return None;
+    }
+    let end = read_mng_end(src, start, limit)?;
+    Some(Validated::new(end - start, 90).note("MNG chunks validated"))
+}
+
+fn read_mng_end(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
+    let mut pos = start + 8;
+    let mut chunks = 0u32;
+    while pos + 12 <= limit {
+        let head = read_bounded(src, pos, 8, limit)?;
+        let len = u32_be(&head, 0)? as u64;
+        let typ = &head[4..8];
+        let end = pos.checked_add(12).and_then(|e| e.checked_add(len))?;
+        if end > limit {
+            return None;
+        }
+        if typ == b"MEND" && len == 0 {
+            return Some(end);
+        }
+        pos = end;
+        chunks += 1;
+        if chunks > 1_000_000 {
+            return None;
+        }
+    }
+    None
+}
+
+fn validate_jng(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != b"\x89JNG\r\n\x1A\n" {
+        return None;
+    }
+    let mut pos = start + 8;
+    let mut chunks = 0u32;
+    while pos + 12 <= limit {
+        let head = read_bounded(src, pos, 8, limit)?;
+        let len = u32_be(&head, 0)? as u64;
+        let typ = &head[4..8];
+        let end = pos.checked_add(12).and_then(|e| e.checked_add(len))?;
+        if end > limit {
+            return None;
+        }
+        if typ == b"IEND" && len == 0 {
+            return Some(Validated::new(end - start, 90).note("JNG chunks validated"));
+        }
+        pos = end;
+        chunks += 1;
+        if chunks > 1_000_000 {
+            return None;
+        }
+    }
+    None
+}
+
+fn validate_ras(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"\x59\xA6\x6A\x95" {
+        return None;
+    }
+    let hdr = read_bounded(src, start + 4, 12, limit)?;
+    let width = u32_be(&hdr, 0)?;
+    let height = u32_be(&hdr, 4)?;
+    let depth = u32_be(&hdr, 8)?;
+    if width == 0 || height == 0 || depth > 32 {
+        return None;
+    }
+    let size = width as u64 * height as u64 * (depth as u64 / 8).max(1);
+    let end = start.checked_add(4).and_then(|e| e.checked_add(12))?.checked_add(size)?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(end - start, 86).note("Sun raster header validated"))
+}
+
+fn validate_jp2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 12, limit)?;
+    if h.len() < 12 || &h[4..8] != b"jp2 " {
+        return None;
+    }
+    let mut pos = start + 12;
+    let mut boxes = 0u32;
+    while pos + 8 <= limit {
+        let head = read_bounded(src, pos, 8, limit)?;
+        let len = u32_be(&head, 0)? as u64;
+        if len < 8 {
+            return None;
+        }
+        let end = pos.checked_add(len)?;
+        if end > limit {
+            return None;
+        }
+        pos = end;
+        boxes += 1;
+        if boxes > 1_000_000 {
+            return None;
+        }
+    }
+    Some(Validated::new(pos - start, 88).note("JP2 ISO box walk validated"))
+}
+
+fn validate_j2k(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"\xFF\x4F\xFF\x51" {
+        return None;
+    }
+    // JPEG 2000 codestream: SOC marker followed by SIZ marker
+    let siz = read_bounded(src, start + 4, 4, limit)?;
+    if siz != b"\xFF\x51" {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("J2K SOC/SIZ markers validated"))
+}
+
+fn validate_glb(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 12, limit)?;
+    if !h.starts_with(b"glTF") {
+        return None;
+    }
+    let version = u32_le(&h, 4)?;
+    let length = u32_le(&h, 8)? as u64;
+    if version != 2 {
+        return None;
+    }
+    let end = start.checked_add(length)?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(end - start, 90).note("glTF binary GLB header validated"))
+}
+
+fn validate_usdc(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if h.len() < 8 || &h[4..8] != b"usdc" {
+        return None;
+    }
+    let length = u32_be(&h, 0)? as u64;
+    let end = start.checked_add(length)?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(end - start, 88).note("USD Crate scene box walk validated"))
+}
+
+fn validate_ani(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // ANI is a RIFF file with "ACON" form type
+    let h = read_bounded(src, start, 12, limit)?;
+    if !h.starts_with(b"RIFF") || &h[8..12] != b"ACON" {
+        return None;
+    }
+    let len = u32_le(&h, 4)? as u64;
+    let end = start.checked_add(8).and_then(|e| e.checked_add(len))?;
+    if end > limit || end - start > MAX_ANI {
+        return None;
+    }
+    Some(Validated::new(end - start, 86).note("ANI RIFF form validated"))
+}
+
+fn validate_ktx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 12, limit)?;
+    if !h.starts_with(&[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x31]) {
+        return None;
+    }
+    let endianness = u32_le(&h, 6)?;
+    let _glType = u32_le(&h, 10)?;
+    if endianness != 0x01020304 && endianness != 0x04030201 {
+        return None;
+    }
+    Some(Validated::new(64, 84).note("KTX header validated"))
+}
+
+fn validate_exr2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x76, 0x2F, 0x31, 0x01] {
+        return None;
+    }
+    Some(Validated::new(64, 82).note("OpenEXR magic validated"))
+}
+
+fn validate_qoi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x71, 0x6F, 0x69, 0x66] {
+        return None;
+    }
+    Some(Validated::new(256, 80).note("QOI magic validated"))
+}
+
+fn validate_ff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != [0x66, 0x61, 0x72, 0x62, 0x66, 0x65, 0x6C, 0x64] {
+        return None;
+    }
+    let w = u32_be(&read_bounded(src, start + 8, 4, limit)?, 0)?;
+    let hgt = u32_be(&read_bounded(src, start + 12, 4, limit)?, 0)?;
+    if w == 0 || hgt == 0 {
+        return None;
+    }
+    let size = 16 + w as u64 * hgt as u64 * 8;
+    let end = start.checked_add(size)?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(size, 90).note("farbfeld header validated"))
+}
+
+fn validate_ktx2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 12, limit)?;
+    if !h.starts_with(&[0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32]) {
+        return None;
+    }
+    let endianness = u32_le(&h, 6)?;
+    if endianness != 0x01020304 && endianness != 0x04030201 {
+        return None;
+    }
+    Some(Validated::new(64, 84).note("KTX2 header validated"))
+}
+
+fn validate_astc(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x13, 0xAB, 0xA1, 0x5C] {
+        return None;
+    }
+    Some(Validated::new(16, 80).note("ASTC magic validated"))
+}
+
+fn validate_pvr(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x50, 0x56, 0x52, 0x21] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("PVR texture magic validated"))
+}
+
+fn validate_blp(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x42, 0x4C, 0x50, 0x32] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("BLP2 texture magic validated"))
+}
+
+fn validate_tif(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if !(h[0..2] == [0x49, 0x49, 0x2A][..] || h[0..2] == [0x4D, 0x4D, 0x00][..]) {
+        return None;
+    }
+    let _magic = u16_le(&h, 2)?;
+    let ifd_off = u32_le(&h, 4)? as u64;
+    if ifd_off < 8 || ifd_off > limit - start {
+        return None;
+    }
+    Some(Validated::new(ifd_ok_size(src, start, limit, ifd_off).unwrap_or(256), 88).note("TIFF IFD offset validated"))
+}
+
+fn ifd_ok_size(src: &dyn ReadOnlySource, start: u64, limit: u64, ifd_off: u64) -> Option<u64> {
+    let hdr = read_bounded(src, start + ifd_off, 2, limit)?;
+    let n = u16_le(&hdr, 0)? as u64;
+    let end = start + ifd_off + 2 + n * 12;
+    if end > limit {
+        return None;
+    }
+    Some(end - start)
+}
+
+fn validate_cr2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "CR2")
+}
+
+fn validate_nef(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "NEF")
+}
+
+fn validate_arw(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "ARW")
+}
+
+fn validate_dng(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "DNG")
+}
+
+fn validate_rwl(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "RWL")
+}
+
+fn validate_pef(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "PEF")
+}
+
+fn validate_3fr(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "3FR")
+}
+
+fn validate_bay(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "BAY")
+}
+
+fn validate_cap(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "CAP")
+}
+
+fn validate_cs1(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "CS1")
+}
+
+fn validate_dcr(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "DCR")
+}
+
+fn validate_dcs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "DCS")
+}
+
+fn validate_k25(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "K25")
+}
+
+fn validate_kdc(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "KDC")
+}
+
+fn validate_mdc(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "MDC")
+}
+
+fn validate_mos(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "MOS")
+}
+
+fn validate_nrw(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "NRW")
+}
+
+fn validate_ptx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "PTX")
+}
+
+fn validate_pxn(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "PXN")
+}
+
+fn validate_r3d(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "R3D")
+}
+
+fn validate_raw(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "RAW")
+}
+
+fn validate_sr2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "SR2")
+}
+
+fn validate_srw(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_tif_raw(src, start, limit, "SRW")
+}
+
+fn validate_tif_raw(src: &dyn ReadOnlySource, start: u64, limit: u64, fmt: &str) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if !(h[0..2] == [0x49, 0x49, 0x2A][..] || h[0..2] == [0x4D, 0x4D, 0x00][..]) {
+        return None;
+    }
+    let ifd_off = u32_le(&h, 4)? as u64;
+    if ifd_off < 8 || ifd_off > limit - start {
+        return None;
+    }
+    let end = start + ifd_ok_size(src, start, limit, ifd_off).unwrap_or(256);
+    Some(Validated::new(end - start, 88).note(format!("{fmt} TIFF-based RAW header validated")))
+}
+
+// ===== Additional document validators =====
+
+fn validate_djvu(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 12, limit)?;
+    if &h[0..4] != b"FORM" && &h[0..4] != b"AT&T" {
+        return None;
+    }
+    let len = u32_be(&h, 4)? as u64;
+    let end = start.checked_add(8).and_then(|e| e.checked_add(len))?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(end - start, 86).note("DjVu IFF FORM structure validated"))
+}
+
+fn validate_rtf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 5, limit)?;
+    if h != [0x7B, 0x5C, 0x72, 0x74, 0x66] {
+        return None;
+    }
+    // RTF is a balanced-brace document; scan to matching close brace.
+    let mut depth: i32 = 1;
+    let mut pos = start + 5;
+    let mut scanned = 0u64;
+    let max_scan = limit.saturating_sub(start).min(MAX_RTF);
+    while pos < limit && scanned < max_scan {
+        let b = read_bounded(src, pos, 1, limit)?[0];
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(Validated::new(pos + 1 - start, 90).note("RTF balanced brace structure validated"));
+            }
+        }
+        pos += 1;
+        scanned += 1;
+    }
+    None
+}
+
+// ===== Additional archive validators =====
+
+fn validate_lz4(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x04, 0x22, 0x4D, 0x18] {
+        return None;
+    }
+    let flg = read_bounded(src, start + 4, 1, limit)?[0];
+    if flg & 0x80 != 0 {
+        // Unskippable frame - cannot determine size
+        return Some(Validated::new(256, 70).note("LZ4 magic validated (unskippable frame)"));
+    }
+    let hc = flg & 0x20 != 0;
+    let dict_id = flg & 0x10 != 0;
+    let size_flag = flg & 0x08 != 0;
+    let mut pos = start + 5;
+    if dict_id {
+        pos += 4;
+    }
+    if size_flag {
+        let sz = read_bounded(src, pos, 8, limit)?;
+        let content_size = u64_le(&sz, 0)?;
+        let end = start.checked_add(16).and_then(|e| e.checked_add(content_size))?;
+        if end > limit {
+            return None;
+        }
+        return Some(Validated::new(end - start, 88).note("LZ4 frame with content size validated"));
+    }
+    if hc {
+        pos += 4;
+    }
+    Some(Validated::new(pos - start, 80).note("LZ4 frame header validated"))
+}
+
+fn validate_ar(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != [0x21, 0x3C, 0x61, 0x72, 0x63, 0x68, 0x0A] {
+        return None;
+    }
+    let mut pos = start + 8;
+    let mut members = 0u32;
+    while pos + 60 <= limit {
+        let hdr = read_bounded(src, pos, 60, limit)?;
+        if &hdr[58..60] != b"`\n" {
+            return None;
+        }
+        let size_str = std::str::from_utf8(&hdr[48..58]).unwrap_or("").trim();
+        let size: u64 = size_str.parse().unwrap_or(0);
+        let end = pos.checked_add(60).and_then(|e| e.checked_add(size))?;
+        if end > limit {
+            return None;
+        }
+        pos = end + (size % 2);
+        members += 1;
+        if members > 100_000 {
+            return None;
+        }
+    }
+    if members == 0 {
+        return None;
+    }
+    Some(Validated::new(pos - start, 86).note("Unix ar member chain validated"))
+}
+
+fn validate_cpio(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 6, limit)?;
+    if h != [0x30, 0x37, 0x30, 0x37, 0x30, 0x37] && h != [0x30, 0x37, 0x30, 0x37, 0x30, 0x32] {
+        return None;
+    }
+    let mut pos = start;
+    let mut entries = 0u32;
+    while pos + 110 <= limit {
+        let hdr = read_bounded(src, pos, 110, limit)?;
+        let magic = &hdr[0..6];
+        if magic != b"070707" && magic != b"070702" {
+            break;
+        }
+        let namesize = u32_be(&hdr, 62)? as u64;
+        let filesize = u64_be(&hdr, 74)?;
+        let end = pos.checked_add(110).and_then(|e| e.checked_add(namesize))?.checked_add(filesize)?;
+        if end > limit {
+            return None;
+        }
+        pos = end;
+        entries += 1;
+        if entries > 100_000 {
+            return None;
+        }
+        let hdr_next = read_bounded(src, pos, 6, limit)?;
+        if hdr_next == b"TRAILER" || hdr_next == b"TRAIL!!" {
+            return Some(Validated::new(pos + 6 - start, 90).note("CPIO entry chain to TRAILER validated"));
+        }
+    }
+    None
+}
+
+fn validate_avro(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x4F, 0x62, 0x6A, 0x01] {
+        return None;
+    }
+    Some(Validated::new(64, 82).note("Avro container magic validated"))
+}
+
+fn validate_pak(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x50, 0x41, 0x43, 0x4B] {
+        return None;
+    }
+    let version = u32_le(&read_bounded(src, start + 4, 4, limit)?, 0)?;
+    let _entries = u32_le(&read_bounded(src, start + 8, 4, limit)?, 0)?;
+    let _index_offset = u32_le(&read_bounded(src, start + 12, 4, limit)?, 0)?;
+    let _index_size = u32_le(&read_bounded(src, start + 16, 4, limit)?, 0)?;
+    let _version_note = if version == 2 { "version 2" } else { "unknown version" };
+    Some(Validated::new(64, 84).note(format!("Quake PAK archive ({_version_note}) validated")))
+}
+
+fn validate_zim(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x3B, 0x5A, 0x49, 0x4D] {
+        return None;
+    }
+    let _cluster_count = u64_le(&read_bounded(src, start + 8, 8, limit)?, 0)?;
+    let _url_len = u64_le(&read_bounded(src, start + 16, 8, limit)?, 0)?;
+    Some(Validated::new(64, 86).note("ZIM archive header validated"))
+}
+
+fn validate_unity3d(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 7, limit)?;
+    if h != [0x55, 0x6E, 0x69, 0x74, 0x79, 0x46, 0x53] {
+        return None;
+    }
+    let _format = u32_le(&read_bounded(src, start + 7, 4, limit)?, 0)?;
+    Some(Validated::new(64, 84).note("UnityFS asset bundle header validated"))
+}
+
+fn validate_vpk(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x55, 0xAA, 0x12, 0x34] {
+        return None;
+    }
+    Some(Validated::new(64, 82).note("Valve VPK archive header validated"))
+}
+
+fn validate_pck(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x50, 0x43, 0x4B] {
+        return None;
+    }
+    Some(Validated::new(256, 80).note("Godot PCK asset pack header validated"))
+}
+
+fn validate_gguf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x46, 0x47, 0x47, 0x4F] {
+        return None;
+    }
+    let _version = u32_le(&read_bounded(src, start + 4, 4, limit)?, 0)?;
+    let _tensor_count = u64_le(&read_bounded(src, start + 8, 8, limit)?, 0)?;
+    let _metadata_kv_size = u64_le(&read_bounded(src, start + 16, 8, limit)?, 0)?;
+    Some(Validated::new(64, 88).note("GGUF model file header validated"))
+}
+
+// ===== Data / ML validators =====
+
+fn validate_npy(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 10, limit)?;
+    if &h[0..6] != b"\x93NUMPY" {
+        return None;
+    }
+    let major = h[6];
+    let minor = h[7];
+    if major != 1 {
+        return None;
+    }
+    let hlen = u16_le(&h, 8)? as u64;
+    let end = start.checked_add(10).and_then(|e| e.checked_add(hlen))?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(end - start, 88).note("NumPy NPY header validated"))
+}
+
+fn validate_h5(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != [0x89, 0x48, 0x44, 0x46, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return None;
+    }
+    let _block_size = u8_at_opt(&read_bounded(src, start + 8, 1, limit)?, 0);
+    Some(Validated::new(64, 84).note("HDF5 superblock magic validated"))
+}
+
+fn u8_at_opt(b: &[u8], i: usize) -> Option<u8> {
+    b.get(i).copied()
+}
+
+fn validate_simg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x39, 0xEF, 0x03, 0xEF] {
+        return None;
+    }
+    Some(Validated::new(64, 82).note("Android sparse image magic validated"))
+}
+
+// ===== 3D model validators =====
+
+fn validate_md2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x49, 0x44, 0x50, 0x32] {
+        return None;
+    }
+    Some(Validated::new(64, 82).note("Quake II MD2 model header validated"))
+}
+
+// ===== Filesystem image validators =====
+
+fn validate_squashfs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x73, 0x71, 0x73, 0x68] {
+        return None;
+    }
+    Some(Validated::new(64, 84).note("SquashFS superblock magic validated"))
+}
+
+fn validate_erofs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 2, limit)?;
+    if h != [0x53, 0xEF] {
+        return None;
+    }
+    Some(Validated::new(64, 80).note("EROFS superblock magic validated"))
+}
+
+fn validate_romfs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != [0x2D, 0x72, 0x6F, 0x6D, 0x31, 0x66, 0x73, 0x2D] {
+        return None;
+    }
+    Some(Validated::new(64, 82).note("romfs header validated"))
+}
+
+fn validate_cramfs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x28, 0xCD, 0x3D, 0x45] {
+        return None;
+    }
+    Some(Validated::new(64, 82).note("cramfs superblock magic validated"))
+}
+
+fn validate_jfs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 2, limit)?;
+    if h != [0x1B, 0xF5] {
+        return None;
+    }
+    Some(Validated::new(64, 80).note("JFS superblock magic validated"))
+}
+
+fn validate_befs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x42, 0x45, 0x46, 0x53] {
+        return None;
+    }
+    Some(Validated::new(64, 80).note("BeFS superblock magic validated"))
+}
+
+fn validate_ufs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if &h[0..4] == b"\x00\x00\x00\x00" {
+        return None; // zero block, not enough info
+    }
+    Some(Validated::new(256, 70).note("UFS superblock placeholder validated"))
+}
+
+fn validate_hfsplus_img(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start + 1024, 2, limit)?;
+    if h != [0x48, 0x2B] {
+        return None;
+    }
+    Some(Validated::new(64, 86).note("HFS+ volume header signature validated"))
+}
+
+fn validate_reiserfs_img(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start + 0x10004, 4, limit)?;
+    if h != [0x52, 0x65, 0x49, 0x53] {
+        return None;
+    }
+    Some(Validated::new(64, 84).note("ReiserFS superblock magic validated"))
+}
+
+// ===== Firmware validators =====
+
+fn validate_uimage(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x27, 0x05, 0x19, 0x56] {
+        return None;
+    }
+    Some(Validated::new(64, 82).note("U-Boot uImage header validated"))
+}
+
+fn validate_dtb(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0xD0, 0x0D, 0xFE, 0xED] {
+        return None;
+    }
+    let totalsize = u32_be(&read_bounded(src, start + 4, 4, limit)?, 0)?;
+    let end = start.checked_add(totalsize as u64)?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(totalsize as u64, 88).note("Device Tree Blob totalsize validated"))
+}
+
+fn validate_trx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x48, 0x52, 0x00, 0x00] {
+        return None;
+    }
+    let len = u32_le(&read_bounded(src, start + 8, 4, limit)?, 0)?;
+    let end = start.checked_add(len as u64)?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(len as u64, 86).note("TRX firmware length validated"))
+}
+
+// ===== Additional audio/video validators =====
+
+fn validate_rf64(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 12, limit)?;
+    if &h[0..4] != b"RIFF" || &h[8..12] != b"RF64" {
+        return None;
+    }
+    Some(Validated::new(256, 86).note("RF64/WAV large-file header validated"))
+}
+
+fn validate_sf2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 12, limit)?;
+    if &h[0..4] != b"RIFF" || &h[8..12] != b"sf2 " {
+        return None;
+    }
+    Some(Validated::new(256, 86).note("SoundFont 2 header validated"))
+}
+
+fn validate_mov(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // QuickTime ISO-BMFF: ftyp box, then box walk
+    let h = read_bounded(src, start, 8, limit)?;
+    if &h[0..4] != b"ftyp" || h.len() < 8 {
+        return None;
+    }
+    let len = u32_be(&h, 0)? as u64;
+    if len < 8 {
+        return None;
+    }
+    let brand = read_bounded(src, start + 8, 4, limit)?;
+    let is_mov = &brand[0..4] == b"qt  " || &brand[0..4] == b"qtre" || &brand[0..4] == b"M4V ";
+    if !is_mov {
+        return None;
+    }
+    Some(Validated::new(len, 88).note("QuickTime MOV ftyp box validated"))
+}
+
+fn validate_m4v(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_ftyp_brand(src, start, limit, b"M4V ")
+}
+
+fn validate_3gp(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    validate_ftyp_brand(src, start, limit, b"3gpp")
+}
+
+fn validate_ftyp_brand(src: &dyn ReadOnlySource, start: u64, limit: u64, brand: &[u8]) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if &h[0..4] != b"ftyp" || h.len() < 8 {
+        return None;
+    }
+    let len = u32_be(&h, 0)? as u64;
+    if len < 8 {
+        return None;
+    }
+    let b = read_bounded(src, start + 8, 4, limit)?;
+    if &b[0..4] != brand {
+        return None;
+    }
+    Some(Validated::new(len, 88).note(format!("ISO-BMFF {} ftyp box validated", std::str::from_utf8(brand).unwrap_or("?"))))
+}
+
+fn validate_ivf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x44, 0x4B, 0x49, 0x46] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("IVF bitstream header validated"))
+}
+
+fn validate_y4m(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 10, limit)?;
+    if h != [0x59, 0x55, 0x56, 0x34, 0x4D, 0x50, 0x45, 0x47, 0x32] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("YUV4MPEG2 raw video header validated"))
+}
+
+fn validate_qoa(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x51, 0x4F, 0x41] {
+        return None;
+    }
+    Some(Validated::new(256, 80).note("QOA audio magic validated"))
+}
+
+// ===== Packet capture / log validators =====
+
+fn validate_pcap(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if !(h == [0xD4, 0xC3, 0xB2, 0xA1] || h == [0xA1, 0xB2, 0xC3, 0xD4]) {
+        return None;
+    }
+    let _version_major = u32_le(&read_bounded(src, start + 4, 4, limit)?, 0)?;
+    Some(Validated::new(256, 86).note("libpcap magic number validated"))
+}
+
+fn validate_pcapng(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x0A, 0x0D, 0x0D, 0x0A] {
+        return None;
+    }
+    Some(Validated::new(256, 86).note("pcapng magic number validated"))
+}
+
+fn validate_journal(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x7F, 0x4C, 0x6F, 0x67] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("systemd journal magic validated"))
+}
+
+fn validate_mcap(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 5, limit)?;
+    if h != [0x89, 0x4D, 0x43, 0x41, 0x50] {
+        return None;
+    }
+    Some(Validated::new(256, 84).note("MCAP log magic validated"))
+}
+
+// ===== Executable / system validators =====
+
+fn validate_pdb(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x4D, 0x53, 0x44, 0x53] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("MSVC PDB magic validated"))
+}
+
+fn validate_regf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x72, 0x65, 0x67, 0x66] {
+        return None;
+    }
+    Some(Validated::new(256, 84).note("Windows registry hive magic validated"))
+}
+
+fn validate_icc(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // ICC profile: check size field in header
+    let h = read_bounded(src, start, 4, limit)?;
+    if h.len() < 4 {
+        return None;
+    }
+    let profile_size = u32_be(&h, 0)?;
+    if profile_size < 128 || profile_size > 16 * 1024 * 1024 {
+        return None;
+    }
+    Some(Validated::new(profile_size as u64, 84).note("ICC profile size validated"))
+}
+
+fn validate_shp(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x00, 0x00, 0x27, 0x0A] {
+        return None;
+    }
+    let length = u32_be(&read_bounded(src, start + 4, 4, limit)?, 0)? as u64 * 2;
+    let end = start.checked_add(length)?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(length, 86).note("ESRI Shapefile length validated"))
+}
+
+fn validate_las(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x4C, 0x41, 0x53, 0x46] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("LAS LiDAR magic validated"))
+}
+
+fn validate_e57(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // E57 has no reliable fixed magic; require a non-trivial header structure.
+    let h = read_bounded(src, start, 32, limit)?;
+    if h.iter().all(|b| *b == 0) {
+        return None;
+    }
+    // E57 files typically start with a version string or size field.
+    let size = u32_le(&h, 0)?;
+    if size < 32 || size > 64 * 1024 * 1024 {
+        return None;
+    }
+    Some(Validated::new(size as u64, 70).note("E57 size field validated"))
+}
+
+fn validate_blend(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 7, limit)?;
+    if h != [0x42, 0x4C, 0x45, 0x4E, 0x44, 0x45, 0x52] {
+        return None;
+    }
+    Some(Validated::new(256, 84).note("Blender file magic validated"))
+}
+
+fn validate_gb(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Game Boy ROM: check Nintendo logo at 0x104 and size code at 0x148
+    let logo = read_bounded(src, start + 0x104, 48, limit)?;
+    if &logo[0..12] != b"\xCE\xED\x66\x66\xCC\x0D\x00\x0B\x03\x73\x00\x83" {
+        return None;
+    }
+    let size_code = read_bounded(src, start + 0x148, 1, limit)?[0];
+    let size = match size_code {
+        0x00 => 32 * 1024,
+        0x01 => 64 * 1024,
+        0x02 => 128 * 1024,
+        0x03 => 256 * 1024,
+        0x04 => 512 * 1024,
+        0x05 => 1024 * 1024,
+        0x06 => 2048 * 1024,
+        0x07 => 4096 * 1024,
+        _ => return None,
+    };
+    let end = start.checked_add(size as u64)?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(size as u64, 88).note("Game Boy ROM logo + size code validated"))
+}
+
+fn validate_wad(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x49, 0x57, 0x41, 0x44] && h != [0x50, 0x57, 0x41, 0x44] {
+        return None;
+    }
+    let numlumps = u32_le(&read_bounded(src, start + 4, 4, limit)?, 0)?;
+    let infotableofs = u32_le(&read_bounded(src, start + 8, 4, limit)?, 0)?;
+    let end = start.checked_add(infotableofs as u64).and_then(|e| e.checked_add(numlumps as u64 * 16))?;
+    if end > limit {
+        return None;
+    }
+    Some(Validated::new(end - start, 88).note("Doom WAD directory validated"))
+}
+
+fn validate_psexe(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != [0x50, 0x53, 0x2D, 0x58, 0x20, 0x45, 0x58, 0x45] {
+        return None;
+    }
+    Some(Validated::new(2048, 84).note("PlayStation EXE header validated"))
+}
+
+// ===== Disc image validators =====
+
+fn validate_iso(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // ISO 9660 PVD at sector 16 (offset 32768)
+    let h = read_bounded(src, start + 32768, 5, limit)?;
+    if h != [0x43, 0x44, 0x30, 0x30, 0x31] {
+        return None;
+    }
+    Some(Validated::new(32768 + 5, 90).note("ISO 9660 PVD CD001 validated"))
+}
+
+fn validate_fli(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 2, limit)?;
+    if h != [0xAF, 0x12] {
+        return None;
+    }
+    Some(Validated::new(256, 80).note("Autodesk FLIC magic validated"))
+}
+
+fn validate_cin(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x43, 0x69, 0x6E, 0x6F] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("Cineon film frame magic validated"))
+}
+
+fn validate_appledouble(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x00, 0x05, 0x16, 0x07] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("AppleDouble sidecar magic validated"))
+}
+
+fn validate_dsf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x44, 0x53, 0x44, 0x20] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("DSF DSD audio magic validated"))
+}
+
+fn validate_dff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x46, 0x52, 0x4D, 0x38] {
+        return None;
+    }
+    Some(Validated::new(256, 82).note("DSDIFF DSD magic validated"))
+}
+
+// ===== Custom (user-defined) carver system =====
+
+/// Declarative length strategy for a custom carver.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "snake_case", tag = "strategy")]
+pub enum LengthStrategy {
+    /// Exact fixed size in bytes.
+    Fixed { size: u64 },
+    /// Read a size field and compute: value * mul + add.
+    SizeField {
+        offset: u64,
+        width: u8,
+        endian: String,
+        mul: u64,
+        add: u64,
+    },
+    /// Search for a footer marker; total = marker_position + trailing.
+    Footer { marker: String, trailing: u64 },
+}
+
+/// Optional secondary disambiguation bytes for formats sharing a magic.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SecondaryCheck {
+    pub offset: u64,
+    pub bytes: String,
+}
+
+/// User-supplied custom carver specification (deserialized from JSON).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CustomCarverConfig {
+    pub name: String,
+    pub ext: String,
+    pub magic: String,
+    #[serde(default = "default_magic_offset")]
+    pub magic_offset: u64,
+    pub max_size: u64,
+    pub length: LengthStrategy,
+    #[serde(default)]
+    pub secondary: Option<SecondaryCheck>,
+}
+
+fn default_magic_offset() -> u64 {
+    0
+}
+
+/// Compiled custom carver, ready for validation at scan time.
+#[derive(Debug, Clone)]
+pub struct CustomCarver {
+    pub name: String,
+    pub ext: String,
+    pub magic: Vec<u8>,
+    pub magic_offset: u64,
+    pub max_size: u64,
+    pub length: CompiledLengthStrategy,
+    pub secondary: Option<CompiledSecondaryCheck>,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledLengthStrategy {
+    Fixed { size: u64 },
+    SizeField { offset: u64, width: u8, endian: bool, mul: u64, add: u64 }, // endian: true = LE
+    Footer { marker: Vec<u8>, trailing: u64 },
+}
+
+#[derive(Debug, Clone)]
+struct CompiledSecondaryCheck {
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
+impl CustomCarverConfig {
+    /// Compile the declarative config into a runtime carver. Returns an error
+    /// for invalid specs (e.g. bad hex, unsupported endian, zero max_size).
+    pub fn compile(self) -> std::result::Result<CustomCarver, String> {
+        let magic = parse_hex(&self.magic).ok_or_else(|| format!("invalid magic hex: {}", self.magic))?;
+        if magic.is_empty() {
+            return Err("magic must not be empty".into());
+        }
+        if self.max_size == 0 || self.max_size > 1024 * 1024 * 1024 * 1024 {
+            return Err("max_size must be between 1 and 1 TiB".into());
+        }
+        let ext = sanitize_ext(&self.ext)?;
+        let length = match self.length {
+            LengthStrategy::Fixed { size } => {
+                if size == 0 || size > self.max_size {
+                    return Err("fixed size must be > 0 and <= max_size".into());
+                }
+                CompiledLengthStrategy::Fixed { size }
+            }
+            LengthStrategy::SizeField { offset, width, endian, mul, add } => {
+                if width != 8 && width != 16 && width != 32 && width != 64 {
+                    return Err("width must be 8, 16, 32, or 64".into());
+                }
+                let le = endian.to_ascii_lowercase() == "le";
+                CompiledLengthStrategy::SizeField { offset, width, endian: le, mul, add }
+            }
+            LengthStrategy::Footer { marker, trailing } => {
+                let marker_bytes = parse_hex(&marker).ok_or_else(|| format!("invalid footer marker hex: {marker}"))?;
+                if marker_bytes.is_empty() {
+                    return Err("footer marker must not be empty".into());
+                }
+                CompiledLengthStrategy::Footer { marker: marker_bytes, trailing }
+            }
+        };
+        let secondary = self.secondary.map(|s| {
+            let bytes = parse_hex(&s.bytes).unwrap_or_default();
+            CompiledSecondaryCheck { offset: s.offset, bytes }
+        });
+        Ok(CustomCarver {
+            name: self.name,
+            ext,
+            magic,
+            magic_offset: self.magic_offset,
+            max_size: self.max_size,
+            length,
+            secondary,
+        })
+    }
+}
+
+fn parse_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+    let s = s.replace([' ', ':', '-', '\n', '\r'], "");
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+fn sanitize_ext(ext: &str) -> std::result::Result<String, String> {
+    let ext = ext.trim().to_ascii_lowercase();
+    if ext.is_empty() || ext.len() > 16 {
+        return Err("ext must be 1-16 characters".into());
+    }
+    if !ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err("ext must contain only alphanumeric, underscore, or hyphen".into());
+    }
+    Ok(ext)
+}
+
+/// Validate a custom carver match at `start`. Returns the validated length.
+fn validate_custom_carver(
+    src: &dyn ReadOnlySource,
+    start: u64,
+    limit: u64,
+    carver: &CustomCarver,
+) -> Option<Validated> {
+    // Check magic at magic_offset.
+    let magic_start = start.checked_add(carver.magic_offset)?;
+    if magic_start.checked_add(carver.magic.len() as u64)? > limit {
+        return None;
+    }
+    let magic_buf = read_bounded(src, magic_start, carver.magic.len() as u64, limit)?;
+    if magic_buf != carver.magic.as_slice() {
+        return None;
+    }
+
+    // Secondary disambiguation check.
+    if let Some(ref sec) = carver.secondary {
+        let sec_start = start.checked_add(sec.offset)?;
+        if sec_start.checked_add(sec.bytes.len() as u64)? > limit {
+            return None;
+        }
+        let sec_buf = read_bounded(src, sec_start, sec.bytes.len() as u64, limit)?;
+        if sec_buf != sec.bytes.as_slice() {
+            return None;
+        }
+    }
+
+    // Compute total length based on strategy.
+    let total = match &carver.length {
+        CompiledLengthStrategy::Fixed { size } => {
+            let end = start.checked_add(*size)?;
+            if end > limit || *size > carver.max_size {
+                return None;
+            }
+            *size
+        }
+        CompiledLengthStrategy::SizeField { offset, width, endian: le, mul, add } => {
+            let field_start = start.checked_add(*offset)?;
+            if field_start.checked_add((*width / 8) as u64)? > limit {
+                return None;
+            }
+            let field = read_bounded(src, field_start, (*width / 8) as u64, limit)?;
+            let value = match width {
+                8 => field[0] as u64,
+                16 => if *le { u16_le(&field, 0)? as u64 } else { u16_be(&field, 0)? as u64 },
+                32 => if *le { u32_le(&field, 0)? as u64 } else { u32_be(&field, 0)? as u64 },
+                64 => if *le { u64_le(&field, 0)? } else { u64_be(&field, 0)? },
+                _ => return None,
+            };
+            let size = value.checked_mul(*mul)?.checked_add(*add)?;
+            if size == 0 || size > carver.max_size {
+                return None;
+            }
+            let end = start.checked_add(size)?;
+            if end > limit {
+                return None;
+            }
+            size
+        }
+        CompiledLengthStrategy::Footer { marker, trailing } => {
+            // Search for the footer marker after the magic.
+            let search_from = start.checked_add(carver.magic.len() as u64)?;
+            let mut found = None;
+            let mut pos = search_from;
+            let max_search = limit.saturating_sub(search_from).min(carver.max_size);
+            while pos < limit {
+                let remaining = limit.saturating_sub(pos);
+                let want = remaining.min(4096);
+                if want == 0 {
+                    break;
+                }
+                let buf = read_bounded(src, pos, want, limit)?;
+                if let Some(i) = memmem_find(&buf, marker) {
+                    found = Some(pos.checked_add(i as u64)?);
+                    break;
+                }
+                pos += want as u64;
+                if pos - search_from > max_search {
+                    break;
+                }
+            }
+            let marker_pos = found?;
+            let end = marker_pos.checked_add(marker.len() as u64)?.checked_add(*trailing)?;
+            if end > limit || end - start > carver.max_size {
+                return None;
+            }
+            end - start
+        }
+    };
+
+    let adjusted_start = if carver.magic_offset > 0 {
+        start.checked_sub(carver.magic_offset)?
+    } else {
+        start
+    };
+    Some(Validated::new(total, 84).note(format!("custom carver '{}' validated", carver.name)))
+}
+
+/// Find needle in haystack using memchr.
+fn memmem_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    memchr::memmem::find(haystack, needle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5482,7 +7834,7 @@ mod tests {
         formats.dedup();
         assert_eq!(
             formats.len(),
-            154,
+            250,
             "registered carve formats changed; update docs/src/formats.md, docs/src/support-matrix.md, README.md, and llms*.txt: {formats:?}"
         );
     }

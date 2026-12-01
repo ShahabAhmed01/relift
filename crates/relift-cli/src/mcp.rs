@@ -12,6 +12,7 @@
 //! * imaging a raw device requires `confirm: true`;
 //! * destination separation is still enforced by `relift-core`.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
@@ -241,6 +242,8 @@ fn dispatch_tool(name: &str, args: &Value) -> anyhow::Result<Value> {
         "relift_exif" => tool_exif(args),
         "relift_timeline" => tool_timeline(args),
         "relift_hash" => tool_hash(args),
+        "relift_identify" => tool_identify(args),
+        "relift_triage" => tool_triage(args),
         other => bail!("unknown tool {other:?}; call tools/list to discover available tools"),
     }
 }
@@ -604,6 +607,202 @@ fn tool_hash(args: &Value) -> anyhow::Result<Value> {
     }))
 }
 
+fn tool_identify(args: &Value) -> anyhow::Result<Value> {
+    use relift_core::carve::{scan_volume, CarveOptions};
+    use relift_core::fs::VolumeRef;
+    use relift_core::source::{FileSource, ReadOnlySource};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let paths = optional_str_array(args, "paths")?;
+    if paths.is_empty() {
+        bail!("identify requires a non-empty paths array");
+    }
+    let mut results = Vec::new();
+    for path in paths {
+        let buf = std::fs::read(&path)
+            .with_context(|| format!("could not read {}", path))?;
+        let identified = identify_mcp_bytes(&buf);
+        results.push(serde_json::json!({
+            "path": path,
+            "size": buf.len(),
+            "format": identified.format,
+            "category": identified.category,
+            "confidence": identified.confidence,
+        }));
+    }
+    Ok(json!({ "results": results }))
+}
+
+fn tool_triage(args: &Value) -> anyhow::Result<Value> {
+    let dir = required_str(args, "dir")?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => bail!("could not read directory {dir}: {err}"),
+    };
+    let mut per_type: HashMap<String, usize> = HashMap::new();
+    let mut total = 0u64;
+    let mut total_bytes: u64 = 0;
+    let mut mismatches = Vec::new();
+    let mut duplicates: HashMap<String, Vec<String>> = HashMap::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let size = metadata.len();
+        total_bytes += size;
+        total += 1;
+        let buf = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let identified = identify_mcp_bytes(&buf);
+        *per_type.entry(identified.format.clone()).or_insert(0) += 1;
+
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if ext_lower != identified.format && !identified.format.is_empty() {
+                let aliases = [("jpeg", "jpg"), ("mov", "mp4"), ("htm", "html")];
+                let is_alias = aliases.iter().any(|(a, b)| {
+                    (ext_lower == *a && identified.format == *b)
+                        || (ext_lower == *b && identified.format == *a)
+                });
+                if !is_alias {
+                    mismatches.push(serde_json::json!({
+                        "path": path.display().to_string(),
+                        "extension": ext_lower,
+                        "identified": identified.format,
+                    }));
+                }
+            }
+        }
+
+        let digest = sha256_bytes(&buf);
+        duplicates.entry(digest).or_default().push(path.display().to_string());
+    }
+
+    let duplicate_groups: Vec<Vec<String>> = duplicates
+        .into_values()
+        .filter(|paths| paths.len() > 1)
+        .collect();
+
+    Ok(json!({
+        "dir": dir,
+        "total_files": total,
+        "total_bytes": total_bytes,
+        "per_type": per_type,
+        "mismatches": mismatches,
+        "duplicate_groups": duplicate_groups,
+    }))
+}
+
+/// Identify a file's format from its bytes using the carve validators.
+fn identify_mcp_bytes(buf: &[u8]) -> IdentifiedMcp {
+    use relift_core::carve::{scan_volume, CarveOptions};
+    use relift_core::fs::VolumeRef;
+    use relift_core::source::{FileSource, ReadOnlySource};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = std::env::temp_dir().join(format!("relift-identify-mcp-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let path = tmp.join("probe.bin");
+    let _ = std::fs::write(&path, buf);
+    let src = match FileSource::open(&path) {
+        Ok(s) => s,
+        Err(_) => return IdentifiedMcp::unknown(),
+    };
+    let volume = VolumeRef::new(0, src.len());
+    let options = CarveOptions {
+        min_size: 1,
+        max_candidates: 10,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        formats: None,
+        custom_carvers: None,
+    };
+    let mut sink = relift_core::fs::VecSink::default();
+    let mut progress = |_a: u64, _b: u64| {};
+    let _ = scan_volume(&src, &volume, &options, &mut sink, &mut progress);
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    if let Some(best) = sink.items.first() {
+        IdentifiedMcp {
+            format: best.format.clone(),
+            category: category_from_format(&best.format),
+            confidence: best.confidence.score,
+        }
+    } else {
+        IdentifiedMcp::unknown()
+    }
+}
+
+fn sha256_bytes(buf: &[u8]) -> String {
+    use relift_core::hash::Hasher;
+    let mut hasher = Hasher::new();
+    hasher.update(buf);
+    hasher.finish_hex()
+}
+
+#[derive(Debug, Clone)]
+struct IdentifiedMcp {
+    format: String,
+    category: String,
+    confidence: u8,
+}
+
+impl IdentifiedMcp {
+    fn unknown() -> Self {
+        Self {
+            format: "unknown".to_string(),
+            category: "unknown".to_string(),
+            confidence: 0,
+        }
+    }
+}
+
+fn category_from_format(format: &str) -> String {
+    let lower = format.to_ascii_lowercase();
+    match lower.as_str() {
+        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "heic" | "avif" | "tga" | "pcx" |
+        "pbm" | "pgm" | "ppm" | "ico" | "icns" | "cur" | "emf" | "wmf" | "cdr" | "ai" |
+        "eps" | "ps" | "indd" | "xcf" | "psd" | "kra" | "afd" | "mng" | "jng" | "ras" |
+        "jp2" | "j2k" | "glb" | "usdc" | "ani" | "ktx" | "qoi" | "ff" | "ktx2" | "astc" |
+        "pvr" | "blp" | "tif" | "cr2" | "nef" | "arw" | "dng" | "rwl" | "pef" | "3fr" |
+        "bay" | "cap" | "cs1" | "dcr" | "dcs" | "k25" | "kdc" | "mdc" | "mos" | "nrw" |
+        "ptx" | "pxn" | "r3d" | "raw" | "sr2" | "srw" | "dds" | "exr" => "image".to_string(),
+        "pdf" | "djvu" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" |
+        "pub" | "wpd" | "wps" | "xlr" | "mdb" | "accdb" | "one" | "pages" | "numbers" |
+        "key" | "fb2" | "tex" | "lyx" => "document".to_string(),
+        "zip" | "7z" | "rar" | "rar5" | "gz" | "bz2" | "xz" | "zst" | "tar" | "cab" |
+        "ace" | "arj" | "lzh" | "lzo" | "par2" | "rpm" | "xar" | "deb" | "bkf" | "arc" |
+        "zoo" | "wim" | "lz4" | "ar" | "cpio" | "avro" | "pak" | "zim" | "unity3d" | "vpk" |
+        "pck" | "gguf" => "archive".to_string(),
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "exr" |
+        "hdr" | "asf" | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" =>
+            "video".to_string(),
+        "mp3" | "wav" | "ogg" | "flac" | "amr" | "aac" | "m4a" | "wma" | "aiff" | "au" |
+        "mid" | "it" | "xm" | "s3m" | "mod" | "ape" | "voc" | "shn" | "spx" | "wv" |
+        "tta" | "rf64" | "sf2" | "qoa" => "audio".to_string(),
+        "exe" | "dll" | "sys" | "com" | "macho" | "class" | "dex" | "pdb" | "psexe" =>
+            "executable".to_string(),
+        "ttf" | "otf" | "woff" | "woff2" | "pfb" | "pcf" => "font".to_string(),
+        "sqlite" | "mdf" | "ldf" | "ibd" | "dbf" | "cdx" | "fpt" | "par" => "database".to_string(),
+        "ost" | "dbx" | "msg" | "nsf" | "mbx" | "eml" | "pst" => "email".to_string(),
+        "e01" | "gho" | "dar" | "vhd" | "vhdx" | "vmdk" | "qcow" | "qcow2" | "vdi" |
+        "dmg" | "iso" | "squashfs" | "erofs" | "romfs" | "cramfs" | "jfs" | "befs" |
+        "ufs" | "hfsplus" | "reiserfs" | "uimage" | "dtb" | "trx" | "simg" | "npy" | "h5" |
+        "hdf5" | "md2" => "system".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
 fn gate_raw_device(src: &dyn ReadOnlySource, args: &Value, operation: &str) -> anyhow::Result<()> {
     if src.identity().kind == SourceKind::RawDevice
         && !optional_bool(args, "allow_raw_device").unwrap_or(false)
@@ -923,6 +1122,30 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }),
         ),
+        tool(
+            "relift_identify",
+            "Identify a file's type from its contents using structural validation.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                },
+                "required": ["paths"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_triage",
+            "Summarize a directory of recovered files: counts per type, content/extension mismatches, duplicate content groups.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string" },
+                },
+                "required": ["dir"],
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -1007,6 +1230,8 @@ mod tests {
             "relift_exif",
             "relift_timeline",
             "relift_hash",
+            "relift_identify",
+            "relift_triage",
         ] {
             assert!(
                 names.contains(&expected.to_string()),
