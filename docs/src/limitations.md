@@ -52,13 +52,12 @@ tracked work list.
 ## Carving
 
 ### Formats without a dedicated validator
-- ZIP64: shares the `PK\x03\x04` local-header magic with ZIP and is validated by
-  the existing ZIP validator rather than a separate carver. A dedicated ZIP64
-  end-of-central-directory validator is not yet implemented.
-
-The registry also contains marker-only entries that do not emit candidates.
-Available validators must accept the structure before any carve is emitted;
-validator coverage and maturity vary by format.
+- ZIP64 shares the `PK\x03\x04` local-header magic with ZIP and has a
+  dedicated end-of-central-directory validator (`validate_zip64`), so it is
+  emitted as `zip64` rather than masked by ZIP.
+- Marker-only entries in the registry do not emit candidates; every emitted
+  carve must pass its format-specific validator. Validator coverage and
+  maturity vary by format.
 
 ### Fragmentation
 - Bifragment gap carving is not implemented for most formats.
@@ -123,10 +122,24 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
   operating system cannot provide an identifier. Image paths may move if the
   underlying image identity is unchanged.
 
-## Performance
+## Boot-sector redundancy (`fs-check`)
 
-- No published benchmark results exist yet. Run `cargo bench -p relift-bench`
-  on your hardware and record the environment described in
-  `docs/benches/METHODOLOGY.md`.
-- Carving is single-pass and bounded-memory; very large images are processed
-  incrementally rather than mapped whole.
+- `fs-check` only inspects the documented redundant copies: FAT32 backup boot
+  sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
+  (sector 12), and NTFS `$MFTMirr` (from the boot sector's declared LCN). It is
+  read-only and never repairs media. Filesystems without a documented redundant
+  copy (e.g. NTFS boot sector itself beyond the `$MFTMirr` location) report only
+  the primary.
+- An "intact" copy means the signature and structural markers are present; it
+  does not guarantee the filesystem is fully consistent or recoverable.
+
+## Lost-partition deep scan (`partitions-scan --deep`)
+
+- Ranges are estimates from signature matching, not a repaired partition table.
+  No MBR/GPT/APM is ever written back to media.
+- Deep sub-sessions scan each range independently; overlapping or adjacent
+  ranges are not merged beyond the initial lost-partition scan deduplication.
+- Recovery-chance scoring (FAT/exFAT/ext) is probabilistic: a cluster or block
+  marked free by the allocation metadata may still have been overwritten by a
+  later write, and a cluster marked allocated may belong to slack that was never
+  reused. Scores are a guide, not a guarantee.

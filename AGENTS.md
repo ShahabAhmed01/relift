@@ -12,6 +12,18 @@ SD). It uses:
   inodes, APFS B-trees) for original names/paths/timestamps
 - **Signature carving** (251 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
+- **Boot-sector redundancy check** (`relift fs-check`): read-only inspection of
+  the primary boot/superblock and every documented redundant copy (FAT32 backup
+  boot sector + FSInfo, exFAT backup boot region, NTFS $MFTMirr), reporting
+  which copies are intact.
+- **Lost-partition deep scan** (`relift partitions-scan --deep`): finds lost
+  partitions by filesystem signature and deep-scans each found range into its
+  own sub-session, read-only.
+- **Extended artifact extraction** (`relift artifacts --histogram
+  --wordlist --out-dir DIR`): bulk_extractor-style histograms, wordlists, and
+  18 indicator kinds (email, URL, domain, IPv4, MAC, phone, SSN, IBAN, credit
+  card, Bitcoin, AWS/Google keys, private keys, JWT, cookies, USB VID:PID,
+  base64, CVE) with absolute byte offsets.
 - **Strict read-only** on source; recovery only to a different physical volume
 
 ## Installation

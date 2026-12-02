@@ -6,10 +6,16 @@
 //! addresses, payment-card numbers and cloud API keys.
 //!
 //! Extraction is deliberately conservative: card numbers must pass the Luhn
-//! check, MAC addresses of all zeros/all ones are dropped, and values are
-//! de-duplicated by (kind, value) so a repeated banner does not drown the
-//! report. Every hit carries its absolute byte offset in the source, which is
-//! what makes a finding actionable in a carving or recovery session.
+//! check, IBANs the mod-97 check, SSNs the area/group/serial rules, MAC
+//! addresses of all zeros/all ones are dropped, and values are de-duplicated
+//! by (kind, value) so a repeated banner does not drown the report. Every hit
+//! carries its absolute byte offset in the source, which is what makes a
+//! finding actionable in a carving or recovery session.
+//!
+//! On top of single indicators this module provides bulk_extractor-style
+//! reporting: [`histogram_from`] aggregates an artifact summary into per-kind
+//! totals plus the most frequent values, and [`scan_wordlist`] builds a word
+//! frequency list over the same streamed strings.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -274,42 +280,66 @@ fn is_printable(byte: u8) -> bool {
 pub enum ArtifactKind {
     Email,
     Url,
+    Domain,
     Ipv4,
     MacAddress,
+    Phone,
+    Ssn,
+    Iban,
     CreditCard,
     BitcoinAddress,
     AwsAccessKey,
     GoogleApiKey,
     PrivateKey,
     Jwt,
+    Cookie,
+    Usb,
+    Base64,
+    Cve,
 }
 
 impl ArtifactKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 18] = [
         Self::Email,
         Self::Url,
+        Self::Domain,
         Self::Ipv4,
         Self::MacAddress,
+        Self::Phone,
+        Self::Ssn,
+        Self::Iban,
         Self::CreditCard,
         Self::BitcoinAddress,
         Self::AwsAccessKey,
         Self::GoogleApiKey,
         Self::PrivateKey,
         Self::Jwt,
+        Self::Cookie,
+        Self::Usb,
+        Self::Base64,
+        Self::Cve,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Email => "email",
             Self::Url => "url",
+            Self::Domain => "domain",
             Self::Ipv4 => "ipv4",
             Self::MacAddress => "mac_address",
+            Self::Phone => "phone",
+            Self::Ssn => "ssn",
+            Self::Iban => "iban",
             Self::CreditCard => "credit_card",
             Self::BitcoinAddress => "bitcoin_address",
             Self::AwsAccessKey => "aws_access_key",
             Self::GoogleApiKey => "google_api_key",
             Self::PrivateKey => "private_key",
             Self::Jwt => "jwt",
+            Self::Cookie => "cookie",
+            Self::Usb => "usb",
+            Self::Base64 => "base64",
+            Self::Cve => "cve",
         }
     }
 
@@ -392,6 +422,38 @@ const PATTERN_SPECS: &[Pattern] = &[
     Pattern {
         kind: ArtifactKind::Url,
         regex: r#"(?i)\b(?:https?|ftp)://[^\s"'<>(){}\[\]]{4,2048}"#,
+    },
+    Pattern {
+        kind: ArtifactKind::Domain,
+        regex: r#"(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|net|org|io|dev|app|ai|edu|gov|mil|info|biz|co|me|us|uk|de|fr|jp|cn|ru|br|au|ca|in|nl|se|no|es|it|ch|at|be|xyz|top|site|online|store|tech|club|live|life|world|cloud|net|pro|gg|tv|cc|ly|to|sh|fm|am|ws|name|aero|asia|cat|coop|int|jobs|mobi|museum|tel|travel|xxx|ac|ad|ae|af|ag|al|am|ao|aq|ar|as|at|aw|ax|az|ba|bb|bd|be|bf|bg|bh|bi|bj|bm|bn|bo|bq|bs|bt|bv|bw|by|bz|cd|cf|cg|ci|cl|cm|cn|cr|cu|cv|cw|cx|cy|cz|dj|dk|dm|do|dz|ec|ee|eg|eh|er|et|eu|fi|fj|fk|fm|fo|ga|gd|ge|gf|gg|gh|gi|gl|gm|gn|gp|gq|gr|gs|gt|gu|gw|gy|hk|hm|hn|hr|ht|hu|id|ie|il|im|in|iq|ir|is|je|jm|jo|ke|kg|kh|ki|km|kn|kp|kr|kw|ky|kz|la|lb|lc|li|lk|lr|ls|lt|lu|lv|ly|ma|mc|md|mg|mh|mk|ml|mm|mn|mo|mp|mq|mr|ms|mt|mu|mv|mw|mx|my|mz|na|nc|ne|nf|ng|ni|np|nr|nu|nz|om|pa|pe|pf|pg|ph|pk|pl|pm|pn|pr|ps|pt|pw|py|qa|re|ro|rs|rw|sa|sb|sc|sd|sg|si|sj|sk|sl|sm|sn|so|sr|ss|st|su|sv|sx|sy|sz|tc|td|tf|tg|th|tj|tk|tl|tm|tn|tp|tr|tt|tw|tz|ua|ug|uy|uz|va|vc|ve|vg|vi|vn|vu|wf|ye|yt|za|zm|zw)\b"#,
+    },
+    Pattern {
+        kind: ArtifactKind::Phone,
+        regex: r"(?:\+\d{1,3}[\s.-]?)?(?:\(\d{1,5}\)[\s.-]?|\d{1,5}[\s.-])?\d{3}[\s.-]\d{3,4}[\s.-]?\d{0,4}\b",
+    },
+    Pattern {
+        kind: ArtifactKind::Ssn,
+        regex: r"\b\d{3}-\d{2}-\d{4}\b",
+    },
+    Pattern {
+        kind: ArtifactKind::Iban,
+        regex: r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b",
+    },
+    Pattern {
+        kind: ArtifactKind::Cookie,
+        regex: r#"(?i)(?:set-cookie|cookie):[ \t]*[A-Za-z0-9_.\-]{2,64}=[^\s;\",']{1,256}"#,
+    },
+    Pattern {
+        kind: ArtifactKind::Usb,
+        regex: r"(?i)\bvid_0x[0-9a-f]{4}&pid_0x[0-9a-f]{4}\b",
+    },
+    Pattern {
+        kind: ArtifactKind::Base64,
+        regex: r"\b[A-Za-z0-9+/]{40,}={0,2}",
+    },
+    Pattern {
+        kind: ArtifactKind::Cve,
+        regex: r"(?i)\bCVE-\d{4}-\d{4,7}\b",
     },
     Pattern {
         kind: ArtifactKind::Ipv4,
@@ -479,10 +541,7 @@ pub fn scan_artifacts(
                 continue;
             }
             for matched in regex.find_iter(&hit.text) {
-                let mut value = matched.as_str().to_string();
-                if *kind == ArtifactKind::Url {
-                    value = value.trim_end_matches(['.', ',', ';', ':']).to_string();
-                }
+                let value = normalize_value(*kind, matched.as_str());
                 if !accept_value(*kind, &value) {
                     continue;
                 }
@@ -526,6 +585,191 @@ pub fn scan_artifacts(
     })
 }
 
+// ===== Histograms and wordlists (bulk_extractor-style reporting) =====
+
+/// Per-kind totals for a histogram: how many distinct values were found and
+/// how many times they occurred in total.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KindTotal {
+    pub kind: &'static str,
+    pub unique: u64,
+    pub occurrences: u64,
+}
+
+/// A histogram over extracted artifacts: per-kind totals plus the globally
+/// most frequent values (bulk_extractor writes these as `*_histogram.txt`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Histogram {
+    pub totals: Vec<KindTotal>,
+    pub top: Vec<Artifact>,
+    pub unique: u64,
+    pub occurrences: u64,
+}
+
+/// Build a histogram from an artifact summary. `top` is the number of most
+/// frequent values kept globally (`0` means 100). Totals always cover every
+/// kind, even when it produced nothing.
+pub fn histogram_from(artifacts: &[Artifact], top: usize) -> Histogram {
+    let top = if top == 0 { 100 } else { top };
+    let mut totals = Vec::new();
+    let mut occurrences = 0u64;
+    for kind in ArtifactKind::ALL {
+        let matching: Vec<&Artifact> = artifacts
+            .iter()
+            .filter(|artifact| artifact.kind == kind.as_str())
+            .collect();
+        let count: u64 = matching.iter().map(|artifact| artifact.count).sum();
+        occurrences += count;
+        totals.push(KindTotal {
+            kind: kind.as_str(),
+            unique: matching.len() as u64,
+            occurrences: count,
+        });
+    }
+    let mut sorted: Vec<Artifact> = artifacts.to_vec();
+    sorted.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.kind.cmp(b.kind))
+            .then_with(|| a.value.cmp(&b.value))
+    });
+    sorted.truncate(top);
+    Histogram {
+        totals,
+        top: sorted,
+        unique: artifacts.len() as u64,
+        occurrences,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WordlistOptions {
+    pub strings: StringsOptions,
+    /// Minimum word length (inclusive).
+    pub min_length: usize,
+    /// Maximum word length (inclusive).
+    pub max_length: usize,
+    /// Maximum unique words kept (`0` means the 100,000 default cap).
+    pub limit: usize,
+    /// Fold words to lowercase before counting.
+    pub lowercase: bool,
+}
+
+impl Default for WordlistOptions {
+    fn default() -> Self {
+        Self {
+            strings: StringsOptions::default(),
+            min_length: 4,
+            max_length: 64,
+            limit: 10_000,
+            lowercase: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WordEntry {
+    pub word: String,
+    pub count: u64,
+}
+
+/// A word frequency list over printable strings, bulk_extractor-style:
+/// unique words with occurrence counts, most frequent first.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Wordlist {
+    pub words: Vec<WordEntry>,
+    pub unique: u64,
+    pub total: u64,
+    pub truncated: bool,
+}
+
+/// Stream a source and build a word frequency list. Words are maximal runs of
+/// alphanumeric characters inside printable strings (ASCII and UTF-16LE).
+pub fn scan_wordlist(src: &dyn ReadOnlySource, options: &WordlistOptions) -> Result<Wordlist> {
+    let limit = if options.limit == 0 {
+        100_000
+    } else {
+        options.limit
+    };
+    let min_length = options.min_length.max(1);
+    let max_length = options.max_length.max(min_length);
+
+    let mut strings_options = options.strings.clone();
+    strings_options.min_length = strings_options.min_length.min(min_length).max(1);
+    strings_options.max_length = strings_options.max_length.max(max_length);
+
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    let mut total = 0u64;
+    let mut truncated = false;
+
+    scan_strings(src, &strings_options, &mut |hit| {
+        if truncated {
+            return;
+        }
+        let mut current = String::new();
+        let mut flush = |current: &mut String, counts: &mut HashMap<String, u64>| {
+            if current.is_empty() {
+                return;
+            }
+            let word = std::mem::take(current);
+            let word = if options.lowercase {
+                word.to_lowercase()
+            } else {
+                word
+            };
+            if word.chars().count() >= min_length && word.chars().count() <= max_length {
+                total += 1;
+                *counts.entry(word).or_insert(0) += 1;
+            }
+        };
+        for ch in hit.text.chars() {
+            if ch.is_alphanumeric() {
+                current.push(ch);
+            } else {
+                flush(&mut current, &mut counts);
+            }
+        }
+        flush(&mut current, &mut counts);
+        if counts.len() > limit {
+            truncated = true;
+        }
+    })?;
+
+    let unique = counts.len() as u64;
+    let mut words: Vec<WordEntry> = counts
+        .into_iter()
+        .map(|(word, count)| WordEntry { word, count })
+        .collect();
+    words.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.word.cmp(&b.word)));
+    words.truncate(limit);
+    Ok(Wordlist {
+        words,
+        unique,
+        total,
+        truncated,
+    })
+}
+
+/// Canonicalize a raw regex match before it is stored or validated, so the
+/// same indicator found in different casing or spacing de-duplicates to one
+/// entry.
+fn normalize_value(kind: ArtifactKind, raw: &str) -> String {
+    match kind {
+        ArtifactKind::Url => raw.trim_end_matches(['.', ',', ';', ':']).to_string(),
+        ArtifactKind::Domain => raw.to_ascii_lowercase(),
+        ArtifactKind::Cve => raw.to_ascii_uppercase(),
+        ArtifactKind::Iban => raw.replace(' ', ""),
+        ArtifactKind::Cookie => match raw.find(':') {
+            Some(colon) => raw[colon + 1..]
+                .trim()
+                .trim_end_matches(['.', ',', ';'])
+                .to_string(),
+            None => raw.to_string(),
+        },
+        _ => raw.to_string(),
+    }
+}
+
 fn accept_value(kind: ArtifactKind, value: &str) -> bool {
     match kind {
         ArtifactKind::CreditCard => luhn(value),
@@ -538,8 +782,70 @@ fn accept_value(kind: ArtifactKind, value: &str) -> bool {
                 && normalized != "ff-ff-ff-ff-ff-ff"
         }
         ArtifactKind::Email => value.len() <= 320,
+        ArtifactKind::Domain => {
+            value.len() <= 253
+                && value.contains('.')
+                && !value.starts_with('.')
+                && !value.ends_with('.')
+                && !value.contains("..")
+        }
+        ArtifactKind::Phone => {
+            let digits = value.chars().filter(|ch| ch.is_ascii_digit()).count();
+            (7..=15).contains(&digits)
+        }
+        ArtifactKind::Ssn => {
+            let parts: Vec<&str> = value.split('-').collect();
+            if parts.len() != 3 {
+                return false;
+            }
+            let area = parts[0];
+            let group = parts[1];
+            let serial = parts[2];
+            let invalid_area = area == "000"
+                || area == "666"
+                || area.starts_with('9')
+                || area.chars().any(|ch| !ch.is_ascii_digit());
+            !(invalid_area
+                || group == "00"
+                || serial == "0000"
+                || area.len() != 3
+                || group.len() != 2
+                || serial.len() != 4)
+        }
+        ArtifactKind::Iban => iban_mod97(value) == 1,
+        ArtifactKind::Cookie => value.contains('='),
+        ArtifactKind::Base64 => {
+            // A bare 40+ letter run is almost always prose, not base64:
+            // require digit/symbol content or padding to cut false positives.
+            value.len() >= 40
+                && value.len() % 4 == 0
+                && (value.ends_with('=')
+                    || value.chars().any(|ch| ch.is_ascii_digit() || ch == '+' || ch == '/'))
+        }
         _ => true,
     }
+}
+
+/// IBAN validation: move the first four characters to the end, convert
+/// letters to numbers (A=10 .. Z=35) and check the result mod 97 == 1.
+fn iban_mod97(value: &str) -> u32 {
+    if value.len() < 15 || value.len() > 34 || !value.chars().all(|ch| ch.is_ascii_alphanumeric())
+    {
+        return 0;
+    }
+    let rearranged = format!("{}{}", &value[4..], &value[..4]);
+    let mut remainder: u32 = 0;
+    for ch in rearranged.chars() {
+        let digits = match ch {
+            '0'..='9' => ch.to_digit(10).unwrap().to_string(),
+            'A'..='Z' => (ch as u32 - 'A' as u32 + 10).to_string(),
+            _ => return 0,
+        };
+        for digit in digits.chars() {
+            remainder = (remainder * 10 + digit.to_digit(10).unwrap()) % 97;
+        }
+    }
+    remainder
 }
 
 fn luhn(value: &str) -> bool {
@@ -673,6 +979,111 @@ mod tests {
             Some(ArtifactKind::CreditCard)
         );
         assert_eq!(ArtifactKind::parse("bogus"), None);
-        assert!(ArtifactKind::parse_list(&[]).unwrap().len() == 10);
+        assert!(ArtifactKind::parse_list(&[]).unwrap().len() == 18);
+        assert_eq!(ArtifactKind::parse("CVE"), Some(ArtifactKind::Cve));
+        assert_eq!(ArtifactKind::parse("ssn"), Some(ArtifactKind::Ssn));
+    }
+
+    fn source_with(data: &[u8]) -> (tempfile::TempDir, FileSource) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("case.bin");
+        let mut blob = vec![0u8; 64];
+        blob.extend_from_slice(data);
+        std::fs::write(&path, &blob).unwrap();
+        let source = FileSource::open(&path).unwrap();
+        (dir, source)
+    }
+
+    #[test]
+    fn extracts_new_indicator_kinds() {
+        let text = b"domain evil-example.ru, phone +1 (555) 123-4567, ssn 078-05-1120 and bad 000-12-3456, \
+                     iban DE89 3704 0044 0532 0130 00, cookie: session=abc123def456, \
+                     usb vid_0x046d&pid_0xc52b, cve CVE-2021-44228, \
+                     b64 aGVsbG8gd29ybGQgdGhpcyBpcyBhIGxvbmcgYmFzZTY0IHN0cmluZyE= ";
+        let (_dir, source) = source_with(text);
+        let summary = scan_artifacts(&source, &ArtifactOptions::default()).unwrap();
+        let values = |kind: &str| -> Vec<&str> {
+            summary
+                .artifacts
+                .iter()
+                .filter(|a| a.kind == kind)
+                .map(|a| a.value.as_str())
+                .collect()
+        };
+        assert!(values("domain").contains(&"evil-example.ru"), "{:?}", values("domain"));
+        assert!(values("phone").iter().any(|v| v.contains("555")), "{:?}", values("phone"));
+        assert!(values("ssn").contains(&"078-05-1120"), "{:?}", values("ssn"));
+        assert!(!values("ssn").contains(&"000-12-3456"), "{:?}", values("ssn"));
+        assert!(values("iban").contains(&"DE89370400440532013000"), "{:?}", values("iban"));
+        assert!(values("cookie").contains(&"session=abc123def456"), "{:?}", values("cookie"));
+        assert!(
+            values("usb").contains(&"vid_0x046d&pid_0xc52b"),
+            "{:?}",
+            values("usb")
+        );
+        assert!(values("cve").contains(&"CVE-2021-44228"), "{:?}", values("cve"));
+        assert!(
+            values("base64").iter().any(|v| v.starts_with("aGVsbG8")),
+            "{:?}",
+            values("base64")
+        );
+    }
+
+    #[test]
+    fn iban_mod97_validation() {
+        assert_eq!(iban_mod97("DE89370400440532013000"), 1);
+        assert_ne!(iban_mod97("DE89370400440532013001"), 1);
+        assert_eq!(iban_mod97("GB29NWBK60161331926819"), 1);
+        assert_eq!(iban_mod97("tooshort"), 0);
+    }
+
+    #[test]
+    fn histogram_sorts_by_frequency_and_totals_all_kinds() {
+        let text = b"alice@example.com alice@example.com alice@example.com bob@example.com \
+                     https://example.com/ https://example.com/ CVE-2021-44228";
+        let (_dir, source) = source_with(text);
+        let summary = scan_artifacts(&source, &ArtifactOptions::default()).unwrap();
+        let histogram = histogram_from(&summary.artifacts, 10);
+        assert_eq!(histogram.totals.len(), 18);
+        let email = histogram
+            .totals
+            .iter()
+            .find(|total| total.kind == "email")
+            .unwrap()
+            .clone();
+        assert_eq!(email.unique, 2);
+        assert_eq!(email.occurrences, 4);
+        // Domains are also extracted from inside emails and URLs (as
+        // bulk_extractor does), so example.com is the most frequent value.
+        assert_eq!(histogram.top[0].value, "example.com");
+        assert_eq!(histogram.top[0].count, 6);
+        assert!(histogram.top.windows(2).all(|w| w[0].count >= w[1].count));
+    }
+
+    #[test]
+    fn wordlist_counts_dedups_and_caps() {
+        let text = b"apple banana apple banana apple cherry cherry banana";
+        let (_dir, source) = source_with(text);
+        let options = WordlistOptions {
+            min_length: 4,
+            limit: 10,
+            ..WordlistOptions::default()
+        };
+        let list = scan_wordlist(&source, &options).unwrap();
+        assert_eq!(list.total, 8);
+        assert_eq!(list.unique, 3);
+        assert_eq!(list.words[0].word, "apple");
+        assert_eq!(list.words[0].count, 3);
+        assert_eq!(list.words[1].word, "banana");
+        assert_eq!(list.words[2].word, "cherry");
+
+        let options = WordlistOptions {
+            min_length: 4,
+            limit: 2,
+            ..WordlistOptions::default()
+        };
+        let list = scan_wordlist(&source, &options).unwrap();
+        assert_eq!(list.words.len(), 2);
+        assert!(list.truncated);
     }
 }

@@ -385,3 +385,234 @@ fn scan_metadata_reports_experimental_without_recovery() {
     assert_eq!(sink.items.len(), 0);
     let _ = fs::remove_dir_all(&base);
 }
+
+/// A filesystem embedded at a nonzero offset without a partition table is
+/// found by the lost-partition signature scan, and scanning the found range as
+/// a manual volume recovers its deleted files (the `partitions-scan --deep`
+/// machinery).
+#[test]
+fn lost_partition_signature_scan_then_range_scan_recovers_files() {
+    use crate::partitions::scan_lost_partitions;
+    use crate::session::ManualVolume;
+
+    let fixture = fat32_image();
+    let offset = 1u64 << 20; // 1 MiB of unpartitioned space before the volume
+    let mut image = vec![0u8; offset as usize];
+    image.extend_from_slice(fixture.image());
+
+    let base = case_dir("lost-partition");
+    let image_path = base.join("disk.img");
+    fs::write(&image_path, &image).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+    let mut found = Vec::new();
+    {
+        let mut progress = |_done: u64, _total: u64| {};
+        found = scan_lost_partitions(&src, None, &mut progress).unwrap();
+    }
+    let vol = found
+        .iter()
+        .find(|v| v.offset == offset)
+        .unwrap_or_else(|| panic!("lost-partition scan found no volume at {offset:#x}: {found:?}"));
+    assert_eq!(
+        vol.filesystem.as_ref().map(|f| f.kind),
+        Some(crate::fs::FsKind::Fat32)
+    );
+
+    let session = base.join("session-lost");
+    let mut request = ScanRequest::new(&session);
+    request.manual_volume = Some(ManualVolume {
+        offset: vol.offset,
+        length: vol.length,
+    });
+    let mut scan_progress = |_p: ScanProgress| {};
+    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+    assert_eq!(header.status, crate::session::SessionStatus::Complete);
+    assert!(
+        header.summary.candidates > 0,
+        "range scan of the lost partition found no candidates"
+    );
+
+    // The recovered bytes must still match the fixture ground truth.
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    let deleted: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.state == EntryState::Deleted)
+        .collect();
+    assert!(!deleted.is_empty(), "no deleted candidates in range scan");
+
+    let dest = base.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let options = RecoverOptions::new(&dest);
+    let mut recovery_progress = |_p| {};
+    let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
+    assert_eq!(summary.failed, 0, "recovery failures: {:?}", summary.results);
+    fn find_output(dir: &Path, name: &str) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_output(&path, name) {
+                    return Some(found);
+                }
+            } else if entry.file_name().to_string_lossy().contains(name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    for file in &fixture.files {
+        if !file.deleted {
+            continue;
+        }
+        let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+        let output = find_output(&dest, name)
+            .unwrap_or_else(|| panic!("no output for {}", file.path));
+        let bytes = fs::read(output).unwrap();
+        assert_eq!(bytes, file.data, "byte mismatch for {}", file.path);
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Recovery-chance scoring: an exFAT deleted file whose clusters were
+/// reallocated (nonzero FAT entries) must be downgraded to Partial with an
+/// explicit reason, while the same file with a cleared chain stays Likely.
+#[test]
+fn exfat_reallocated_clusters_downgrade_confidence() {
+    use relift_testkit::{exfat_image, EXFAT_BYTES_PER_SECTOR, EXFAT_FAT_OFFSET};
+
+    let fixture = exfat_image();
+    let deleted = fixture
+        .files
+        .iter()
+        .find(|f| f.deleted)
+        .expect("fixture has a deleted file");
+    let first = deleted.first_cluster;
+
+    let scan = |bytes: &[u8]| -> Vec<crate::candidate::Candidate> {
+        let base = case_dir("exfat-reuse");
+        let image_path = base.join("source.img");
+        fs::write(&image_path, bytes).unwrap();
+        let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+        let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+        let mut sink = crate::fs::VecSink::default();
+        crate::fs::scan_metadata(
+            &src,
+            &vol_ref,
+            &crate::fs::FsScanOptions::default(),
+            &mut sink,
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&base);
+        sink.items
+    };
+
+    // Baseline: deleted with a cleared FAT chain -> free, still Likely.
+    let items = scan(fixture.image());
+    let base = items
+        .iter()
+        .find(|c| c.state == EntryState::Deleted && c.name == deleted.path.rsplit('/').next().unwrap())
+        .unwrap_or_else(|| panic!("deleted file {} not found", deleted.path));
+    assert_eq!(
+        base.confidence.label,
+        crate::candidate::ConfidenceLabel::Likely,
+        "cleared-chain deleted file should stay Likely: {:?}",
+        base.confidence.reasons
+    );
+
+    // Simulate reallocation: point the first cluster's FAT entry at another
+    // cluster (nonzero, not EOC) so the allocation table marks it in use.
+    let mut patched = fixture.image().to_vec();
+    let fat_off = EXFAT_FAT_OFFSET as usize * EXFAT_BYTES_PER_SECTOR as usize;
+    let at = fat_off + first as usize * 4;
+    patched[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+    let items = scan(&patched);
+    let reused = items
+        .iter()
+        .find(|c| c.state == EntryState::Deleted && c.name == deleted.path.rsplit('/').next().unwrap())
+        .expect("deleted file present after patching");
+    assert_eq!(
+        reused.confidence.label,
+        crate::candidate::ConfidenceLabel::Partial,
+        "reallocated deleted file must be Partial: {:?}",
+        reused.confidence.reasons
+    );
+    assert!(
+        reused
+            .confidence
+            .reasons
+            .iter()
+            .any(|r| r.contains("reallocated")),
+        "missing reallocation reason: {:?}",
+        reused.confidence.reasons
+    );
+}
+
+/// Recovery-chance scoring on ext4: marking a deleted file's data blocks as
+/// allocated in the block bitmap downgrades the candidate to Partial.
+#[test]
+fn ext4_reallocated_blocks_downgrade_confidence() {
+    use relift_testkit::{ext4_image, EXT4_BLOCK_BITMAP, EXT4_BLOCK_SIZE};
+
+    let fixture = ext4_image();
+    let deleted = fixture
+        .files
+        .iter()
+        .find(|f| f.deleted)
+        .expect("fixture has a deleted file");
+    let first_block = deleted.first_cluster; // ext4 fixture stores the first data block here
+
+    let scan = |bytes: &[u8]| -> Vec<crate::candidate::Candidate> {
+        let base = case_dir("ext4-reuse");
+        let image_path = base.join("source.img");
+        fs::write(&image_path, bytes).unwrap();
+        let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+        let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+        let mut sink = crate::fs::VecSink::default();
+        crate::fs::scan_metadata(
+            &src,
+            &vol_ref,
+            &crate::fs::FsScanOptions::default(),
+            &mut sink,
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&base);
+        sink.items
+    };
+
+    // Baseline: the fixture already marks the deleted block allocated in the
+    // bitmap, so the deleted candidate must already carry the reuse warning.
+    let items = scan(fixture.image());
+    let name = deleted.path.rsplit('/').next().unwrap_or(&deleted.path);
+    let cand = items
+        .iter()
+        .find(|c| c.state == EntryState::Deleted && c.name == name)
+        .unwrap_or_else(|| panic!("deleted ext4 file {name} not found; have {:?}", items.iter().map(|c| (&c.name, c.state)).collect::<Vec<_>>()));
+    assert_eq!(
+        cand.confidence.label,
+        crate::candidate::ConfidenceLabel::Partial,
+        "allocated-bitmap reuse must downgrade to Partial: {:?}",
+        cand.confidence.reasons
+    );
+    assert!(
+        cand.confidence.reasons.iter().any(|r| r.contains("reallocated")),
+        "missing reallocation reason: {:?}",
+        cand.confidence.reasons
+    );
+
+    // Clearing the bit simulates a clean delete: the candidate should no
+    // longer be downgraded for reuse.
+    let mut patched = fixture.image().to_vec();
+    let bitmap_off = EXT4_BLOCK_BITMAP as usize * EXT4_BLOCK_SIZE as usize;
+    patched[bitmap_off + first_block as usize / 8] &= !(1u8 << (first_block % 8));
+    let items = scan(&patched);
+    let cand = items
+        .iter()
+        .find(|c| c.state == EntryState::Deleted && c.name == name)
+        .expect("deleted ext4 file present after clearing bitmap bit");
+    assert_ne!(
+        cand.confidence.label,
+        crate::candidate::ConfidenceLabel::Partial,
+        "freed block bitmap must not mark the file as reused: {:?}",
+        cand.confidence.reasons
+    );
+}

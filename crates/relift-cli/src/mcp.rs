@@ -35,7 +35,8 @@ use relift_core::source::{open_source, ReadOnlySource, SourceKind, WindowReader}
 use relift_core::sqlite::{self, SqliteOptions};
 use relift_core::timeline::{build_timeline, TimelineOptions};
 use relift_core::triage::{
-    scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
+    histogram_from, scan_artifacts, scan_strings, scan_wordlist, ArtifactKind, ArtifactOptions,
+    StringsOptions, WordlistOptions,
 };
 use relift_core::winart::{self, WinArtifactOptions};
 use relift_core::{SCHEMA_VERSION, VERSION};
@@ -496,22 +497,49 @@ fn tool_artifacts(args: &Value) -> anyhow::Result<Value> {
     let src = open_source(source)?;
     gate_raw_device(src.as_ref(), args, "artifacts")?;
     let kinds = ArtifactKind::parse_list(&optional_str_array(args, "types")?)?;
-    let options = ArtifactOptions {
-        strings: StringsOptions {
-            offset: optional_str(args, "offset")
-                .map(|value| parse_bytes(value, "offset"))
-                .transpose()?
-                .unwrap_or(0),
-            length: optional_str(args, "length")
-                .map(|value| parse_bytes(value, "length"))
-                .transpose()?,
-            min_length: optional_u64(args, "min_length").unwrap_or(4).clamp(4, 4096) as usize,
-            ..StringsOptions::default()
-        },
-        kinds,
-        limit: optional_u64(args, "limit").unwrap_or(10_000).min(100_000) as usize,
+    let histogram = optional_bool(args, "histogram").unwrap_or(false);
+    let strings_options = StringsOptions {
+        offset: optional_str(args, "offset")
+            .map(|value| parse_bytes(value, "offset"))
+            .transpose()?
+            .unwrap_or(0),
+        length: optional_str(args, "length")
+            .map(|value| parse_bytes(value, "length"))
+            .transpose()?,
+        min_length: optional_u64(args, "min_length").unwrap_or(4).clamp(4, 4096) as usize,
+        ..StringsOptions::default()
     };
-    Ok(serde_json::to_value(scan_artifacts(&*src, &options)?)?)
+    let options = ArtifactOptions {
+        strings: strings_options.clone(),
+        kinds,
+        limit: optional_u64(args, "limit")
+            .map(|limit| limit.min(250_000) as usize)
+            .unwrap_or(if histogram { 250_000 } else { 10_000 }),
+    };
+    let summary = scan_artifacts(&*src, &options)?;
+    let histogram = histogram.then(|| histogram_from(&summary.artifacts, optional_u64(args, "top").unwrap_or(100) as usize));
+    let wordlist = if optional_bool(args, "wordlist").unwrap_or(false) {
+        Some(scan_wordlist(
+            &*src,
+            &WordlistOptions {
+                strings: strings_options,
+                min_length: optional_u64(args, "word_min").unwrap_or(4).clamp(1, 256) as usize,
+                max_length: optional_u64(args, "word_max").unwrap_or(64).clamp(1, 4096) as usize,
+                limit: optional_u64(args, "word_limit").unwrap_or(10_000).min(100_000) as usize,
+                lowercase: optional_bool(args, "word_lowercase").unwrap_or(false),
+            },
+        )?)
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "artifacts": summary.artifacts,
+        "strings_scanned": summary.strings_scanned,
+        "bytes_scanned": summary.bytes_scanned,
+        "truncated": summary.truncated,
+        "histogram": histogram,
+        "wordlist": wordlist,
+    }))
 }
 
 fn tool_exif(args: &Value) -> anyhow::Result<Value> {
@@ -1225,7 +1253,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "relift_artifacts",
-            "Extract unique indicators (email, URL, IPv4, MAC, payment card, Bitcoin, API keys, private keys, JWT) with offsets. Read-only.",
+            "Extract unique indicators (email, URL, domain, IPv4, MAC, phone, SSN, IBAN, payment card, Bitcoin, AWS/Google keys, private keys, JWT, cookies, USB VID:PID, base64, CVE) with offsets. Optionally add a bulk_extractor-style histogram and wordlist. Read-only.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1235,10 +1263,17 @@ fn tool_definitions() -> Vec<Value> {
                     "types": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Artifact kinds; omit for all. Example: [\"email\", \"url\", \"credit_card\"]."
+                        "description": "Artifact kinds; omit for all. Example: [\"email\", \"url\", \"credit_card\", \"ssn\", \"iban\"]."
                     },
                     "min_length": { "type": "integer", "minimum": 4, "default": 4 },
-                    "limit": { "type": "integer", "minimum": 1, "default": 10000 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 250000, "default": 10000 },
+                    "histogram": { "type": "boolean", "default": false, "description": "Include per-kind totals and the most frequent values." },
+                    "top": { "type": "integer", "minimum": 1, "default": 100, "description": "How many top values the histogram keeps." },
+                    "wordlist": { "type": "boolean", "default": false, "description": "Also build a word frequency list over the same strings." },
+                    "word_min": { "type": "integer", "minimum": 1, "default": 4 },
+                    "word_max": { "type": "integer", "minimum": 1, "default": 64 },
+                    "word_limit": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 10000 },
+                    "word_lowercase": { "type": "boolean", "default": false },
                     "allow_raw_device": { "type": "boolean", "default": false }
                 },
                 "required": ["source"],

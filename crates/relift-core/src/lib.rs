@@ -18,6 +18,7 @@ pub mod ewf;
 pub mod exif;
 pub mod filter;
 pub mod fs;
+pub mod fscheck;
 pub mod fuzzy;
 pub mod hash;
 pub mod hashdb;

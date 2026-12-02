@@ -521,6 +521,44 @@ impl<'a> ExfatScan<'a> {
         (out, enough)
     }
 
+    /// Recovery-chance scoring: check whether the clusters a deleted file
+    /// needs have been reallocated since deletion. On exFAT deletion clears
+    /// the FAT chain, so any nonzero entry in the reconstructed range means
+    /// the cluster now belongs to another object and the original bytes may
+    /// be overwritten.
+    fn check_cluster_reuse(
+        &mut self,
+        clusters: &[u32],
+        reasons: &mut Vec<String>,
+        label: &mut ConfidenceLabel,
+        score: &mut u8,
+    ) {
+        let mut reused = 0u64;
+        let mut inspected = 0u64;
+        for &cluster in clusters.iter().take(1024) {
+            let reallocated = self
+                .fat
+                .entry(cluster)
+                .map(|v| !FatTable::is_eoc(v) && !FatTable::is_bad(v) && v != 0)
+                .unwrap_or(false);
+            if reallocated {
+                reused += 1;
+            }
+            inspected += 1;
+        }
+        if reused > 0 {
+            reasons.push(format!(
+                "allocation table marks {reused} of {inspected} inspected clusters as currently allocated; those clusters may have been reallocated to another object, so recovered bytes may not match the original content"
+            ));
+            *label = ConfidenceLabel::Partial;
+            *score = (*score).min(50);
+        } else if inspected > 0 {
+            reasons.push(
+                "allocation table shows inspected clusters are free; original content is likely intact but unprotected".into(),
+            );
+        }
+    }
+
     fn read_dir_data(&mut self, set: &EntrySet, is_root: bool) -> Result<(Vec<u8>, u64)> {
         let start = if is_root {
             self.boot.root_cluster
@@ -781,6 +819,11 @@ impl<'a> ExfatScan<'a> {
             }
             if exact {
                 reasons.push("cluster run covers the recorded data length".into());
+            }
+            // Recovery-chance scoring: deleted files whose clusters were
+            // reallocated since deletion get a lower confidence.
+            if set.deleted && !clusters.is_empty() {
+                self.check_cluster_reuse(&clusters, &mut reasons, &mut label, &mut score);
             }
         }
 

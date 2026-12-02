@@ -79,7 +79,11 @@ the safety of the evidence over the speed of the recovery.
 | Filesystem detection | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | HFS+/APFS/Btrfs/XFS have probe fixtures; the rest are detection-only |
 | Signature carving | 251 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
-| CLI | scan, recover, image, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, devices, doctor, report, completions, mcp | Process-level contract tests |
+| CLI | scan, recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, session, self-update, completions, mcp | Process-level contract tests |
+| Boot-sector redundancy (`fs-check`) | FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS `$MFTMirr`; read-only, nothing written to media | Fixture-tested |
+| Lost-partition deep scan (`partitions-scan --deep`) | Signature-found ranges scanned into `{session}/lost-NN` sub-sessions; read-only | Fixture-tested end-to-end |
+| Recovery-chance scoring | FAT/exFAT/ext deleted files downgraded to Partial when clusters/blocks were reallocated | Fixture-tested |
+| Extended artifacts (`artifacts --histogram/--wordlist/--out-dir`) | 18 indicator kinds; bulk_extractor-style histograms and wordlists | Unit-tested |
 | MCP server | stdio JSON-RPC with 22 tools including `relift_fuzzy`, `relift_sqlite`, `relift_salvage`, `relift_entropy`, `relift_winartifacts`; raw-device and write gates | Process-level contract tests |
 | GUI | source selection, scan progress, filtering, preview, recovery | Tauri 2 + Svelte 5; see [GUI docs](docs/src/GUI.md) |
 

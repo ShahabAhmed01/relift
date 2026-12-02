@@ -457,3 +457,60 @@ fn winartifacts_command_contract() {
     assert!(value["usn"].is_array(), "{value}");
     assert!(value["warnings"].is_array(), "{value}");
 }
+
+#[test]
+fn partitions_scan_deep_requires_session_and_exposes_flags() {
+    let output = run_cli(&["partitions-scan", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--deep"), "partitions-scan help was:\n{help}");
+    assert!(help.contains("--carve"), "partitions-scan help was:\n{help}");
+
+    // --deep without --session is a usage error (exit code 2).
+    let temp = TestDirectory::new();
+    let src = temp.path().join("disk.img");
+    fs::write(&src, vec![0u8; 4096]).unwrap();
+    let output = run_cli(&["partitions-scan", src.to_str().unwrap(), "--deep"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn fs_check_help_and_unknown_volume() {
+    let output = run_cli(&["fs-check", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--volume"), "fs-check help was:\n{help}");
+
+    // Unknown volume index is a runtime error before any scanning.
+    let temp = TestDirectory::new();
+    let src = temp.path().join("disk.img");
+    fs::write(&src, vec![0u8; 4096]).unwrap();
+    let output = run_cli(&["fs-check", src.to_str().unwrap(), "--volume", "99"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("does not exist"), "stderr was:\n{err}");
+}
+
+#[test]
+fn artifacts_help_exposes_histogram_and_wordlist() {
+    let output = run_cli(&["artifacts", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--histogram"), "artifacts help was:\n{help}");
+    assert!(help.contains("--wordlist"), "artifacts help was:\n{help}");
+    assert!(help.contains("--out-dir"), "artifacts help was:\n{help}");
+
+    // Unknown kinds are rejected with a usage-style error before scanning.
+    let temp = TestDirectory::new();
+    let src = temp.path().join("blob.bin");
+    fs::write(&src, b"nothing here").unwrap();
+    let output = run_cli(&[
+        "artifacts",
+        src.to_str().unwrap(),
+        "--type",
+        "not-a-kind",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("unknown artifact kind"), "stderr was:\n{err}");
+}

@@ -353,6 +353,19 @@ relift partitions image.dd --probe
 relift partitions-scan image.dd --max-bytes 500G --session ./partition-catalog
 ```
 
+Add `--deep --session DIR` to deep-scan each found range into its own
+`{session}/lost-NN` sub-session (read-only), exactly like `relift scan
+--offset/--length`. With `--carve` each range is also carved; `--carve-format`
+restricts formats:
+
+```sh
+relift partitions-scan image.dd --max-bytes 500G --session ./partition-catalog \
+  --deep --carve --carve-format jpg --carve-format pdf
+# Then:
+relift list ./partition-catalog/lost-01 --filter 'ext:jpg,pdf'
+relift recover ./partition-catalog/lost-01 --dest ./out --dry-run
+```
+
 ### `relift strings`
 
 Stream printable ASCII and UTF-16LE strings from an image or raw device with
@@ -377,14 +390,19 @@ relift strings image.dd --utf16_only --offset 1MiB --length 512MiB
 
 ### `relift artifacts`
 
-Extract unique indicators — email addresses, URLs, IPv4 addresses, MAC
-addresses, payment-card numbers (Luhn-validated), Bitcoin addresses, AWS and
-Google API keys, private keys, and JWTs — each with its first-occurrence offset
-and occurrence count. Read-only.
+Extract unique indicators — email addresses, URLs, domains, IPv4 addresses, MAC
+addresses, phone numbers, US SSNs, IBANs, payment-card numbers (Luhn-validated),
+Bitcoin addresses, AWS and Google API keys, private keys, JWTs, cookies, USB
+VID:PID pairs, base64 blobs, and CVE IDs — each with its canonicalized value,
+first-occurrence offset, and occurrence count. Read-only.
+
+Values are canonicalized so the same indicator found in different casing or
+spacing de-duplicates to one entry; IBANs are validated with the mod-97
+algorithm and SSNs reject reserved area/group/serial values.
 
 ```sh
 relift artifacts image.dd --type email,url,credit_card --limit 500
-relift artifacts image.dd --min-length 8
+relift artifacts image.dd --min-length 8 --type ssn,iban,phone
 ```
 
 | Option | Description |
@@ -395,9 +413,45 @@ relift artifacts image.dd --min-length 8
 | `--type <KIND>` | Artifact kind to extract (repeatable or comma-separated); omit for all |
 | `--min-length <N>` | Minimum string length considered (default: 4) |
 | `--limit <N>` | Maximum unique artifacts to keep (default: 10,000) |
+| `--histogram` | Also print a bulk_extractor-style per-kind histogram and top values |
+| `--top <N>` | How many top values the histogram keeps (default: 100) |
+| `--wordlist` | Also build a word frequency list over the same strings |
+| `--word-min <N>` | Minimum word length for --wordlist (default: 4) |
+| `--word-max <N>` | Maximum word length for --wordlist (default: 64) |
+| `--word-limit <N>` | Maximum unique words kept (default: 10,000; 0 = 100k cap) |
+| `--word-lowercase` | Fold wordlist words to lowercase before counting |
+| `--out-dir <DIR>` | Write artifacts.json, histogram.txt, and wordlist.txt here |
 
-Known kinds: `email`, `url`, `ipv4`, `mac_address`, `credit_card`,
-`bitcoin_address`, `aws_access_key`, `google_api_key`, `private_key`, `jwt`.
+Known kinds: `email`, `url`, `domain`, `ipv4`, `mac_address`, `phone`, `ssn`,
+`iban`, `credit_card`, `bitcoin_address`, `aws_access_key`, `google_api_key`,
+`private_key`, `jwt`, `cookie`, `usb`, `base64`, `cve`.
+
+When `--histogram` is given without an explicit `--limit`, the limit is raised
+to 250,000 so the histogram covers the whole volume rather than just the first
+10,000 hits.
+
+### `relift fs-check`
+
+Inspect every documented redundant boot-sector / superblock copy read-only and
+report which are intact. Nothing is ever written to media; repair planning
+remains out of scope (Relift recovers only to a separate destination).
+
+Currently checked: FAT32 primary + backup boot sector (sector 6) + backup
+FSInfo (sector 7); exFAT primary + backup boot region (sector 12); NTFS
+`$MFTMirr` (from the boot sector's declared LCN).
+
+```sh
+relift fs-check image.dd
+relift fs-check /dev/sdX1 --volume 2 --json
+relift fs-check image.dd --offset 0 --length 100M
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | Disk image path or raw device |
+| `--offset <BYTES>` | Start the volume at this byte offset (requires `--length`) |
+| `--length <BYTES>` | Volume length in bytes (requires `--offset`) |
+| `--volume <INDEX>` | Volume index to check (requires a partitioned source) |
 
 ### `relift hex`
 

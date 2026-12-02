@@ -426,6 +426,10 @@ struct ExtScan<'a> {
     /// extent map is empty (the case journal recovery exists for).
     journal: Option<JournalMap>,
     journal_tried: bool,
+    /// Block-allocation bitmap built lazily on the first deleted file, used
+    /// for recovery-chance (overwrite) scoring. Bit `i` = block `i` allocated.
+    alloc_bitmap: Option<Vec<u8>>,
+    alloc_tried: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -504,6 +508,8 @@ impl<'a> ExtScan<'a> {
             visited_dirs: HashSet::new(),
             journal: None,
             journal_tried: false,
+            alloc_bitmap: None,
+            alloc_tried: false,
         })
     }
 
@@ -1345,6 +1351,64 @@ impl<'a> ExtScan<'a> {
         None
     }
 
+    /// Recovery-chance scoring: check whether the data blocks a deleted file
+    /// needs are marked allocated in the group block bitmaps. A set bit in
+    /// the needed range means the block was reallocated to another object and
+    /// the original bytes may be overwritten.
+    fn check_block_reuse(
+        &mut self,
+        segments: &[Segment],
+        reasons: &mut Vec<String>,
+        label: &mut ConfidenceLabel,
+        score: &mut u8,
+    ) {
+        if !self.alloc_tried {
+            self.alloc_tried = true;
+            self.alloc_bitmap = allocation_bitmap(self.src, self.volume)
+                .ok()
+                .flatten()
+                .map(|(bits, _)| bits);
+        }
+        let block_size = self.boot.block_size.max(1);
+        let volume_offset = self.volume.offset;
+        let Some(bitmap) = self.alloc_bitmap.as_deref() else {
+            return;
+        };
+        let mut reused = 0u64;
+        let mut inspected = 0u64;
+        'segments: for segment in segments {
+            let Segment::Data { offset, length } = segment else {
+                continue;
+            };
+            let start_block = offset.saturating_sub(volume_offset) / block_size;
+            let end_block = start_block.saturating_add(length.div_ceil(block_size));
+            let mut block = start_block;
+            while block < end_block && inspected < 1024 {
+                let byte = (block / 8) as usize;
+                let bit = (block % 8) as u8;
+                if byte < bitmap.len() && (bitmap[byte] >> bit) & 1 == 1 {
+                    reused += 1;
+                }
+                inspected += 1;
+                block += 1;
+                if inspected >= 1024 {
+                    break 'segments;
+                }
+            }
+        }
+        if reused > 0 {
+            reasons.push(format!(
+                "allocation bitmap marks {reused} of {inspected} inspected blocks as currently allocated; those blocks may have been reallocated to another object, so recovered bytes may not match the original content"
+            ));
+            *label = ConfidenceLabel::Partial;
+            *score = (*score).min(50);
+        } else if inspected > 0 {
+            reasons.push(
+                "allocation bitmap shows inspected blocks are free; original content is likely intact but unprotected".into(),
+            );
+        }
+    }
+
     fn make_candidate(
         &mut self,
         inode: &Inode,
@@ -1452,6 +1516,16 @@ impl<'a> ExtScan<'a> {
                             score = score.min(45);
                         }
                     } else {
+                        // Recovery-chance scoring: deleted files whose blocks
+                        // were reallocated since deletion get lower confidence.
+                        if deleted {
+                            self.check_block_reuse(
+                                &segments,
+                                &mut reasons,
+                                &mut label,
+                                &mut score,
+                            );
+                        }
                         data = DataLocation::segments(segments);
                         if inode.flags & EXT4_EXTENTS_FL != 0 {
                             reasons.push("extent tree was walked".into());

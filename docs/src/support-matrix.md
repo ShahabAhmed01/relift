@@ -140,7 +140,12 @@ changes, so this table cannot drift silently.
 | `relift lvm` (LVM2 detect/assemble/scan) | ✓ | ✗ | `--pv`, `--vg`, `--lv`, `--session`, JSON |
 | Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
 | Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf without touching any source |
-| FAT cluster-reuse / recovery-chance scoring | ✓ | ✗ | FAT entries inspected for reallocation since deletion |
+| `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✗ | Read-only; FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS $MFTMirr |
+| Lost-partition deep scan (`partitions-scan --deep`) | ✓ | ✗ | Scans each found range into `{session}/lost-NN` sub-sessions |
+| Extended artifacts (`--histogram`/`--wordlist`/`--out-dir`) | ✓ | ✗ | 18 indicator kinds; bulk_extractor-style histograms and wordlists |
+| Recovery-chance scoring (FAT/exFAT/ext) | ✓ | ✗ | Deleted files with reallocated clusters/blocks downgraded to Partial |
+| `relift triage` (type counts, duplicates, mismatches) | ✓ | ✗ | SHA-256 content dedup over a recovered directory |
+| `relift identify` (content type identification) | ✓ | ✗ | Same structural validators as carving; JSON |
 | Parallel carving (`--jobs`) | ✓ | ✗ | `scan.jobs` config key |
 | Recursive carving (`--recursive-depth`) | ✓ | ✗ | `scan.recursive_depth` config key |
 

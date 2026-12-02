@@ -51,9 +51,21 @@ deliberate, and tracked.
 
 - `relift strings` streams ASCII and UTF-16LE strings with absolute byte
   offsets and spans block boundaries without unbounded memory growth.
-- `relift artifacts` extracts unique indicators (email, URL/domain, IPv4, MAC,
-  credit card with Luhn validation, Bitcoin address, AWS/Google API keys,
-  private keys, JWTs) with first-occurrence offset and occurrence count.
+- `relift artifacts` extracts 18 unique indicator kinds (email, URL, domain,
+  IPv4, MAC address, phone number, US SSN, IBAN, credit card with Luhn
+  validation, Bitcoin address, AWS/Google API keys, private keys, JWTs,
+  cookies, USB VID:PID, base64 blobs, CVE IDs) with first-occurrence offset,
+  canonicalized value, and occurrence count. Canonicalization de-duplicates the
+  same indicator found in different casing or spacing. IBANs are validated with
+  the mod-97 algorithm; SSNs reject reserved area/group/serial values.
+- `relift artifacts --histogram --top N` emits a bulk_extractor-style
+  histogram: per-kind unique/occurrence totals plus the N most frequent values
+  globally.
+- `relift artifacts --wordlist --out-dir DIR` builds a word frequency list over
+  the same streamed strings (alphanumeric runs, optional lowercase folding,
+  configurable min/max length and cap) and writes `wordlist.txt`.
+- `relift artifacts --out-dir DIR` additionally writes `artifacts.json`,
+  `histogram.txt`, and `wordlist.txt` for the requested sections.
 - `relift exif` reads JPEG/TIFF EXIF (make, model, orientation, capture
   datetime, pixel dimensions, GPS coordinates) and attaches provenance notes to
   carved JPEGs/TIFFs during signature carving.
@@ -62,6 +74,22 @@ deliberate, and tracked.
 - Keyword/string search across whole volumes is available via `relift strings`;
   dedicated artifact scanners (email, URL, IPv4, credit card, BTC, keys) are
   available via `relift artifacts`.
+
+## Boot-sector redundancy gaps (closed)
+
+- `relift fs-check` inspects every documented redundant boot-sector / superblock
+  copy read-only and reports which are intact: FAT32 backup boot sector (sector
+  6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), and NTFS
+  `$MFTMirr` (from the boot sector's declared LCN). No media is ever written;
+  repair planning remains out of scope (Relift recovers only to a separate
+  destination).
+
+## Lost-partition deep scan (extended)
+
+- `relift partitions-scan --deep --session DIR` deep-scans each signature-found
+  partition range into its own `{session}/lost-NN` sub-session, exactly like
+  `relift scan --offset/--length`. With `--carve` it also carves each range.
+  Table repair remains out of scope (no in-place writes).
 
 ## Timeline gaps
 

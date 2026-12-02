@@ -33,13 +33,15 @@ use relift_core::recover::{run_recovery, RecoverOptions, RecoveryStatus, Recover
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::rescue::{rescue_acquire, RescueOptions};
 use relift_core::salvage::{self, SalvageOptions};
+use relift_core::fs::VolumeRef;
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{load_header, ManualVolume, SessionHeader, SessionStatus};
 use relift_core::source::{hex, open_source, FileSource, ReadOnlySource, WindowReader};
 use relift_core::sqlite::{self, SqliteOptions};
 use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
 use relift_core::triage::{
-    scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
+    histogram_from, scan_artifacts, scan_strings, scan_wordlist, ArtifactKind, ArtifactOptions,
+    StringsOptions, WordlistOptions,
 };
 use relift_core::util::{human_bytes, human_duration, parse_size};
 use relift_core::virtual_disk::{open_forensic_image, open_virtual_disk};
@@ -153,6 +155,9 @@ enum Command {
     Sqlite(SqliteArgs),
     /// Recover entries from a damaged ZIP archive by scanning local headers.
     Salvage(SalvageArgs),
+    /// Check boot-sector / superblock redundancy across all documented
+    /// copies (read-only; nothing is written to media).
+    FsCheck(FsCheckArgs),
     /// Map block-level entropy (compressed/encrypted vs text/zero regions).
     Entropy(EntropyArgs),
     /// Carve Windows deletion artifacts ($Recycle.Bin $I, $UsnJrnl:$J).
@@ -622,6 +627,25 @@ struct EntropyArgs {
 }
 
 #[derive(Debug, Args)]
+struct FsCheckArgs {
+    /// Disk image, raw device, or volume file to inspect.
+    source: PathBuf,
+
+    /// Optional manual volume offset in bytes (requires --length). When
+    /// unset, Relift probes the partition table and checks the first volume.
+    #[arg(long, value_name = "BYTES", requires = "length")]
+    offset: Option<String>,
+
+    /// Manual volume length in bytes (requires --offset).
+    #[arg(long, value_name = "BYTES", requires = "offset")]
+    length: Option<String>,
+
+    /// Volume index to check when the source has a partition table.
+    #[arg(long, value_name = "INDEX")]
+    volume: Option<u32>,
+}
+
+#[derive(Debug, Args)]
 struct WinArtifactsArgs {
     /// Disk image or raw device to scan.
     source: PathBuf,
@@ -724,9 +748,45 @@ struct ArtifactsArgs {
     #[arg(long, default_value_t = 4)]
     min_length: usize,
 
-    /// Maximum unique artifacts to keep (0 means the default cap).
+    /// Maximum unique artifacts to keep (0 means the default cap). Raised to
+    /// 250,000 when --histogram is given without an explicit --limit, so the
+    /// histogram covers the volume instead of just the first hits.
     #[arg(long, default_value_t = 10_000)]
     limit: usize,
+
+    /// Also print a bulk_extractor-style histogram: per-kind totals plus the
+    /// most frequent values.
+    #[arg(long)]
+    histogram: bool,
+
+    /// How many of the most frequent values the histogram keeps (0 = 100).
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    top: usize,
+
+    /// Also build a word frequency list over the same strings.
+    #[arg(long)]
+    wordlist: bool,
+
+    /// Minimum word length for --wordlist.
+    #[arg(long, default_value_t = 4, value_name = "N")]
+    word_min: usize,
+
+    /// Maximum word length for --wordlist.
+    #[arg(long, default_value_t = 64, value_name = "N")]
+    word_max: usize,
+
+    /// Maximum unique words kept by --wordlist (0 means the 100k cap).
+    #[arg(long, default_value_t = 10_000, value_name = "N")]
+    word_limit: usize,
+
+    /// Fold wordlist words to lowercase before counting.
+    #[arg(long)]
+    word_lowercase: bool,
+
+    /// Additionally write artifacts.json, histogram.txt and wordlist.txt into
+    /// this directory (only the requested sections are written).
+    #[arg(long, value_name = "DIR")]
+    out_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -815,6 +875,21 @@ struct PartitionsScanArgs {
     /// Output session directory for found partitions (optional).
     #[arg(long, value_name = "DIR")]
     session: Option<PathBuf>,
+
+    /// Deep-scan every found partition into `{session}/lost-NN` sub-sessions
+    /// (requires --session). Read-only: each range is scanned exactly like
+    /// `relift scan --offset/--length`.
+    #[arg(long, requires = "session")]
+    deep: bool,
+
+    /// Enable signature carving in the deep sub-scans (deep mode off: quick
+    /// metadata recovery only).
+    #[arg(long, requires = "deep")]
+    carve: bool,
+
+    /// Restrict carving in deep sub-scans to this format (repeatable).
+    #[arg(long = "carve-format", value_name = "FORMAT", requires = "deep")]
+    carve_format: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -961,6 +1036,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Sqlite(args) => cmd_sqlite(args, cli.json),
         Command::Salvage(args) => cmd_salvage(args, cli.json),
         Command::Entropy(args) => cmd_entropy(args, cli.json),
+        Command::FsCheck(args) => cmd_fs_check(args, cli.json),
         Command::WinArtifacts(args) => cmd_winartifacts(args, cli.json),
     }
 }
@@ -1578,28 +1654,76 @@ fn cmd_artifacts(args: ArtifactsArgs, json: bool) -> anyhow::Result<u8> {
     let src = open_source(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let kinds = ArtifactKind::parse_list(&args.kinds)?;
+    // With --histogram and no explicit --limit, keep far more unique values so
+    // the histogram reflects the whole volume instead of the first 10k hits.
+    let limit = if args.histogram && args.limit == 10_000 {
+        250_000
+    } else {
+        args.limit
+    };
+    let strings_options = StringsOptions {
+        offset: args
+            .offset
+            .as_deref()
+            .map(|value| parse_bytes(value, "offset"))
+            .transpose()?
+            .unwrap_or(0),
+        length: args
+            .length
+            .as_deref()
+            .map(|value| parse_bytes(value, "length"))
+            .transpose()?,
+        min_length: args.min_length.max(4),
+        ..StringsOptions::default()
+    };
     let options = ArtifactOptions {
-        strings: StringsOptions {
-            offset: args
-                .offset
-                .as_deref()
-                .map(|value| parse_bytes(value, "offset"))
-                .transpose()?
-                .unwrap_or(0),
-            length: args
-                .length
-                .as_deref()
-                .map(|value| parse_bytes(value, "length"))
-                .transpose()?,
-            min_length: args.min_length.max(4),
-            ..StringsOptions::default()
-        },
+        strings: strings_options.clone(),
         kinds,
-        limit: args.limit,
+        limit,
     };
     let summary = scan_artifacts(&*src, &options)?;
+    let histogram = args.histogram.then(|| histogram_from(&summary.artifacts, args.top));
+    let wordlist = if args.wordlist {
+        Some(scan_wordlist(
+            &*src,
+            &WordlistOptions {
+                strings: strings_options,
+                min_length: args.word_min,
+                max_length: args.word_max,
+                limit: args.word_limit,
+                lowercase: args.word_lowercase,
+            },
+        )?)
+    } else {
+        None
+    };
+
+    if let Some(dir) = &args.out_dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not create output directory {}", dir.display()))?;
+        let artifacts_path = dir.join("artifacts.json");
+        std::fs::write(
+            &artifacts_path,
+            serde_json::to_string_pretty(&summary)?,
+        )?;
+        if let Some(histogram) = &histogram {
+            std::fs::write(dir.join("histogram.txt"), render_histogram_text(histogram))?;
+        }
+        if let Some(wordlist) = &wordlist {
+            std::fs::write(dir.join("wordlist.txt"), render_wordlist_text(wordlist))?;
+        }
+        eprintln!("wrote report files to {}", dir.display());
+    }
+
     if json {
-        print_json(&summary)?;
+        print_json(&serde_json::json!({
+            "artifacts": summary.artifacts,
+            "strings_scanned": summary.strings_scanned,
+            "bytes_scanned": summary.bytes_scanned,
+            "truncated": summary.truncated,
+            "histogram": histogram,
+            "wordlist": wordlist,
+        }))?;
         return Ok(EXIT_OK);
     }
     for artifact in &summary.artifacts {
@@ -1615,6 +1739,38 @@ fn cmd_artifacts(args: ArtifactsArgs, json: bool) -> anyhow::Result<u8> {
             }
         );
     }
+    if let Some(histogram) = &histogram {
+        println!();
+        println!("histogram (per-kind totals):");
+        for total in &histogram.totals {
+            if total.unique > 0 || total.occurrences > 0 {
+                println!(
+                    "  {:<18} {:>8} unique  {:>10} occurrences",
+                    total.kind, total.unique, total.occurrences
+                );
+            }
+        }
+        println!();
+        println!("top {} values by frequency:", histogram.top.len());
+        for artifact in &histogram.top {
+            println!(
+                "  {:>10}  {:<18} {}  (first at 0x{:08x})",
+                artifact.count, artifact.kind, artifact.value, artifact.offset
+            );
+        }
+    }
+    if let Some(wordlist) = &wordlist {
+        println!();
+        println!(
+            "wordlist: {} unique words, {} total{}",
+            wordlist.unique,
+            wordlist.total,
+            if wordlist.truncated { " (capped)" } else { "" }
+        );
+        for entry in &wordlist.words {
+            println!("  {:>10}  {}", entry.count, entry.word);
+        }
+    }
     eprintln!(
         "{} artifacts from {} strings ({} bytes scanned){}",
         summary.artifacts.len(),
@@ -1627,6 +1783,39 @@ fn cmd_artifacts(args: ArtifactsArgs, json: bool) -> anyhow::Result<u8> {
         }
     );
     Ok(EXIT_OK)
+}
+
+fn render_histogram_text(histogram: &relift_core::triage::Histogram) -> String {
+    let mut out = String::new();
+    out.push_str("# histogram: per-kind totals\n");
+    for total in &histogram.totals {
+        out.push_str(&format!(
+            "{} {} {}\n",
+            total.kind, total.unique, total.occurrences
+        ));
+    }
+    out.push_str("\n# top values by frequency (count kind value first_offset)\n");
+    for artifact in &histogram.top {
+        out.push_str(&format!(
+            "{} {} {} 0x{:08x}\n",
+            artifact.count, artifact.kind, artifact.value, artifact.offset
+        ));
+    }
+    out
+}
+
+fn render_wordlist_text(wordlist: &relift_core::triage::Wordlist) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# wordlist: {} unique words, {} total occurrences{}\n",
+        wordlist.unique,
+        wordlist.total,
+        if wordlist.truncated { " (capped)" } else { "" }
+    ));
+    for entry in &wordlist.words {
+        out.push_str(&format!("{} {}\n", entry.count, entry.word));
+    }
+    out
 }
 
 fn cmd_hex(args: HexArgs, json: bool) -> anyhow::Result<u8> {
@@ -2037,8 +2226,12 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
             scheme: relift_core::partitions::PartitionScheme::None,
             volumes: volumes.clone(),
             warnings: vec![
-                "Reconstructed from signature scan; catalog only, no file recovery scan was run"
-                    .into(),
+                if args.deep {
+                    "Reconstructed from signature scan; each range was deep-scanned into a lost-NN sub-session".into()
+                } else {
+                    "Reconstructed from signature scan; catalog only, no file recovery scan was run"
+                        .into()
+                },
             ],
         });
         session.finish(relift_core::session::SessionStatus::Complete)?;
@@ -2047,11 +2240,80 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
         None
     };
 
+    // --deep: scan every found range as a manual volume into its own
+    // sub-session, exactly like `relift scan --offset/--length`. Read-only.
+    let mut deep_sessions: Vec<serde_json::Value> = Vec::new();
+    if args.deep {
+        let session_dir = args.session.as_ref().expect("clap requires --session with --deep");
+        let format_names = parse_format_selection(&args.carve_format)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for vol in &volumes {
+            let sub_dir = session_dir.join(format!("lost-{:02}", vol.index));
+            let mut request = ScanRequest::new(&sub_dir);
+            request.manual_volume = Some(ManualVolume {
+                offset: vol.offset,
+                length: vol.length,
+            });
+            request.carve = args.carve;
+            request.carve_formats = format_names.clone();
+            let mut progress = |_p: ScanProgress| {};
+            match run_scan(src.as_ref(), &request, &mut progress) {
+                Ok(header) => {
+                    let entry = serde_json::json!({
+                        "volume": vol.index,
+                        "offset": vol.offset,
+                        "length": vol.length,
+                        "filesystem": vol.filesystem.as_ref().map(|f| f.kind.as_str()),
+                        "session": sub_dir.display().to_string(),
+                        "candidates": header.summary.candidates,
+                        "status": format!("{:?}", header.status).to_lowercase(),
+                        "warnings": header.warnings,
+                    });
+                    if !json {
+                        eprintln!(
+                            "lost-{:02} ({} at {:#x}, {} bytes): {} candidate(s), status {:?}",
+                            vol.index,
+                            vol.filesystem
+                                .as_ref()
+                                .map(|f| f.kind.as_str())
+                                .unwrap_or("unknown"),
+                            vol.offset,
+                            vol.length,
+                            header.summary.candidates,
+                            header.status
+                        );
+                    }
+                    deep_sessions.push(entry);
+                }
+                Err(e) => {
+                    let entry = serde_json::json!({
+                        "volume": vol.index,
+                        "offset": vol.offset,
+                        "length": vol.length,
+                        "session": sub_dir.display().to_string(),
+                        "error": format!("{e}"),
+                    });
+                    if !json {
+                        eprintln!("lost-{:02}: scan failed: {e}", vol.index);
+                    }
+                    deep_sessions.push(entry);
+                }
+            }
+        }
+    }
+
     if json {
         if let Some(session) = catalog_session {
-            print_json(&serde_json::json!({ "session": session, "volumes": volumes }))?;
+            print_json(&serde_json::json!({
+                "session": session,
+                "volumes": volumes,
+                "deep_sessions": deep_sessions,
+            }))?;
         } else {
-            print_json(&volumes)?;
+            print_json(&serde_json::json!({
+                "volumes": volumes,
+                "deep_sessions": deep_sessions,
+            }))?;
         }
         return Ok(EXIT_OK);
     }
@@ -2105,7 +2367,12 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
     if let Some(session) = catalog_session {
         println!();
         println!("catalog:      {session}");
-        println!("next:         relift session {session}");
+        if args.deep {
+            println!("deep scans:   {session}/lost-NN (one sub-session per found partition)");
+            println!("next:         relift list {session}/lost-NN   or   relift recover {session}/lost-NN --dest DIR");
+        } else {
+            println!("next:         relift session {session}   (add --deep to scan each partition)");
+        }
     }
 
     Ok(EXIT_OK)
@@ -3951,6 +4218,55 @@ fn cmd_entropy(args: EntropyArgs, json: bool) -> anyhow::Result<u8> {
             eprintln!("showing first {shown} blocks; use --limit 0 for all");
         }
     }
+    Ok(EXIT_OK)
+}
+
+fn cmd_fs_check(args: FsCheckArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+    let volume = VolumeRef::new(offset, length);
+
+    let report = if let Some(index) = args.volume {
+        // Check a specific volume of a partitioned source.
+        let table = relift_core::partitions::read_partition_table(&*src)?;
+        let vol = table
+            .volumes
+            .iter()
+            .find(|v| v.index == index)
+            .ok_or_else(|| anyhow::anyhow!("volume {index} does not exist"))?;
+        let volume_ref = VolumeRef::new(vol.offset, vol.length);
+        relift_core::fscheck::check_volume(&*src, &volume_ref)?
+    } else {
+        relift_core::fscheck::check_volume(&*src, &volume)?
+    };
+
+    if json {
+        print_json(&report)?;
+        return Ok(EXIT_OK);
+    }
+
+    println!(
+        "fs-check: {} at volume offset {:#x} (length {} bytes)",
+        report.kind, report.volume_offset, report.volume_length
+    );
+    println!("verdict: {}", report.verdict);
+    for copy in &report.copies {
+        let status = if copy.intact { "intact" } else { "DAMAGED" };
+        println!(
+            "  [{}] {} (offset {:#x}): {}",
+            status, copy.label, copy.offset, copy.summary
+        );
+        if let Some(failure) = &copy.failure {
+            println!("        reason: {failure}");
+        }
+    }
+    println!(
+        "summary: {}/{} copy(s) intact; {}.",
+        report.copies.iter().filter(|c| c.intact).count(),
+        report.copies.len(),
+        report.verdict
+    );
     Ok(EXIT_OK)
 }
 

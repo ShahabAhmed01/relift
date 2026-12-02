@@ -86,6 +86,49 @@ Notable changes to Relift are recorded here.
   session's `embedded/` directory. Config keys: `scan.recursive_depth`,
   `scan.embed_max_bytes`.
 
+### Added (fs-check / boot-sector redundancy)
+
+- `relift fs-check <SOURCE>`: Read-only inspection of every documented
+  redundant boot-sector / superblock copy. Reports which copies are intact:
+  FAT32 primary + backup boot sector (sector 6) + backup FSInfo (sector 7),
+  exFAT primary + backup boot region (sector 12), and NTFS `$MFTMirr` (from
+  the boot sector's declared LCN). Supports `--volume INDEX` for partitioned
+  sources and `--offset`/`--length` for manual volumes. JSON output supported.
+  Nothing is ever written to media.
+
+### Added (lost-partition deep scan)
+
+- `relift partitions-scan --deep --session DIR`: Deep-scans each
+  signature-found partition range into its own `{session}/lost-NN`
+  sub-session, exactly like `relift scan --offset/--length`. With `--carve`
+  each range is also carved; `--carve-format` restricts formats. Read-only:
+  no partition table is ever written back to media.
+
+### Added (extended artifact extraction)
+
+- `relift artifacts --histogram --top N`: bulk_extractor-style histogram with
+  per-kind unique/occurrence totals plus the N most frequent values globally.
+- `relift artifacts --wordlist`: word frequency list over the same streamed
+  strings (alphanumeric runs, optional lowercase folding).
+- `relift artifacts --out-dir DIR`: writes `artifacts.json`, `histogram.txt`,
+  and `wordlist.txt` for the requested sections.
+- `relift artifacts` now extracts 18 indicator kinds: email, URL, domain,
+  IPv4, MAC address, phone number, US SSN, IBAN, credit card, Bitcoin address,
+  AWS/Google API keys, private keys, JWTs, cookies, USB VID:PID, base64
+  blobs, and CVE IDs. Values are canonicalized (de-duplicated across casing and
+  spacing); IBANs use mod-97 validation and SSNs reject reserved area/group/
+  serial values.
+
+### Added (recovery-chance scoring extended)
+
+- exFAT: deleted-file cluster-reuse assessment. Clusters whose FAT entries are
+  now nonzero (reallocated) downgrade confidence to Partial with an explicit
+  reason; clusters still marked free report "original content is likely intact
+  but unprotected".
+- ext2/3/4: deleted-file block-reuse assessment from the group block bitmaps.
+  Blocks in the needed range that are marked allocated downgrade confidence to
+  Partial with an explicit reason.
+
 ### Fixed
 
 - GUI: scan, recovery, and imaging now run on `spawn_blocking` so the async
