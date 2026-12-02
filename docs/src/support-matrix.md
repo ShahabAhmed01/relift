@@ -11,12 +11,13 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 | FAT12/16/32 | ✓ | Fixture-validated | Directory entries, LFN, cluster chains |
 | exFAT | ✓ | Fixture-validated | Entry sets, allocation bitmap, NoFatChain |
 | NTFS | ✓ | Fixture-validated | $MFT records, resident/non-resident data, sparse runs |
-| ext2/3/4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, extent trees, sparse/unwritten runs |
-| HFS+ | ✗ | Experimental (probe-tested) | Detected by probe; deleted-file metadata recovery is not implemented |
+| ext2/3/4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, extent trees, sparse/unwritten runs, JBD2 journal recovery |
+| HFS+ | ✓ | Fixture-validated | Catalog B-tree leaf-node parsing; linked + slack-recovered orphaned records; CNID-based path resolution via thread records |
 | APFS | ✗ | Experimental (probe-tested) | Container/volume detection fixture exists; deleted-file metadata recovery is not implemented |
 | Btrfs | ✗ | Experimental (probe-tested) | Detected by probe; deleted-file metadata recovery is not implemented |
 | XFS | ✗ | Experimental (probe-tested) | Detected by probe; deleted-file metadata recovery is not implemented |
 | ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | ✗ | Identified only | Detected by `probe()`; metadata recovery not implemented |
+| LVM2 | ✓ | Fixture-validated | PV label parsing, text-format metadata parsing, LV segment mapping, read-only virtual LV assembly (`relift lvm detect|assemble|scan`) |
 
 **Legend**
 
@@ -136,6 +137,10 @@ changes, so this table cannot drift silently.
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |
 | `relift entropy` (Shannon heatmap) | ✓ | ✗ | `--summary`, `--html`, JSON |
 | `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON |
+| `relift lvm` (LVM2 detect/assemble/scan) | ✓ | ✗ | `--pv`, `--vg`, `--lv`, `--session`, JSON |
+| Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
+| Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf without touching any source |
+| FAT cluster-reuse / recovery-chance scoring | ✓ | ✗ | FAT entries inspected for reallocation since deletion |
 | Parallel carving (`--jobs`) | ✓ | ✗ | `scan.jobs` config key |
 | Recursive carving (`--recursive-depth`) | ✓ | ✗ | `scan.recursive_depth` config key |
 

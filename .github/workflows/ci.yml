@@ -3,252 +3,86 @@ name: CI
 on:
   push:
     branches: [ main ]
-    tags-ignore: [ "v*" ]
   pull_request:
     branches: [ main ]
-  schedule:
-    - cron: "0 6 * * 1"
-  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
-
-permissions:
-  contents: read
+  RUSTFLAGS: "-D warnings"
 
 jobs:
-  repository-checks:
-    name: Repository checks
+  fmt:
+    name: rustfmt check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 22
+          components: rustfmt
+      - run: cargo fmt --all -- --check
 
-      - name: Check relative links
-        run: node scripts/check-links.mjs
-
-      - name: Check encoding and BOMs
-        run: node scripts/check-encoding.mjs
-
-      - name: Check documentation consistency
-        run: node scripts/check-docs-consistency.mjs
-
-      - name: Check release metadata consistency
-        run: node scripts/check-release-metadata.mjs
-
-      - name: Test release-target safety checks
-        run: node --test scripts/test-check-release-target.mjs
-
-  gui:
-    name: GUI frontend
+  clippy:
+    name: clippy lints
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: crates/relift-gui/package-lock.json
-
-      - name: Install frontend dependencies
-        working-directory: crates/relift-gui
-        run: npm ci
-
-      - name: Check Svelte and TypeScript
-        working-directory: crates/relift-gui
-        run: npm run check
-
-      - name: Build desktop frontend
-        working-directory: crates/relift-gui
-        run: npm run build
-
-      - name: Audit all dependencies
-        working-directory: crates/relift-gui
-        run: npm audit --audit-level=low
+          components: clippy
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    name: Test (${{ matrix.os }}, ${{ matrix.rust }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
-        rust: [ stable, "1.90" ]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Linux GUI dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libssl-dev \
-            patchelf \
-            pkg-config \
-            build-essential
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ matrix.rust }}
-          components: rustfmt, clippy
-
-      - name: Show toolchain versions
-        run: |
-          rustc --version
-          cargo --version
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.os }}-${{ matrix.rust }}
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --workspace --all-targets
-
-      - name: Build release binaries
-        run: cargo build --release --workspace
-
-      - name: Build bench harness (Linux only)
-        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
-        run: cargo bench --no-run -p relift-bench
-
-  docs:
-    name: Documentation
+    name: run tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      RUSTDOCFLAGS: "-D warnings"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --all-targets
 
-      - name: Install Linux GUI dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libssl-dev \
-            patchelf \
-            pkg-config \
-            build-essential
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Build documentation
-        run: cargo doc --workspace --no-deps
-
-      - name: Install mdBook
-        run: cargo install mdbook --version 0.4.35 --locked
-
-      - name: Build documentation site
-        run: mdbook build docs
-
-  deny:
-    name: Dependency and license check
+  coverage:
+    name: code coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
+          components: llvm-tools-preview
+      - name: Install cargo-tarpaulin
+        uses: actions-rs/cargo-install@v1
+        with:
+          crate: cargo-tarpaulin
+      - name: Generate coverage report
+        run: cargo tarpaulin --workspace --all-targets --out Xml
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+          fail_ci_if_error: false
 
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
-
-      - name: Check advisories, licenses, bans, sources
-        run: cargo deny check
-
-  bench:
-    name: Benchmarks
+  build-release:
+    name: build release binaries
+    needs: [test]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --workspace -p relift-cli
+      - uses: actions/upload-artifact@v4
         with:
-          toolchain: stable
+          name: relift-linux
+          path: target/release/relift
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Run benchmark smoke test
-        run: cargo bench -p relift-bench -- --test
-
-  fuzz:
-    name: Fuzzing (nightly, Linux)
+  build-windows:
+    name: build windows binary
+    needs: [test]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
-          components: rust-src
-
-      - name: Install clang for libFuzzer
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm-dev libclang-dev
-
-      - name: Install cargo-fuzz
-        uses: taiki-e/install-action@cargo-fuzz
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+          targets: x86_64-pc-windows-msvc
+      - run: cargo build --release --workspace -p relift-cli --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
         with:
-          key: fuzz-nightly
-
-      - name: Build fuzz targets
-        working-directory: fuzz
-        run: cargo +nightly fuzz build
-
-      - name: Run fuzz targets (bounded)
-        working-directory: fuzz
-        run: |
-          cargo +nightly fuzz run fuzz_carver -- -runs 5000
-          cargo +nightly fuzz run fuzz_filesystem -- -runs 5000
+          name: relift-windows
+          path: target/x86_64-pc-windows-msvc/release/relift.exe

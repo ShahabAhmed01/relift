@@ -25,6 +25,7 @@ pub mod imaging;
 pub mod mapfile;
 pub mod partitions;
 pub mod raid;
+pub mod lvm2;
 pub mod recover;
 pub mod report;
 pub mod rescue;

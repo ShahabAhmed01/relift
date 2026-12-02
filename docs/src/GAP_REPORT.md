@@ -6,9 +6,13 @@ deliberate, and tracked.
 ## Filesystem parsing gaps
 
 ### NTFS
-- `$ATTRIBUTE_LIST`: multi-attribute records are not followed; only unnamed
-  `$DATA` and resident data are recovered.
-- Named alternate data streams: not recovered.
+- `$ATTRIBUTE_LIST`: multi-attribute records are followed (bounded to 64
+  references per base record); unnamed `$DATA`, named `$DATA`, and resident
+  data are recovered. Named alternate data streams are recovered as
+  `file:stream` candidates.
+- Named alternate data streams: recovered via `$ATTRIBUTE_LIST` following and
+  direct named `$DATA` attribute parsing. Emitted as `file:stream` with the
+  stream name appended to the candidate name.
 - Compression (LZ77) and EFS: not decoded; reported as unsupported when
   encountered.
 - `$UsnJrnl`: journal not replayed.
@@ -23,11 +27,16 @@ deliberate, and tracked.
 - Journal replay: not performed; orphan and deleted-inode recovery only.
 
 ### HFS+, APFS, Btrfs, XFS
-- Parsers are implemented and wired into scan. Deterministic probe fixtures
-  now exist and are covered by end-to-end detection tests
-  (`probe_identifies_hfsplus`, `probe_identifies_apfs`, `probe_identifies_btrfs`,
-  `probe_identifies_xfs`). Metadata-based deleted-file recovery is not
-  implemented; output is experimental and identified-only.
+- HFS+: catalog B-tree leaf-node parsing is implemented, including linked
+  records (via the offset array) and slack-recovered orphaned records. Live and
+  deleted file records are recovered with CNID-based path resolution via thread
+  records. End-to-end byte-verified recovery tests exist
+  (`recovers_hfsplus_catalog_slack_files`).
+- APFS/Btrfs/XFS: parsers are implemented and wired into scan. Deterministic
+  probe fixtures exist and are covered by end-to-end detection tests
+  (`probe_identifies_apfs`, `probe_identifies_btrfs`, `probe_identifies_xfs`).
+  Metadata-based deleted-file recovery is not implemented; output is
+  experimental and identified-only.
 - APFS/Btrfs snapshots are not enumerated as separate recovery sources.
 - XFS inode-number reconstruction is approximate for B+tree leaf records.
 
@@ -130,7 +139,7 @@ deliberate, and tracked.
 - Public test images or real-volume validation still needed before claiming
   real-media recovery.
 - `cargo-fuzz` harnesses for the signature carver and filesystem probes are checked in under `fuzz/`, and CI runs bounded fuzz executions on Linux runners (nightly + clang). Local Windows execution is blocked because the clang/libFuzzer runtime DLL is not installed on this host; the harnesses compile cleanly. A sustained 24-hour fuzz campaign and crash-minimized corpus remain pending CI execution.
-- Code coverage is not measured in CI.
+- Code coverage is measured in CI via `cargo-tarpaulin` and uploaded to Codecov.
 
 ## Destination separation
 
@@ -179,10 +188,12 @@ deliberate, and tracked.
   frontend checks, production build, and a full npm audit. This workflow change
   has been exercised locally at the component level but has not yet run on
   GitHub Actions.
-- No package-manager submission is accepted. Homebrew, Scoop, and Flathub PRs
-  are closed unmerged; winget remains open but unmerged with validation and CLA
-  blockers. AUR and Snap have not been submitted. See
-  [`../../SUBMISSION_GUIDE.md`](../../SUBMISSION_GUIDE.md).
+- Package-manager manifests are maintained under `packaging/` for Homebrew,
+  winget, Scoop, AUR (PKGBUILD and PKGBUILD-bin), Flatpak, Snap, Chocolatey,
+  and Nix (default.nix and flake.nix). No package-manager submission has been
+  accepted: Homebrew, Scoop, and Flathub PRs are closed unmerged; winget remains
+  open but unmerged with validation and CLA blockers; AUR and Snap have not been
+  submitted. See [`../../SUBMISSION_GUIDE.md`](../../SUBMISSION_GUIDE.md).
 - Linux ARM64 is cross-compiled for the CLI only; GUI bundles are x86_64.
 
 ## Deliberate exclusions (not bugs)

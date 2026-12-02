@@ -1300,6 +1300,36 @@ pub fn ntfs_image() -> NtfsFixture {
     ntfs_push_attr(&mut rec, &ntfs_file_name("no-content.bin", 5, 4096, 1));
     b.write_record(24, ntfs_finish_record(rec));
 
+    // Record 25: deleted file with an unnamed stream plus a named alternate
+    // data stream ($ALTERNATE). Both must be recovered.
+    let main = b"main stream of the deleted file\n".to_vec();
+    let ads = b"hidden in the alternate data stream\n".to_vec();
+    let mut rec = ntfs_record_base(25, false, false, 2);
+    ntfs_push_attr(&mut rec, &ntfs_standard_info());
+    ntfs_push_attr(
+        &mut rec,
+        &ntfs_file_name("streamed.txt", 5, main.len() as u64, 1),
+    );
+    ntfs_push_attr(&mut rec, &ntfs_resident_data(&main, false));
+    ntfs_push_attr(&mut rec, &ntfs_resident_data(&ads, true));
+    b.write_record(25, ntfs_finish_record(rec));
+    files.push(FixtureFile {
+        path: "/streamed.txt".to_string(),
+        sha256: sha256_hex(&main),
+        data: main,
+        deleted: true,
+        chain_retained: true,
+        first_cluster: 0,
+    });
+    files.push(FixtureFile {
+        path: "/streamed.txt:$ALTERNATE".to_string(),
+        sha256: sha256_hex(&ads),
+        data: ads,
+        deleted: true,
+        chain_retained: true,
+        first_cluster: 0,
+    });
+
     NtfsFixture {
         bytes: b.bytes,
         files,
@@ -1805,6 +1835,154 @@ pub fn ext4_image() -> Ext4Fixture {
     }
 }
 
+/// Build a deterministic 1 MiB ext4 image with a jbd2 journal, for testing
+/// journal-based recovery of deleted inodes whose extent tree was zeroed on
+/// deletion (the ext4 default). It contains:
+///
+/// - `/journal.txt` — deleted; the live inode keeps the extents flag but a
+///   zeroed extent tree, and only the journaled copy of the inode-table
+///   block still has the extent that points at the data block.
+pub fn ext4_journal_image() -> Ext4Fixture {
+    let mut b = Ext4Builder::new();
+    // HAS_JOURNAL compat feature so the scanner looks for the journal.
+    b.bytes[1024 + 92..1024 + 96].copy_from_slice(&0x0004u32.to_le_bytes());
+
+    let root_block = b.alloc_block(); // 21
+    let data_block = b.alloc_block(); // 22
+    let journal_start = b.alloc_block(); // 23
+    let journal_blocks = 11u32;
+    for _ in 1..journal_blocks {
+        b.alloc_block();
+    }
+
+    let content = b"content recoverable only through the jbd2 journal\n".to_vec();
+    b.write_block(data_block, &content);
+
+    let root_entries = [
+        (".", 2u32, 2u8),
+        ("..", 2, 2),
+        ("journal.txt", 11, 1),
+    ];
+    b.write_block(root_block, &ext4_directory(&root_entries));
+
+    let dir = |size: u64, block: u32| Ext4Inode {
+        mode: 0o040755,
+        size,
+        links: 2,
+        sectors: 2,
+        flags: 0x0008_0000,
+        i_block: ext4_extent_tree(&[(0, 1, block as u64)]),
+        dtime: 0,
+    };
+    b.set_inode(2, dir(EXT4_BLOCK_SIZE as u64, root_block), true);
+    // Journal inode (8): 11 journal blocks starting at journal_start.
+    b.set_inode(
+        8,
+        Ext4Inode {
+            mode: 0o100600,
+            size: journal_blocks as u64 * EXT4_BLOCK_SIZE as u64,
+            links: 1,
+            sectors: journal_blocks * 2,
+            flags: 0x0008_0000,
+            i_block: ext4_extent_tree(&[(0, journal_blocks as u16, journal_start as u64)]),
+            dtime: 0,
+        },
+        true,
+    );
+    // Deleted file: extents flag retained, but the extent tree was zeroed.
+    let mut victim = Ext4Inode {
+        mode: 0o100644,
+        size: content.len() as u64,
+        links: 1,
+        sectors: 2,
+        flags: 0x0008_0000,
+        i_block: [0u8; 60],
+        dtime: EXT4_TIMESTAMP,
+    };
+    victim.dtime = EXT4_TIMESTAMP;
+    b.set_inode(11, victim, false);
+    b.flush_metadata();
+
+    // ---- jbd2 journal content ----
+    // inode 11 lives at index 10 -> inode-table block 5 + 10*256/1024 = 7,
+    // offset 512 within that block.
+    const INODE_TABLE_BLOCK: u32 = 7;
+    const OFF_IN_BLOCK: usize = 512;
+
+    let be = |v: u32| v.to_be_bytes();
+    // Journal superblock (journal logical block 0).
+    let jsb_block = journal_start;
+    let mut jsb = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    jsb[0..4].copy_from_slice(&be(0xC03B_3998));
+    jsb[4..8].copy_from_slice(&be(4)); // superblock v2
+    jsb[8..12].copy_from_slice(&be(1)); // sequence
+    jsb[0x0C..0x10].copy_from_slice(&be(EXT4_BLOCK_SIZE));
+    jsb[0x10..0x14].copy_from_slice(&be(journal_blocks)); // maxlen
+    jsb[0x14..0x18].copy_from_slice(&be(1)); // first
+    jsb[0x18..0x1C].copy_from_slice(&be(100)); // sequence
+    jsb[0x1C..0x20].copy_from_slice(&be(1)); // start
+    jsb[0x24..0x28].copy_from_slice(&be(0)); // feature_compat
+    jsb[0x28..0x2C].copy_from_slice(&be(0)); // feature_incompat (v1 tags)
+    b.write_block(jsb_block, &jsb);
+
+    // Descriptor block (journal logical 1): one tag for the inode-table
+    // block, SAME_UUID | LAST_TAG, followed by one data block.
+    let desc_block = journal_start + 1;
+    let mut desc = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    desc[0..4].copy_from_slice(&be(0xC03B_3998));
+    desc[4..8].copy_from_slice(&be(1)); // descriptor
+    desc[8..12].copy_from_slice(&be(100)); // sequence
+    desc[12..16].copy_from_slice(&be(INODE_TABLE_BLOCK)); // tag blocknr
+    desc[16..18].copy_from_slice(&0u16.to_be_bytes()); // tag checksum
+    desc[18..20].copy_from_slice(&10u16.to_be_bytes()); // SAME_UUID | LAST_TAG
+    b.write_block(desc_block, &desc);
+
+    // Data block (journal logical 2): pre-deletion copy of the inode-table
+    // block, with inode 11's extent tree intact.
+    let data_block_j = journal_start + 2;
+    let mut old_table = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    let live_off = INODE_TABLE_BLOCK as usize * EXT4_BLOCK_SIZE as usize;
+    old_table.copy_from_slice(&b.bytes[live_off..live_off + EXT4_BLOCK_SIZE as usize]);
+    let mut old_inode = [0u8; EXT4_INODE_SIZE as usize];
+    write_ext4_inode(
+        &mut old_inode,
+        &Ext4Inode {
+            mode: 0o100644,
+            size: content.len() as u64,
+            links: 1,
+            sectors: 2,
+            flags: 0x0008_0000,
+            i_block: ext4_extent_tree(&[(0, 1, data_block as u64)]),
+            dtime: 0,
+        },
+    );
+    old_table[OFF_IN_BLOCK..OFF_IN_BLOCK + EXT4_INODE_SIZE as usize].copy_from_slice(&old_inode);
+    b.write_block(data_block_j, &old_table);
+
+    // Commit block (journal logical 3).
+    let commit_block = journal_start + 3;
+    let mut commit = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    commit[0..4].copy_from_slice(&be(0xC03B_3998));
+    commit[4..8].copy_from_slice(&be(2)); // commit
+    commit[8..12].copy_from_slice(&be(100));
+    b.write_block(commit_block, &commit);
+
+    let files = vec![FixtureFile {
+        path: "/journal.txt".to_string(),
+        sha256: sha256_hex(&content),
+        data: content,
+        deleted: true,
+        chain_retained: true,
+        first_cluster: data_block,
+    }];
+    Ext4Fixture {
+        bytes: b.bytes,
+        files,
+        deleted_name: "journal.txt".to_string(),
+        live_name: String::new(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // XFS probe fixture
 // ---------------------------------------------------------------------------
@@ -1892,6 +2070,265 @@ pub fn hfsplus_image() -> HfsPlusFixture {
         bytes[abs + 37] = 0; // key_compare_type
     }
     HfsPlusFixture { bytes }
+}
+
+/// Full HFS+ image with a catalog leaf node containing live and deleted file
+/// records, plus an orphaned (slack) deleted file record. Used for testing
+/// catalog-slack recovery.
+///
+/// Layout (block_size = 4096):
+///   offset 0..1024    : boot block (zeros)
+///   offset 1024..1536 : HFS+ volume header
+///   offset 4096..8192 : catalog leaf node (node 1)
+///   offset 8192..12288: data block for "deleted_file.txt"
+///   offset 12288..16384: data block for "slack_file.txt"
+#[derive(Debug, Clone)]
+pub struct HfsPlusFullFixture {
+    pub bytes: Vec<u8>,
+    pub files: Vec<FixtureFile>,
+}
+
+impl HfsPlusFullFixture {
+    pub fn image(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn file(&self, path: &str) -> Option<&FixtureFile> {
+        self.files.iter().find(|f| f.path == path)
+    }
+}
+
+/// Build an HFS+ image with deleted files in both linked and slack catalog records.
+pub fn hfsplus_full_image() -> HfsPlusFullFixture {
+    const BLOCK_SIZE: u64 = 4096;
+    const VOLUME_HEADER_OFF: u64 = 1024;
+    const CATALOG_NODE_NUM: u64 = 1;
+    const CATALOG_NODE_OFF: u64 = CATALOG_NODE_NUM * BLOCK_SIZE; // 4096
+    const DATA_BLOCK_1_NUM: u64 = 2; // offset 8192
+    const DATA_BLOCK_2_NUM: u64 = 3; // offset 12288
+
+    let data1 = b"Hello from the deleted HFS+ file!\n";
+    let data2 = b"Recovered from catalog slack space!\n";
+
+    let sha1 = sha256_hex(data1);
+    let sha2 = sha256_hex(data2);
+
+    let mut files = Vec::new();
+    files.push(FixtureFile {
+        path: "/MyFolder/deleted_file.txt".to_string(),
+        data: data1.to_vec(),
+        sha256: sha1.clone(),
+        deleted: true,
+        chain_retained: true,
+        first_cluster: 0,
+    });
+    files.push(FixtureFile {
+        path: "/MyFolder/slack_file.txt".to_string(),
+        data: data2.to_vec(),
+        sha256: sha2.clone(),
+        deleted: true,
+        chain_retained: true,
+        first_cluster: 0,
+    });
+
+    let mut bytes = vec![0u8; 16384];
+
+    // ---- Volume header at offset 1024 ----
+    let vo = VOLUME_HEADER_OFF as usize;
+    bytes[vo..vo + 2].copy_from_slice(&0x482Bu16.to_be_bytes()); // signature 'H+'
+    bytes[vo + 40..vo + 44].copy_from_slice(&(BLOCK_SIZE as u32).to_be_bytes()); // block_size
+    bytes[vo + 44..vo + 48]
+        .copy_from_slice(&((16384u64 / BLOCK_SIZE) as u32).to_be_bytes()); // total_blocks
+
+    // catalog_file BTreeRef at offset 208 within header
+    let cbo = vo + 208;
+    bytes[cbo + 0..cbo + 2].copy_from_slice(&0u16.to_be_bytes()); // tree_depth
+    bytes[cbo + 2..cbo + 6]
+        .copy_from_slice(&(CATALOG_NODE_NUM as u32).to_be_bytes()); // root_node
+    bytes[cbo + 14..cbo + 16]
+        .copy_from_slice(&(BLOCK_SIZE as u16).to_be_bytes()); // node_size
+    bytes[cbo + 18..cbo + 22].copy_from_slice(&1u32.to_be_bytes()); // total_nodes
+    bytes[cbo + 36] = 0; // btree_type
+    bytes[cbo + 37] = 0; // key_compare_type
+
+    // ---- Catalog leaf node at offset 4096 ----
+    let no = CATALOG_NODE_OFF as usize;
+    let node_size = BLOCK_SIZE as usize;
+    // Node descriptor (14 bytes)
+    bytes[no + 8] = 0xFF; // node_type = leaf
+    bytes[no + 9] = 0; // height
+
+    // Record data area starts at no + 14
+    let data_start = no + 14;
+    let mut data_pos = data_start;
+
+    // Track each record's offset within node.data for the offset array.
+    let mut record_offsets: Vec<usize> = Vec::new();
+
+    // Write a catalog record at data_pos, returning its offset within node.data.
+    fn write_catalog_record(
+        buf: &mut [u8],
+        pos: &mut usize,
+        record_offsets: &mut Vec<usize>,
+        node_data_start: usize,
+        parent_cnid: u32,
+        name: &str,
+        record_type: u16,
+        body: &[u8],
+    ) {
+        let record_start = *pos;
+        // Write a placeholder for the total length (filled in at the end).
+        buf[*pos..*pos + 2].copy_from_slice(&0u16.to_be_bytes());
+        *pos += 2;
+        // Record type comes before the key.
+        buf[*pos..*pos + 2].copy_from_slice(&record_type.to_be_bytes());
+        *pos += 2;
+        // key length = 2 (key_len itself) + 4 (parent) + 2 (name_len) + name bytes
+        let name_bytes: Vec<u16> = name.encode_utf16().collect();
+        let key_len = 2 + 4 + 2 + name_bytes.len() * 2;
+        buf[*pos..*pos + 2].copy_from_slice(&(key_len as u16).to_be_bytes());
+        *pos += 2;
+        buf[*pos..*pos + 4].copy_from_slice(&parent_cnid.to_be_bytes());
+        *pos += 4;
+        buf[*pos..*pos + 2].copy_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+        *pos += 2;
+        for u in &name_bytes {
+            buf[*pos..*pos + 2].copy_from_slice(&(*u).to_be_bytes());
+            *pos += 2;
+        }
+        // body
+        buf[*pos..*pos + body.len()].copy_from_slice(body);
+        *pos += body.len();
+        let total_len = *pos - record_start - 2; // length after the total_len field
+        // Fill in total length at the start.
+        buf[record_start..record_start + 2].copy_from_slice(&(total_len as u16).to_be_bytes());
+        record_offsets.push(record_start - node_data_start);
+    }
+
+    // ---- Record 1: Folder thread ----
+    // key=(parent=1, name="MyFolder"), type=0x0001, body=[cnid=5]
+    let mut folder_thread_body = [0u8; 4];
+    folder_thread_body[0..4].copy_from_slice(&5u32.to_be_bytes());
+    write_catalog_record(
+        &mut bytes,
+        &mut data_pos,
+        &mut record_offsets,
+        data_start,
+        1,
+        "MyFolder",
+        0x0001,
+        &folder_thread_body,
+    );
+
+    // ---- Record 2: Folder record ----
+    // key=(parent=1, name="MyFolder"), type=0x0003, body=FolderRecord{cnid=5,...}
+    let mut folder_body = vec![0u8; 142];
+    folder_body[6..10].copy_from_slice(&5u32.to_be_bytes()); // cnid
+    folder_body[18..22].copy_from_slice(&1704164646u32.to_be_bytes()); // content_mod_date
+    folder_body[50..52].copy_from_slice(&0o40755u16.to_be_bytes()); // permissions.mode
+    write_catalog_record(
+        &mut bytes,
+        &mut data_pos,
+        &mut record_offsets,
+        data_start,
+        1,
+        "MyFolder",
+        0x0003,
+        &folder_body,
+    );
+
+    // ---- Record 3: File thread ----
+    // key=(parent=5, name="deleted_file.txt"), type=0x0002, body=[cnid=6]
+    let mut file_thread_body = [0u8; 4];
+    file_thread_body[0..4].copy_from_slice(&6u32.to_be_bytes());
+    write_catalog_record(
+        &mut bytes,
+        &mut data_pos,
+        &mut record_offsets,
+        data_start,
+        5,
+        "deleted_file.txt",
+        0x0002,
+        &file_thread_body,
+    );
+
+    // ---- Record 4: File record (deleted, linked via offset array) ----
+    // key=(parent=5, name="deleted_file.txt"), type=0x0004, body=FileRecord{cnid=6, deleted, extents}
+    let mut file_body = vec![0u8; 310];
+    // flags bit 0 = deleted (u16 BE at offset 0)
+    file_body[0..2].copy_from_slice(&1u16.to_be_bytes());
+    file_body[10..14].copy_from_slice(&6u32.to_be_bytes()); // cnid
+    file_body[18..22].copy_from_slice(&1704164646u32.to_be_bytes()); // content_mod_date
+    // data_fork at offset 150 within body
+    file_body[150..158].copy_from_slice(&(data1.len() as u64).to_be_bytes()); // logical_size
+    file_body[162..166].copy_from_slice(&1u32.to_be_bytes()); // total_blocks
+    file_body[166..170].copy_from_slice(&(DATA_BLOCK_1_NUM as u32).to_be_bytes()); // extent start_block
+    file_body[170..174].copy_from_slice(&1u32.to_be_bytes()); // extent block_count
+    write_catalog_record(
+        &mut bytes,
+        &mut data_pos,
+        &mut record_offsets,
+        data_start,
+        5,
+        "deleted_file.txt",
+        0x0004,
+        &file_body,
+    );
+
+    let num_records = record_offsets.len() as u16;
+    bytes[no + 10..no + 12].copy_from_slice(&num_records.to_be_bytes());
+
+    // ---- Offset array at end of node data ----
+    // Entries grow backward from node.data.len() (no + node_size).
+    // Each entry is a u16 offset within node.data pointing to a record's
+    // length prefix.
+    let offset_array_end = no + node_size;
+    for (i, &rec_off) in record_offsets.iter().enumerate() {
+        let entry_off = offset_array_end - 2 - (i as usize) * 2;
+        bytes[entry_off..entry_off + 2].copy_from_slice(&(rec_off as u16).to_be_bytes());
+    }
+
+    // ---- Slack record: orphaned file record NOT in the offset array ----
+    // Written after the offset array, in free space. The slack scanner will
+    // find it because it's not referenced by any offset array entry.
+    // Layout: [record_type u16][key][body], no total_len prefix.
+    let mut slack_file_body = vec![0u8; 310];
+    // flags bit 0 = deleted (u16 BE at offset 0)
+    slack_file_body[0..2].copy_from_slice(&1u16.to_be_bytes());
+    slack_file_body[10..14].copy_from_slice(&7u32.to_be_bytes()); // cnid
+    slack_file_body[18..22].copy_from_slice(&1704164646u32.to_be_bytes()); // content_mod_date
+    slack_file_body[150..158].copy_from_slice(&(data2.len() as u64).to_be_bytes()); // logical_size
+    slack_file_body[162..166].copy_from_slice(&1u32.to_be_bytes()); // total_blocks
+    slack_file_body[166..170].copy_from_slice(&(DATA_BLOCK_2_NUM as u32).to_be_bytes()); // extent start_block
+    slack_file_body[170..174].copy_from_slice(&1u32.to_be_bytes()); // extent block_count
+    // Write slack record at data_pos (after all linked records)
+    // record_type = file (0x0004)
+    bytes[data_pos..data_pos + 2].copy_from_slice(&0x0004u16.to_be_bytes());
+    data_pos += 2;
+    // key
+    let name_bytes: Vec<u16> = "slack_file.txt".encode_utf16().collect();
+    let key_len = 2 + 4 + 2 + name_bytes.len() * 2;
+    bytes[data_pos..data_pos + 2].copy_from_slice(&(key_len as u16).to_be_bytes());
+    data_pos += 2;
+    bytes[data_pos..data_pos + 4].copy_from_slice(&5u32.to_be_bytes()); // parent_cnid
+    data_pos += 4;
+    bytes[data_pos..data_pos + 2].copy_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+    data_pos += 2;
+    for u in &name_bytes {
+        bytes[data_pos..data_pos + 2].copy_from_slice(&(*u).to_be_bytes());
+        data_pos += 2;
+    }
+    // body
+    bytes[data_pos..data_pos + slack_file_body.len()].copy_from_slice(&slack_file_body);
+    data_pos += slack_file_body.len();
+
+    // ---- Data blocks ----
+    let data1_off = (DATA_BLOCK_1_NUM * BLOCK_SIZE) as usize;
+    bytes[data1_off..data1_off + data1.len()].copy_from_slice(data1);
+    let data2_off = (DATA_BLOCK_2_NUM * BLOCK_SIZE) as usize;
+    bytes[data2_off..data2_off + data2.len()].copy_from_slice(data2);
+
+    HfsPlusFullFixture { bytes, files }
 }
 
 // ---------------------------------------------------------------------------

@@ -44,6 +44,9 @@ pub struct ScanRequest {
     pub recursive_depth: u32,
     /// Maximum decompressed bytes read from one container when recursing.
     pub embed_max_bytes: u64,
+    /// For ext3/ext4, use the jbd2 journal to recover inodes whose extent tree
+    /// was zeroed on deletion. Enabled by default; disable with --no-journal.
+    pub journal: bool,
 }
 
 impl ScanRequest {
@@ -64,6 +67,7 @@ impl ScanRequest {
             jobs: 1,
             recursive_depth: 0,
             embed_max_bytes: crate::session::default_embed_max_bytes(),
+            journal: true,
         }
     }
 
@@ -186,6 +190,7 @@ fn resume_scan(
         jobs: request.jobs.max(stored.jobs),
         recursive_depth: stored.recursive_depth,
         embed_max_bytes: stored.embed_max_bytes,
+        journal: request.journal,
     };
     finish_scan(src, &effective, &mut session, progress)
 }
@@ -303,6 +308,7 @@ fn scan_inner(
                     let fs_options = FsScanOptions {
                         include_live: request.include_live,
                         max_candidates: remaining,
+                        journal: request.journal,
                         cancelled: request.cancelled.clone(),
                     };
                     scan_summary = scan_metadata(src, &vol_ref, &fs_options, session)?;

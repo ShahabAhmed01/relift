@@ -144,6 +144,9 @@ enum Command {
     Mapfile(MapfileArgs),
     /// Assemble Linux MD RAID arrays read-only from component images/devices.
     Raid(RaidArgs),
+    /// Discover and assemble Linux LVM2 volume groups and logical volumes
+    /// read-only from physical volume images/devices.
+    Lvm(LvmArgs),
     /// Compute or compare ssdeep/sdhash fuzzy hashes.
     Fuzzy(FuzzyArgs),
     /// Carve deleted rows from SQLite databases (browser, app, message stores).
@@ -224,6 +227,17 @@ struct ScanArgs {
     #[arg(long = "custom-carver", value_name = "JSON")]
     custom_carver: Vec<String>,
 
+    /// Import a foremost-style signature database (.conf) and carve with its
+    /// formats (repeatable). Each file is parsed and compiled into custom
+    /// carvers scanned in addition to registered formats.
+    #[arg(long = "signature-db", value_name = "PATH")]
+    signature_db: Vec<PathBuf>,
+
+    /// Export all registered carve formats as a foremost-style signature
+    /// database to PATH and exit.
+    #[arg(long = "signature-db-export", value_name = "PATH")]
+    signature_db_export: Option<PathBuf>,
+
     /// Only carve unallocated (free) space, skipping blocks the filesystem's
     /// allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext.
     #[arg(long)]
@@ -242,6 +256,11 @@ struct ScanArgs {
     /// levels deep during carving. `0` disables recursion.
     #[arg(long, value_name = "N", default_value = "0")]
     recursive_depth: u32,
+
+    /// Disable jbd2 journal recovery for ext3/ext4 (journal scan recovers
+    /// deleted inodes whose extent tree was zeroed on deletion).
+    #[arg(long)]
+    no_journal: bool,
 }
 
 #[derive(Debug, Args)]
@@ -405,6 +424,42 @@ enum RaidAction {
     Detect,
     Assemble,
     Image,
+}
+
+#[derive(Debug, Args)]
+struct LvmArgs {
+    /// Action: detect (scan for LVM2 PV labels on members), assemble (build
+    /// a read-only virtual LV source and report geometry), or scan (scan an
+    /// assembled LV for deleted files into a session).
+    #[arg(value_enum)]
+    action: LvmAction,
+
+    /// Component physical volume device or image paths (repeatable).
+    #[arg(value_name = "PV")]
+    pv: Vec<PathBuf>,
+
+    /// Volume group name (required for assemble/scan).
+    #[arg(long, value_name = "NAME")]
+    vg: Option<String>,
+
+    /// Logical volume name (required for assemble/scan).
+    #[arg(long, value_name = "NAME")]
+    lv: Option<String>,
+
+    /// Session directory for scan action output.
+    #[arg(long, value_name = "DIR")]
+    session: Option<PathBuf>,
+
+    /// Destination file for recovered data (scan action only).
+    #[arg(long, value_name = "PATH")]
+    dest: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LvmAction {
+    Detect,
+    Assemble,
+    Scan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -901,6 +956,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Mcp(args) => cmd_mcp(args, cli.json),
         Command::Mapfile(args) => cmd_mapfile(args, cli.json),
         Command::Raid(args) => cmd_raid(args, cli.json),
+        Command::Lvm(args) => cmd_lvm(args, cli.json),
         Command::Fuzzy(args) => cmd_fuzzy(args, cli.json),
         Command::Sqlite(args) => cmd_sqlite(args, cli.json),
         Command::Salvage(args) => cmd_salvage(args, cli.json),
@@ -910,6 +966,31 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
 }
 
 fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Result<u8> {
+    // --signature-db-export writes a foremost-style conf and exits without
+    // touching any source.
+    if let Some(export_path) = &args.signature_db_export {
+        let conf = relift_core::carve::export_signature_db();
+        std::fs::write(export_path, &conf)
+            .with_context(|| format!("could not write signature DB to {:#?}", export_path.display()))?;
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "action": "signature-db-export",
+                    "path": export_path,
+                    "format_count": conf.lines().count() - 3,
+                })
+            );
+        } else {
+            println!(
+                "signature DB exported: {} formats -> {}",
+                conf.lines().count().saturating_sub(3),
+                export_path.display()
+            );
+        }
+        return Ok(EXIT_OK);
+    }
+
     let manual_volume = match (args.offset.as_deref(), args.length.as_deref()) {
         (Some(offset), Some(length)) => Some(ManualVolume {
             offset: parse_bytes(offset, "offset")?,
@@ -984,6 +1065,33 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     request.recursive_depth = args
         .recursive_depth
         .max(config.scan.recursive_depth.unwrap_or(0));
+    request.journal = !args.no_journal && config.scan.journal.unwrap_or(true);
+
+    // Import signature DB(s) and merge with custom carvers.
+    if !args.signature_db.is_empty() {
+        let mut imported: Vec<relift_core::carve::CustomCarver> =
+            Vec::with_capacity(args.signature_db.len());
+        let mut all_warnings: Vec<String> = Vec::new();
+        for db_path in &args.signature_db {
+            let text = std::fs::read_to_string(db_path)
+                .with_context(|| format!("could not read signature DB {:#?}", db_path.display()))?;
+            let (configs, warnings) = relift_core::carve::parse_signature_db(&text);
+            all_warnings.extend(warnings.into_iter().map(|w| format!("{}: {w}", db_path.display())));
+            let (carvers, compile_warnings) =
+                relift_core::carve::compile_signature_db(&configs);
+            all_warnings.extend(compile_warnings.into_iter().map(|w| format!("{}: {w}", db_path.display())));
+            imported.extend(carvers);
+        }
+        let mut merged = imported;
+        if let Some(existing) = request.custom_carvers.take() {
+            merged.extend(existing);
+        }
+        request.custom_carvers = Some(merged);
+        for w in &all_warnings {
+            eprintln!("warning: {w}");
+        }
+    }
+
     if args.resume && !args.carve_format.is_empty() {
         eprintln!(
             "note: --resume uses the carve formats recorded in the session; --carve-format is ignored"
@@ -3288,8 +3396,7 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                     anyhow::anyhow!("raid: --dest is required for the image action")
                 })?;
                 let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-                let canonical_parent =
-                    relift_core::safety::validate_destination(&raid.identity(), parent)?;
+                let _ = relift_core::safety::validate_destination(&raid.identity(), parent)?;
                 if dest.exists() {
                     anyhow::bail!(
                         "raid: destination {} already exists; refusing to overwrite",
@@ -3320,6 +3427,148 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                     println!("  imaged {} bytes to {}", offset, dest_display);
                 }
             }
+            return Ok(EXIT_OK);
+        }
+    }
+}
+
+/// Discover and assemble Linux LVM2 volume groups and logical volumes read-only.
+fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
+    let pv_paths: Vec<String> = args.pv.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    if pv_paths.is_empty() {
+        anyhow::bail!("lvm: at least one --pv is required");
+    }
+
+    match args.action {
+        LvmAction::Detect => {
+            let result = relift_core::lvm2::lvm_detect(&pv_paths)?;
+            if json {
+                let vgs: Vec<_> = result
+                    .vgs
+                    .iter()
+                    .map(|vg| {
+                        serde_json::json!({
+                            "name": vg.name,
+                            "vg_uuid": vg.vg_uuid,
+                            "pv_count": vg.pvs.len(),
+                            "lv_count": vg.lvs.len(),
+                            "lvs": vg.lvs.iter().map(|lv| serde_json::json!({
+                                "name": lv.name,
+                                "lv_uuid": lv.lv_uuid,
+                                "size": lv.size,
+                                "segment_count": lv.segments.len(),
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "pv_count": result.pvs.len(),
+                        "vg_count": result.vgs.len(),
+                        "volume_groups": vgs,
+                    })
+                );
+            } else {
+                println!("LVM2 detection: {} PVs, {} VGs", result.pvs.len(), result.vgs.len());
+                for pv in &result.pvs {
+                    println!(
+                        "  PV {} uuid={} data_offset={} data_size={}",
+                        pv.device, pv.pv_uuid, pv.data_offset, pv.data_size
+                    );
+                }
+                for vg in &result.vgs {
+                    println!(
+                        "  VG {} uuid={} pvs={} lvs={}",
+                        vg.name,
+                        vg.vg_uuid,
+                        vg.pvs.len(),
+                        vg.lvs.len()
+                    );
+                    for lv in &vg.lvs {
+                        println!(
+                            "    LV {} uuid={} size={} segments={}",
+                            lv.name,
+                            lv.lv_uuid,
+                            lv.size,
+                            lv.segments.len()
+                        );
+                    }
+                }
+            }
+            return Ok(EXIT_OK);
+        }
+        LvmAction::Assemble | LvmAction::Scan => {
+            let vg_name = args
+                .vg
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("lvm: --vg is required for assemble/scan"))?;
+            let lv_name = args
+                .lv
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("lvm: --lv is required for assemble/scan"))?;
+
+            let result = relift_core::lvm2::lvm_detect(&pv_paths)?;
+            let vg = result
+                .vgs
+                .iter()
+                .find(|vg| vg.name == vg_name)
+                .ok_or_else(|| anyhow::anyhow!("lvm: volume group {vg_name} not found"))?;
+
+            let lv = relift_core::lvm2::find_lv(&result.vgs, vg_name, lv_name)
+                .ok_or_else(|| anyhow::anyhow!("lvm: logical volume {vg_name}/{lv_name} not found"))?;
+
+            // Open PV sources in vg.pvs order.
+            let mut sources: Vec<Box<dyn ReadOnlySource>> = Vec::new();
+            for pv in &vg.pvs {
+                let path = pv.device.as_str();
+                let src = FileSource::open(path)
+                    .with_context(|| format!("lvm: cannot open PV {path}"))?;
+                sources.push(Box::new(src));
+            }
+
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let lv_source = relift_core::lvm2::assemble_lv(lv, vg_name, vg, sources, cancelled)?;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "vg": vg_name,
+                        "lv": lv_name,
+                        "size": lv.size,
+                        "segment_count": lv.segments.len(),
+                        "source": lv_source.identity().path,
+                    })
+                );
+            } else {
+                println!(
+                    "LVM2 assembled: VG={} LV={} size={} segments={}",
+                    vg_name,
+                    lv_name,
+                    lv.size,
+                    lv.segments.len()
+                );
+            }
+
+            if matches!(args.action, LvmAction::Scan) {
+                let session = args
+                    .session
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("lvm: --session is required for scan"))?;
+                let request = relift_core::scan::ScanRequest::new(session);
+                let mut progress = |_p: relift_core::scan::ScanProgress| {};
+                let header = relift_core::scan::run_scan(&lv_source, &request, &mut progress)?;
+                if json {
+                    println!("{}", serde_json::to_string(&header)?);
+                } else {
+                    println!(
+                        "lvm: scan complete: status={:?} filesystems={}",
+                        header.status, header.filesystems.len()
+                    );
+                }
+            }
+
             return Ok(EXIT_OK);
         }
     }

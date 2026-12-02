@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>relift</id>
+    <title>Relift</title>
+    <version>1.0.0</version>
+    <authors>Shahab Ahmed</authors>
+    <owners>Shahab Ahmed</owners>
+    <projectUrl>https://github.com/ShahabAhmed01/relift</projectUrl>
+    <iconUrl>https://raw.githubusercontent.com/ShahabAhmed01/relift/main/icon.png</iconUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <license type="expression">GPL-3.0-or-later</license>
+    <projectSourceUrl>https://github.com/ShahabAhmed01/relift</projectSourceUrl>
+    <docsUrl>https://github.com/ShahabAhmed01/relift#readme</docsUrl>
+    <mailingListUrl>https://github.com/ShahabAhmed01/relift/discussions</mailingListUrl>
+    <bugTrackerUrl>https://github.com/ShahabAhmed01/relift/issues</bugTrackerUrl>
+    <tags>data-recovery deleted-files filesystem carving ntfs fat exfat ext hfs lvm raid</tags>
+    <summary>Free, read-only deleted-file recovery tool. Recovers deleted files from disk images and raw devices (HDD, SSD, USB, SD) using filesystem metadata recovery and signature carving.</summary>
+    <description>
+Relift recovers deleted files from disk images and raw devices (HDD, SSD, USB, SD).
+It uses filesystem metadata recovery (NTFS $MFT, FAT/exFAT directories, ext4 inodes,
+APFS B-trees) for original names/paths/timestamps and signature carving (251 registered
+format identifiers; every emitted candidate passes a format-specific validator).
+
+Strict read-only on source; recovery only to a different physical volume.
+
+Features:
+- Metadata undelete for NTFS, FAT12/16/32, exFAT, ext2/3/4, HFS+
+- JBD2 journal recovery for zeroed ext4 extents
+- NTFS $ATTRIBUTE_LIST and alternate data stream recovery
+- HFS+ catalog slack-space recovery
+- LVM2 read-only volume group / logical volume assembly
+- MD RAID assembly (levels linear, 0, 1, 4, 5, 6, 10)
+- Signature carving with validator-gated format confirmation
+- Custom carver JSON specs and foremost-style signature DB import/export
+- Recovery-chance / overwrite scoring for FAT/exFAT/ext
+- DFXML forensic reports, MCP server, shell completions
+
+Safety:
+- Never writes to the source device
+- --dry-run previews recovery without writing
+- Destination separation enforced (output cannot be on the evidence device)
+    </description>
+    <releaseNotes>
+v1.0.0: Initial stable release. See CHANGELOG.md for details.
+    </releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

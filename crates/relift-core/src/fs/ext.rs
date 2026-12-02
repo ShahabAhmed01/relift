@@ -9,8 +9,15 @@
 //! Data mapping supports extent trees (ext4) and direct/single/double/triple
 //! indirect blocks (ext2/ext3). Sparse holes and unwritten extents are kept as
 //! explicit zero segments so recovered files retain their original length and
-//! byte offsets. Not implemented: ext4 inline-data beyond the inode body,
-//! encrypted files, bigalloc, and journal replay.
+//! byte offsets.
+//!
+//! When ext4 deletes a file it zeroes the inode's extent tree, but the jbd2
+//! journal (inode 8) usually still holds an older copy of the inode-table
+//! block that contains the intact extents. [`ExtScan`] walks the journal's
+//! descriptor/data blocks and uses those older inode copies to rebuild the
+//! extent map of deleted inodes whose live extent tree is gone — the same
+//! technique as extundelete/ext4magic. Not implemented: ext4 inline-data
+//! beyond the inode body, encrypted files, bigalloc.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -23,7 +30,7 @@ use crate::fs::{
     read_at_volume, CandidateSink, FsInfo, FsKind, FsScanOptions, FsSummary, VolumeRef,
 };
 use crate::source::ReadOnlySource;
-use crate::util::{u16_le, u32_le, u8_at, unix_to_iso};
+use crate::util::{u16_le, u32_be, u32_le, u8_at, unix_to_iso};
 
 const EXT_MAGIC: u16 = 0xEF53;
 const ROOT_INODE: u32 = 2;
@@ -45,6 +52,44 @@ const RO_COMPAT_BIGALLOC: u32 = 0x0200;
 
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const EXT4_INLINE_DATA_FL: u32 = 0x1000_0000;
+
+// ===== jbd2 journal (ext3/ext4) on-disk constants (all big-endian) =====
+const JBD2_MAGIC: u32 = 0xC03B_3998;
+const JBD2_DESCRIPTOR_BLOCK: u32 = 1;
+const JBD2_COMMIT_BLOCK: u32 = 2;
+const JBD2_SUPERBLOCK_V1: u32 = 3;
+const JBD2_SUPERBLOCK_V2: u32 = 4;
+const JBD2_REVOKE_BLOCK: u32 = 5;
+const JBD2_FLAG_ESCAPE: u32 = 1;
+const JBD2_FLAG_SAME_UUID: u32 = 2;
+const JBD2_FLAG_DELETED: u32 = 4;
+const JBD2_FLAG_LAST_TAG: u32 = 8;
+const JBD2_INCOMPAT_64BIT: u32 = 0x2;
+const JBD2_INCOMPAT_CSUM_V2: u32 = 0x8;
+const JBD2_INCOMPAT_CSUM_V3: u32 = 0x10;
+const EXT_FEATURE_COMPAT_HAS_JOURNAL: u32 = 0x0004;
+const JOURNAL_INODE: u32 = 8;
+/// Cap on journal blocks walked (1 GiB at 4 KiB blocks) to bound scan time on
+/// huge journals. The most recent transactions live near the head, so a cap
+/// only risks losing very old history.
+const MAX_JOURNAL_BLOCKS: u64 = 262_144;
+/// Cap on inode-table blocks tracked in the journal map (memory bound).
+const MAX_JOURNAL_TABLE_BLOCKS: u64 = 2_000_000;
+
+/// A scanned jbd2 journal: physical journal blocks plus, for every journaled
+/// copy of an inode-table block, the (transaction sequence, journal block)
+/// pairs that hold it. Only inode-table blocks are tracked, which keeps the
+/// map small even on multi-gigabyte journals.
+struct JournalMap {
+    /// Absolute source offset of each journal logical block; index 0 is the
+    /// journal superblock. Entries beyond the journal extent map are 0.
+    blocks: Vec<u64>,
+    block_size: u64,
+    /// fs block number -> journaled copies, unsorted.
+    copies: HashMap<u64, Vec<(u32, u32)>>,
+    /// Number of distinct inode-table blocks with at least one journaled copy.
+    tracked: usize,
+}
 
 #[derive(Debug, Clone)]
 struct ExtBoot {
@@ -377,6 +422,10 @@ struct ExtScan<'a> {
     block_cache: HashMap<u64, Vec<u32>>,
     paths: HashMap<u32, PathRef>,
     visited_dirs: HashSet<u32>,
+    /// jbd2 journal map, built lazily on the first deleted inode whose live
+    /// extent map is empty (the case journal recovery exists for).
+    journal: Option<JournalMap>,
+    journal_tried: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -453,6 +502,8 @@ impl<'a> ExtScan<'a> {
             block_cache: HashMap::new(),
             paths: HashMap::new(),
             visited_dirs: HashSet::new(),
+            journal: None,
+            journal_tried: false,
         })
     }
 
@@ -990,6 +1041,310 @@ impl<'a> ExtScan<'a> {
         Ok((segments, complete, None))
     }
 
+    // ===== jbd2 journal recovery =====
+
+    /// Build the journal map once, lazily. Any failure is a warning, never a
+    /// scan failure: the live inode tables are still scanned afterwards.
+    fn build_journal(&mut self) {
+        if self.journal_tried {
+            return;
+        }
+        self.journal_tried = true;
+        if !self.options.journal {
+            return;
+        }
+        if self.boot.feature_compat & EXT_FEATURE_COMPAT_HAS_JOURNAL == 0 {
+            return; // ext2: no journal exists
+        }
+        match self.load_journal() {
+            Ok(map) => {
+                self.summary.warnings.push(format!(
+                    "jbd2 journal scanned: {} inode-table block(s) have journaled copies",
+                    map.tracked
+                ));
+                self.journal = Some(map);
+            }
+            Err(e) => {
+                self.summary
+                    .warnings
+                    .push(format!("jbd2 journal scan skipped: {e}"));
+            }
+        }
+    }
+
+    /// Read the journal inode (8), walk its blocks, and index every journaled
+    /// copy of an inode-table block. See the kernel's `include/linux/jbd2.h`
+    /// for the on-disk layout this follows.
+    fn load_journal(&mut self) -> Result<JournalMap> {
+        let jinode = self
+            .read_inode(JOURNAL_INODE)
+            .map_err(|e| Error::Corrupt(format!("journal inode 8 unreadable: {e}")))?;
+        if jinode.size == 0 || jinode.blocks == 0 {
+            return Err(Error::Corrupt("journal inode 8 is empty".into()));
+        }
+        // Map the journal's own extents to absolute offsets, one per logical
+        // journal block.
+        let mut runs = Vec::new();
+        let depth = if jinode.flags & EXT4_EXTENTS_FL != 0 {
+            u16_le(&jinode.i_block, 6).unwrap_or(0)
+        } else {
+            0
+        };
+        if jinode.flags & EXT4_EXTENTS_FL != 0 {
+            self.collect_extents(&jinode.i_block, depth, &mut runs, 8)?;
+        } else {
+            return Err(Error::unsupported(
+                "journal inode does not use extents; journal recovery unsupported".to_string(),
+            ));
+        }
+        let jsb_blocksize = self.boot.block_size;
+        let mut blocks: Vec<u64> = Vec::new();
+        for run in &runs {
+            let Some(physical) = run.physical else { continue };
+            let start = run.logical;
+            let end = run.logical.saturating_add(run.clusters);
+            if blocks.len() < start as usize {
+                blocks.resize(start as usize, 0);
+            }
+            for logical in start..end {
+                let Some(phys) = physical.checked_add(logical - start) else {
+                    continue;
+                };
+                let rel = phys
+                    .checked_mul(self.boot.block_size)
+                    .ok_or_else(|| Error::Corrupt("journal extent overflow".into()))?;
+                let abs = self
+                    .volume
+                    .offset
+                    .checked_add(rel)
+                    .ok_or_else(|| Error::Corrupt("journal absolute offset overflow".into()))?;
+                if logical as usize >= blocks.len() {
+                    blocks.resize(logical as usize + 1, 0);
+                }
+                blocks[logical as usize] = abs;
+            }
+        }
+        if blocks.is_empty() {
+            return Err(Error::Corrupt("journal inode has no mapped blocks".into()));
+        }
+        // Journal superblock is journal logical block 0.
+        let jsb_abs = blocks[0];
+        let jsb = self.src.read_vec(jsb_abs, jsb_blocksize)?;
+        if jsb.len() < 0x30 || u32_be(&jsb, 0) != Some(JBD2_MAGIC) {
+            return Err(Error::Corrupt("journal superblock magic missing".into()));
+        }
+        let blocktype = u32_be(&jsb, 4).unwrap_or(0);
+        if blocktype != JBD2_SUPERBLOCK_V1 && blocktype != JBD2_SUPERBLOCK_V2 {
+            return Err(Error::Corrupt(format!(
+                "journal block 0 has unexpected blocktype {blocktype}"
+            )));
+        }
+        let j_blocksize = u32_be(&jsb, 0x0C).unwrap_or(0) as u64;
+        if j_blocksize != self.boot.block_size {
+            return Err(Error::unsupported(format!(
+                "journal block size {j_blocksize} differs from filesystem block size {}",
+                self.boot.block_size
+            )));
+        }
+        let max_len = u32_be(&jsb, 0x10).unwrap_or(0) as u64;
+        let feature_incompat = u32_be(&jsb, 0x28).unwrap_or(0);
+        if max_len == 0 || max_len > blocks.len() as u64 {
+            return Err(Error::Corrupt(
+                "journal superblock max length is outside the mapped journal".into(),
+            ));
+        }
+        let is64 = feature_incompat & JBD2_INCOMPAT_64BIT != 0;
+        let csum_v3 = feature_incompat & JBD2_INCOMPAT_CSUM_V3 != 0;
+        let csum_v2 = feature_incompat & JBD2_INCOMPAT_CSUM_V2 != 0;
+        // Tag stride: base 8 (v1) or 12 (64-bit) bytes, plus a 4-byte checksum
+        // per tag when checksum v2/v3 is enabled. With v3 the flags word is a
+        // full u32 at offset 4; otherwise it is a u16 at offset 6.
+        let mut tag_stride = if is64 { 12usize } else { 8usize };
+        if csum_v2 || csum_v3 {
+            tag_stride += 4;
+        }
+        let flags_at = if csum_v3 { 4usize } else { 6usize };
+        let flags_is_u32 = csum_v3;
+
+        // The set of inode-table blocks we care about.
+        let mut table_blocks: HashSet<u64> = HashSet::new();
+        for desc in &self.groups {
+            let span = (self.boot.inodes_per_group as u64)
+                .saturating_mul(self.boot.inode_size as u64)
+                .div_ceil(self.boot.block_size);
+            let start = desc.inode_table;
+            let end = start.saturating_add(span);
+            if end > self.boot.blocks_count {
+                continue;
+            }
+            for b in start..end {
+                table_blocks.insert(b);
+            }
+            if table_blocks.len() as u64 > MAX_JOURNAL_TABLE_BLOCKS {
+                return Err(Error::unsupported(
+                    "inode table spans too many blocks for journal indexing".to_string(),
+                ));
+            }
+        }
+
+        let walk_len = max_len.min(MAX_JOURNAL_BLOCKS).min(blocks.len() as u64);
+        let mut copies: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();
+        let block_size = self.boot.block_size;
+        let mut i = 1u64; // block 0 is the superblock
+        while i < walk_len {
+            if self.options.is_cancelled() {
+                break;
+            }
+            let Some(abs) = blocks.get(i as usize).copied().filter(|a| *a != 0) else {
+                i += 1;
+                continue;
+            };
+            let buf = match self.src.read_vec(abs, block_size) {
+                Ok(b) if b.len() >= 12 => b,
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if u32_be(&buf, 0) != Some(JBD2_MAGIC) {
+                i += 1;
+                continue;
+            }
+            let btype = u32_be(&buf, 4).unwrap_or(0);
+            if btype == JBD2_DESCRIPTOR_BLOCK {
+                let seq = u32_be(&buf, 8).unwrap_or(0);
+                // Parse the tag list.
+                let mut tags: Vec<(u64, u32)> = Vec::new(); // (fs block, flags)
+                let mut at = 12usize;
+                while at + tag_stride <= buf.len() {
+                    let lo = u32_be(&buf, at).unwrap_or(0) as u64;
+                    let hi = if is64 {
+                        u32_be(&buf, at + 8).unwrap_or(0) as u64
+                    } else {
+                        0
+                    };
+                    let blocknr = (hi << 32) | lo;
+                    let flags = if flags_is_u32 {
+                        u32_be(&buf, at + flags_at).unwrap_or(0)
+                    } else {
+                        crate::util::u16_be(&buf, at + flags_at).unwrap_or(0) as u32
+                    };
+                    let last = flags & JBD2_FLAG_LAST_TAG != 0;
+                    tags.push((blocknr, flags));
+                    at += tag_stride;
+                    if flags & JBD2_FLAG_SAME_UUID == 0 {
+                        at += 16;
+                    }
+                    if last || blocknr >= self.boot.blocks_count {
+                        break;
+                    }
+                }
+                // The data blocks follow the descriptor, one per non-DELETED
+                // tag, in tag order.
+                let mut j = i + 1;
+                for (blocknr, flags) in &tags {
+                    if flags & JBD2_FLAG_DELETED != 0 {
+                        continue;
+                    }
+                    if table_blocks.contains(blocknr) {
+                        copies.entry(*blocknr).or_default().push((seq, j as u32));
+                    }
+                    j += 1;
+                }
+                i = j;
+            } else if btype == JBD2_COMMIT_BLOCK || btype == JBD2_REVOKE_BLOCK {
+                i += 1;
+            } else {
+                // Unknown or stale block: skip one.
+                i += 1;
+            }
+        }
+        let tracked = copies.len();
+        Ok(JournalMap {
+            blocks,
+            block_size,
+            copies,
+            tracked,
+        })
+    }
+
+    /// Rebuild a deleted inode's data map from the newest journaled copy of
+    /// the inode-table block that contains it. Returns segments plus a
+    /// provenance note when a usable older inode was found.
+    fn journal_inode_segments(
+        &mut self,
+        inode: &Inode,
+    ) -> Option<(Vec<Segment>, bool, String)> {
+        let index = inode.number.checked_sub(1)?;
+        let group = index / self.boot.inodes_per_group;
+        let local = index % self.boot.inodes_per_group;
+        let off_in_table = local as u64 * self.boot.inode_size as u64;
+        let blk = self.groups.get(group as usize)?.inode_table + off_in_table / self.boot.block_size;
+        let off_in_blk = (off_in_table % self.boot.block_size) as usize;
+        // Snapshot the journal data we need so the map borrow ends before the
+        // &mut self mapping calls below.
+        let (block_size, mut candidates) = {
+            let map = self.journal.as_ref()?;
+            let mut copies = map.copies.get(&blk)?.clone();
+            // Newest transaction first: the latest journaled copy is the
+            // closest to the pre-deletion state.
+            copies.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+            let pairs = copies
+                .into_iter()
+                .filter_map(|(seq, jblock)| {
+                    map.blocks
+                        .get(jblock as usize)
+                        .copied()
+                        .filter(|a| *a != 0)
+                        .map(|abs| (seq, abs))
+                })
+                .collect::<Vec<_>>();
+            (map.block_size, pairs)
+        };
+        for (seq, abs) in candidates.drain(..) {
+            let Ok(buf) = self.src.read_vec(abs, block_size) else {
+                continue;
+            };
+            if off_in_blk + self.boot.inode_size as usize > buf.len() {
+                continue;
+            }
+            let raw = buf[off_in_blk..off_in_blk + self.boot.inode_size as usize].to_vec();
+            let Some(jinode) = parse_inode(inode.number, raw, self.boot.inode_size) else {
+                continue;
+            };
+            // A journaled copy is useful when it still carries a block map the
+            // live inode lost (zeroed extents or indirect pointers).
+            let usable = if jinode.flags & EXT4_EXTENTS_FL != 0 {
+                jinode.i_block.iter().any(|b| *b != 0)
+            } else {
+                jinode.i_block.iter().any(|b| *b != 0) && jinode.blocks > 0
+            };
+            if !usable {
+                continue;
+            }
+            let mapped = if jinode.flags & EXT4_EXTENTS_FL != 0 {
+                let mut runs = Vec::new();
+                let depth = u16_le(&jinode.i_block, 6).unwrap_or(0);
+                self.collect_extents(&jinode.i_block, depth, &mut runs, 8)
+                    .ok()?;
+                self.runs_to_segments(&jinode, runs, inode.size).ok()?
+            } else {
+                self.indirect_segments(&jinode, inode.size).ok()?
+            };
+            if mapped.0.is_empty() {
+                continue;
+            }
+            return Some((
+                mapped.0,
+                mapped.1,
+                format!(
+                    "extent map rebuilt from jbd2 journal transaction {seq} (live extent tree was zeroed)"
+                ),
+            ));
+        }
+        None
+    }
+
     fn make_candidate(
         &mut self,
         inode: &Inode,
@@ -1005,6 +1360,7 @@ impl<'a> ExtScan<'a> {
         };
         let mut score: u8 = if deleted { 80 } else { 95 };
         let mut complete = true;
+        let mut journal_provenance: Option<String> = None;
         let data;
         let name;
         let parent;
@@ -1073,7 +1429,18 @@ impl<'a> ExtScan<'a> {
             score = 30;
             reasons.push("inode is a directory, not a recoverable file".into());
         } else {
-            match self.map_inode(inode, inode.size) {
+            let mut mapped = self.map_inode(inode, inode.size);
+            let live_empty = matches!(&mapped, Ok((segments, _, _)) if segments.is_empty());
+            if (live_empty || mapped.is_err()) && deleted {
+                // ext4 zeroes the extent tree on deletion; the jbd2 journal may
+                // still hold the pre-deletion inode-table block.
+                self.build_journal();
+                if let Some((segments, complete, note)) = self.journal_inode_segments(inode) {
+                    journal_provenance = Some(note.clone());
+                    mapped = Ok((segments, complete, Some(note)));
+                }
+            }
+            match mapped {
                 Ok((segments, mapped_complete, note)) => {
                     complete = mapped_complete;
                     if segments.is_empty() {
@@ -1134,6 +1501,9 @@ impl<'a> ExtScan<'a> {
         candidate.accessed = inode.atime.clone();
         candidate.deleted = inode.deleted_time.clone();
         candidate.validation.push("inode fields parsed".into());
+        if let Some(note) = journal_provenance {
+            candidate.validation.push(note);
+        }
         if allocated == Some(false) {
             candidate
                 .validation
@@ -1303,5 +1673,50 @@ mod tests {
     fn utf16_volume_name_helper_is_not_used_for_ext_utf8() {
         // ext volume names are UTF-8 bytes, unlike NTFS/exFAT labels.
         assert_eq!(utf16le_to_string(b"R\0E\0L\0"), "REL");
+    }
+
+    #[test]
+    fn journal_inode_recovery_rebuilds_zeroed_extents() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_image();
+        let src = BufferSource::new(fixture.image().to_vec());
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        scanner.build_journal();
+        assert!(
+            scanner
+                .journal
+                .as_ref()
+                .expect("journal map built")
+                .copies
+                .contains_key(&7),
+            "inode-table block 7 journaled"
+        );
+        let inode = scanner.read_inode(11).unwrap();
+        assert!(inode.i_block.iter().all(|b| *b == 0), "live extents zeroed");
+        let (segments, complete, note) = scanner
+            .journal_inode_segments(&inode)
+            .expect("journal rebuild works");
+        assert!(complete);
+        assert!(note.contains("jbd2 journal"), "provenance note: {note}");
+        assert_eq!(segments.len(), 1);
+    }
+
+    #[test]
+    fn journal_disabled_by_option() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_image();
+        let src = BufferSource::new(fixture.image().to_vec());
+        let volume = VolumeRef::new(0, src.len());
+        let mut options = FsScanOptions::default();
+        options.journal = false;
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        scanner.build_journal();
+        assert!(scanner.journal.is_none());
     }
 }

@@ -12,8 +12,8 @@ use crate::recover::{run_recovery, RecoverOptions, RecoveryStatus};
 use crate::scan::{run_scan, ScanProgress, ScanRequest};
 use crate::source::{FileSource, ReadOnlySource, SyntheticVolumeSource};
 use relift_testkit::{
-    apfs_image, btrfs_image, exfat_image, ext4_image, fat32_image, hfsplus_image, ntfs_image,
-    sha256_hex, xfs_image, FixtureFile,
+    apfs_image, btrfs_image, exfat_image, ext4_image, fat32_image, hfsplus_full_image,
+    hfsplus_image, ntfs_image, sha256_hex, xfs_image, FixtureFile,
 };
 
 fn case_dir(label: &str) -> PathBuf {
@@ -143,6 +143,120 @@ fn recovers_ntfs_fixture_bytes() {
 fn recovers_ext4_fixture_bytes() {
     let fixture = ext4_image();
     recover_fixture("ext4", fixture.image(), &fixture.files);
+}
+
+/// A deleted ext4 file whose live extent tree was zeroed on deletion must be
+/// rebuilt from the jbd2 journal: scan, recover, and byte-compare.
+#[test]
+fn recovers_ext4_zeroed_extents_from_jbd2_journal() {
+    use relift_testkit::ext4_journal_image;
+
+    let fixture = ext4_journal_image();
+    let base = case_dir("ext4-journal");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+    let session = base.join("session");
+    let request = ScanRequest::new(&session);
+    let mut scan_progress = |_p: ScanProgress| {};
+    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+    assert_eq!(header.status, crate::session::SessionStatus::Complete);
+
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.display_path() == "journal.txt")
+        .unwrap_or_else(|| {
+            panic!(
+                "no journal.txt candidate; candidates: {:?}",
+                candidates
+                    .iter()
+                    .map(|c| (c.display_path(), c.state, c.validation.clone()))
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(candidate.state, EntryState::Deleted);
+    assert!(
+        candidate
+            .validation
+            .iter()
+            .chain(candidate.notes.iter())
+            .any(|n| n.contains("jbd2 journal")),
+        "candidate should record journal provenance: {:?}",
+        candidate.validation
+    );
+
+    let dest = base.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let options = RecoverOptions::new(&dest);
+    let mut recovery_progress = |_p| {};
+    let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
+    assert_eq!(summary.failed, 0, "recovery failures: {:?}", summary.results);
+    let record = summary
+        .results
+        .iter()
+        .find(|r| r.id == candidate.id)
+        .expect("recovery record for journal.txt");
+    assert_eq!(record.status, RecoveryStatus::Recovered);
+    let bytes = fs::read(record.output_path.as_ref().unwrap()).unwrap();
+    assert_eq!(bytes, fixture.files[0].data, "journal-recovered bytes mismatch");
+    assert_eq!(sha256_hex(&bytes), fixture.files[0].sha256);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// With journal scanning disabled, the same fixture must NOT recover the
+/// zeroed-extent file's content (the live extent tree is gone).
+#[test]
+fn ext4_journal_disabled_reports_unmapped_data() {
+    use relift_testkit::ext4_journal_image;
+
+    let fixture = ext4_journal_image();
+    let base = case_dir("ext4-nojournal");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+    let session = base.join("session");
+    let mut request = ScanRequest::new(&session);
+    request.journal = false;
+    let mut scan_progress = |_p: ScanProgress| {};
+    run_scan(&src, &request, &mut scan_progress).unwrap();
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.display_path() == "journal.txt")
+        .expect("journal.txt candidate exists");
+    assert!(
+        !candidate.validation.iter().any(|n| n.contains("jbd2 journal")),
+        "journal recovery must be off: {:?}",
+        candidate.validation
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// HFS+ catalog-slack recovery: a deleted file whose catalog record survives
+/// only in the leaf node's slack space (not referenced by the offset array)
+/// must still be recovered, and a linked deleted file must recover too.
+#[test]
+fn recovers_hfsplus_catalog_slack_files() {
+    let fixture = hfsplus_full_image();
+    recover_fixture("hfsplus-catalog-slack", fixture.image(), &fixture.files);
+}
+
+/// HFS+ probe still identifies the full image.
+#[test]
+fn probe_identifies_hfsplus_full() {
+    let fixture = hfsplus_full_image();
+    let base = case_dir("probe-hfsplus-full");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+    let volume = crate::fs::VolumeRef::new(0, src.len());
+    let info = crate::fs::probe(&src, &volume).expect("HFS+ volume should be probed");
+    assert_eq!(info.kind, crate::fs::FsKind::HfsPlus);
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]

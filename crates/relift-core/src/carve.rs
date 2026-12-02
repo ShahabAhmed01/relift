@@ -391,6 +391,173 @@ pub fn parse_format_selection(names: &[String]) -> Result<Option<Vec<String>>> {
     Ok(Some(out))
 }
 
+/// One entry parsed from a foremost-style signature database (.conf).
+/// Format (whitespace-separated, `#` starts a comment):
+///   name case_sensitive max_size header_hex [footer_hex]
+///   name case_sensitive max_size header_hex footer_hex secondary_offset secondary_hex
+///
+/// `case_sensitive` is `y` or `n` (foremost uses it to gate header matching;
+/// Relift treats all header matching as case-insensitive on bytes, so it is
+/// accepted but not enforced). `max_size` is the maximum carve size in bytes.
+/// `header_hex` and `footer_hex` are hex strings; the footer, when present,
+/// selects the `Footer` length strategy.
+#[derive(Debug, Clone)]
+pub struct SignatureDbEntry {
+    pub name: String,
+    pub _case_sensitive: bool,
+    pub max_size: u64,
+    pub magic: String,
+    pub footer: Option<String>,
+    pub secondary_offset: Option<u64>,
+    pub secondary_bytes: Option<String>,
+}
+
+/// Parse a foremost-style signature database file into `CustomCarverConfig`s.
+/// Unknown/invalid lines are skipped and recorded in `warnings`.
+pub fn parse_signature_db(text: &str) -> (Vec<CustomCarverConfig>, Vec<String>) {
+    let mut configs: Vec<CustomCarverConfig> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            warnings.push(format!("line {line_no}: too few fields: {raw_line}"));
+            continue;
+        }
+
+        let name = parts[0].to_string();
+        let _case_sensitive = parts[1].eq_ignore_ascii_case("y");
+        let max_size: u64 = match parts[2].parse() {
+            Ok(v) => v,
+            Err(_) => {
+                warnings.push(format!("line {line_no}: invalid max_size {:?}", parts[2]));
+                continue;
+            }
+        };
+        if max_size == 0 || max_size > 1024 * 1024 * 1024 * 1024 {
+            warnings.push(format!("line {line_no}: max_size out of range: {}", max_size));
+            continue;
+        }
+        let magic = parts[3].to_string();
+
+        let footer = if parts.len() >= 5 && !parts[4].is_empty() {
+            Some(parts[4].to_string())
+        } else {
+            None
+        };
+
+        let (secondary_offset, secondary_bytes) = if parts.len() >= 7 {
+            let off: u64 = match parts[5].parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    warnings.push(format!("line {line_no}: invalid secondary offset {:?}", parts[5]));
+                    continue;
+                }
+            };
+            (Some(off), Some(parts[6].to_string()))
+        } else {
+            (None, None)
+        };
+
+        // Validate hex
+        if parse_hex(&magic).is_none() {
+            warnings.push(format!("line {line_no}: invalid magic hex: {magic}"));
+            continue;
+        }
+        if let Some(f) = &footer {
+            if parse_hex(f).is_none() {
+                warnings.push(format!("line {line_no}: invalid footer hex: {f}"));
+                continue;
+            }
+        }
+        if let Some(b) = &secondary_bytes {
+            if parse_hex(b).is_none() {
+                warnings.push(format!("line {line_no}: invalid secondary hex: {b}"));
+                continue;
+            }
+        }
+
+        let length = match &footer {
+            Some(footer_hex) => LengthStrategy::Footer {
+                marker: footer_hex.clone(),
+                trailing: 0,
+            },
+            None => LengthStrategy::Fixed { size: max_size },
+        };
+
+        configs.push(CustomCarverConfig {
+            name: name.clone(),
+            ext: name,
+            magic,
+            magic_offset: 0,
+            max_size,
+            length,
+            secondary: secondary_offset.map(|off| SecondaryCheck {
+                offset: off,
+                bytes: secondary_bytes.unwrap_or_default(),
+            }),
+        });
+    }
+
+    (configs, warnings)
+}
+
+/// Compile `SignatureDbEntry`s (or `CustomCarverConfig`s) into `CustomCarver`s,
+/// reporting compile errors as warnings.
+pub fn compile_signature_db(
+    configs: &[CustomCarverConfig],
+) -> (Vec<CustomCarver>, Vec<String>) {
+    let mut carvers: Vec<CustomCarver> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for config in configs {
+        match config.clone().compile() {
+            Ok(carver) => carvers.push(carver),
+            Err(e) => warnings.push(format!("{}: {}", config.name, e)),
+        }
+    }
+
+    (carvers, warnings)
+}
+
+/// Export all registered carve formats as a foremost-style signature database.
+/// Returns the conf text.
+pub fn export_signature_db() -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("# Relift signature database export".to_string());
+    lines.push("# Format: name case_sensitive max_size header_hex [footer_hex]".to_string());
+    lines.push(String::new());
+
+    let mut formats: Vec<&str> = MARKERS.iter().map(|m| m.format).collect();
+    formats.sort_unstable();
+
+    for fmt in formats {
+        let marker = MARKERS.iter().find(|m| m.format == fmt).unwrap();
+        let max_size = 1024 * 1024 * 1024; // 1 GiB default cap
+        let header_hex = hex_encode(&marker.magic);
+        // Use a fixed size when no footer is known; otherwise footer strategy.
+        if marker.magic.is_empty() {
+            continue;
+        }
+        lines.push(format!("{fmt} n {max_size} {header_hex}"));
+    }
+
+    lines.join("\n") + "\n"
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CarveSummary {
     pub emitted: u64,

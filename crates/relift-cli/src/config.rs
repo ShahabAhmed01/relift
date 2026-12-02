@@ -40,6 +40,8 @@ pub struct ScanConfig {
     pub jobs: Option<usize>,
     /// Container nesting levels descended during carving; `0` disables.
     pub recursive_depth: Option<u32>,
+    /// Use the jbd2 journal for ext3/ext4 deleted-inode extent recovery.
+    pub journal: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -30,6 +30,33 @@ Notable changes to Relift are recorded here.
 
 ### Added (new commands)
 
+- `relift lvm <detect|assemble|scan> --pv <PATH>... [--vg <NAME> --lv <NAME>]`:
+  Discover and assemble Linux LVM2 volume groups and logical volumes read-only
+  from physical volume images/devices. `detect` scans members for PV labels and
+  reports VGs/LVs; `assemble` builds a virtual LV source and reports geometry;
+  `scan` scans an assembled LV for deleted files into a session. MCP tool:
+  `relift_lvm` (added to MCP server).
+
+### Added (signature database)
+
+- `relift scan --signature-db <PATH>`: Import a foremost-style signature
+  database (.conf) and carve with its formats. Each file is parsed and compiled
+  into custom carvers scanned in addition to registered formats. Invalid lines
+  are reported as warnings without aborting the scan.
+- `relift scan --signature-db-export <PATH>`: Export all registered carve
+  formats as a foremost-style signature database (.conf) and exit without
+  touching any source.
+
+### Added (recovery-chance scoring)
+
+- FAT: cluster-reuse assessment for deleted entries. The FAT chain is walked
+  for each deleted file; clusters whose FAT entries are now nonzero (reallocated
+  to another object) downgrade confidence to Partial with an explicit reason.
+  Clusters still marked free report "original content is likely intact but
+  unprotected".
+
+### Added (new commands)
+
 - `relift fuzzy <SOURCE>`: Compute or compare ssdeep/sdhash fuzzy hashes.
   Supports `--compare <DIGEST>` and `--against <FILE>` for matching against
   digest lists. MCP tool: `relift_fuzzy`.

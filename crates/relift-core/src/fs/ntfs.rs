@@ -30,6 +30,7 @@ const MAX_MFT_RECORDS: u64 = 1_000_000;
 const MAX_RUNS: usize = 1_000_000;
 const MAX_NAME_UNITS: usize = 255;
 
+const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_VOLUME_NAME: u32 = 0x60;
@@ -37,6 +38,9 @@ const ATTR_DATA: u32 = 0x80;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 
 const ROOT_RECORD: u64 = 5;
+
+/// Bound on extension records followed per base record via $ATTRIBUTE_LIST.
+const MAX_ATTRIBUTE_LIST_REFERENCES: usize = 64;
 
 #[derive(Debug, Clone)]
 struct NtfsBoot {
@@ -244,11 +248,47 @@ struct ParsedRecord {
     fixup_ok: bool,
     names: Vec<NtfsName>,
     data: Option<NtfsData>,
+    /// Named alternate data streams ($DATA attributes with a name), in
+    /// attribute order: (stream name, data description).
+    streams: Vec<(String, NtfsData)>,
+    /// Raw resident $ATTRIBUTE_LIST value, used to find attributes that live
+    /// in extension records of this base record.
+    attribute_list: Option<Vec<u8>>,
     standard_created: Option<String>,
     standard_modified: Option<String>,
     standard_accessed: Option<String>,
     volume_name: Option<String>,
     warnings: Vec<String>,
+}
+
+impl ParsedRecord {
+    fn bare(
+        number: u64,
+        sequence: u16,
+        in_use: bool,
+        is_dir: bool,
+        base_record: u64,
+        fixup_ok: bool,
+        warnings: Vec<String>,
+    ) -> Self {
+        Self {
+            number,
+            sequence,
+            in_use,
+            is_dir,
+            base_record,
+            fixup_ok,
+            names: Vec::new(),
+            data: None,
+            streams: Vec::new(),
+            attribute_list: None,
+            standard_created: None,
+            standard_modified: None,
+            standard_accessed: None,
+            volume_name: None,
+            warnings,
+        }
+    }
 }
 
 impl ParsedRecord {
@@ -319,21 +359,15 @@ fn parse_record(
     let mut warnings = Vec::new();
     if !fixup_ok {
         warnings.push("update-sequence fixup did not validate".to_string());
-        return Some(ParsedRecord {
+        return Some(ParsedRecord::bare(
             number,
-            sequence: u16_le(&record, 16).unwrap_or(0),
-            in_use: u16_le(&record, 22).unwrap_or(0) & 1 != 0,
-            is_dir: u16_le(&record, 22).unwrap_or(0) & 2 != 0,
-            base_record: u64_le(&record, 32).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF,
-            fixup_ok: false,
-            names: Vec::new(),
-            data: None,
-            standard_created: None,
-            standard_modified: None,
-            standard_accessed: None,
-            volume_name: None,
+            u16_le(&record, 16).unwrap_or(0),
+            u16_le(&record, 22).unwrap_or(0) & 1 != 0,
+            u16_le(&record, 22).unwrap_or(0) & 2 != 0,
+            u64_le(&record, 32).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF,
+            false,
             warnings,
-        });
+        ));
     }
 
     let flags = u16_le(&record, 22).unwrap_or(0);
@@ -342,25 +376,21 @@ fn parse_record(
     let used_size = (u32_le(&record, 24).unwrap_or(0) as usize).min(record.len());
     if attrs_offset < 48 || attrs_offset >= used_size {
         warnings.push("attribute offset is outside the used record size".into());
-        return Some(ParsedRecord {
+        return Some(ParsedRecord::bare(
             number,
-            sequence: u16_le(&record, 16).unwrap_or(0),
-            in_use: flags & 1 != 0,
-            is_dir: flags & 2 != 0,
+            u16_le(&record, 16).unwrap_or(0),
+            flags & 1 != 0,
+            flags & 2 != 0,
             base_record,
-            fixup_ok: true,
-            names: Vec::new(),
-            data: None,
-            standard_created: None,
-            standard_modified: None,
-            standard_accessed: None,
-            volume_name: None,
+            true,
             warnings,
-        });
+        ));
     }
 
     let mut names = Vec::new();
     let mut data: Option<NtfsData> = None;
+    let mut streams: Vec<(String, NtfsData)> = Vec::new();
+    let mut attribute_list: Option<Vec<u8>> = None;
     let mut volume_name = None;
     let mut standard_created = None;
     let mut standard_modified = None;
@@ -423,6 +453,13 @@ fn parse_record(
                     }
                 }
             }
+            ATTR_ATTRIBUTE_LIST if !non_resident => {
+                if let Some(value) = resident_value(attr, &record) {
+                    if value.len() <= 64 * 1024 * 1024 {
+                        attribute_list = Some(value.to_vec());
+                    }
+                }
+            }
             ATTR_DATA => {
                 let candidate = if non_resident {
                     parse_nonresident_data(attr, boot, volume, number)
@@ -441,8 +478,10 @@ fn parse_record(
                     Some(mut d) => {
                         if !attr_name.is_empty() {
                             d.named = true;
-                        }
-                        if data.is_none() || !d.named {
+                            // Named alternate data stream: keep it as its own
+                            // recoverable stream (file:stream).
+                            streams.push((attr_name.clone(), d));
+                        } else if data.is_none() {
                             data = Some(d);
                         }
                     }
@@ -470,12 +509,45 @@ fn parse_record(
         fixup_ok: true,
         names,
         data,
+        streams,
+        attribute_list,
         standard_created,
         standard_modified,
         standard_accessed,
         volume_name,
         warnings,
     })
+}
+
+/// Parse a resident $ATTRIBUTE_LIST value into entries of
+/// (attribute type, base record number, stream name). The layout per entry is:
+/// type u32 @0, length u16 @4, name_len u8 @6, name_off u8 @7, vcn u64 @8,
+/// base file reference u64 @16, then the UTF-16LE name at name_off.
+fn parse_attribute_list(value: &[u8]) -> Vec<(u32, u64, String)> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    let mut steps = 0usize;
+    while at + 26 <= value.len() && steps < 4096 {
+        steps += 1;
+        let Some(entry_len) = u16_le(value, at + 4).map(|v| v as usize) else {
+            break;
+        };
+        if entry_len < 26 || at + entry_len > value.len() {
+            break;
+        }
+        let atype = u32_le(value, at).unwrap_or(0);
+        let name_len = u8_at(value, at + 6).unwrap_or(0) as usize;
+        let name_off = u8_at(value, at + 7).unwrap_or(0) as usize;
+        let base = u64_le(value, at + 16).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF;
+        let name = if name_len > 0 && name_off + name_len * 2 <= entry_len {
+            utf16le_to_string(&value[at + name_off..at + name_off + name_len * 2])
+        } else {
+            String::new()
+        };
+        out.push((atype, base, name));
+        at += entry_len;
+    }
+    out
 }
 
 /// Resident attribute values are stored inside the attribute record; their
@@ -1179,12 +1251,51 @@ pub fn scan(
             Ok(r) => r,
             Err(_) => continue,
         };
-        let Some(parsed) = parse_record(record, index, &boot, volume) else {
+        let Some(mut parsed) = parse_record(record, index, &boot, volume) else {
             continue;
         };
         if parsed.base_record != 0 {
             // Extension record; its base record owns the attributes.
             continue;
+        }
+        // Collect named alternate data streams, following $ATTRIBUTE_LIST into
+        // extension records (bounded) when the base record references them.
+        let mut streams = parsed.streams.clone();
+        if let Some(al) = &parsed.attribute_list {
+            let mut followed = 0usize;
+            for (atype, base, name) in parse_attribute_list(al) {
+                if atype != ATTR_DATA || base == index || base >= scan_records {
+                    continue;
+                }
+                if followed >= MAX_ATTRIBUTE_LIST_REFERENCES {
+                    summary.warnings.push(format!(
+                        "MFT record {index} references more than {MAX_ATTRIBUTE_LIST_REFERENCES} extension records; the rest were not followed"
+                    ));
+                    break;
+                }
+                followed += 1;
+                let Ok(rec) = mft.read_record(base) else {
+                    continue;
+                };
+                let Some(ext) = parse_record(rec, base, &boot, volume) else {
+                    continue;
+                };
+                if name.is_empty() && parsed.data.is_none() {
+                    if let Some(d) = ext.data {
+                        // The unnamed $DATA lives in an extension record.
+                        streams.push((String::new(), d));
+                    }
+                }
+                streams.extend(ext.streams.iter().cloned());
+            }
+        }
+        // An unnamed $DATA found in an extension record belongs to the base
+        // record's main stream.
+        if parsed.data.is_none() {
+            if let Some(pos) = streams.iter().position(|(n, _)| n.is_empty()) {
+                let (_, d) = streams.remove(pos);
+                parsed.data = Some(d);
+            }
         }
         if parsed.is_dir {
             if parsed.in_use {
@@ -1416,6 +1527,71 @@ pub fn scan(
 
         sink.emit(candidate)?;
         summary.emitted += 1;
+
+        // Emit one candidate per named alternate data stream (file:stream).
+        for (stream_name, sdata) in &streams {
+            if stream_name.is_empty() {
+                continue;
+            }
+            if options.is_cancelled() {
+                break;
+            }
+            if summary.emitted as usize >= options.max_candidates {
+                summary.truncated = true;
+                break;
+            }
+            let stream_size = if sdata.real_size != 0 {
+                sdata.real_size
+            } else {
+                size
+            };
+            let mut stream_reasons = vec![
+                "named alternate data stream ($DATA attribute with a name)".to_string(),
+                if parsed.in_use {
+                    "live MFT record (forensic listing)".to_string()
+                } else {
+                    "MFT record is not in use".to_string()
+                },
+            ];
+            let (location, stream_complete, note) = data_location(sdata, &boot, volume);
+            if let Some(n) = note {
+                stream_reasons.push(n);
+            }
+            let mut stream_label = label;
+            let mut stream_score = score;
+            if !stream_complete {
+                stream_label = ConfidenceLabel::Partial;
+                stream_score = stream_score.min(62);
+            }
+            if sdata.encrypted || sdata.compressed {
+                stream_label = ConfidenceLabel::Unverified;
+                stream_score = 25;
+            }
+            let mut sc = Candidate::new(
+                format!("{}:{}", primary.name, stream_name),
+                stream_size,
+                format_from_name(&primary.name),
+                location,
+                RecoveryMethod::MetadataOnly,
+                Confidence::new(stream_label, stream_score, stream_reasons),
+                "ntfs",
+            );
+            sc.path = parent_path.clone();
+            sc.state = if parsed.in_use {
+                EntryState::Live
+            } else {
+                EntryState::Deleted
+            };
+            sc.complete = stream_complete;
+            sc.volume_offset = volume.offset;
+            sc.record_id = Some(format!("mft:{index}:ads:{stream_name}"));
+            if sdata.resident {
+                sc.confidence = sc.confidence.with_evidence(EvidenceTag::ResidentData);
+            }
+            sc.validation.push("named $DATA stream parsed".into());
+            sink.emit(sc)?;
+            summary.emitted += 1;
+        }
     }
 
     Ok(summary)
@@ -1461,6 +1637,58 @@ mod tests {
         assert_eq!(record_size_from(-10, 4096).unwrap(), 1024);
         assert_eq!(record_size_from(2, 4096).unwrap(), 8192);
         assert!(record_size_from(0, 4096).is_err());
+    }
+
+    #[test]
+    fn attribute_list_entries_parse() {
+        // Two entries: unnamed $DATA in extension record 30, named $DATA
+        // "secret" in extension record 31.
+        let mut value = Vec::new();
+        let push_entry = |value: &mut Vec<u8>, atype: u32, base: u64, name: &str| {
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let name_off = 26usize;
+            let len = name_off + units.len() * 2;
+            let mut e = vec![0u8; len];
+            e[0..4].copy_from_slice(&atype.to_le_bytes());
+            e[4..6].copy_from_slice(&(len as u16).to_le_bytes());
+            e[6] = units.len() as u8;
+            e[7] = name_off as u8;
+            e[8..16].copy_from_slice(&0u64.to_le_bytes());
+            e[16..24].copy_from_slice(&base.to_le_bytes());
+            for (i, u) in units.iter().enumerate() {
+                e[name_off + i * 2..name_off + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            value.extend_from_slice(&e);
+        };
+        push_entry(&mut value, ATTR_DATA, 30, "");
+        push_entry(&mut value, ATTR_DATA, 31, "secret");
+        let entries = parse_attribute_list(&value);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], (ATTR_DATA, 30, String::new()));
+        assert_eq!(entries[1], (ATTR_DATA, 31, "secret".to_string()));
+        // Garbage is rejected without panicking.
+        assert!(parse_attribute_list(&[0u8; 10]).is_empty());
+        assert!(parse_attribute_list(&[0xFFu8; 64]).is_empty());
+    }
+
+    #[test]
+    fn fixture_record_with_ads_exposes_stream() {
+        let image = relift_testkit::ntfs_image();
+        let dir = std::env::temp_dir().join(format!("relift-ntfs-ads-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ntfs.img");
+        std::fs::write(&path, image.image()).unwrap();
+        let src = crate::source::FileSource::open(&path).unwrap();
+        let volume = VolumeRef::new(0, src.len());
+        let boot = NtfsBoot::parse(&src, &volume).unwrap();
+        let mft = MftReader::open(&src, &volume, &boot).unwrap();
+        let rec = mft.read_record(25).unwrap();
+        let parsed = parse_record(rec, 25, &boot, &volume).unwrap();
+        assert!(parsed.data.is_some(), "unnamed $DATA present");
+        assert_eq!(parsed.streams.len(), 1);
+        assert_eq!(parsed.streams[0].0, "$ALTERNATE");
+        assert_eq!(parsed.streams[0].1.real_size, 36);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A deleted non-resident file whose clusters are all free in the bitmap

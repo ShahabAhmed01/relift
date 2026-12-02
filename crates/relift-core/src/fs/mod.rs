@@ -81,6 +81,7 @@ impl FsKind {
                 | Self::Ext2
                 | Self::Ext3
                 | Self::Ext4
+                | Self::HfsPlus
         )
     }
 
@@ -127,6 +128,9 @@ pub struct FsScanOptions {
     pub include_live: bool,
     /// Hard cap on emitted candidates for this scan.
     pub max_candidates: usize,
+    /// For ext3/ext4, consult the jbd2 journal for older copies of inode-table
+    /// blocks when a deleted inode's extent tree was zeroed on deletion.
+    pub journal: bool,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -135,6 +139,7 @@ impl Default for FsScanOptions {
         Self {
             include_live: false,
             max_candidates: 1_000_000,
+            journal: true,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }

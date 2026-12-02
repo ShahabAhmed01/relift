@@ -607,6 +607,45 @@ impl<'a> FatScan<'a> {
         Ok(out)
     }
 
+    /// Assess whether the clusters needed by a deleted file have been reused
+    /// (reallocated to another object) since deletion. Walks up to `limit`
+    /// clusters starting at `first_cluster` and checks each FAT entry: if any
+    /// entry is nonzero, the cluster has likely been reallocated and the
+    /// original bytes may be overwritten.
+    fn check_cluster_reuse(
+        &self,
+        first_cluster: u32,
+        needed_clusters: u64,
+        reasons: &mut Vec<String>,
+        label: &mut ConfidenceLabel,
+        score: &mut u8,
+    ) {
+        let limit = needed_clusters.min(1024);
+        let mut reused = 0u64;
+        let mut inspected = 0u64;
+        let mut cluster = first_cluster;
+        while inspected < limit {
+            let entry = self.fat.entry(cluster);
+            let is_free = entry.map(|v| self.fat.is_free(v)).unwrap_or(false);
+            if !is_free {
+                reused += 1;
+            }
+            inspected += 1;
+            cluster = cluster.saturating_add(1);
+        }
+        if reused > 0 {
+            reasons.push(format!(
+                "allocation table marks {reused} of {inspected} inspected clusters as currently allocated; those clusters may have been reallocated to another object, so recovered bytes may not match the original content"
+            ));
+            *label = ConfidenceLabel::Partial;
+            *score = (*score).min(50);
+        } else if inspected > 0 {
+            reasons.push(
+                "allocation table shows inspected clusters are free; original content is likely intact but unprotected".into(),
+            );
+        }
+    }
+
     fn read_root(&self) -> Result<Vec<u8>> {
         if self.boot.fat_type == FatType::Fat32 {
             self.read_chain(self.boot.root_cluster)
@@ -812,6 +851,19 @@ impl<'a> FatScan<'a> {
                 }
                 data =
                     DataLocation::extents(clusters_to_extents(&self.boot, self.volume, &clusters));
+            }
+
+            // Recovery-chance scoring: check if the needed clusters have been
+            // reallocated since deletion. Only meaningful for deleted entries
+            // with a valid first cluster.
+            if entry.deleted && entry.first_cluster >= 2 && needed > 0 {
+                self.check_cluster_reuse(
+                    entry.first_cluster,
+                    needed,
+                    &mut reasons,
+                    &mut label,
+                    &mut score,
+                );
             }
         }
 

@@ -82,6 +82,9 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 | `--length <BYTES>` | Manual volume length in bytes (requires `--offset`) |
 | `--max-candidates <N>` | Stop after this many candidates (default: config value or 1,000,000) |
 | `--carve-format <FORMAT>` | Restrict carving to this format (repeatable); see `relift formats`. Overrides config `scan.carve_formats`. Default: all registered formats |
+| `--custom-carver <JSON>` | Add a user-defined custom carver from a JSON spec (repeatable) |
+| `--signature-db <PATH>` | Import a foremost-style signature database (.conf) and carve with its formats (repeatable). Invalid lines are reported as warnings |
+| `--signature-db-export <PATH>` | Export all registered carve formats as a foremost-style signature database (.conf) and exit without touching any source |
 | `--jobs <N>` | Worker threads for the signature scan (`1` is sequential). Default: config `scan.jobs` or `1`. |
 | `--recursive-depth <N>` | Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. `0` disables. Default: config `scan.recursive_depth` or `0`. |
 | `--json` | Machine-readable JSON output |
