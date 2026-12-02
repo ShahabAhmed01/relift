@@ -183,8 +183,9 @@ deliberate, and tracked.</p>
 <li>Compression (LZ77) and EFS: not decoded; reported as unsupported when
 encountered.</li>
 <li><code>$UsnJrnl</code>: journal not replayed.</li>
-<li><code>$I30</code> directory-index slack and <code>$Recycle.Bin</code> metadata are not parsed as
-separate sources.</li>
+<li><code>$I30</code> directory-index slack is not parsed as a separate source. <code>$Recycle.Bin</code>
+<code>$I</code> files (v1 and v2) and <code>$UsnJrnl:$J</code> records (v2 and v3) are carved by the
+dedicated <code>relift win-artifacts</code> command instead.</li>
 </ul>
 <h3 id="ext234"><a class="header" href="#ext234">ext2/3/4</a></h3>
 <ul>
@@ -208,6 +209,7 @@ implemented; output is experimental and identified-only.</li>
 <li>ZIP64 is now a dedicated registered format (<code>zip64</code>) with an end-of-central-directory validator (fixes the previous gap where it shared the ZIP validator only).</li>
 <li>Every emitted carve must pass a structural validator; unvalidated carves are
 never emitted.</li>
+<li>Recursive/decompression carving is implemented: <code>relift scan --recursive-depth N</code> descends into ZIP, gzip, and tar containers up to N levels, extracting members to the session's <code>embedded/</code> directory and emitting them as carved candidates. Parallel signature scanning is implemented via <code>--jobs N</code> (default 1). Both are configurable under <code>[scan]</code> in <code>relift.toml</code> (<code>jobs</code>, <code>recursive_depth</code>, <code>embed_max_bytes</code>).</li>
 </ul>
 <h2 id="triage-gaps"><a class="header" href="#triage-gaps">Triage gaps</a></h2>
 <ul>

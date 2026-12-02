@@ -291,6 +291,10 @@ mode = &quot;deep&quot;                 # quick or deep
 include_live = false
 carve = false
 max_candidates = 1000000
+carve_formats = [&quot;jpg&quot;, &quot;png&quot;, &quot;pdf&quot;]  # optional; all when omitted
+dedup = false                 # skip duplicate carved content
+jobs = 1                      # worker threads for signature scan
+recursive_depth = 0           # container recursion levels; 0 disables
 
 [recover]
 verify = true
@@ -335,6 +339,8 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Manual volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--max-candidates &lt;N&gt;</code></td><td>Stop after this many candidates (default: config value or 1,000,000)</td></tr>
 <tr><td><code>--carve-format &lt;FORMAT&gt;</code></td><td>Restrict carving to this format (repeatable); see <code>relift formats</code>. Overrides config <code>scan.carve_formats</code>. Default: all registered formats</td></tr>
+<tr><td><code>--jobs &lt;N&gt;</code></td><td>Worker threads for the signature scan (<code>1</code> is sequential). Default: config <code>scan.jobs</code> or <code>1</code>.</td></tr>
+<tr><td><code>--recursive-depth &lt;N&gt;</code></td><td>Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. <code>0</code> disables. Default: config <code>scan.recursive_depth</code> or <code>0</code>.</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
@@ -640,11 +646,12 @@ incomplete. Convert the input to a raw image before scanning.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
-<code>2025-06-18</code>, and exposes fifteen tools: <code>relift_capabilities</code>,
+<code>2025-06-18</code>, and exposes twenty-two tools: <code>relift_capabilities</code>,
 <code>relift_devices</code>, <code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>,
 <code>relift_list</code>, <code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>,
 <code>relift_partitions</code>, <code>relift_strings</code>, <code>relift_artifacts</code>, <code>relift_exif</code>,
-<code>relift_timeline</code>, and <code>relift_hash</code>.</p>
+<code>relift_timeline</code>, <code>relift_hash</code>, <code>relift_fuzzy</code>, <code>relift_sqlite</code>,
+<code>relift_salvage</code>, <code>relift_entropy</code>, and <code>relift_winartifacts</code>.</p>
 <pre><code class="language-json">{
   &quot;mcpServers&quot;: {
     &quot;relift&quot;: {
@@ -661,6 +668,72 @@ requires <code>confirm: true</code>. <code>relift-core</code> still enforces des
 Only <code>stdio</code> is implemented; <code>--transport tcp</code> exits with code 2.</p>
 <h3 id="relift-self-update"><a class="header" href="#relift-self-update"><code>relift self-update</code></a></h3>
 <p>This command is a status stub. It does not query or install releases.</p>
+<h3 id="relift-fuzzy"><a class="header" href="#relift-fuzzy"><code>relift fuzzy</code></a></h3>
+<p>Compute or compare ssdeep/sdhash fuzzy hashes of a file. ssdeep output uses the
+canonical <code>fuzzy_hash_buf(..., 0)</code> format (no ELIMSEQ); comparison eliminates
+repeated sequences internally.</p>
+<pre><code>relift fuzzy &lt;SOURCE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>File or device to hash</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Byte offset within the source</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Number of bytes to hash (default: to end of source)</td></tr>
+<tr><td><code>--algorithm &lt;ALGORITHM&gt;</code></td><td><code>ssdeep</code> (default) or <code>sdhash</code></td></tr>
+<tr><td><code>--compare &lt;DIGEST&gt;</code></td><td>Compare against this digest string instead of printing a new one</td></tr>
+<tr><td><code>--against &lt;FILE&gt;</code></td><td>Read candidate digests (one per line) and show the best matches</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-sqlite"><a class="header" href="#relift-sqlite"><code>relift sqlite</code></a></h3>
+<p>Carve deleted rows from SQLite database files by parsing b-tree pages, freeblocks,
+and the freelist. Live rows are optional and off by default.</p>
+<pre><code>relift sqlite &lt;SOURCE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>SQLite database file</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+<tr><td><code>--live</code></td><td>Include live (non-deleted) rows</td></tr>
+<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum records to print (0 means all) (default: 5)</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-salvage"><a class="header" href="#relift-salvage"><code>relift salvage</code></a></h3>
+<p>Scan a ZIP archive for local headers and recover entries whose structure
+validates. Repaired output writes stored entries only.</p>
+<pre><code>relift salvage &lt;SOURCE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>ZIP file to salvage</td></tr>
+<tr><td><code>--dest &lt;DIR&gt;</code></td><td>Write recovered entries to this directory</td></tr>
+<tr><td><code>--zip</code></td><td>Write a repaired ZIP (stored entries only) to <code>--dest</code></td></tr>
+<tr><td><code>--allow-bad-crc</code></td><td>List entries even when CRC-32 does not match</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-entropy"><a class="header" href="#relift-entropy"><code>relift entropy</code></a></h3>
+<p>Analyze Shannon entropy across fixed-size blocks of a file and emit an optional
+HTML heatmap report.</p>
+<pre><code>relift entropy &lt;SOURCE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>File to analyze</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+<tr><td><code>--summary</code></td><td>Print a compact text summary</td></tr>
+<tr><td><code>--html &lt;PATH&gt;</code></td><td>Write an HTML SVG heatmap report to this path</td></tr>
+</tbody></table>
+</div>
+<p>For image-file sources, <code>--html</code> may write the report beside the image. For
+raw-device sources, <code>--html</code> requires <code>--dest</code> on a different volume.</p>
+<h3 id="relift-win-artifacts"><a class="header" href="#relift-win-artifacts"><code>relift win-artifacts</code></a></h3>
+<p>Carve Windows forensic artifacts from a raw volume or image: <code>$Recycle.Bin</code>
+<code>$I</code> files (v1 and v2) and <code>$UsnJrnl:$J</code> records (v2 and v3).</p>
+<pre><code>relift win-artifacts &lt;SOURCE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>File or device to scan</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+<tr><td><code>--min-year &lt;YEAR&gt;</code></td><td>Reject FILETIME timestamps before this year (default: 1980)</td></tr>
+</tbody></table>
+</div>
 <h2 id="exit-codes-1"><a class="header" href="#exit-codes-1">Exit codes</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Code</th><th>Constant</th><th>Meaning</th></tr></thead><tbody>
 <tr><td>0</td><td><code>EXIT_OK</code></td><td>Success</td></tr>
@@ -1753,8 +1826,9 @@ deliberate, and tracked.</p>
 <li>Compression (LZ77) and EFS: not decoded; reported as unsupported when
 encountered.</li>
 <li><code>$UsnJrnl</code>: journal not replayed.</li>
-<li><code>$I30</code> directory-index slack and <code>$Recycle.Bin</code> metadata are not parsed as
-separate sources.</li>
+<li><code>$I30</code> directory-index slack is not parsed as a separate source. <code>$Recycle.Bin</code>
+<code>$I</code> files (v1 and v2) and <code>$UsnJrnl:$J</code> records (v2 and v3) are carved by the
+dedicated <code>relift win-artifacts</code> command instead.</li>
 </ul>
 <h3 id="ext234-1"><a class="header" href="#ext234-1">ext2/3/4</a></h3>
 <ul>
@@ -1778,6 +1852,7 @@ implemented; output is experimental and identified-only.</li>
 <li>ZIP64 is now a dedicated registered format (<code>zip64</code>) with an end-of-central-directory validator (fixes the previous gap where it shared the ZIP validator only).</li>
 <li>Every emitted carve must pass a structural validator; unvalidated carves are
 never emitted.</li>
+<li>Recursive/decompression carving is implemented: <code>relift scan --recursive-depth N</code> descends into ZIP, gzip, and tar containers up to N levels, extracting members to the session's <code>embedded/</code> directory and emitting them as carved candidates. Parallel signature scanning is implemented via <code>--jobs N</code> (default 1). Both are configurable under <code>[scan]</code> in <code>relift.toml</code> (<code>jobs</code>, <code>recursive_depth</code>, <code>embed_max_bytes</code>).</li>
 </ul>
 <h2 id="triage-gaps"><a class="header" href="#triage-gaps">Triage gaps</a></h2>
 <ul>
