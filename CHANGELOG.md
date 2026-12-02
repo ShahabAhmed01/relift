@@ -28,6 +28,37 @@ Notable changes to Relift are recorded here.
   as partial (not failed). The GUI recovery Cancel button is now wired to the
   engine.
 
+### Added (new commands)
+
+- `relift fuzzy <SOURCE>`: Compute or compare ssdeep/sdhash fuzzy hashes.
+  Supports `--compare <DIGEST>` and `--against <FILE>` for matching against
+  digest lists. MCP tool: `relift_fuzzy`.
+- `relift sqlite <SOURCE>`: Carve deleted rows from SQLite databases by parsing
+  b-tree pages, freeblocks, and the freelist. Table attribution is reconstructed
+  by walking each table's b-tree so carved rows carry real column names.
+  MCP tool: `relift_sqlite`.
+- `relift salvage <SOURCE>`: Salvage ZIP entries whose local-header structure
+  validates (CRC-32 checked). Supports `--dest`, `--zip` (stored-only repaired
+  ZIP), and `--allow-bad-crc`. MCP tool: `relift_salvage`.
+- `relift entropy <SOURCE>`: Streaming Shannon-entropy analysis with optional
+  HTML SVG heatmap (`--html`) and compact text summary (`--summary`).
+  MCP tool: `relift_entropy`.
+- `relift win-artifacts <SOURCE>`: Carve Windows `$Recycle.Bin` `$I` files
+  (v1 ANSI / v2 UTF-16LE) and `$UsnJrnl:$J` records (v2 / v3) with FILETIME
+  to ISO-8601 conversion and reason-flag names.
+  MCP tool: `relift_winartifacts`.
+
+### Added (scan enhancements)
+
+- Parallel signature carving: `relift scan --jobs N` splits the volume into
+  contiguous ranges scanned in parallel, then merges results deterministically
+  with global deduplication and candidate-limit enforcement. Config key:
+  `scan.jobs`.
+- Recursive/decompression carving: `relift scan --recursive-depth N` descends
+  into ZIP, gzip, and tar containers up to N levels, extracting members to the
+  session's `embedded/` directory. Config keys: `scan.recursive_depth`,
+  `scan.embed_max_bytes`.
+
 ### Fixed
 
 - GUI: scan, recovery, and imaging now run on `spawn_blocking` so the async

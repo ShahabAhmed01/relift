@@ -16,7 +16,7 @@ Relift scans disk images and raw devices without writing to them, records what i
 [![Release](https://img.shields.io/badge/release-v1.0.0%20stable-blue)](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![MSRV](https://img.shields.io/badge/rust-1.90%2B-blue)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-190%20passing-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-240%20passing-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
 
 <p align="center">
   <img src="docs/assets/demo/verified-2026-11-28/walkthrough.gif" alt="Real Relift desktop app scan, results, and recovery safety screens using a synthetic FAT32 image" width="960" />
@@ -79,8 +79,8 @@ the safety of the evidence over the speed of the recovery.
 | Filesystem detection | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | HFS+/APFS/Btrfs/XFS have probe fixtures; the rest are detection-only |
 | Signature carving | 251 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
-| CLI | scan, recover, image, strings, artifacts, hex, exif, timeline, hash, devices, doctor, report, completions, mcp | Process-level contract tests |
-| MCP server | stdio JSON-RPC with 15 tools including `relift_strings`, `relift_artifacts`, `relift_exif`, `relift_timeline`, `relift_hash`; raw-device and write gates | Process-level contract tests |
+| CLI | scan, recover, image, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, devices, doctor, report, completions, mcp | Process-level contract tests |
+| MCP server | stdio JSON-RPC with 22 tools including `relift_fuzzy`, `relift_sqlite`, `relift_salvage`, `relift_entropy`, `relift_winartifacts`; raw-device and write gates | Process-level contract tests |
 | GUI | source selection, scan progress, filtering, preview, recovery | Tauri 2 + Svelte 5; see [GUI docs](docs/src/GUI.md) |
 
 HFS+, APFS, Btrfs, and XFS parsers are implemented and wired into scanning, but metadata-based deleted-file recovery on those filesystems is experimental. Only probe detection has deterministic fixtures. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.

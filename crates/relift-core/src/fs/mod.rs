@@ -338,9 +338,7 @@ pub fn allocation_bitmap(
     kind: FsKind,
 ) -> Result<Option<(Vec<u8>, u64)>> {
     match kind {
-        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => {
-            fat::allocation_bitmap(src, volume)
-        }
+        FsKind::Fat12 | FsKind::Fat16 | FsKind::Fat32 => fat::allocation_bitmap(src, volume),
         FsKind::ExFat => exfat::allocation_bitmap(src, volume),
         FsKind::Ntfs => ntfs::allocation_bitmap(src, volume),
         FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 => ext::allocation_bitmap(src, volume),

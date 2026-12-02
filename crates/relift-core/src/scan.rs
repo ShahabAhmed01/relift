@@ -38,6 +38,12 @@ pub struct ScanRequest {
     pub unallocated: bool,
     /// Skip carved candidates whose content SHA-256 was already emitted.
     pub dedup: bool,
+    /// Worker threads used for the signature scan; `0` and `1` are sequential.
+    pub jobs: usize,
+    /// Container nesting levels descended during carving; `0` disables.
+    pub recursive_depth: u32,
+    /// Maximum decompressed bytes read from one container when recursing.
+    pub embed_max_bytes: u64,
 }
 
 impl ScanRequest {
@@ -55,6 +61,9 @@ impl ScanRequest {
             resume: false,
             unallocated: false,
             dedup: false,
+            jobs: 1,
+            recursive_depth: 0,
+            embed_max_bytes: crate::session::default_embed_max_bytes(),
         }
     }
 
@@ -100,6 +109,9 @@ fn create_scan(
         manual_volume: request.manual_volume,
         carve_formats: request.carve_formats.clone(),
         dedup: request.dedup,
+        jobs: request.jobs,
+        recursive_depth: request.recursive_depth,
+        embed_max_bytes: request.embed_max_bytes,
     };
     let identity = src.identity();
     ensure_raw_device_identified(&identity)?;
@@ -171,6 +183,9 @@ fn resume_scan(
         resume: true,
         unallocated: request.unallocated,
         dedup: stored.dedup,
+        jobs: request.jobs.max(stored.jobs),
+        recursive_depth: stored.recursive_depth,
+        embed_max_bytes: stored.embed_max_bytes,
     };
     finish_scan(src, &effective, &mut session, progress)
 }
@@ -333,6 +348,10 @@ fn scan_inner(
                     block_size: 512,
                     block_offset: volume.offset,
                     dedup: request.dedup,
+                    jobs: request.jobs,
+                    recursive_depth: request.recursive_depth,
+                    embed_max_bytes: request.embed_max_bytes,
+                    extract_dir: Some(session.dir().join("embedded")),
                 };
                 if request.unallocated {
                     let kind = info

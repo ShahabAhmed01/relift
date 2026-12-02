@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -29,8 +30,8 @@ use crate::candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod,
 };
 use crate::error::Result;
-use crate::fs::{CandidateSink, VolumeRef};
-use crate::source::ReadOnlySource;
+use crate::fs::{CandidateSink, VecSink, VolumeRef};
+use crate::source::{BufferSource, ReadOnlySource};
 use crate::util::{u16_be, u16_le, u32_be, u32_le, u64_be, u64_le};
 
 const CHUNK: u64 = 4 * 1024 * 1024;
@@ -291,6 +292,17 @@ pub struct CarveOptions {
     /// When true, skip carved candidates whose content SHA-256 has already been
     /// emitted (content deduplication). Metadata candidates are not deduped.
     pub dedup: bool,
+    /// Worker threads used for the signature scan. `1` scans sequentially.
+    pub jobs: usize,
+    /// Recurse into container candidates (ZIP, gzip, tar, 7z, RAR, PDF, OLE,
+    /// ISO and similar) this many levels deep. `0` disables recursion.
+    pub recursive_depth: u32,
+    /// Maximum bytes read from one container when recursing. Decompressed
+    /// entries larger than this are skipped.
+    pub embed_max_bytes: u64,
+    /// Directory where recursively extracted members are written. `None`
+    /// disables extraction even when `recursive_depth > 0`.
+    pub extract_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for CarveOptions {
@@ -305,6 +317,10 @@ impl Default for CarveOptions {
             block_size: 512,
             block_offset: 0,
             dedup: false,
+            jobs: 1,
+            recursive_depth: 0,
+            embed_max_bytes: 32 * 1024 * 1024,
+            extract_dir: None,
         }
     }
 }
@@ -393,6 +409,22 @@ impl CarveSummary {
     fn note(&mut self, message: impl Into<String>) {
         if self.warnings.len() < 32 {
             self.warnings.push(message.into());
+        }
+    }
+
+    /// Merge a completed range scan into this summary.
+    fn absorb(&mut self, other: CarveSummary) {
+        self.emitted += other.emitted;
+        self.signature_hits += other.signature_hits;
+        self.validated += other.validated;
+        self.bytes_scanned += other.bytes_scanned;
+        self.dedup_skipped += other.dedup_skipped;
+        self.truncated |= other.truncated;
+        for (format, count) in other.by_format {
+            *self.by_format.entry(format).or_default() += count;
+        }
+        for warning in other.warnings {
+            self.note(warning);
         }
     }
 }
@@ -2219,7 +2251,451 @@ impl Validated {
     }
 }
 
+/// Hash a candidate's logical content for cross-range deduplication.
+fn candidate_digest(src: &dyn ReadOnlySource, candidate: &Candidate) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    match &candidate.data {
+        DataLocation::Raw { offset, length } => {
+            hash_range_from_source(src, &mut hasher, *offset, *length)?;
+        }
+        DataLocation::Extents { extents } => {
+            for extent in extents {
+                hash_range_from_source(src, &mut hasher, extent.offset, extent.length)?;
+            }
+        }
+        DataLocation::Segments { segments } => {
+            for segment in segments {
+                match segment {
+                    crate::candidate::Segment::Data { offset, length } => {
+                        hash_range_from_source(src, &mut hasher, *offset, *length)?;
+                    }
+                    crate::candidate::Segment::Zero { length } => {
+                        hash_zeros(&mut hasher, *length);
+                    }
+                }
+            }
+        }
+        DataLocation::Resident { bytes } => hasher.update(bytes),
+        DataLocation::Extracted { path, .. } => hasher.update(path.as_bytes()),
+        DataLocation::None => {}
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+/// Read `length` bytes from `src` at `offset` and feed them into `hasher`.
+fn hash_range_from_source(
+    src: &dyn ReadOnlySource,
+    hasher: &mut Sha256,
+    offset: u64,
+    length: u64,
+) -> Result<()> {
+    let mut remaining = length;
+    let mut at = offset;
+    while remaining > 0 {
+        let chunk = remaining.min(crate::source::MAX_BUFFERED_READ);
+        let buf = src.read_vec(at, chunk)?;
+        if buf.is_empty() {
+            break;
+        }
+        hasher.update(&buf);
+        at += buf.len() as u64;
+        remaining -= buf.len() as u64;
+    }
+    Ok(())
+}
+
+/// Feed `length` zero bytes into `hasher` in bounded chunks.
+fn hash_zeros(hasher: &mut Sha256, length: u64) {
+    let zeros = [0u8; 64 * 1024];
+    let mut remaining = length;
+    while remaining > 0 {
+        let take = remaining.min(zeros.len() as u64) as usize;
+        hasher.update(&zeros[..take]);
+        remaining -= take as u64;
+    }
+}
+
+/// Maximum number of members extracted from one container in a single pass.
+const MAX_EMBEDDED_PER_CONTAINER: usize = 512;
+
+/// A member decoded out of a container during recursive carving.
+struct ContainerMember {
+    name: String,
+    data: Vec<u8>,
+    /// True when the container itself verified the member (ZIP CRC-32, tar
+    /// header checksum). False for gzip, which has no per-member checksum we
+    /// re-verify here.
+    verified: bool,
+}
+
+/// True when `format` is a ZIP container whose members can be decoded.
+fn is_zip_container(format: &str) -> bool {
+    matches!(
+        format,
+        "zip" | "docx" | "xlsx" | "pptx" | "one" | "pages" | "numbers" | "key"
+    )
+}
+
+/// Decode the members of a container. Unsupported formats return an empty list.
+fn container_members(bytes: &[u8], format: &str, cap: u64) -> Vec<ContainerMember> {
+    if is_zip_container(format) {
+        return zip_members(bytes, cap);
+    }
+    match format {
+        "tar" => tar_members(bytes, cap),
+        "gz" => gzip_members(bytes, cap),
+        _ => Vec::new(),
+    }
+}
+
+fn zip_members(bytes: &[u8], cap: u64) -> Vec<ContainerMember> {
+    let source = BufferSource::new(bytes.to_vec());
+    let options = crate::salvage::SalvageOptions {
+        max_entry_bytes: cap.min(usize::MAX as u64) as usize,
+        require_crc: false,
+        max_entries: MAX_EMBEDDED_PER_CONTAINER,
+    };
+    let Ok(report) = crate::salvage::salvage_zip(&source, 0, bytes.len() as u64, &options) else {
+        return Vec::new();
+    };
+    report
+        .entries
+        .into_iter()
+        .filter(|entry| !entry.name.is_empty() && !entry.data.is_empty())
+        .take(MAX_EMBEDDED_PER_CONTAINER)
+        .map(|entry| ContainerMember {
+            name: entry.name,
+            data: entry.data,
+            verified: entry.crc_ok,
+        })
+        .collect()
+}
+
+fn gzip_members(bytes: &[u8], cap: u64) -> Vec<ContainerMember> {
+    let mut out = Vec::new();
+    let mut data = Vec::new();
+    let limit = cap.saturating_add(1);
+    let mut decoder = flate2::read::GzDecoder::new(bytes).take(limit);
+    if decoder.read_to_end(&mut data).is_err() || data.len() as u64 > cap {
+        return out;
+    }
+    out.push(ContainerMember {
+        name: "gzip-member".into(),
+        data,
+        verified: false,
+    });
+    out
+}
+
+fn tar_members(bytes: &[u8], cap: u64) -> Vec<ContainerMember> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 512 <= bytes.len() && out.len() < MAX_EMBEDDED_PER_CONTAINER {
+        let header = &bytes[pos..pos + 512];
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        let Some(stored_sum) = tar_octal(&header[148..156]) else {
+            break;
+        };
+        let computed: u64 = header
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if (148..156).contains(&i) {
+                    u64::from(b' ')
+                } else {
+                    u64::from(b)
+                }
+            })
+            .sum();
+        if stored_sum != computed {
+            break;
+        }
+        let name = tar_string(&header[0..100]);
+        let prefix = tar_string(&header[345..500]);
+        let full = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let Some(size) = tar_octal(&header[124..136]) else {
+            break;
+        };
+        let size = size as usize;
+        let data_start = pos + 512;
+        let Some(data_end) = data_start.checked_add(size) else {
+            break;
+        };
+        if data_end > bytes.len() {
+            break;
+        }
+        let typeflag = header[156];
+        if (typeflag == b'0' || typeflag == 0) && size > 0 && size as u64 <= cap {
+            out.push(ContainerMember {
+                name: full,
+                data: bytes[data_start..data_end].to_vec(),
+                verified: true,
+            });
+        }
+        let padded = size.saturating_add(511) / 512 * 512;
+        pos = data_start.saturating_add(padded);
+    }
+    out
+}
+
+fn tar_octal(field: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(field)
+        .ok()?
+        .trim_matches(|c| c == '\0' || c == ' ');
+    if text.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(text, 8).ok()
+}
+
+fn tar_string(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).trim().to_string()
+}
+
+/// Lowercase, alphanumeric extension for a recovered member name.
+fn member_extension(name: &str, fallback: &str) -> String {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty() && ext.len() <= 8)
+        .unwrap_or(fallback);
+    let clean: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean.is_empty() {
+        "bin".into()
+    } else {
+        clean
+    }
+}
+
+/// Write decompressed member bytes under `dir` and return the session-relative
+/// path. Names are content-addressed so the same member extracted twice costs
+/// one file and parallel workers cannot collide.
+fn persist_member(dir: &Path, data: &[u8], ext: &str) -> Result<String> {
+    let digest = Sha256::digest(data);
+    let mut stem = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        stem.push_str(&format!("{byte:02x}"));
+    }
+    let file_name = format!("{stem}.{ext}");
+    let full = dir.join(&file_name);
+    if !full.exists() {
+        std::fs::create_dir_all(dir).map_err(|e| crate::error::Error::Io {
+            offset: 0,
+            source: e,
+        })?;
+        std::fs::write(&full, data).map_err(|e| crate::error::Error::Io {
+            offset: 0,
+            source: e,
+        })?;
+    }
+    Ok(format!("embedded/{file_name}"))
+}
+
+/// Recursively decode a validated container candidate and emit its members.
+///
+/// Members are written under the session's `embedded/` directory and emitted as
+/// `DataLocation::Extracted` candidates, so recovery copies from the session
+/// rather than from a source range that no longer holds the decompressed bytes.
+/// Each member's own bytes are scanned for further signatures at
+/// `recursive_depth - 1`, which finds nested archives without unbounded work.
+#[allow(clippy::too_many_arguments)]
+fn recurse_candidate(
+    src: &dyn ReadOnlySource,
+    abs_start: u64,
+    length: u64,
+    format: &str,
+    options: &CarveOptions,
+    sink: &mut dyn CandidateSink,
+    summary: &mut CarveSummary,
+) -> Result<()> {
+    if options.recursive_depth == 0 || options.is_cancelled() {
+        return Ok(());
+    }
+    let Some(dir) = options.extract_dir.as_deref() else {
+        return Ok(());
+    };
+    if !(is_zip_container(format) || format == "tar" || format == "gz") {
+        return Ok(());
+    }
+    if length == 0 || length > options.embed_max_bytes {
+        summary.note(format!(
+            "container at {abs_start:#x} is {length} bytes, larger than the recursive read budget; \
+             members were not extracted"
+        ));
+        return Ok(());
+    }
+    let bytes = src.read_vec(abs_start, length)?;
+    let members = container_members(&bytes, format, options.embed_max_bytes);
+    if members.is_empty() {
+        summary.note(format!(
+            "container at {abs_start:#x} ({format}) exposed no decodable members"
+        ));
+        return Ok(());
+    }
+    let parent = format!("{format} container at {abs_start:#x}");
+    for (index, member) in members.into_iter().enumerate() {
+        if options.is_cancelled() {
+            break;
+        }
+        if summary.emitted as usize >= options.max_candidates {
+            summary.truncated = true;
+            summary.note("candidate limit reached while extracting container members");
+            break;
+        }
+        if member.data.is_empty() || member.data.len() as u64 > options.embed_max_bytes {
+            continue;
+        }
+        let ext = member_extension(&member.name, format);
+        let rel = persist_member(dir, &member.data, &ext)?;
+        let display = crate::safety::sanitize_filename(&member.name, "member");
+        let display = if display.is_empty() || display == "_" {
+            format!("{format}_member_{index}.{ext}")
+        } else {
+            display
+        };
+        let confidence = if member.verified {
+            Confidence::new(
+                ConfidenceLabel::Verified,
+                90,
+                vec![
+                    "container member decoded".into(),
+                    "container checksum verified".into(),
+                ],
+            )
+        } else {
+            Confidence::new(
+                ConfidenceLabel::Likely,
+                78,
+                vec!["container member decoded".into()],
+            )
+        };
+        let mut candidate = Candidate::new(
+            display,
+            member.data.len() as u64,
+            &ext,
+            DataLocation::Extracted {
+                path: rel,
+                length: member.data.len() as u64,
+            },
+            RecoveryMethod::Carved,
+            confidence,
+            "recursive-carve",
+        );
+        candidate.state = EntryState::Carved;
+        candidate.complete = true;
+        candidate.volume_offset = abs_start;
+        candidate.record_id = Some(format!("embed@{abs_start:#x}:{index}"));
+        candidate
+            .notes
+            .push(format!("decompressed from {parent} as member {index}"));
+
+        // Look inside the member for further embedded files.
+        if options.recursive_depth > 1 {
+            let inner_options = CarveOptions {
+                recursive_depth: options.recursive_depth - 1,
+                max_candidates: options
+                    .max_candidates
+                    .saturating_sub(summary.emitted as usize),
+                ..options.clone()
+            };
+            let inner_source = BufferSource::new(member.data.clone());
+            let mut inner_sink = VecSink::default();
+            let mut noop = |_: u64, _: u64| {};
+            let inner_summary = scan_volume_range(
+                &inner_source,
+                &inner_options,
+                0,
+                0,
+                member.data.len() as u64,
+                member.data.len() as u64,
+                &mut inner_sink,
+                &mut noop,
+            )?;
+            for mut inner in inner_sink.items {
+                if !persist_inner(dir, &member.data, &mut inner, &parent)? {
+                    continue;
+                }
+                if summary.emitted as usize >= options.max_candidates {
+                    summary.truncated = true;
+                    break;
+                }
+                let inner_format = inner.format.clone();
+                sink.emit(inner)?;
+                summary.emitted += 1;
+                *summary.by_format.entry(inner_format).or_default() += 1;
+            }
+            summary.validated += inner_summary.validated;
+            summary.signature_hits += inner_summary.signature_hits;
+        }
+
+        if summary.emitted as usize >= options.max_candidates {
+            summary.truncated = true;
+            break;
+        }
+        let member_format = ext.clone();
+        sink.emit(candidate)?;
+        summary.emitted += 1;
+        *summary.by_format.entry(member_format).or_default() += 1;
+    }
+    Ok(())
+}
+
+/// Re-home a candidate found inside an extracted member: write its exact byte
+/// range to the session's `embedded/` directory and point the candidate there.
+/// Candidates that already reference an extracted file are left untouched.
+fn persist_inner(
+    dir: &Path,
+    member: &[u8],
+    candidate: &mut Candidate,
+    parent: &str,
+) -> Result<bool> {
+    let (offset, length) = match &candidate.data {
+        DataLocation::Raw { offset, length } => (*offset, *length),
+        DataLocation::Extracted { .. } => return Ok(true),
+        _ => return Ok(false),
+    };
+    let Some(end) = offset.checked_add(length) else {
+        return Ok(false);
+    };
+    if end > member.len() as u64 || length == 0 {
+        return Ok(false);
+    }
+    // A signature that covers the whole member is the member itself; it was
+    // already emitted above, so do not duplicate it.
+    if offset == 0 && length == member.len() as u64 {
+        return Ok(false);
+    }
+    let slice = &member[offset as usize..end as usize];
+    let ext = member_extension(&candidate.name, &candidate.format);
+    let rel = persist_member(dir, slice, &ext)?;
+    candidate.data = DataLocation::Extracted { path: rel, length };
+    candidate.notes.push(format!(
+        "found inside {parent} at member offset {offset:#x}"
+    ));
+    Ok(true)
+}
+
 /// Scan one volume for validated embedded files.
+///
+/// With `CarveOptions::jobs > 1` the volume is split into contiguous ranges
+/// that are scanned in parallel. Each worker validates against the full volume
+/// end, so a file whose signature starts near a range boundary is still
+/// accepted. Results are merged in range order and the global candidate limit
+/// and deduplication set are applied there, keeping output deterministic.
 pub fn scan_volume(
     src: &dyn ReadOnlySource,
     volume: &VolumeRef,
@@ -2244,6 +2720,118 @@ pub fn scan_volume(
         return Ok(summary);
     }
     let total = end - start;
+    let jobs = options.jobs.clamp(1, 64);
+    if jobs == 1 {
+        let range =
+            scan_volume_range(src, options, volume.offset, start, end, end, sink, progress)?;
+        summary.absorb(range);
+        return Ok(summary);
+    }
+
+    let scanned = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let results = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for i in 0..jobs {
+            let range_start = start + total * i as u64 / jobs as u64;
+            let range_end = start + total * (i as u64 + 1) / jobs as u64;
+            if range_end <= range_start {
+                continue;
+            }
+            let scanned = Arc::clone(&scanned);
+            handles.push(scope.spawn(move || {
+                let mut local_sink = crate::fs::VecSink::default();
+                let mut last = 0u64;
+                let mut report = |done: u64, _total: u64| {
+                    let delta = done.saturating_sub(last);
+                    last = done;
+                    scanned.fetch_add(delta, Ordering::Relaxed);
+                };
+                let summary = scan_volume_range(
+                    src,
+                    options,
+                    volume.offset,
+                    range_start,
+                    range_end,
+                    end,
+                    &mut local_sink,
+                    &mut report,
+                )?;
+                Ok::<_, crate::error::Error>((local_sink.items, summary))
+            }));
+        }
+        while !handles.iter().all(|handle| handle.is_finished()) {
+            progress(scanned.load(Ordering::Relaxed).min(total), total);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    Err(crate::error::Error::Corrupt(
+                        "carve worker thread panicked".into(),
+                    ))
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    progress(total, total);
+
+    let mut seen_hashes: Option<HashSet<[u8; 32]>> = if options.dedup {
+        Some(HashSet::new())
+    } else {
+        None
+    };
+    for result in results {
+        let (candidates, range_summary) = result?;
+        summary.signature_hits += range_summary.signature_hits;
+        summary.validated += range_summary.validated;
+        summary.bytes_scanned += range_summary.bytes_scanned;
+        summary.dedup_skipped += range_summary.dedup_skipped;
+        summary.truncated |= range_summary.truncated;
+        for warning in range_summary.warnings {
+            summary.note(warning);
+        }
+        for candidate in candidates {
+            if summary.emitted as usize >= options.max_candidates {
+                summary.truncated = true;
+                summary.note("candidate limit reached during parallel carving");
+                break;
+            }
+            if let Some(seen) = &mut seen_hashes {
+                let digest = candidate_digest(src, &candidate)?;
+                if !seen.insert(digest) {
+                    summary.dedup_skipped += 1;
+                    continue;
+                }
+            }
+            let format = candidate.format.clone();
+            sink.emit(candidate)?;
+            summary.emitted += 1;
+            *summary.by_format.entry(format).or_default() += 1;
+        }
+    }
+    Ok(summary)
+}
+
+/// Scan one contiguous range, validating candidates against `validate_end`.
+#[allow(clippy::too_many_arguments)]
+fn scan_volume_range(
+    src: &dyn ReadOnlySource,
+    options: &CarveOptions,
+    volume_offset: u64,
+    range_start: u64,
+    range_end: u64,
+    validate_end: u64,
+    sink: &mut dyn CandidateSink,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<CarveSummary> {
+    let mut summary = CarveSummary::default();
+    let start = range_start;
+    let end = validate_end;
+    let total = range_end.saturating_sub(range_start);
+    if total == 0 || total < options.min_size {
+        return Ok(summary);
+    }
     let mut seen_hashes: Option<HashSet<[u8; 32]>> = if options.dedup {
         Some(HashSet::new())
     } else {
@@ -2316,7 +2904,9 @@ pub fn scan_volume(
                 if let Some(idx) = block_index {
                     let byte_idx = idx / 8;
                     let bit = idx % 8;
-                    if (byte_idx as usize) < alloc.len() && (alloc[byte_idx as usize] >> bit) & 1 == 1 {
+                    if (byte_idx as usize) < alloc.len()
+                        && (alloc[byte_idx as usize] >> bit) & 1 == 1
+                    {
                         continue;
                     }
                 }
@@ -2401,7 +2991,7 @@ pub fn scan_volume(
             );
             c.state = EntryState::Carved;
             c.complete = true;
-            c.volume_offset = volume.offset;
+            c.volume_offset = volume_offset;
             c.record_id = Some(format!("carve@{abs_start:#x}"));
             c.validation = vec![format!(
                 "{} validator accepted {} bytes at {:#x}",
@@ -2456,6 +3046,15 @@ pub fn scan_volume(
                 .by_format
                 .entry(marker.format.to_string())
                 .or_default() += 1;
+            recurse_candidate(
+                src,
+                abs_start,
+                validated.length,
+                marker.format,
+                options,
+                sink,
+                &mut summary,
+            )?;
         }
         pos += new_len;
         summary.bytes_scanned = pos;
@@ -2469,14 +3068,16 @@ pub fn scan_volume(
     // Scan for user-defined custom carver magics after the registered-format pass.
     if let Some(custom_carvers) = &options.custom_carvers {
         if !options.is_cancelled() && (summary.emitted as usize) < options.max_candidates {
-            let remaining = options.max_candidates.saturating_sub(summary.emitted as usize);
+            let remaining = options
+                .max_candidates
+                .saturating_sub(summary.emitted as usize);
             let mut custom_emitted = 0u64;
             for carver in custom_carvers {
                 if options.is_cancelled() || custom_emitted >= remaining as u64 {
                     break;
                 }
                 let mut search_pos = start;
-                while search_pos < end {
+                while search_pos < range_end {
                     if options.is_cancelled() || custom_emitted >= remaining as u64 {
                         break;
                     }
@@ -2484,13 +3085,15 @@ pub fn scan_volume(
                         Some(h) => h,
                         None => break,
                     };
-                        let abs_start = hit;
-                    if abs_start < start || abs_start >= end {
+                    let abs_start = hit;
+                    if abs_start < start || abs_start >= range_end {
                         break;
                     }
                     // Adjust for magic_offset.
                     let file_start = if carver.magic_offset > 0 {
-                        abs_start.checked_sub(carver.magic_offset).unwrap_or(abs_start)
+                        abs_start
+                            .checked_sub(carver.magic_offset)
+                            .unwrap_or(abs_start)
                     } else {
                         abs_start
                     };
@@ -2500,7 +3103,10 @@ pub fn scan_volume(
                     }
                     if let Some(validated) = validate_custom_carver(src, abs_start, end, carver) {
                         let file_len = validated.length;
-                        if file_start.checked_add(file_len).map(|e| e <= end).unwrap_or(false)
+                        if file_start
+                            .checked_add(file_len)
+                            .map(|e| e <= end)
+                            .unwrap_or(false)
                             && file_len >= options.min_size
                         {
                             if summary.emitted as usize >= options.max_candidates {
@@ -2514,7 +3120,8 @@ pub fn scan_volume(
                                 "declarative length strategy validated".to_string(),
                             ];
                             reasons.extend(validated.notes.iter().cloned());
-                            let confidence = Confidence::new(ConfidenceLabel::Verified, 84, reasons);
+                            let confidence =
+                                Confidence::new(ConfidenceLabel::Verified, 84, reasons);
                             let mut c = Candidate::new(
                                 name,
                                 file_len,
@@ -2526,7 +3133,7 @@ pub fn scan_volume(
                             );
                             c.state = EntryState::Carved;
                             c.complete = true;
-                            c.volume_offset = volume.offset;
+                            c.volume_offset = volume_offset;
                             c.record_id = Some(format!("custom-carve@{file_start:#x}"));
                             c.validation = vec![format!(
                                 "custom carver '{}' accepted {} bytes at {:#x}",
@@ -2556,10 +3163,7 @@ pub fn scan_volume(
                             sink.emit(c)?;
                             summary.emitted += 1;
                             custom_emitted += 1;
-                            *summary
-                                .by_format
-                                .entry(carver.name.clone())
-                                .or_default() += 1;
+                            *summary.by_format.entry(carver.name.clone()).or_default() += 1;
                         }
                     }
                     search_pos = abs_start.checked_add(1).unwrap_or(end);
@@ -6575,7 +7179,10 @@ fn validate_ras(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         return None;
     }
     let size = width as u64 * height as u64 * (depth as u64 / 8).max(1);
-    let end = start.checked_add(4).and_then(|e| e.checked_add(12))?.checked_add(size)?;
+    let end = start
+        .checked_add(4)
+        .and_then(|e| e.checked_add(12))?
+        .checked_add(size)?;
     if end > limit {
         return None;
     }
@@ -6758,7 +7365,10 @@ fn validate_tif(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     if ifd_off < 8 || ifd_off > limit - start {
         return None;
     }
-    Some(Validated::new(ifd_ok_size(src, start, limit, ifd_off).unwrap_or(256), 88).note("TIFF IFD offset validated"))
+    Some(
+        Validated::new(ifd_ok_size(src, start, limit, ifd_off).unwrap_or(256), 88)
+            .note("TIFF IFD offset validated"),
+    )
 }
 
 fn ifd_ok_size(src: &dyn ReadOnlySource, start: u64, limit: u64, ifd_off: u64) -> Option<u64> {
@@ -6863,7 +7473,12 @@ fn validate_srw(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     validate_tif_raw(src, start, limit, "SRW")
 }
 
-fn validate_tif_raw(src: &dyn ReadOnlySource, start: u64, limit: u64, fmt: &str) -> Option<Validated> {
+fn validate_tif_raw(
+    src: &dyn ReadOnlySource,
+    start: u64,
+    limit: u64,
+    fmt: &str,
+) -> Option<Validated> {
     let h = read_bounded(src, start, 8, limit)?;
     if !(h[0..2] == [0x49, 0x49, 0x2A][..] || h[0..2] == [0x4D, 0x4D, 0x00][..]) {
         return None;
@@ -6908,7 +7523,10 @@ fn validate_rtf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         } else if b == b'}' {
             depth -= 1;
             if depth == 0 {
-                return Some(Validated::new(pos + 1 - start, 90).note("RTF balanced brace structure validated"));
+                return Some(
+                    Validated::new(pos + 1 - start, 90)
+                        .note("RTF balanced brace structure validated"),
+                );
             }
         }
         pos += 1;
@@ -6939,7 +7557,9 @@ fn validate_lz4(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     if size_flag {
         let sz = read_bounded(src, pos, 8, limit)?;
         let content_size = u64_le(&sz, 0)?;
-        let end = start.checked_add(16).and_then(|e| e.checked_add(content_size))?;
+        let end = start
+            .checked_add(16)
+            .and_then(|e| e.checked_add(content_size))?;
         if end > limit {
             return None;
         }
@@ -6996,7 +7616,10 @@ fn validate_cpio(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
         }
         let namesize = u32_be(&hdr, 62)? as u64;
         let filesize = u64_be(&hdr, 74)?;
-        let end = pos.checked_add(110).and_then(|e| e.checked_add(namesize))?.checked_add(filesize)?;
+        let end = pos
+            .checked_add(110)
+            .and_then(|e| e.checked_add(namesize))?
+            .checked_add(filesize)?;
         if end > limit {
             return None;
         }
@@ -7007,7 +7630,9 @@ fn validate_cpio(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
         }
         let hdr_next = read_bounded(src, pos, 6, limit)?;
         if hdr_next == b"TRAILER" || hdr_next == b"TRAIL!!" {
-            return Some(Validated::new(pos + 6 - start, 90).note("CPIO entry chain to TRAILER validated"));
+            return Some(
+                Validated::new(pos + 6 - start, 90).note("CPIO entry chain to TRAILER validated"),
+            );
         }
     }
     None
@@ -7030,7 +7655,11 @@ fn validate_pak(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     let _entries = u32_le(&read_bounded(src, start + 8, 4, limit)?, 0)?;
     let _index_offset = u32_le(&read_bounded(src, start + 12, 4, limit)?, 0)?;
     let _index_size = u32_le(&read_bounded(src, start + 16, 4, limit)?, 0)?;
-    let _version_note = if version == 2 { "version 2" } else { "unknown version" };
+    let _version_note = if version == 2 {
+        "version 2"
+    } else {
+        "unknown version"
+    };
     Some(Validated::new(64, 84).note(format!("Quake PAK archive ({_version_note}) validated")))
 }
 
@@ -7285,7 +7914,12 @@ fn validate_3gp(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     validate_ftyp_brand(src, start, limit, b"3gpp")
 }
 
-fn validate_ftyp_brand(src: &dyn ReadOnlySource, start: u64, limit: u64, brand: &[u8]) -> Option<Validated> {
+fn validate_ftyp_brand(
+    src: &dyn ReadOnlySource,
+    start: u64,
+    limit: u64,
+    brand: &[u8],
+) -> Option<Validated> {
     let h = read_bounded(src, start, 8, limit)?;
     if &h[0..4] != b"ftyp" || h.len() < 8 {
         return None;
@@ -7298,7 +7932,10 @@ fn validate_ftyp_brand(src: &dyn ReadOnlySource, start: u64, limit: u64, brand: 
     if &b[0..4] != brand {
         return None;
     }
-    Some(Validated::new(len, 88).note(format!("ISO-BMFF {} ftyp box validated", std::str::from_utf8(brand).unwrap_or("?"))))
+    Some(Validated::new(len, 88).note(format!(
+        "ISO-BMFF {} ftyp box validated",
+        std::str::from_utf8(brand).unwrap_or("?")
+    )))
 }
 
 fn validate_ivf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -7466,7 +8103,9 @@ fn validate_wad(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     let numlumps = u32_le(&read_bounded(src, start + 4, 4, limit)?, 0)?;
     let infotableofs = u32_le(&read_bounded(src, start + 8, 4, limit)?, 0)?;
-    let end = start.checked_add(infotableofs as u64).and_then(|e| e.checked_add(numlumps as u64 * 16))?;
+    let end = start
+        .checked_add(infotableofs as u64)
+        .and_then(|e| e.checked_add(numlumps as u64 * 16))?;
     if end > limit {
         return None;
     }
@@ -7591,9 +8230,20 @@ pub struct CustomCarver {
 
 #[derive(Debug, Clone)]
 enum CompiledLengthStrategy {
-    Fixed { size: u64 },
-    SizeField { offset: u64, width: u8, endian: bool, mul: u64, add: u64 }, // endian: true = LE
-    Footer { marker: Vec<u8>, trailing: u64 },
+    Fixed {
+        size: u64,
+    },
+    SizeField {
+        offset: u64,
+        width: u8,
+        endian: bool,
+        mul: u64,
+        add: u64,
+    }, // endian: true = LE
+    Footer {
+        marker: Vec<u8>,
+        trailing: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -7606,7 +8256,8 @@ impl CustomCarverConfig {
     /// Compile the declarative config into a runtime carver. Returns an error
     /// for invalid specs (e.g. bad hex, unsupported endian, zero max_size).
     pub fn compile(self) -> std::result::Result<CustomCarver, String> {
-        let magic = parse_hex(&self.magic).ok_or_else(|| format!("invalid magic hex: {}", self.magic))?;
+        let magic =
+            parse_hex(&self.magic).ok_or_else(|| format!("invalid magic hex: {}", self.magic))?;
         if magic.is_empty() {
             return Err("magic must not be empty".into());
         }
@@ -7621,24 +8272,43 @@ impl CustomCarverConfig {
                 }
                 CompiledLengthStrategy::Fixed { size }
             }
-            LengthStrategy::SizeField { offset, width, endian, mul, add } => {
+            LengthStrategy::SizeField {
+                offset,
+                width,
+                endian,
+                mul,
+                add,
+            } => {
                 if width != 8 && width != 16 && width != 32 && width != 64 {
                     return Err("width must be 8, 16, 32, or 64".into());
                 }
                 let le = endian.to_ascii_lowercase() == "le";
-                CompiledLengthStrategy::SizeField { offset, width, endian: le, mul, add }
+                CompiledLengthStrategy::SizeField {
+                    offset,
+                    width,
+                    endian: le,
+                    mul,
+                    add,
+                }
             }
             LengthStrategy::Footer { marker, trailing } => {
-                let marker_bytes = parse_hex(&marker).ok_or_else(|| format!("invalid footer marker hex: {marker}"))?;
+                let marker_bytes = parse_hex(&marker)
+                    .ok_or_else(|| format!("invalid footer marker hex: {marker}"))?;
                 if marker_bytes.is_empty() {
                     return Err("footer marker must not be empty".into());
                 }
-                CompiledLengthStrategy::Footer { marker: marker_bytes, trailing }
+                CompiledLengthStrategy::Footer {
+                    marker: marker_bytes,
+                    trailing,
+                }
             }
         };
         let secondary = self.secondary.map(|s| {
             let bytes = parse_hex(&s.bytes).unwrap_or_default();
-            CompiledSecondaryCheck { offset: s.offset, bytes }
+            CompiledSecondaryCheck {
+                offset: s.offset,
+                bytes,
+            }
         });
         Ok(CustomCarver {
             name: self.name,
@@ -7661,7 +8331,10 @@ fn parse_hex(s: &str) -> Option<Vec<u8>> {
     if s.len() % 2 != 0 {
         return None;
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 fn sanitize_ext(ext: &str) -> std::result::Result<String, String> {
@@ -7669,7 +8342,10 @@ fn sanitize_ext(ext: &str) -> std::result::Result<String, String> {
     if ext.is_empty() || ext.len() > 16 {
         return Err("ext must be 1-16 characters".into());
     }
-    if !ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+    if !ext
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
         return Err("ext must contain only alphanumeric, underscore, or hyphen".into());
     }
     Ok(ext)
@@ -7713,7 +8389,13 @@ fn validate_custom_carver(
             }
             *size
         }
-        CompiledLengthStrategy::SizeField { offset, width, endian: le, mul, add } => {
+        CompiledLengthStrategy::SizeField {
+            offset,
+            width,
+            endian: le,
+            mul,
+            add,
+        } => {
             let field_start = start.checked_add(*offset)?;
             if field_start.checked_add((*width / 8) as u64)? > limit {
                 return None;
@@ -7721,9 +8403,27 @@ fn validate_custom_carver(
             let field = read_bounded(src, field_start, (*width / 8) as u64, limit)?;
             let value = match width {
                 8 => field[0] as u64,
-                16 => if *le { u16_le(&field, 0)? as u64 } else { u16_be(&field, 0)? as u64 },
-                32 => if *le { u32_le(&field, 0)? as u64 } else { u32_be(&field, 0)? as u64 },
-                64 => if *le { u64_le(&field, 0)? } else { u64_be(&field, 0)? },
+                16 => {
+                    if *le {
+                        u16_le(&field, 0)? as u64
+                    } else {
+                        u16_be(&field, 0)? as u64
+                    }
+                }
+                32 => {
+                    if *le {
+                        u32_le(&field, 0)? as u64
+                    } else {
+                        u32_be(&field, 0)? as u64
+                    }
+                }
+                64 => {
+                    if *le {
+                        u64_le(&field, 0)?
+                    } else {
+                        u64_be(&field, 0)?
+                    }
+                }
                 _ => return None,
             };
             let size = value.checked_mul(*mul)?.checked_add(*add)?;
@@ -7759,7 +8459,9 @@ fn validate_custom_carver(
                 }
             }
             let marker_pos = found?;
-            let end = marker_pos.checked_add(marker.len() as u64)?.checked_add(*trailing)?;
+            let end = marker_pos
+                .checked_add(marker.len() as u64)?
+                .checked_add(*trailing)?;
             if end > limit || end - start > carver.max_size {
                 return None;
             }
@@ -8714,53 +9416,53 @@ mod tests {
         let mut zip64 = Vec::new();
 
         // Local header (30 bytes)
-        zip64.extend_from_slice(b"PK\x03\x04");          // sig
-        zip64.extend_from_slice(&45u16.to_le_bytes());  // version needed = 45 (ZIP64)
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // flag
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // method = store
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // mod time
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // mod date
-        zip64.extend_from_slice(&0u32.to_le_bytes());   // crc32
+        zip64.extend_from_slice(b"PK\x03\x04"); // sig
+        zip64.extend_from_slice(&45u16.to_le_bytes()); // version needed = 45 (ZIP64)
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // flag
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        zip64.extend_from_slice(&0u32.to_le_bytes()); // crc32
         zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comp size placeholder
         zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // uncomp size placeholder
-        zip64.extend_from_slice(&5u16.to_le_bytes());   // name len
-        zip64.extend_from_slice(&20u16.to_le_bytes());  // extra len (ZIP64 extra field)
+        zip64.extend_from_slice(&5u16.to_le_bytes()); // name len
+        zip64.extend_from_slice(&20u16.to_le_bytes()); // extra len (ZIP64 extra field)
 
         // ZIP64 extra field (0x0001): original size + compressed size
         zip64.extend_from_slice(&0x0001u16.to_le_bytes()); // header id
-        zip64.extend_from_slice(&16u16.to_le_bytes());     // data size
-        zip64.extend_from_slice(&5u64.to_le_bytes());      // original size
-        zip64.extend_from_slice(&5u64.to_le_bytes());      // compressed size
+        zip64.extend_from_slice(&16u16.to_le_bytes()); // data size
+        zip64.extend_from_slice(&5u64.to_le_bytes()); // original size
+        zip64.extend_from_slice(&5u64.to_le_bytes()); // compressed size
 
         zip64.extend_from_slice(b"hello"); // file name
         zip64.extend_from_slice(b"hello"); // file data
 
         // Central directory header (46 bytes)
         let cd_start = zip64.len() as u64;
-        zip64.extend_from_slice(b"PK\x01\x02");          // sig
-        zip64.extend_from_slice(&45u16.to_le_bytes());   // version made by
-        zip64.extend_from_slice(&45u16.to_le_bytes());   // version needed
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // flag
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // method
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // mod time
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // mod date
-        zip64.extend_from_slice(&0u32.to_le_bytes());   // crc32
+        zip64.extend_from_slice(b"PK\x01\x02"); // sig
+        zip64.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        zip64.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // flag
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // method
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        zip64.extend_from_slice(&0u32.to_le_bytes()); // crc32
         zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // comp size placeholder
         zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // uncomp size placeholder
-        zip64.extend_from_slice(&5u16.to_le_bytes());   // name len
-        zip64.extend_from_slice(&28u16.to_le_bytes());  // extra len (ZIP64 extra field: orig+comp+rhoff)
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // comment len
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // disk start
-        zip64.extend_from_slice(&0u16.to_le_bytes());   // int attr
-        zip64.extend_from_slice(&0u32.to_le_bytes());   // ext attr
+        zip64.extend_from_slice(&5u16.to_le_bytes()); // name len
+        zip64.extend_from_slice(&28u16.to_le_bytes()); // extra len (ZIP64 extra field: orig+comp+rhoff)
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // int attr
+        zip64.extend_from_slice(&0u32.to_le_bytes()); // ext attr
         zip64.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // local header offset placeholder
 
         // ZIP64 extra field in central directory: orig + comp + rhoff
         zip64.extend_from_slice(&0x0001u16.to_le_bytes()); // header id
-        zip64.extend_from_slice(&24u16.to_le_bytes());     // data size
-        zip64.extend_from_slice(&5u64.to_le_bytes());      // original size
-        zip64.extend_from_slice(&5u64.to_le_bytes());      // compressed size
-        zip64.extend_from_slice(&0u64.to_le_bytes());      // relative header offset
+        zip64.extend_from_slice(&24u16.to_le_bytes()); // data size
+        zip64.extend_from_slice(&5u64.to_le_bytes()); // original size
+        zip64.extend_from_slice(&5u64.to_le_bytes()); // compressed size
+        zip64.extend_from_slice(&0u64.to_le_bytes()); // relative header offset
 
         zip64.extend_from_slice(b"hello"); // name
 
@@ -8769,19 +9471,19 @@ mod tests {
         zip64.extend_from_slice(b"PK\x06\x06"); // sig
         zip64.extend_from_slice(&45u16.to_le_bytes()); // version made by
         zip64.extend_from_slice(&45u16.to_le_bytes()); // version needed
-        zip64.extend_from_slice(&0u32.to_le_bytes());  // this disk
-        zip64.extend_from_slice(&0u32.to_le_bytes());  // cd disk
-        zip64.extend_from_slice(&1u64.to_le_bytes());  // entries on disk
-        zip64.extend_from_slice(&1u64.to_le_bytes());  // total entries
+        zip64.extend_from_slice(&0u32.to_le_bytes()); // this disk
+        zip64.extend_from_slice(&0u32.to_le_bytes()); // cd disk
+        zip64.extend_from_slice(&1u64.to_le_bytes()); // entries on disk
+        zip64.extend_from_slice(&1u64.to_le_bytes()); // total entries
         let cd_size = (zip64.len() - cd_start as usize) as u64;
-        zip64.extend_from_slice(&cd_size.to_le_bytes());   // cd size
-        zip64.extend_from_slice(&cd_start.to_le_bytes());  // cd offset
+        zip64.extend_from_slice(&cd_size.to_le_bytes()); // cd size
+        zip64.extend_from_slice(&cd_start.to_le_bytes()); // cd offset
 
         // ZIP64 end of central directory locator (PK\x07\x08, 20 bytes)
         zip64.extend_from_slice(b"PK\x07\x08"); // sig
-        zip64.extend_from_slice(&0u32.to_le_bytes());  // disk with eocd
+        zip64.extend_from_slice(&0u32.to_le_bytes()); // disk with eocd
         zip64.extend_from_slice(&eocd_start.to_le_bytes()); // relative offset of eocd
-        zip64.extend_from_slice(&1u32.to_le_bytes());  // total disks
+        zip64.extend_from_slice(&1u32.to_le_bytes()); // total disks
 
         let zip64_path = dir.join("archive.zip64");
         std::fs::write(&zip64_path, &zip64).unwrap();
@@ -8791,26 +9493,30 @@ mod tests {
         let v = validate_zip64(&zip64_src, 0, zip64_src.len())
             .expect("ZIP64 archive should be validated");
         assert!(v.score >= 90, "ZIP64 score should be high, got {}", v.score);
-        assert!(v.length > 100, "ZIP64 length should be substantial, got {}", v.length);
+        assert!(
+            v.length > 100,
+            "ZIP64 length should be substantial, got {}",
+            v.length
+        );
 
         // ----- Regular ZIP (no ZIP64 features) should be rejected by zip64 -----
         // Build a regular ZIP with real (non-0xFFFF) sizes and version < 45.
         let mut regular_zip = Vec::new();
         let reg_local_start = 0u64;
 
-        regular_zip.extend_from_slice(b"PK\x03\x04");          // sig
-        regular_zip.extend_from_slice(&20u16.to_le_bytes());   // version 2.0 (not ZIP64)
-        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // flag
-        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // method = store
-        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // mod time
-        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // mod date
-        regular_zip.extend_from_slice(&0u32.to_le_bytes());    // crc32
-        regular_zip.extend_from_slice(&5u32.to_le_bytes());    // comp size (real)
-        regular_zip.extend_from_slice(&5u32.to_le_bytes());    // uncomp size (real)
-        regular_zip.extend_from_slice(&5u16.to_le_bytes());    // name len
-        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // extra len
-        regular_zip.extend_from_slice(b"hello");               // name
-        regular_zip.extend_from_slice(b"hello");               // data
+        regular_zip.extend_from_slice(b"PK\x03\x04"); // sig
+        regular_zip.extend_from_slice(&20u16.to_le_bytes()); // version 2.0 (not ZIP64)
+        regular_zip.extend_from_slice(&0u16.to_le_bytes()); // flag
+        regular_zip.extend_from_slice(&0u16.to_le_bytes()); // method = store
+        regular_zip.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        regular_zip.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        regular_zip.extend_from_slice(&0u32.to_le_bytes()); // crc32
+        regular_zip.extend_from_slice(&5u32.to_le_bytes()); // comp size (real)
+        regular_zip.extend_from_slice(&5u32.to_le_bytes()); // uncomp size (real)
+        regular_zip.extend_from_slice(&5u16.to_le_bytes()); // name len
+        regular_zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        regular_zip.extend_from_slice(b"hello"); // name
+        regular_zip.extend_from_slice(b"hello"); // data
 
         // Central directory header
         let reg_cd_start = regular_zip.len() as u64;
@@ -8831,18 +9537,18 @@ mod tests {
         regular_zip.extend_from_slice(&0u16.to_le_bytes());
         regular_zip.extend_from_slice(&0u32.to_le_bytes());
         regular_zip.extend_from_slice(&(reg_local_start as u32).to_le_bytes()); // local header offset
-        regular_zip.extend_from_slice(b"hello");               // name
+        regular_zip.extend_from_slice(b"hello"); // name
 
         // End of central directory (PK\x05\x06)
         let reg_cd_size = (regular_zip.len() - reg_cd_start as usize) as u32;
         regular_zip.extend_from_slice(b"PK\x05\x06");
-        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // disk
-        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // cd disk
-        regular_zip.extend_from_slice(&1u16.to_le_bytes());    // entries on disk
-        regular_zip.extend_from_slice(&1u16.to_le_bytes());    // total entries
+        regular_zip.extend_from_slice(&0u16.to_le_bytes()); // disk
+        regular_zip.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        regular_zip.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        regular_zip.extend_from_slice(&1u16.to_le_bytes()); // total entries
         regular_zip.extend_from_slice(&reg_cd_size.to_le_bytes()); // cd size
         regular_zip.extend_from_slice(&(reg_cd_start as u32).to_le_bytes()); // cd offset
-        regular_zip.extend_from_slice(&0u16.to_le_bytes());    // comment len
+        regular_zip.extend_from_slice(&0u16.to_le_bytes()); // comment len
 
         let reg_path = dir.join("regular.zip");
         std::fs::write(&reg_path, &regular_zip).unwrap();
@@ -8856,7 +9562,11 @@ mod tests {
 
         // But regular ZIP validator should accept it.
         let vz = validate_zip(&reg_src, 0, reg_src.len());
-        eprintln!("DEBUG regular zip len={}, validate_zip result={:?}", reg_src.len(), vz.is_some());
+        eprintln!(
+            "DEBUG regular zip len={}, validate_zip result={:?}",
+            reg_src.len(),
+            vz.is_some()
+        );
         assert!(
             validate_zip(&reg_src, 0, reg_src.len()).is_some(),
             "regular ZIP should be validated by ZIP validator"

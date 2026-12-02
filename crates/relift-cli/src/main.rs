@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
@@ -18,27 +18,32 @@ use clap_complete::{generate, Shell};
 use relift_core::candidate::ConfidenceLabel;
 use relift_core::carve::{parse_format_selection, registered_format_count, registered_formats};
 use relift_core::devices::{doctor, list_devices, CheckStatus};
+use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
 use relift_core::exif;
 use relift_core::filter::CandidateFilter;
+use relift_core::fuzzy::{self};
 use relift_core::hash::{hash_file_with, HashAlgorithm};
 use relift_core::hashdb::HashDb;
 use relift_core::imaging::{create_image, ImageOptions};
+use relift_core::mapfile::load_mapfile;
 use relift_core::partitions::{read_partition_table, scan_lost_partitions};
 use relift_core::raid::{RaidLevel, RaidSource};
 use relift_core::recover::{run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary};
 use relift_core::report::{write_report, ReportFormat};
+use relift_core::rescue::{rescue_acquire, RescueOptions};
+use relift_core::salvage::{self, SalvageOptions};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{load_header, ManualVolume, SessionHeader, SessionStatus};
-use relift_core::source::{hex, FileSource, open_source, ReadOnlySource};
+use relift_core::source::{hex, open_source, FileSource, ReadOnlySource, WindowReader};
+use relift_core::sqlite::{self, SqliteOptions};
 use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
 use relift_core::triage::{
     scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
 };
 use relift_core::util::{human_bytes, human_duration, parse_size};
-use relift_core::rescue::{rescue_acquire, RescueOptions};
-use relift_core::mapfile::load_mapfile;
 use relift_core::virtual_disk::{open_forensic_image, open_virtual_disk};
+use relift_core::winart::{self, WinArtifactOptions};
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde::Serialize;
 use serde_json;
@@ -139,6 +144,16 @@ enum Command {
     Mapfile(MapfileArgs),
     /// Assemble Linux MD RAID arrays read-only from component images/devices.
     Raid(RaidArgs),
+    /// Compute or compare ssdeep/sdhash fuzzy hashes.
+    Fuzzy(FuzzyArgs),
+    /// Carve deleted rows from SQLite databases (browser, app, message stores).
+    Sqlite(SqliteArgs),
+    /// Recover entries from a damaged ZIP archive by scanning local headers.
+    Salvage(SalvageArgs),
+    /// Map block-level entropy (compressed/encrypted vs text/zero regions).
+    Entropy(EntropyArgs),
+    /// Carve Windows deletion artifacts ($Recycle.Bin $I, $UsnJrnl:$J).
+    WinArtifacts(WinArtifactsArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -218,6 +233,15 @@ struct ScanArgs {
     /// (content deduplication).
     #[arg(long)]
     dedup: bool,
+
+    /// Worker threads for the signature scan. `1` is sequential.
+    #[arg(long, value_name = "N", default_value = "1")]
+    jobs: usize,
+
+    /// Recurse into container candidates (ZIP, gzip, tar, etc.) this many
+    /// levels deep during carving. `0` disables recursion.
+    #[arg(long, value_name = "N", default_value = "0")]
+    recursive_depth: u32,
 }
 
 #[derive(Debug, Args)]
@@ -381,6 +405,191 @@ enum RaidAction {
     Detect,
     Assemble,
     Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FuzzyAlgorithmArg {
+    /// Context-triggered piecewise hashing (ssdeep-compatible).
+    Ssdeep,
+    /// Block-hash set comparison (sdhash-style).
+    Sdhash,
+}
+
+impl FuzzyAlgorithmArg {
+    fn algorithm(self) -> relift_core::fuzzy::FuzzyAlgorithm {
+        match self {
+            Self::Ssdeep => relift_core::fuzzy::FuzzyAlgorithm::Ssdeep,
+            Self::Sdhash => relift_core::fuzzy::FuzzyAlgorithm::BlockHash,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct FuzzyArgs {
+    /// Source file or device to hash.
+    source: PathBuf,
+
+    /// Byte offset within the source.
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to hash (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Fuzzy algorithm to use.
+    #[arg(long, value_enum, default_value_t = FuzzyAlgorithmArg::Ssdeep)]
+    algorithm: FuzzyAlgorithmArg,
+
+    /// Compare against this digest instead of printing a new one.
+    #[arg(long, value_name = "DIGEST", conflicts_with = "against")]
+    compare: Option<String>,
+
+    /// Read candidate digests (one per line, `#` comments allowed) and show
+    /// the best matches.
+    #[arg(long, value_name = "FILE", conflicts_with = "compare")]
+    against: Option<PathBuf>,
+
+    /// Minimum score (0-100) reported with --against.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    min_score: i32,
+
+    /// Maximum matches reported with --against.
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct SqliteArgs {
+    /// Disk image, database file, or raw device to scan.
+    source: PathBuf,
+
+    /// Byte offset within the source.
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to scan (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Also include rows that are still live.
+    #[arg(long)]
+    live: bool,
+
+    /// Include the rows of `sqlite_schema` itself.
+    #[arg(long)]
+    schema: bool,
+
+    /// Only report rows from this table (case-insensitive; repeatable).
+    #[arg(long = "table", value_name = "NAME")]
+    table: Vec<String>,
+
+    /// Stop after this many carved records.
+    #[arg(long, default_value_t = 100_000, value_name = "N")]
+    max_records: usize,
+
+    /// Reject individual payloads larger than this.
+    #[arg(long, default_value = "16M", value_name = "BYTES")]
+    max_payload: String,
+
+    /// Print at most this many records (0 means all).
+    #[arg(long, default_value_t = 200, value_name = "N")]
+    limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct SalvageArgs {
+    /// Archive image, disk image, or raw device containing the ZIP.
+    source: PathBuf,
+
+    /// Byte offset within the source.
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to scan (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Write recovered entries here. Must be separate from the source. Without
+    /// this flag the command only lists what it could recover.
+    #[arg(long, value_name = "DIR")]
+    dest: Option<PathBuf>,
+
+    /// Write a single repaired ZIP instead of individual files.
+    #[arg(long, requires = "dest")]
+    zip: bool,
+
+    /// Keep entries whose CRC-32 does not match (they are marked in the output).
+    #[arg(long)]
+    allow_bad_crc: bool,
+
+    /// Skip entries larger than this after decompression.
+    #[arg(long, default_value = "32M", value_name = "BYTES")]
+    max_entry_bytes: String,
+
+    /// Maximum entries to recover.
+    #[arg(long, default_value_t = 10_000, value_name = "N")]
+    max_entries: usize,
+}
+
+#[derive(Debug, Args)]
+struct EntropyArgs {
+    /// Disk image or raw device to analyze.
+    source: PathBuf,
+
+    /// Byte offset within the source.
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to analyze (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Block size in bytes.
+    #[arg(long, default_value_t = 4096, value_name = "BYTES")]
+    block_size: usize,
+
+    /// Maximum blocks analyzed (limits memory and runtime).
+    #[arg(long, default_value_t = 2_000_000, value_name = "N")]
+    max_blocks: usize,
+
+    /// Write a self-contained HTML heatmap to this file.
+    #[arg(long, value_name = "FILE")]
+    html: Option<PathBuf>,
+
+    /// Only print the summary and largest runs, not every block.
+    #[arg(long)]
+    summary: bool,
+
+    /// Print at most this many per-block rows (0 means all).
+    #[arg(long, default_value_t = 200, value_name = "N")]
+    limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct WinArtifactsArgs {
+    /// Disk image or raw device to scan.
+    source: PathBuf,
+
+    /// Byte offset within the source.
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to scan (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Only report records whose timestamp is at or after this year.
+    #[arg(long, default_value_t = 1980, value_name = "YEAR")]
+    min_year: i64,
+
+    /// Only report records whose timestamp is at or before this year.
+    #[arg(long, default_value_t = 2200, value_name = "YEAR")]
+    max_year: i64,
+
+    /// Stop after this many records per artifact family.
+    #[arg(long, default_value_t = 100_000, value_name = "N")]
+    max_records: usize,
 }
 
 #[derive(Debug, Args)]
@@ -692,6 +901,11 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Mcp(args) => cmd_mcp(args, cli.json),
         Command::Mapfile(args) => cmd_mapfile(args, cli.json),
         Command::Raid(args) => cmd_raid(args, cli.json),
+        Command::Fuzzy(args) => cmd_fuzzy(args, cli.json),
+        Command::Sqlite(args) => cmd_sqlite(args, cli.json),
+        Command::Salvage(args) => cmd_salvage(args, cli.json),
+        Command::Entropy(args) => cmd_entropy(args, cli.json),
+        Command::WinArtifacts(args) => cmd_winartifacts(args, cli.json),
     }
 }
 
@@ -757,9 +971,8 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     if !args.custom_carver.is_empty() {
         let mut carvers: Vec<relift_core::carve::CustomCarver> = Vec::new();
         for spec in &args.custom_carver {
-            let config: relift_core::carve::CustomCarverConfig =
-                serde_json::from_str(spec)
-                    .with_context(|| format!("could not parse custom carver spec: {spec}"))?;
+            let config: relift_core::carve::CustomCarverConfig = serde_json::from_str(spec)
+                .with_context(|| format!("could not parse custom carver spec: {spec}"))?;
             carvers.push(config.compile().map_err(|e| anyhow::anyhow!("{e}"))?);
         }
         request.custom_carvers = Some(carvers);
@@ -767,6 +980,10 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     request.resume = args.resume;
     request.unallocated = args.unallocated;
     request.dedup = args.dedup || config.scan.dedup.unwrap_or(false);
+    request.jobs = args.jobs.max(config.scan.jobs.unwrap_or(1));
+    request.recursive_depth = args
+        .recursive_depth
+        .max(config.scan.recursive_depth.unwrap_or(0));
     if args.resume && !args.carve_format.is_empty() {
         eprintln!(
             "note: --resume uses the carve formats recorded in the session; --carve-format is ignored"
@@ -882,11 +1099,7 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
         }
         let result = {
             let mut progress = |p: relift_core::rescue::RescuePhaseSummary| {
-                printer.update(
-                    p.phase.as_str(),
-                    p.bytes,
-                    src.len().max(1),
-                );
+                printer.update(p.phase.as_str(), p.bytes, src.len().max(1));
             };
             rescue_acquire(
                 src.as_ref(),
@@ -1051,7 +1264,10 @@ fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
     println!("  bad: {} bytes", mf.bad_bytes());
     println!("  unknown: {} bytes", mf.unknown_bytes());
     if let Some(sl) = &mf.status_line {
-        println!("  status line: pos={} status={} pass={}", sl.pos, sl.status, sl.pass);
+        println!(
+            "  status line: pos={} status={} pass={}",
+            sl.pos, sl.status, sl.pass
+        );
     }
     Ok(EXIT_OK)
 }
@@ -2704,8 +2920,11 @@ fn cmd_identify(args: IdentifyArgs) -> anyhow::Result<u8> {
             }
             println!(
                 "{} ({} bytes): {} [{}] confidence={}",
-                entry["path"], entry["size"], entry["format"],
-                entry["category"], entry["confidence"]
+                entry["path"],
+                entry["size"],
+                entry["format"],
+                entry["category"],
+                entry["confidence"]
             );
         }
     }
@@ -2807,7 +3026,11 @@ fn cmd_triage(args: TriageArgs) -> anyhow::Result<u8> {
         print_json(&summary)?;
     } else {
         println!("total files:   {}", total);
-        println!("total bytes:   {} ({})", total_bytes, human_bytes(total_bytes));
+        println!(
+            "total bytes:   {} ({})",
+            total_bytes,
+            human_bytes(total_bytes)
+        );
         println!("\nper type:");
         for (fmt, count) in &per_type {
             println!("  {:<12} {}", fmt, count);
@@ -2835,8 +3058,8 @@ fn cmd_triage(args: TriageArgs) -> anyhow::Result<u8> {
 fn identify_bytes(buf: &[u8]) -> IdentifiedFile {
     use relift_core::carve::{scan_volume, CarveOptions};
     use relift_core::source::FileSource;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
     let tmp = std::env::temp_dir().join(format!("relift-identify-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
@@ -2857,6 +3080,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
         block_size: 512,
         block_offset: 0,
         dedup: false,
+        jobs: 1,
+        recursive_depth: 0,
+        embed_max_bytes: 32 * 1024 * 1024,
+        extract_dir: None,
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};
@@ -2895,35 +3122,37 @@ impl IdentifiedFile {
 fn category_from_format(format: &str) -> String {
     let lower = format.to_ascii_lowercase();
     match lower.as_str() {
-        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "heic" | "avif" | "tga" | "pcx" |
-        "pbm" | "pgm" | "ppm" | "ico" | "icns" | "cur" | "emf" | "wmf" | "cdr" | "ai" |
-        "eps" | "ps" | "indd" | "xcf" | "psd" | "kra" | "afd" | "mng" | "jng" | "ras" |
-        "jp2" | "j2k" | "glb" | "usdc" | "ani" | "ktx" | "qoi" | "ff" | "ktx2" | "astc" |
-        "pvr" | "blp" | "tif" | "cr2" | "nef" | "arw" | "dng" | "rwl" | "pef" | "3fr" |
-        "bay" | "cap" | "cs1" | "dcr" | "dcs" | "k25" | "kdc" | "mdc" | "mos" | "nrw" |
-        "ptx" | "pxn" | "r3d" | "raw" | "sr2" | "srw" | "dds" | "exr" => "image".to_string(),
-        "pdf" | "djvu" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" |
-        "pub" | "wpd" | "wps" | "xlr" | "mdb" | "accdb" | "one" | "pages" | "numbers" |
-        "key" | "fb2" | "tex" | "lyx" => "document".to_string(),
-        "zip" | "7z" | "rar" | "rar5" | "gz" | "bz2" | "xz" | "zst" | "tar" | "cab" |
-        "ace" | "arj" | "lzh" | "lzo" | "par2" | "rpm" | "xar" | "deb" | "bkf" | "arc" |
-        "zoo" | "wim" | "lz4" | "ar" | "cpio" | "avro" | "pak" | "zim" | "unity3d" | "vpk" |
-        "pck" | "gguf" => "archive".to_string(),
-        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "exr" |
-        "hdr" | "asf" | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" =>
-            "video".to_string(),
-        "mp3" | "wav" | "ogg" | "flac" | "amr" | "aac" | "m4a" | "wma" | "aiff" | "au" |
-        "mid" | "it" | "xm" | "s3m" | "mod" | "ape" | "voc" | "shn" | "spx" | "wv" |
-        "tta" | "rf64" | "sf2" | "qoa" => "audio".to_string(),
-        "exe" | "dll" | "sys" | "com" | "macho" | "class" | "dex" | "pdb" | "psexe" =>
-            "executable".to_string(),
+        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "heic" | "avif" | "tga" | "pcx"
+        | "pbm" | "pgm" | "ppm" | "ico" | "icns" | "cur" | "emf" | "wmf" | "cdr" | "ai" | "eps"
+        | "ps" | "indd" | "xcf" | "psd" | "kra" | "afd" | "mng" | "jng" | "ras" | "jp2" | "j2k"
+        | "glb" | "usdc" | "ani" | "ktx" | "qoi" | "ff" | "ktx2" | "astc" | "pvr" | "blp"
+        | "tif" | "cr2" | "nef" | "arw" | "dng" | "rwl" | "pef" | "3fr" | "bay" | "cap" | "cs1"
+        | "dcr" | "dcs" | "k25" | "kdc" | "mdc" | "mos" | "nrw" | "ptx" | "pxn" | "r3d" | "raw"
+        | "sr2" | "srw" | "dds" | "exr" => "image".to_string(),
+        "pdf" | "djvu" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pub"
+        | "wpd" | "wps" | "xlr" | "mdb" | "accdb" | "one" | "pages" | "numbers" | "key" | "fb2"
+        | "tex" | "lyx" => "document".to_string(),
+        "zip" | "7z" | "rar" | "rar5" | "gz" | "bz2" | "xz" | "zst" | "tar" | "cab" | "ace"
+        | "arj" | "lzh" | "lzo" | "par2" | "rpm" | "xar" | "deb" | "bkf" | "arc" | "zoo"
+        | "wim" | "lz4" | "ar" | "cpio" | "avro" | "pak" | "zim" | "unity3d" | "vpk" | "pck"
+        | "gguf" => "archive".to_string(),
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "exr" | "hdr"
+        | "asf" | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" => {
+            "video".to_string()
+        }
+        "mp3" | "wav" | "ogg" | "flac" | "amr" | "aac" | "m4a" | "wma" | "aiff" | "au" | "mid"
+        | "it" | "xm" | "s3m" | "mod" | "ape" | "voc" | "shn" | "spx" | "wv" | "tta" | "rf64"
+        | "sf2" | "qoa" => "audio".to_string(),
+        "exe" | "dll" | "sys" | "com" | "macho" | "class" | "dex" | "pdb" | "psexe" => {
+            "executable".to_string()
+        }
         "ttf" | "otf" | "woff" | "woff2" | "pfb" | "pcf" => "font".to_string(),
         "sqlite" | "mdf" | "ldf" | "ibd" | "dbf" | "cdx" | "fpt" | "par" => "database".to_string(),
         "ost" | "dbx" | "msg" | "nsf" | "mbx" | "eml" | "pst" => "email".to_string(),
-        "e01" | "gho" | "dar" | "vhd" | "vhdx" | "vmdk" | "qcow" | "qcow2" | "vdi" |
-        "dmg" | "iso" | "squashfs" | "erofs" | "romfs" | "cramfs" | "jfs" | "befs" |
-        "ufs" | "hfsplus" | "reiserfs" | "uimage" | "dtb" | "trx" | "simg" | "npy" | "h5" |
-        "hdf5" | "md2" => "system".to_string(),
+        "e01" | "gho" | "dar" | "vhd" | "vhdx" | "vmdk" | "qcow" | "qcow2" | "vdi" | "dmg"
+        | "iso" | "squashfs" | "erofs" | "romfs" | "cramfs" | "jfs" | "befs" | "ufs"
+        | "hfsplus" | "reiserfs" | "uimage" | "dtb" | "trx" | "simg" | "npy" | "h5" | "hdf5"
+        | "md2" => "system".to_string(),
         _ => "unknown".to_string(),
     }
 }
@@ -2944,8 +3173,8 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
         RaidAction::Detect => {
             let mut sources: Vec<Box<dyn ReadOnlySource>> = Vec::new();
             for p in &members {
-                let src = FileSource::open(p)
-                    .with_context(|| format!("raid: cannot open member {p}"))?;
+                let src =
+                    FileSource::open(p).with_context(|| format!("raid: cannot open member {p}"))?;
                 sources.push(Box::new(src));
             }
             let hits = relift_core::raid::discover_superblocks(&sources)?;
@@ -3007,12 +3236,7 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                 if members.len() < 2 {
                     anyhow::bail!("raid: blind assembly needs at least two members");
                 }
-                RaidSource::assemble_blind(
-                    &members,
-                    level,
-                    Some(chunk),
-                    cancelled.clone(),
-                )?
+                RaidSource::assemble_blind(&members, level, Some(chunk), cancelled.clone())?
             } else {
                 RaidSource::assemble(&members, args.rebuild_parity, cancelled.clone())?
             };
@@ -3038,7 +3262,11 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                 println!("  level: {:?}", raid.geometry().level);
                 println!("  raid_disks: {}", raid.geometry().raid_disks);
                 println!("  chunk_bytes: {}", raid.geometry().chunk_bytes);
-                println!("  array_len: {} ({})", raid.array_len(), human_bytes(raid.array_len()));
+                println!(
+                    "  array_len: {} ({})",
+                    raid.array_len(),
+                    human_bytes(raid.array_len())
+                );
                 println!("  members: {}", raid.member_paths().len());
                 for p in raid.member_paths() {
                     println!("    - {p}");
@@ -3047,22 +3275,26 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                 if !failures.is_empty() {
                     println!("  member failures: {}", failures.len());
                     for f in &failures {
-                        println!("    member {} offset {:#x} len {}: {}", f.device, f.offset, f.len, f.reason);
+                        println!(
+                            "    member {} offset {:#x} len {}: {}",
+                            f.device, f.offset, f.len, f.reason
+                        );
                     }
                 }
             }
 
             if matches!(args.action, RaidAction::Image) {
-                let dest = args
-                    .dest
-                    .ok_or_else(|| anyhow::anyhow!("raid: --dest is required for the image action"))?;
+                let dest = args.dest.ok_or_else(|| {
+                    anyhow::anyhow!("raid: --dest is required for the image action")
+                })?;
                 let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-                let canonical_parent = relift_core::safety::validate_destination(
-                    &raid.identity(),
-                    parent,
-                )?;
+                let canonical_parent =
+                    relift_core::safety::validate_destination(&raid.identity(), parent)?;
                 if dest.exists() {
-                    anyhow::bail!("raid: destination {} already exists; refusing to overwrite", dest.display());
+                    anyhow::bail!(
+                        "raid: destination {} already exists; refusing to overwrite",
+                        dest.display()
+                    );
                 }
                 let dest_display = dest.display().to_string();
                 let mut out = std::fs::OpenOptions::new()
@@ -3091,4 +3323,449 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
             return Ok(EXIT_OK);
         }
     }
+}
+
+/// Resolve `--offset`/`--length` against a source, clamping to its bounds.
+fn source_window(
+    src: &dyn ReadOnlySource,
+    offset: Option<&str>,
+    length: Option<&str>,
+) -> anyhow::Result<(u64, u64)> {
+    let offset = offset
+        .map(|value| parse_bytes(value, "offset"))
+        .transpose()?
+        .unwrap_or(0);
+    if offset > src.len() {
+        anyhow::bail!(
+            "offset {} is beyond the end of the source ({} bytes)",
+            offset,
+            src.len()
+        );
+    }
+    let length = length
+        .map(|value| parse_bytes(value, "length"))
+        .transpose()?
+        .unwrap_or(src.len() - offset)
+        .min(src.len() - offset);
+    Ok((offset, length))
+}
+
+fn cmd_fuzzy(args: FuzzyArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+    let algorithm = args.algorithm.algorithm();
+    let mut reader = WindowReader::new(&*src, offset, length);
+    let digest = fuzzy::hash_reader(algorithm, &mut reader)
+        .with_context(|| format!("could not hash {}", args.source.display()))?;
+
+    if let Some(expected) = args.compare.as_deref() {
+        let score = fuzzy::compare(algorithm, &digest, expected);
+        if json {
+            print_json(&serde_json::json!({
+                "algorithm": algorithm.as_str(),
+                "source": args.source.display().to_string(),
+                "offset": offset,
+                "length": length,
+                "digest": digest,
+                "compared_with": expected,
+                "score": score,
+            }))?;
+        } else {
+            println!("{score}");
+        }
+        return Ok(EXIT_OK);
+    }
+
+    if let Some(path) = args.against.as_deref() {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read digest file {}", path.display()))?;
+        let mut matches = Vec::new();
+        for line in text.lines() {
+            let Some((label, candidate)) = parse_digest_line(line) else {
+                continue;
+            };
+            let score = fuzzy::compare(algorithm, &digest, &candidate);
+            if score < args.min_score {
+                continue;
+            }
+            matches.push(serde_json::json!({
+                "label": label,
+                "digest": candidate,
+                "score": score,
+            }));
+        }
+        matches.sort_by_key(|m| std::cmp::Reverse(m["score"].as_i64().unwrap_or(0)));
+        if args.limit != 0 {
+            matches.truncate(args.limit);
+        }
+        if json {
+            print_json(&serde_json::json!({
+                "algorithm": algorithm.as_str(),
+                "source": args.source.display().to_string(),
+                "offset": offset,
+                "length": length,
+                "digest": digest,
+                "against": path.display().to_string(),
+                "matches": matches,
+            }))?;
+        } else {
+            println!("{digest}");
+            if matches.is_empty() {
+                eprintln!("no matches at or above score {}", args.min_score);
+            }
+            for m in &matches {
+                println!(
+                    "{:>3}  {}  {}",
+                    m["score"].as_i64().unwrap_or(0),
+                    m["digest"].as_str().unwrap_or(""),
+                    m["label"].as_str().unwrap_or("")
+                );
+            }
+        }
+        return Ok(EXIT_OK);
+    }
+
+    if json {
+        print_json(&serde_json::json!({
+            "algorithm": algorithm.as_str(),
+            "source": args.source.display().to_string(),
+            "offset": offset,
+            "length": length,
+            "digest": digest,
+        }))?;
+    } else {
+        println!("{digest}");
+    }
+    Ok(EXIT_OK)
+}
+
+/// Parse one line of a digest list. Accepts a bare digest or common
+/// `label<TAB>digest`, `label,digest` and `label digest` layouts.
+fn parse_digest_line(line: &str) -> Option<(String, String)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    for separator in ['\t', ','] {
+        if let Some((label, digest)) = line.rsplit_once(separator) {
+            let digest = digest.trim();
+            if digest.contains(':') {
+                return Some((label.trim().to_string(), digest.to_string()));
+            }
+        }
+    }
+    if let Some((label, digest)) = line.rsplit_once(char::is_whitespace) {
+        let digest = digest.trim();
+        if digest.contains(':') {
+            return Some((label.trim().to_string(), digest.to_string()));
+        }
+    }
+    Some((String::new(), line.to_string()))
+}
+
+fn cmd_sqlite(args: SqliteArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+    let options = SqliteOptions {
+        include_live: args.live,
+        include_schema: args.schema,
+        max_records: args.max_records.max(1),
+        max_payload: parse_bytes(&args.max_payload, "max-payload")?,
+        ..SqliteOptions::default()
+    };
+    let mut scan = sqlite::carve(&*src, offset, length, &options)?;
+    if !args.table.is_empty() {
+        scan.records.retain(|record| {
+            record.table.as_ref().is_some_and(|table| {
+                args.table
+                    .iter()
+                    .any(|want| want.eq_ignore_ascii_case(table))
+            })
+        });
+    }
+
+    if json {
+        print_json(&scan.to_json(&options))?;
+        return Ok(EXIT_OK);
+    }
+    for database in &scan.databases {
+        println!(
+            "database at 0x{:08x}: {} pages scanned, page_size {}, encoding {}, freelist {} pages",
+            database.offset,
+            database.scanned_pages,
+            database.page_size,
+            database.encoding.as_str(),
+            database.freelist_pages.len()
+        );
+        for table in &database.tables {
+            println!(
+                "  table {:<32} root page {:<8} columns: {}",
+                table.name,
+                table.root_page,
+                table.columns.join(", ")
+            );
+        }
+    }
+    let shown = if args.limit == 0 {
+        scan.records.len()
+    } else {
+        scan.records.len().min(args.limit)
+    };
+    for record in scan.records.iter().take(shown) {
+        let values = serde_json::to_string(&record.to_json(&options)).unwrap_or_default();
+        println!(
+            "0x{:08x}  page {:<8} {:<10} {:<24} {}",
+            record.cell_offset,
+            record.page,
+            record.method.as_str(),
+            record.table.as_deref().unwrap_or("<unknown>"),
+            values
+        );
+    }
+    for warning in &scan.warnings {
+        eprintln!("warning: {warning}");
+    }
+    eprintln!(
+        "{} databases, {} carved records ({} live){}",
+        scan.databases.len(),
+        scan.records.len(),
+        scan.records
+            .iter()
+            .filter(|record| record.method == sqlite::SqliteMethod::Live)
+            .count(),
+        if shown < scan.records.len() {
+            format!("; showing first {shown}, use --limit 0 for all")
+        } else {
+            String::new()
+        }
+    );
+    Ok(EXIT_OK)
+}
+
+fn cmd_salvage(args: SalvageArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+    let options = SalvageOptions {
+        max_entry_bytes: usize::try_from(parse_bytes(&args.max_entry_bytes, "max-entry-bytes")?)
+            .unwrap_or(usize::MAX),
+        require_crc: !args.allow_bad_crc,
+        max_entries: args.max_entries.max(1),
+    };
+
+    if let Some(dest) = args.dest.as_deref() {
+        if args.zip {
+            let (zip_path, manifest_path, report) =
+                salvage::salvage_to_directory(&*src, offset, length, dest, &options)?;
+            if json {
+                let mut value = report.to_json();
+                value["zip"] = serde_json::json!(zip_path.display().to_string());
+                value["manifest"] = serde_json::json!(manifest_path.display().to_string());
+                print_json(&value)?;
+            } else {
+                println!(
+                    "recovered {} entries to {}",
+                    report.entries.len(),
+                    zip_path.display()
+                );
+                println!("manifest: {}", manifest_path.display());
+            }
+        } else {
+            let (paths, report) =
+                salvage::salvage_files_to_directory(&*src, offset, length, dest, &options)?;
+            if json {
+                let mut value = report.to_json();
+                value["files"] = serde_json::json!(paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>());
+                print_json(&value)?;
+            } else {
+                println!("recovered {} entries into {}", paths.len(), dest.display());
+                for path in &paths {
+                    println!("  {}", path.display());
+                }
+            }
+        }
+        return Ok(EXIT_OK);
+    }
+
+    let report = salvage::salvage_zip(&*src, offset, length, &options)?;
+    if json {
+        print_json(&report.to_json())?;
+        return Ok(EXIT_OK);
+    }
+    for entry in &report.entries {
+        println!(
+            "0x{:08x}  {:<8} {:>10} -> {:>10}  crc {}  {}",
+            entry.offset,
+            entry.method.as_str(),
+            entry.compressed_size,
+            entry.uncompressed_size,
+            if entry.crc_ok { "ok" } else { "BAD" },
+            entry.name
+        );
+    }
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    eprintln!(
+        "{} entries, {} bytes recoverable from {} bytes scanned; pass --dest DIR to write them",
+        report.entries.len(),
+        report.recovered_bytes(),
+        report.scanned_bytes
+    );
+    Ok(EXIT_OK)
+}
+
+fn cmd_entropy(args: EntropyArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+    let options = EntropyOptions {
+        block_size: args.block_size.max(64),
+        max_blocks: args.max_blocks.max(1),
+        ..EntropyOptions::default()
+    };
+    let map = entropy::analyze(&*src, offset, length, &options)?;
+
+    let html_path = if let Some(path) = args.html.as_deref() {
+        if src.identity().kind == relift_core::source::SourceKind::RawDevice {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            relift_core::safety::validate_destination(&src.identity(), parent)?;
+        }
+        let label = args.source.display().to_string();
+        std::fs::write(path, entropy::render_html(&map, &label))
+            .with_context(|| format!("could not write {}", path.display()))?;
+        Some(path.display().to_string())
+    } else {
+        None
+    };
+
+    if json {
+        let mut value = map.to_json();
+        value["html"] = serde_json::json!(html_path);
+        print_json(&value)?;
+        return Ok(EXIT_OK);
+    }
+
+    println!(
+        "entropy window 0x{:x}..0x{:x} ({} blocks of {} bytes)",
+        map.window_offset,
+        map.window_offset + map.window_length,
+        map.blocks.len(),
+        map.block_size
+    );
+    println!(
+        "  mean {:.3} bits/byte; high runs {}; low runs {}; zero runs {}",
+        map.mean_entropy, map.high_run_count, map.low_run_count, map.zero_run_count
+    );
+    println!("  histogram (0.5-bit bins): {:?}", map.histogram);
+    if let Some(path) = html_path.as_deref() {
+        println!("  html: {path}");
+    }
+    for (label, runs) in [
+        ("high-entropy", &map.high_runs),
+        ("zero-filled", &map.zero_runs),
+    ] {
+        if runs.is_empty() {
+            continue;
+        }
+        let mut sorted = runs.clone();
+        sorted.sort_by_key(|run| std::cmp::Reverse(run.end - run.start));
+        println!("  largest {label} runs:");
+        for run in sorted.iter().take(10) {
+            println!(
+                "    0x{:08x}..0x{:08x}  {} bytes ({} blocks)",
+                run.start,
+                run.end,
+                run.end - run.start,
+                run.blocks
+            );
+        }
+    }
+    if !args.summary {
+        let shown = if args.limit == 0 {
+            map.blocks.len()
+        } else {
+            map.blocks.len().min(args.limit)
+        };
+        for block in map.blocks.iter().take(shown) {
+            println!(
+                "  0x{:08x}  {:.3} bits/byte  {} bytes",
+                block.offset, block.entropy, block.length
+            );
+        }
+        if shown < map.blocks.len() {
+            eprintln!("showing first {shown} blocks; use --limit 0 for all");
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_winartifacts(args: WinArtifactsArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+    let options = WinArtifactOptions {
+        max_records: args.max_records.max(1),
+        min_year: args.min_year,
+        max_year: args.max_year,
+    };
+    let scan = winart::scan(&*src, offset, length, &options)?;
+    if json {
+        print_json(&scan.to_json())?;
+        return Ok(EXIT_OK);
+    }
+    if scan.recyclebin.is_empty() && scan.usn.is_empty() {
+        eprintln!("no Windows deletion artifacts found in the window");
+    }
+    for entry in &scan.recyclebin {
+        println!(
+            "0x{:08x}  $I v{}  {:>12} bytes  {}  {}",
+            entry.offset,
+            entry.version,
+            entry.original_size,
+            entry
+                .deleted_at
+                .as_ref()
+                .map(|time| time.iso.as_str())
+                .unwrap_or("<no timestamp>"),
+            entry.original_path
+        );
+    }
+    for record in &scan.usn {
+        println!(
+            "0x{:08x}  USN v{}.{}  {}  ref {:x}  parent {:x}  {}",
+            record.offset,
+            record.major,
+            record.minor,
+            record
+                .timestamp
+                .as_ref()
+                .map(|time| time.iso.as_str())
+                .unwrap_or("<no timestamp>"),
+            record.file_reference,
+            record.parent_reference,
+            record.name
+        );
+        if !record.reason_names.is_empty() {
+            println!("             reasons: {}", record.reason_names.join(", "));
+        }
+    }
+    for warning in &scan.warnings {
+        eprintln!("warning: {warning}");
+    }
+    eprintln!(
+        "{} recycle-bin records, {} USN records ({} deletions)",
+        scan.recyclebin.len(),
+        scan.usn.len(),
+        scan.usn
+            .iter()
+            .filter(|record| record.is_deletion())
+            .count()
+    );
+    Ok(EXIT_OK)
 }

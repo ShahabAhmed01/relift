@@ -262,3 +262,198 @@ fn timeline_csv_is_chronological() {
     assert!(lines[1].starts_with("2024-05-01T10:00:00Z,created,"));
     assert!(lines[2].starts_with("2024-05-02T10:00:00Z,created,"));
 }
+
+#[test]
+fn fuzzy_command_contract() {
+    let temp = TestDirectory::new();
+    let sample = temp.path().join("sample.txt");
+    fs::write(&sample, b"hello world").unwrap();
+
+    let output = run_cli(&["--json", "fuzzy", sample.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("fuzzy JSON");
+    assert_eq!(value["algorithm"], "ssdeep");
+    assert!(value["digest"].as_str().is_some(), "{value}");
+}
+
+#[test]
+fn fuzzy_compare_contract() {
+    let temp = TestDirectory::new();
+    let sample = temp.path().join("sample.txt");
+    fs::write(&sample, b"hello world").unwrap();
+
+    let output = run_cli(&["--json", "fuzzy", sample.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("fuzzy JSON");
+    let digest = value["digest"].as_str().unwrap();
+
+    let digest_file = temp.path().join("digests.txt");
+    fs::write(&digest_file, format!("{digest}\nother:digest\n")).unwrap();
+
+    let compare = run_cli(&[
+        "--json",
+        "fuzzy",
+        sample.to_str().unwrap(),
+        "--against",
+        digest_file.to_str().unwrap(),
+    ]);
+    assert_eq!(compare.status.code(), Some(0));
+    let compare: Value = serde_json::from_slice(&compare.stdout).expect("fuzzy compare JSON");
+    assert_eq!(compare["algorithm"], "ssdeep");
+    assert!(compare["against"].as_str().is_some(), "{compare}");
+}
+
+#[test]
+fn sqlite_command_contract() {
+    let temp = TestDirectory::new();
+    let db = temp.path().join("test.db");
+
+    // Build a minimal SQLite file with a schema page and a freelist page
+    // containing a deleted record.
+    let page_size: u16 = 1024;
+    let mut data = vec![0u8; page_size as usize * 3];
+    // Page 1: database header
+    data[0..16].copy_from_slice(b"SQLite format 3\0");
+    data[16..18].copy_from_slice(&page_size.to_be_bytes());
+    data[28..32].copy_from_slice(&3u32.to_be_bytes()); // page count
+    data[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+    data[48..52].copy_from_slice(&3u32.to_be_bytes()); // freelist trunk = page 3
+    data[52..56].copy_from_slice(&1u32.to_be_bytes()); // freelist count = 1
+                                                       // Page 2: table leaf with schema
+    data[page_size as usize] = 0x0D; // table leaf
+    data[page_size as usize + 3..page_size as usize + 5].copy_from_slice(&1u16.to_be_bytes()); // 1 cell
+    data[page_size as usize + 8..page_size as usize + 10].copy_from_slice(&0u16.to_be_bytes()); // cell pointer
+    let schema_sql = "CREATE TABLE t(x)";
+    let mut cell = Vec::new();
+    let serial = 2 * schema_sql.len() + 13;
+    cell.push(serial as u8);
+    cell.push(1u8);
+    cell.extend_from_slice(schema_sql.as_bytes());
+    let cell_start = page_size as usize + 100;
+    data[cell_start..cell_start + cell.len()].copy_from_slice(&cell);
+    // Page 3: freelist page with a deleted record
+    data[page_size as usize * 2] = 0x0D; // table leaf
+    data[page_size as usize * 2 + 3..page_size as usize * 2 + 5]
+        .copy_from_slice(&1u16.to_be_bytes()); // 1 cell
+    data[page_size as usize * 2 + 8..page_size as usize * 2 + 10]
+        .copy_from_slice(&0u16.to_be_bytes()); // cell pointer
+    let deleted = b"deleted-row-content-here";
+    let mut cell2 = Vec::new();
+    let serial2 = 2 * deleted.len() + 13;
+    cell2.push(serial2 as u8);
+    cell2.push(2u8);
+    cell2.extend_from_slice(deleted);
+    let cell_start2 = page_size as usize * 2 + 100;
+    data[cell_start2..cell_start2 + cell2.len()].copy_from_slice(&cell2);
+
+    fs::write(&db, &data).unwrap();
+
+    let output = run_cli(&["--json", "sqlite", db.to_str().unwrap(), "--limit", "5"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("sqlite JSON");
+    assert!(value["databases"].as_array().is_some(), "{value}");
+    assert!(value["databases"][0]["tables"].as_array().is_some());
+}
+
+#[test]
+fn salvage_command_contract() {
+    let temp = TestDirectory::new();
+    let zip_path = temp.path().join("test.zip");
+
+    // Build a minimal stored-entry ZIP
+    let name = b"hello.txt";
+    let content = b"hello archive";
+    let content_crc = 0x5dffe464u32;
+    let mut zip = Vec::new();
+    // local header
+    zip.extend_from_slice(b"PK\x03\x04"); // sig
+    zip.extend_from_slice(&20u16.to_le_bytes()); // version
+    zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+    zip.extend_from_slice(&0u16.to_le_bytes()); // method = stored
+    zip.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    zip.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    zip.extend_from_slice(&content_crc.to_le_bytes()); // crc-32
+    zip.extend_from_slice(&(content.len() as u32).to_le_bytes()); // compressed size
+    zip.extend_from_slice(&(content.len() as u32).to_le_bytes()); // uncompressed size
+    zip.extend_from_slice(&(name.len() as u16).to_le_bytes()); // name length
+    zip.extend_from_slice(&0u16.to_le_bytes()); // extra length
+    zip.extend_from_slice(name);
+    zip.extend_from_slice(content);
+    // end of central directory
+    zip.extend_from_slice(b"PK\x05\x06");
+    zip.extend_from_slice(&0u16.to_le_bytes()); // disk
+    zip.extend_from_slice(&0u16.to_le_bytes()); // start disk
+    zip.extend_from_slice(&0u16.to_le_bytes()); // entries this disk
+    zip.extend_from_slice(&0u16.to_le_bytes()); // total entries
+    zip.extend_from_slice(&0u32.to_le_bytes()); // cd size
+    zip.extend_from_slice(&0u32.to_le_bytes()); // cd offset
+    zip.extend_from_slice(&0u16.to_le_bytes()); // comment length
+
+    fs::write(&zip_path, &zip).unwrap();
+
+    let output = run_cli(&[
+        "--json",
+        "salvage",
+        zip_path.to_str().unwrap(),
+        "--allow-bad-crc",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("salvage JSON");
+    let entries = value["entries"].as_array().expect("salvage entries array");
+    assert!(!entries.is_empty(), "salvage found no entries: {value}");
+    assert_eq!(entries[0]["name"], "hello.txt");
+    assert_eq!(entries[0]["method"], "stored");
+}
+
+#[test]
+fn entropy_command_contract() {
+    let temp = TestDirectory::new();
+    let sample = temp.path().join("entropy.bin");
+    let data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
+    fs::write(&sample, &data).unwrap();
+
+    let output = run_cli(&["--json", "entropy", sample.to_str().unwrap(), "--summary"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("entropy JSON");
+    assert!(value["blocks"].as_array().is_some(), "{value}");
+    assert!(value["mean_entropy"].as_f64().is_some(), "{value}");
+}
+
+#[test]
+fn winartifacts_command_contract() {
+    let temp = TestDirectory::new();
+    let sample = temp.path().join("sample.bin");
+    fs::write(&sample, b"not a recycle bin info file").unwrap();
+
+    let output = run_cli(&["--json", "win-artifacts", sample.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("winartifacts JSON");
+    assert!(value["recyclebin"].is_array(), "{value}");
+    assert!(value["usn"].is_array(), "{value}");
+    assert!(value["warnings"].is_array(), "{value}");
+}

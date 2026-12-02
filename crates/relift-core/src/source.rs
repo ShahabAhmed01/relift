@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -329,6 +330,129 @@ impl ReadOnlySource for FileSource {
 
     fn is_same_file(&self, file: &File) -> Result<bool> {
         files_are_same(&self.file, file)
+    }
+}
+
+/// An in-memory read-only source.
+///
+/// Recursive carving decodes an embedded object (a gzip stream, a ZIP member,
+/// a base64 blob) into memory and scans it again without ever writing it to
+/// disk. Tests use the same adapter. Like every other source it exposes no
+/// write operation.
+#[derive(Debug, Clone)]
+pub struct BufferSource {
+    data: Arc<[u8]>,
+    identity: SourceIdentity,
+}
+
+impl BufferSource {
+    pub fn new(data: impl Into<Vec<u8>>) -> Self {
+        Self::from_vec(data.into())
+    }
+
+    pub fn from_vec(data: Vec<u8>) -> Self {
+        Self::from_arc(Arc::from(data))
+    }
+
+    pub fn from_arc(data: Arc<[u8]>) -> Self {
+        let size = data.len() as u64;
+        let mut hasher = Sha256::new();
+        hasher.update(b"relift-buffer-source-v1");
+        hasher.update(&data);
+        let identity = SourceIdentity {
+            kind: SourceKind::Image,
+            path: "<memory>".into(),
+            device_id: None,
+            storage_id: None,
+            size,
+            fingerprint: hex(&hasher.finalize()),
+        };
+        Self { data, identity }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl ReadOnlySource for BufferSource {
+    fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if offset >= self.data.len() as u64 {
+            return Ok(0);
+        }
+        let start = offset as usize;
+        let n = buf.len().min(self.data.len() - start);
+        buf[..n].copy_from_slice(&self.data[start..start + n]);
+        Ok(n)
+    }
+
+    fn identity(&self) -> SourceIdentity {
+        self.identity.clone()
+    }
+}
+
+/// Streaming, read-only view of a byte window of a source.
+///
+/// Unlike [`ReadOnlySource::read_vec`], this adapter imposes no buffering limit,
+/// so it can feed a whole image or a multi-gigabyte window into a streaming
+/// consumer such as fuzzy hashing without allocating the window.
+pub struct WindowReader<'a> {
+    source: &'a dyn ReadOnlySource,
+    offset: u64,
+    remaining: u64,
+}
+
+impl<'a> WindowReader<'a> {
+    /// Clamp `offset`/`length` to the source bounds.
+    pub fn new(source: &'a dyn ReadOnlySource, offset: u64, length: u64) -> Self {
+        let offset = offset.min(source.len());
+        let remaining = length.min(source.len() - offset);
+        Self {
+            source,
+            offset,
+            remaining,
+        }
+    }
+
+    /// Absolute offset of the next byte that will be read.
+    pub fn position(&self) -> u64 {
+        self.offset
+    }
+
+    /// Bytes left in the window.
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
+}
+
+impl fmt::Debug for WindowReader<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowReader")
+            .field("offset", &self.offset)
+            .field("remaining", &self.remaining)
+            .finish()
+    }
+}
+
+impl io::Read for WindowReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let n = self
+            .source
+            .read_at(self.offset, &mut buf[..want])
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        self.offset += n as u64;
+        self.remaining -= n as u64;
+        Ok(n)
     }
 }
 

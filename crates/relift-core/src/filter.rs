@@ -89,7 +89,9 @@ impl SizePredicate {
             (SizePredicate::Eq as fn(u64) -> Self, text)
         };
         let size = crate::util::parse_size(value).ok_or_else(|| {
-            Error::invalid(format!("size filter {text:?} is not a byte size (try 512, 4K, 16M, 2G)"))
+            Error::invalid(format!(
+                "size filter {text:?} is not a byte size (try 512, 4K, 16M, 2G)"
+            ))
         })?;
         Ok(op(size))
     }
@@ -386,7 +388,8 @@ impl CandidateFilter {
         if !self.states.is_empty() && !self.states.contains(&candidate.state) {
             return false;
         }
-        if !self.methods.is_empty() && !self.methods.iter().any(|m| m == candidate.method.as_str()) {
+        if !self.methods.is_empty() && !self.methods.iter().any(|m| m == candidate.method.as_str())
+        {
             return false;
         }
         if !self.dates.iter().all(|d| d.matches(candidate)) {

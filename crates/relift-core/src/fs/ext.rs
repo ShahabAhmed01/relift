@@ -1167,11 +1167,13 @@ pub fn allocation_bitmap(
         if block_bitmap == 0 || block_bitmap >= boot.blocks_count {
             continue;
         }
-        let block_offset = block_bitmap
-            .checked_mul(boot.block_size)
-            .ok_or_else(|| Error::Corrupt(format!("ext group {group} block bitmap offset overflow")))?;
+        let block_offset = block_bitmap.checked_mul(boot.block_size).ok_or_else(|| {
+            Error::Corrupt(format!("ext group {group} block bitmap offset overflow"))
+        })?;
         let abs = volume.offset.checked_add(block_offset).ok_or_else(|| {
-            Error::Corrupt(format!("ext group {group} block bitmap absolute offset overflow"))
+            Error::Corrupt(format!(
+                "ext group {group} block bitmap absolute offset overflow"
+            ))
         })?;
         let len = block_size.min(boot.block_size as usize);
         let data = src.read_vec(abs, len as u64)?;

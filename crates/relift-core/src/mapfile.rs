@@ -120,7 +120,10 @@ impl Mapfile {
 
     /// Number of distinct bad runs.
     pub fn bad_run_count(&self) -> usize {
-        self.runs.iter().filter(|r| r.status == MapRunStatus::Bad).count()
+        self.runs
+            .iter()
+            .filter(|r| r.status == MapRunStatus::Bad)
+            .count()
     }
 }
 
@@ -130,7 +133,10 @@ fn parse_number(token: &str) -> Result<u64> {
     if token.is_empty() {
         return Err(Error::Corrupt("empty number in mapfile".into()));
     }
-    let value = if let Some(rest) = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+    let value = if let Some(rest) = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+    {
         u64::from_str_radix(rest, 16)
             .map_err(|_| Error::Corrupt(format!("invalid hexadecimal number {token:?}")))?
     } else if let Some(rest) = token.strip_prefix('0') {
@@ -176,9 +182,9 @@ pub fn parse_mapfile(text: &str) -> Result<Mapfile> {
                 {
                     let pos = parse_number(parts[0])?;
                     let status = middle.chars().next().unwrap();
-                    let pass = parts[2]
-                        .parse::<u64>()
-                        .map_err(|_| Error::Corrupt(format!("invalid pass {part:?}", part = parts[2])))?;
+                    let pass = parts[2].parse::<u64>().map_err(|_| {
+                        Error::Corrupt(format!("invalid pass {part:?}", part = parts[2]))
+                    })?;
                     status_line = Some(StatusLine { pos, status, pass });
                 } else {
                     let pos = parse_number(parts[0])?;
@@ -206,9 +212,11 @@ pub fn parse_mapfile(text: &str) -> Result<Mapfile> {
                     status: MapRunStatus::Unknown,
                 });
             }
-            other => return Err(Error::Corrupt(format!(
-                "mapfile line has {other} fields, expected 2 or 3"
-            ))),
+            other => {
+                return Err(Error::Corrupt(format!(
+                    "mapfile line has {other} fields, expected 2 or 3"
+                )))
+            }
         }
     }
 
@@ -221,11 +229,7 @@ pub fn parse_mapfile(text: &str) -> Result<Mapfile> {
 
 /// Load a mapfile from disk.
 pub fn load_mapfile(path: &Path) -> Result<Mapfile> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|source| Error::Io {
-            offset: 0,
-            source,
-        })?;
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Io { offset: 0, source })?;
     parse_mapfile(&text)
 }
 
@@ -294,7 +298,10 @@ pub fn render_mapfile(
     out.push_str(&format!("# Start time:   {now}\n"));
     out.push_str(&format!("# Current time: {now}\n"));
     out.push_str("# Copying non-tried blocks... Pass 1 (forwards)\n");
-    let bad_runs: Vec<&MapRun> = runs.iter().filter(|r| r.status == MapRunStatus::Bad).collect();
+    let bad_runs: Vec<&MapRun> = runs
+        .iter()
+        .filter(|r| r.status == MapRunStatus::Bad)
+        .collect();
     out.push_str(&format!(
         "0x{:08x}     ?               1\n",
         bad_runs.first().map(|r| r.pos).unwrap_or(0)
@@ -303,15 +310,13 @@ pub fn render_mapfile(
     let mut pos = 0u64;
     for r in runs {
         if r.pos > pos {
-            out.push_str(&format!(
-                "0x{:08x} 0x{:08x} +\n",
-                pos,
-                r.pos - pos
-            ));
+            out.push_str(&format!("0x{:08x} 0x{:08x} +\n", pos, r.pos - pos));
         }
         out.push_str(&format!(
             "0x{:08x} 0x{:08x} {}\n",
-            r.pos, r.size, r.status.as_char()
+            r.pos,
+            r.size,
+            r.status.as_char()
         ));
         pos = r.pos.saturating_add(r.size);
     }
@@ -388,11 +393,32 @@ mod tests {
         assert_eq!(sl.status, '?');
         assert_eq!(sl.pass, 1);
         assert_eq!(mf.runs.len(), 5);
-        assert_eq!(mf.runs[0], MapRun { pos: 0, size: 0x117000, status: MapRunStatus::Good });
-        assert_eq!(mf.runs[1], MapRun { pos: 0x117000, size: 0x200, status: MapRunStatus::Bad });
+        assert_eq!(
+            mf.runs[0],
+            MapRun {
+                pos: 0,
+                size: 0x117000,
+                status: MapRunStatus::Good
+            }
+        );
+        assert_eq!(
+            mf.runs[1],
+            MapRun {
+                pos: 0x117000,
+                size: 0x200,
+                status: MapRunStatus::Bad
+            }
+        );
         assert_eq!(mf.runs[2].status, MapRunStatus::Unknown);
         assert_eq!(mf.runs[3].status, MapRunStatus::Unknown);
-        assert_eq!(mf.runs[4], MapRun { pos: 0x120000, size: 0x48000, status: MapRunStatus::Unknown });
+        assert_eq!(
+            mf.runs[4],
+            MapRun {
+                pos: 0x120000,
+                size: 0x48000,
+                status: MapRunStatus::Unknown
+            }
+        );
         assert_eq!(mf.bad_bytes(), 0x200);
         assert_eq!(mf.bad_run_count(), 1);
     }
@@ -406,8 +432,16 @@ mod tests {
     #[test]
     fn normalize_fills_gaps_and_merges() {
         let runs = vec![
-            MapRun { pos: 0x1000, size: 0x1000, status: MapRunStatus::Good },
-            MapRun { pos: 0x2000, size: 0x1000, status: MapRunStatus::Good },
+            MapRun {
+                pos: 0x1000,
+                size: 0x1000,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 0x2000,
+                size: 0x1000,
+                status: MapRunStatus::Good,
+            },
         ];
         let merged = normalize_runs(runs, 0x4000);
         assert_eq!(merged.len(), 3);
@@ -421,8 +455,16 @@ mod tests {
     #[test]
     fn render_roundtrips() {
         let runs = vec![
-            MapRun { pos: 0, size: 0x117000, status: MapRunStatus::Good },
-            MapRun { pos: 0x117000, size: 0x200, status: MapRunStatus::Bad },
+            MapRun {
+                pos: 0,
+                size: 0x117000,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 0x117000,
+                size: 0x200,
+                status: MapRunStatus::Bad,
+            },
         ];
         let rendered = render_mapfile(&runs, 0x120000, None, "now");
         let reparsed = parse_mapfile(&rendered).unwrap();
@@ -445,8 +487,16 @@ mod tests {
     fn summarize_renders() {
         let mf = Mapfile {
             runs: vec![
-                MapRun { pos: 0, size: 1000, status: MapRunStatus::Good },
-                MapRun { pos: 1000, size: 500, status: MapRunStatus::Bad },
+                MapRun {
+                    pos: 0,
+                    size: 1000,
+                    status: MapRunStatus::Good,
+                },
+                MapRun {
+                    pos: 1000,
+                    size: 500,
+                    status: MapRunStatus::Bad,
+                },
             ],
             ..Default::default()
         };

@@ -130,7 +130,14 @@ changes, so this table cannot drift silently.
 | `relift verify` (SHA-256 audit of recovered files) | ✓ | ✗ | Re-reads outputs against stored hashes |
 | `relift session` (session inspection) | ✓ | ✗ | Full session header and summary |
 | `relift self-update` (update status) | ✓ | ✗ | Offline-by-default; `--check` only |
-| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 17 tools; raw-device and write gates enforced |
+| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 22 tools; raw-device and write gates enforced |
+| `relift fuzzy` (ssdeep/sdhash) | ✓ | ✗ | `--compare`, `--against`, JSON |
+| `relift sqlite` (deleted-row carver) | ✓ | ✗ | `--live`, `--limit`, JSON |
+| `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |
+| `relift entropy` (Shannon heatmap) | ✓ | ✗ | `--summary`, `--html`, JSON |
+| `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON |
+| Parallel carving (`--jobs`) | ✓ | ✗ | `scan.jobs` config key |
+| Recursive carving (`--recursive-depth`) | ✓ | ✗ | `scan.recursive_depth` config key |
 
 ## Known limitations
 

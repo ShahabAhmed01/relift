@@ -245,19 +245,20 @@ pub fn parse_size(text: &str) -> Option<u64> {
     if text.is_empty() {
         return None;
     }
-    let (digits, mult) = if let Some(stripped) = text.strip_suffix("tib").or_else(|| text.strip_suffix('t')) {
-        (stripped, 1u64 << 40)
-    } else if let Some(stripped) = text.strip_suffix("gib").or_else(|| text.strip_suffix('g')) {
-        (stripped, 1u64 << 30)
-    } else if let Some(stripped) = text.strip_suffix("mib").or_else(|| text.strip_suffix('m')) {
-        (stripped, 1u64 << 20)
-    } else if let Some(stripped) = text.strip_suffix("kib").or_else(|| text.strip_suffix('k')) {
-        (stripped, 1u64 << 10)
-    } else if let Some(stripped) = text.strip_suffix("b") {
-        (stripped, 1u64)
-    } else {
-        (text.as_str(), 1u64)
-    };
+    let (digits, mult) =
+        if let Some(stripped) = text.strip_suffix("tib").or_else(|| text.strip_suffix('t')) {
+            (stripped, 1u64 << 40)
+        } else if let Some(stripped) = text.strip_suffix("gib").or_else(|| text.strip_suffix('g')) {
+            (stripped, 1u64 << 30)
+        } else if let Some(stripped) = text.strip_suffix("mib").or_else(|| text.strip_suffix('m')) {
+            (stripped, 1u64 << 20)
+        } else if let Some(stripped) = text.strip_suffix("kib").or_else(|| text.strip_suffix('k')) {
+            (stripped, 1u64 << 10)
+        } else if let Some(stripped) = text.strip_suffix("b") {
+            (stripped, 1u64)
+        } else {
+            (text.as_str(), 1u64)
+        };
     let digits = digits.trim_end_matches("ib").trim();
     if digits.is_empty() {
         return None;

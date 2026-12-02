@@ -354,6 +354,10 @@ pub enum DataLocation {
     Resident { bytes: Vec<u8> },
     /// A carved byte range.
     Raw { offset: u64, length: u64 },
+    /// Bytes decompressed out of a container during recursive carving. `path`
+    /// is relative to the session directory (under `embedded/`), so the
+    /// candidate stream stays small even when a member is megabytes wide.
+    Extracted { path: String, length: u64 },
     /// Metadata exists but content cannot be located.
     None,
 }
@@ -588,6 +592,7 @@ impl Candidate {
                 .fold(0u64, |acc, s| acc.saturating_add(s.length())),
             DataLocation::Resident { bytes } => bytes.len() as u64,
             DataLocation::Raw { length, .. } => *length,
+            DataLocation::Extracted { length, .. } => *length,
             DataLocation::None => 0,
         }
     }

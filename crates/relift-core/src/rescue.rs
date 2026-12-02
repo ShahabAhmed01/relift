@@ -356,7 +356,8 @@ fn rescue_phase(
 
         if !read_ok {
             // Split into sub-blocks.
-            let (done, bad_subs) = read_block_tolerant(src, pos, len as usize, options.sector_size)?;
+            let (done, bad_subs) =
+                read_block_tolerant(src, pos, len as usize, options.sector_size)?;
             n = done;
             sub_bad = bad_subs;
             read_ok = n > 0;
@@ -368,7 +369,11 @@ fn rescue_phase(
             // Mark the good portion good; any remainder of the block stays as-is.
             if (n as u64) < len {
                 // split the run: good part + unknown remainder
-                let good_run = RescueRun { pos, size: n as u64, status: '+' };
+                let good_run = RescueRun {
+                    pos,
+                    size: n as u64,
+                    status: '+',
+                };
                 let rem_run = RescueRun {
                     pos: pos + n as u64,
                     size: len - n as u64,
@@ -453,10 +458,22 @@ fn write_at(dest: &Path, pos: u64, buf: &[u8]) -> Result<()> {
         .write(true)
         .create(true)
         .open(dest)
-        .map_err(|source| Error::Io { offset: pos, source })?;
-    f.seek(SeekFrom::Start(pos)).map_err(|source| Error::Io { offset: pos, source })?;
-    f.write_all(buf).map_err(|source| Error::Io { offset: pos, source })?;
-    f.sync_all().map_err(|source| Error::Io { offset: pos, source })?;
+        .map_err(|source| Error::Io {
+            offset: pos,
+            source,
+        })?;
+    f.seek(SeekFrom::Start(pos)).map_err(|source| Error::Io {
+        offset: pos,
+        source,
+    })?;
+    f.write_all(buf).map_err(|source| Error::Io {
+        offset: pos,
+        source,
+    })?;
+    f.sync_all().map_err(|source| Error::Io {
+        offset: pos,
+        source,
+    })?;
     Ok(())
 }
 
@@ -468,16 +485,9 @@ fn write_rescue_map(path: &Path, runs: &[RescueRun], total: u64) -> Result<()> {
     let mut pos = 0u64;
     for r in runs {
         if r.pos > pos {
-            text.push_str(&format!(
-                "0x{:08x} 0x{:08x} +\n",
-                pos,
-                r.pos - pos
-            ));
+            text.push_str(&format!("0x{:08x} 0x{:08x} +\n", pos, r.pos - pos));
         }
-        text.push_str(&format!(
-            "0x{:08x} 0x{:08x} {}\n",
-            r.pos, r.size, r.status
-        ));
+        text.push_str(&format!("0x{:08x} 0x{:08x} {}\n", r.pos, r.size, r.status));
         pos = r.pos.saturating_add(r.size);
     }
     if pos < total {
@@ -494,8 +504,16 @@ mod tests {
     #[test]
     fn normalize_fills_gaps_and_merges() {
         let runs = vec![
-            RescueRun { pos: 0x1000, size: 0x1000, status: '+' },
-            RescueRun { pos: 0x2000, size: 0x1000, status: '+' },
+            RescueRun {
+                pos: 0x1000,
+                size: 0x1000,
+                status: '+',
+            },
+            RescueRun {
+                pos: 0x2000,
+                size: 0x1000,
+                status: '+',
+            },
         ];
         let merged = normalize_rescue_runs(runs, 0x4000);
         assert_eq!(merged[0].status, '?'); // gap 0..0x1000

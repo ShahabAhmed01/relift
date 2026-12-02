@@ -47,7 +47,7 @@ pub enum SessionStatus {
     RecoveryPartial,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionOptions {
     pub include_live: bool,
     pub carve: bool,
@@ -64,6 +64,37 @@ pub struct SessionOptions {
     /// Skip carved candidates whose content SHA-256 was already emitted.
     #[serde(default)]
     pub dedup: bool,
+    /// Worker threads used for the signature scan; `0` and `1` are sequential.
+    #[serde(default)]
+    pub jobs: usize,
+    /// Container nesting levels descended during carving; `0` disables.
+    #[serde(default)]
+    pub recursive_depth: u32,
+    /// Maximum decompressed bytes read from one container when recursing.
+    #[serde(default = "default_embed_max_bytes")]
+    pub embed_max_bytes: u64,
+}
+
+/// Default budget for one decompressed container entry (32 MiB).
+pub fn default_embed_max_bytes() -> u64 {
+    32 * 1024 * 1024
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            include_live: false,
+            carve: false,
+            max_candidates: 1_000_000,
+            volume_indices: Vec::new(),
+            manual_volume: None,
+            carve_formats: None,
+            dedup: false,
+            jobs: 1,
+            recursive_depth: 0,
+            embed_max_bytes: default_embed_max_bytes(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1145,6 +1176,7 @@ mod tests {
                     manual_volume: None,
                     carve_formats: None,
                     dedup: false,
+                    ..SessionOptions::default()
                 },
             )
             .unwrap();
@@ -1186,6 +1218,7 @@ mod tests {
                 manual_volume: None,
                 carve_formats: None,
                 dedup: false,
+                ..SessionOptions::default()
             },
         )
         .unwrap_err();
@@ -1202,6 +1235,7 @@ mod tests {
             manual_volume: None,
             carve_formats: None,
             dedup: false,
+            ..SessionOptions::default()
         }
     }
 

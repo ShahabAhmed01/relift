@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::candidate::{Candidate, DataLocation};
+use crate::candidate::DataLocation;
 use crate::error::{Error, Result};
 use crate::safety::{ensure_destination_directory, DestinationDirectory};
 use crate::session::{load_header, now_iso, CandidateReader, SessionHeader};
@@ -454,6 +454,7 @@ fn location_desc(data: &DataLocation) -> String {
         DataLocation::Segments { segments } => format!("segments:{}", segments.len()),
         DataLocation::Resident { bytes } => format!("resident:{}", bytes.len()),
         DataLocation::Raw { offset, length } => format!("raw:{offset:#x}+{length:#x}"),
+        DataLocation::Extracted { path, length } => format!("extracted:{path}+{length:#x}"),
         DataLocation::None => "none".into(),
     }
 }
@@ -541,7 +542,18 @@ fn write_dfxml_fileobject(
             )?;
         }
         DataLocation::Resident { bytes } => {
-            writeln!(w, "        <byte_run len=\"{}\" fileoffset=\"0\" resident=\"true\"/>", bytes.len())?;
+            writeln!(
+                w,
+                "        <byte_run len=\"{}\" fileoffset=\"0\" resident=\"true\"/>",
+                bytes.len()
+            )?;
+        }
+        DataLocation::Extracted { path, length } => {
+            writeln!(
+                w,
+                "        <byte_run len=\"{length}\" fileoffset=\"0\" extracted=\"{}\"/>",
+                esc(path)
+            )?;
         }
         DataLocation::None => {}
     }
@@ -550,7 +562,11 @@ fn write_dfxml_fileobject(
         writeln!(w, "      <note>{}</note>", esc(note))?;
     }
     for reason in &c.confidence.reasons {
-        writeln!(w, "      <confidence_reason>{}</confidence_reason>", esc(reason))?;
+        writeln!(
+            w,
+            "      <confidence_reason>{}</confidence_reason>",
+            esc(reason)
+        )?;
     }
     writeln!(w, "      <source>{}</source>", esc(source_path))?;
     w.write_all(b"    </fileobject>\n")?;
@@ -591,11 +607,7 @@ fn write_dfxml(
         *listed += 1;
         count += 1;
     }
-    writeln!(
-        w,
-        "  <report><files>{}</files></report>\n</dfxml>",
-        count
-    )?;
+    writeln!(w, "  <report><files>{}</files></report>\n</dfxml>", count)?;
     Ok(())
 }
 
@@ -659,6 +671,7 @@ mod tests {
                 manual_volume: None,
                 carve_formats: None,
                 dedup: false,
+                ..SessionOptions::default()
             },
         )
         .unwrap();

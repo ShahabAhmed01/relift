@@ -22,6 +22,10 @@ mode = "deep"                 # quick or deep
 include_live = false
 carve = false
 max_candidates = 1000000
+carve_formats = ["jpg", "png", "pdf"]  # optional; all when omitted
+dedup = false                 # skip duplicate carved content
+jobs = 1                      # worker threads for signature scan
+recursive_depth = 0           # container recursion levels; 0 disables
 
 [recover]
 verify = true
@@ -78,6 +82,8 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 | `--length <BYTES>` | Manual volume length in bytes (requires `--offset`) |
 | `--max-candidates <N>` | Stop after this many candidates (default: config value or 1,000,000) |
 | `--carve-format <FORMAT>` | Restrict carving to this format (repeatable); see `relift formats`. Overrides config `scan.carve_formats`. Default: all registered formats |
+| `--jobs <N>` | Worker threads for the signature scan (`1` is sequential). Default: config `scan.jobs` or `1`. |
+| `--recursive-depth <N>` | Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. `0` disables. Default: config `scan.recursive_depth` or `0`. |
 | `--json` | Machine-readable JSON output |
 
 **Examples:**
@@ -479,11 +485,12 @@ incomplete. Convert the input to a raw image before scanning.
 
 Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions `2024-11-05`, `2025-03-26`, and
-`2025-06-18`, and exposes fifteen tools: `relift_capabilities`,
+`2025-06-18`, and exposes twenty-two tools: `relift_capabilities`,
 `relift_devices`, `relift_doctor`, `relift_formats`, `relift_scan`,
 `relift_list`, `relift_session_info`, `relift_recover`, `relift_image`,
 `relift_partitions`, `relift_strings`, `relift_artifacts`, `relift_exif`,
-`relift_timeline`, and `relift_hash`.
+`relift_timeline`, `relift_hash`, `relift_fuzzy`, `relift_sqlite`,
+`relift_salvage`, `relift_entropy`, and `relift_winartifacts`.
 
 ```json
 {
@@ -505,6 +512,93 @@ Only `stdio` is implemented; `--transport tcp` exits with code 2.
 ### `relift self-update`
 
 This command is a status stub. It does not query or install releases.
+
+### `relift fuzzy`
+
+Compute or compare ssdeep/sdhash fuzzy hashes of a file. ssdeep output uses the
+canonical `fuzzy_hash_buf(..., 0)` format (no ELIMSEQ); comparison eliminates
+repeated sequences internally.
+
+```
+relift fuzzy <SOURCE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | File or device to hash |
+| `--json` | Machine-readable JSON output |
+| `--offset <BYTES>` | Byte offset within the source |
+| `--length <BYTES>` | Number of bytes to hash (default: to end of source) |
+| `--algorithm <ALGORITHM>` | `ssdeep` (default) or `sdhash` |
+| `--compare <DIGEST>` | Compare against this digest string instead of printing a new one |
+| `--against <FILE>` | Read candidate digests (one per line) and show the best matches |
+
+### `relift sqlite`
+
+Carve deleted rows from SQLite database files by parsing b-tree pages, freeblocks,
+and the freelist. Live rows are optional and off by default.
+
+```
+relift sqlite <SOURCE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | SQLite database file |
+| `--json` | Machine-readable JSON output |
+| `--live` | Include live (non-deleted) rows |
+| `--limit <N>` | Maximum records to print (0 means all) (default: 5) |
+
+### `relift salvage`
+
+Scan a ZIP archive for local headers and recover entries whose structure
+validates. Repaired output writes stored entries only.
+
+```
+relift salvage <SOURCE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | ZIP file to salvage |
+| `--dest <DIR>` | Write recovered entries to this directory |
+| `--zip` | Write a repaired ZIP (stored entries only) to `--dest` |
+| `--allow-bad-crc` | List entries even when CRC-32 does not match |
+| `--json` | Machine-readable JSON output |
+
+### `relift entropy`
+
+Analyze Shannon entropy across fixed-size blocks of a file and emit an optional
+HTML heatmap report.
+
+```
+relift entropy <SOURCE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | File to analyze |
+| `--json` | Machine-readable JSON output |
+| `--summary` | Print a compact text summary |
+| `--html <PATH>` | Write an HTML SVG heatmap report to this path |
+
+For image-file sources, `--html` may write the report beside the image. For
+raw-device sources, `--html` requires `--dest` on a different volume.
+
+### `relift win-artifacts`
+
+Carve Windows forensic artifacts from a raw volume or image: `$Recycle.Bin`
+`$I` files (v1 and v2) and `$UsnJrnl:$J` records (v2 and v3).
+
+```
+relift win-artifacts <SOURCE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | File or device to scan |
+| `--json` | Machine-readable JSON output |
+| `--min-year <YEAR>` | Reject FILETIME timestamps before this year (default: 1980) |
 
 ## Exit codes
 

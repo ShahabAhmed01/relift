@@ -105,12 +105,12 @@ pub enum SuperblockPosition {
 pub struct MdSuperblock {
     pub version: MdVersion,
     pub level: RaidLevel,
-    pub chunk_sectors: u64,      // chunk size in 512-byte sectors
-    pub chunk_bytes: u64,        // chunk size in bytes
+    pub chunk_sectors: u64, // chunk size in 512-byte sectors
+    pub chunk_bytes: u64,   // chunk size in bytes
     pub raid_disks: u32,
-    pub size_sectors: u64,       // used size of each component, sectors
-    pub data_offset_sectors: u64,// v1.x: data start (sectors) on this device
-    pub super_offset_sectors: u64,// v1.x: superblock start (sectors) on this device
+    pub size_sectors: u64,         // used size of each component, sectors
+    pub data_offset_sectors: u64,  // v1.x: data start (sectors) on this device
+    pub super_offset_sectors: u64, // v1.x: superblock start (sectors) on this device
     pub position: SuperblockPosition,
     pub set_uuid: [u8; 16],
     pub set_name: Option<String>,
@@ -129,18 +129,15 @@ impl MdSuperblock {
     pub fn array_size_bytes(&self) -> Option<u64> {
         let data_sectors = match self.version {
             MdVersion::V090 => self.size_sectors,
-            MdVersion::V1_0 | MdVersion::V1_1 | MdVersion::V1_2 => self
-                .data_offset_sectors
-                .saturating_add(self.size_sectors),
+            MdVersion::V1_0 | MdVersion::V1_1 | MdVersion::V1_2 => {
+                self.data_offset_sectors.saturating_add(self.size_sectors)
+            }
             MdVersion::Unknown => self.size_sectors,
         };
         let effective_disks: u64 = match self.level {
             RaidLevel::Linear | RaidLevel::Raid0 => self.raid_disks as u64,
             RaidLevel::Raid1 => 1,
-            RaidLevel::Raid4 | RaidLevel::Raid5 => self
-                .raid_disks
-                .saturating_sub(1)
-                .max(1) as u64,
+            RaidLevel::Raid4 | RaidLevel::Raid5 => self.raid_disks.saturating_sub(1).max(1) as u64,
             RaidLevel::Raid6 => self.raid_disks.saturating_sub(2).max(1) as u64,
             RaidLevel::Raid10 => self.raid_disks as u64 / 2,
         };
@@ -258,7 +255,9 @@ impl RaidSource {
         cancelled: Arc<AtomicBool>,
     ) -> Result<Self> {
         if members.is_empty() || members.len() < 2 {
-            return Err(Error::invalid("raid: blind assembly needs at least two members"));
+            return Err(Error::invalid(
+                "raid: blind assembly needs at least two members",
+            ));
         }
         let mut sources: Vec<Box<dyn ReadOnlySource>> = Vec::new();
         let mut paths: Vec<String> = Vec::new();
@@ -308,12 +307,7 @@ impl RaidSource {
 
     /// Read from the virtual array. RAID 5/6 parity reconstruction is applied
     /// transparently when a member is unreadable and rebuild was requested.
-    fn read_member(
-        &self,
-        member: usize,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<usize> {
+    fn read_member(&self, member: usize, offset: u64, buf: &mut [u8]) -> Result<usize> {
         if self.cancelled.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -340,10 +334,7 @@ impl ReadOnlySource for RaidSource {
     }
 
     fn sector_size(&self) -> u32 {
-        self.members
-            .first()
-            .map(|m| m.sector_size())
-            .unwrap_or(512)
+        self.members.first().map(|m| m.sector_size()).unwrap_or(512)
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -405,7 +396,11 @@ impl ReadOnlySource for RaidSource {
                 continue;
             }
             let take = ((member_len - data_offset).min(chunk - stripe_offset)).min(end - pos);
-            match self.read_member(member_slot, data_offset, &mut buf[done..done + take as usize]) {
+            match self.read_member(
+                member_slot,
+                data_offset,
+                &mut buf[done..done + take as usize],
+            ) {
                 Ok(n) if n > 0 => {
                     done += n;
                     pos += n as u64;
@@ -420,18 +415,16 @@ impl ReadOnlySource for RaidSource {
                 }
                 Err(e) => {
                     // Record the failure and attempt parity rebuild for 5/6.
-                    self
-                        .member_failures
-                        .lock()
-                        .unwrap()
-                        .push(MemberFailure {
-                            device: member_slot,
-                            offset: data_offset,
-                            len: (chunk - stripe_offset).min(end - pos),
-                            reason: e.to_string(),
-                        });
+                    self.member_failures.lock().unwrap().push(MemberFailure {
+                        device: member_slot,
+                        offset: data_offset,
+                        len: (chunk - stripe_offset).min(end - pos),
+                        reason: e.to_string(),
+                    });
                     if matches!(self.geometry.level, RaidLevel::Raid5 | RaidLevel::Raid6) {
-                        if let Some(rebuilt) = self.rebuild_stripe(stripe, stripe_offset, end - pos)? {
+                        if let Some(rebuilt) =
+                            self.rebuild_stripe(stripe, stripe_offset, end - pos)?
+                        {
                             let n = rebuilt.len().min(buf.len() - done);
                             buf[done..done + n].copy_from_slice(&rebuilt[..n]);
                             done += n;
@@ -472,7 +465,11 @@ impl ReadOnlySource for RaidSource {
                 "read-only virtual RAID {} assembled from {} member{}",
                 self.geometry.level as i32,
                 self.member_paths.len(),
-                if self.member_paths.len() == 1 { "" } else { "s" }
+                if self.member_paths.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
             )],
         }
     }
@@ -488,19 +485,29 @@ pub fn discover_superblocks(sources: &[Box<dyn ReadOnlySource>]) -> Result<Vec<S
         let mut candidates: Vec<u64> = Vec::new();
         candidates.push(0);
         candidates.push(4096);
-        if len > 4096 { candidates.push(len - 4096); }
-        if len > 65536 { candidates.push(len - 65536); }
+        if len > 4096 {
+            candidates.push(len - 4096);
+        }
+        if len > 65536 {
+            candidates.push(len - 65536);
+        }
         candidates.sort_unstable();
         candidates.dedup();
 
         for off in &candidates {
             let off = *off;
-            if off + 4 > len { continue; }
+            if off + 4 > len {
+                continue;
+            }
             let mut magic = [0u8; 4];
-            if src.read_at(off, &mut magic)? != 4 { continue; }
-            let magic_val = u32_le(&magic, 0)
-                .ok_or_else(|| Error::Corrupt("raid: truncated magic".into()))?;
-            if magic_val != MD_SB_MAGIC { continue; }
+            if src.read_at(off, &mut magic)? != 4 {
+                continue;
+            }
+            let magic_val =
+                u32_le(&magic, 0).ok_or_else(|| Error::Corrupt("raid: truncated magic".into()))?;
+            if magic_val != MD_SB_MAGIC {
+                continue;
+            }
             if let Some(sb) = parse_superblock(&**src, off, i, sources[i].to_string_clone())? {
                 hits.push(SuperblockHit {
                     device_index: i,
@@ -516,7 +523,8 @@ pub fn discover_superblocks(sources: &[Box<dyn ReadOnlySource>]) -> Result<Vec<S
     hits.sort_by(|a, b| {
         let pa = position_rank(&a.superblock.position);
         let pb = position_rank(&b.superblock.position);
-        pa.cmp(&pb).then_with(|| a.device_index.cmp(&b.device_index))
+        pa.cmp(&pb)
+            .then_with(|| a.device_index.cmp(&b.device_index))
     });
     Ok(hits)
 }
@@ -619,11 +627,13 @@ fn parse_v1x(
     let set_uuid = read_uuid(&h, 16);
     let mut set_name = [0i8; 32];
     for (i, b) in h[36..68].iter().enumerate() {
-        if i < set_name.len() { set_name[i] = *b as i8; }
+        if i < set_name.len() {
+            set_name[i] = *b as i8;
+        }
     }
-    let set_name = std::ffi::CStr::from_bytes_with_nul(
-        unsafe { std::slice::from_raw_parts(set_name.as_ptr() as *const u8, 32) },
-    )
+    let set_name = std::ffi::CStr::from_bytes_with_nul(unsafe {
+        std::slice::from_raw_parts(set_name.as_ptr() as *const u8, 32)
+    })
     .ok()
     .and_then(|c| c.to_str().ok())
     .map(|s| s.to_string());
@@ -651,7 +661,13 @@ fn parse_v1x(
     let dev_roles = parse_dev_roles(src, offset + roles_offset * SECTOR, max_dev)?;
 
     let geometry = MdSuperblock {
-        version: if offset == 0 { MdVersion::V1_1 } else if offset == 4096 { MdVersion::V1_2 } else { MdVersion::V1_0 },
+        version: if offset == 0 {
+            MdVersion::V1_1
+        } else if offset == 4096 {
+            MdVersion::V1_2
+        } else {
+            MdVersion::V1_0
+        },
         level: RaidLevel::from_u32(level_raw).unwrap_or(RaidLevel::Raid5),
         chunk_sectors: chunksize,
         chunk_bytes: chunksize * SECTOR,
@@ -680,14 +696,12 @@ fn read_uuid(h: &[u8], off: usize) -> [u8; 16] {
     u
 }
 
-fn parse_disk_roles(
-    src: &dyn ReadOnlySource,
-    offset: u64,
-    count: usize,
-) -> Result<Vec<i32>> {
+fn parse_disk_roles(src: &dyn ReadOnlySource, offset: u64, count: usize) -> Result<Vec<i32>> {
     let count = count.min(MAX_DEVICES);
     let mut roles = vec![0i32; count];
-    if count == 0 { return Ok(roles); }
+    if count == 0 {
+        return Ok(roles);
+    }
     let need = (count * 4).min(4096);
     let mut buf = vec![0u8; need];
     if src.read_at(offset, &mut buf)? == 0 {
@@ -701,15 +715,13 @@ fn parse_disk_roles(
     Ok(roles)
 }
 
-fn parse_dev_roles(
-    src: &dyn ReadOnlySource,
-    offset: u64,
-    max_dev: usize,
-) -> Result<Vec<i32>> {
+fn parse_dev_roles(src: &dyn ReadOnlySource, offset: u64, max_dev: usize) -> Result<Vec<i32>> {
     // v1.x dev_roles: 2 bytes per device, indexed by dev_number.
     let count = max_dev.min(MAX_DEVICES);
     let mut roles = vec![-1i32; count];
-    if count == 0 { return Ok(roles); }
+    if count == 0 {
+        return Ok(roles);
+    }
     let need = (count * 2).min(4096);
     let mut buf = vec![0u8; need];
     if src.read_at(offset, &mut buf)? == 0 {
@@ -830,8 +842,11 @@ impl RaidSource {
                 for slot in readable {
                     let data_offset = _stripe * chunk + _stripe_offset;
                     let member = &self.members[slot];
-                    if data_offset >= member.len() { continue; }
-                    let take = ((member.len() - data_offset).min(chunk - _stripe_offset)).min(_want);
+                    if data_offset >= member.len() {
+                        continue;
+                    }
+                    let take =
+                        ((member.len() - data_offset).min(chunk - _stripe_offset)).min(_want);
                     let mut buf = vec![0u8; take as usize];
                     match self.read_member(slot, data_offset, &mut buf) {
                         Ok(n) if n > 0 => {
@@ -843,7 +858,11 @@ impl RaidSource {
                         _ => {}
                     }
                 }
-                if any { Ok(Some(out)) } else { Ok(None) }
+                if any {
+                    Ok(Some(out))
+                } else {
+                    Ok(None)
+                }
             }
             _ => Ok(None),
         }
@@ -856,7 +875,13 @@ mod tests {
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
 
-    fn write_v11_superblock(path: &std::path::Path, level: u32, raid_disks: u32, chunk: u64, size_sectors: u64) {
+    fn write_v11_superblock(
+        path: &std::path::Path,
+        level: u32,
+        raid_disks: u32,
+        chunk: u64,
+        size_sectors: u64,
+    ) {
         let mut file = std::fs::File::create(path).unwrap();
         // 256-byte superblock at offset 0 (v1.1 position = start).
         let mut h = [0u8; 256];
@@ -868,7 +893,7 @@ mod tests {
         h[80..88].copy_from_slice(&size_sectors.to_le_bytes()); // size (sectors)
         h[88..92].copy_from_slice(&((chunk / SECTOR) as u32).to_le_bytes()); // chunksize (sectors)
         h[92..96].copy_from_slice(&raid_disks.to_le_bytes()); // raid_disks
-        // data_offset at 128, super_offset at 144 -> 0 (superblock at start)
+                                                              // data_offset at 128, super_offset at 144 -> 0 (superblock at start)
         h[128..136].copy_from_slice(&0u64.to_le_bytes()); // data_offset
         h[136..144].copy_from_slice(&size_sectors.to_le_bytes()); // data_size
         h[144..152].copy_from_slice(&0u64.to_le_bytes()); // super_offset
@@ -932,7 +957,10 @@ mod tests {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let raid = RaidSource::assemble_blind(
-            &[m0.to_string_lossy().to_string(), m1.to_string_lossy().to_string()],
+            &[
+                m0.to_string_lossy().to_string(),
+                m1.to_string_lossy().to_string(),
+            ],
             Some(RaidLevel::Raid0),
             Some(chunk),
             cancelled,

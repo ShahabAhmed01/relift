@@ -19,20 +19,25 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context};
 use relift_core::carve::{registered_format_count, registered_formats};
 use relift_core::devices::{doctor, list_devices};
+use relift_core::entropy::{self, EntropyOptions};
 use relift_core::exif;
 use relift_core::filter::CandidateFilter;
+use relift_core::fuzzy::{self, FuzzyAlgorithm};
 use relift_core::hash::{hash_file_with, HashAlgorithm};
 use relift_core::hashdb::HashDb;
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::partitions::read_partition_table;
 use relift_core::recover::{confidence_rank, run_recovery, RecoverOptions};
+use relift_core::salvage::{self, SalvageOptions};
 use relift_core::scan::{run_scan, ScanRequest};
 use relift_core::session::{load_header, CandidateReader, ManualVolume};
-use relift_core::source::{open_source, ReadOnlySource, SourceKind};
+use relift_core::source::{open_source, ReadOnlySource, SourceKind, WindowReader};
+use relift_core::sqlite::{self, SqliteOptions};
 use relift_core::timeline::{build_timeline, TimelineOptions};
 use relift_core::triage::{
     scan_artifacts, scan_strings, ArtifactKind, ArtifactOptions, StringsOptions,
 };
+use relift_core::winart::{self, WinArtifactOptions};
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde_json::{json, Value};
 
@@ -244,6 +249,11 @@ fn dispatch_tool(name: &str, args: &Value) -> anyhow::Result<Value> {
         "relift_hash" => tool_hash(args),
         "relift_identify" => tool_identify(args),
         "relift_triage" => tool_triage(args),
+        "relift_fuzzy" => tool_fuzzy(args),
+        "relift_sqlite" => tool_sqlite(args),
+        "relift_salvage" => tool_salvage(args),
+        "relift_entropy" => tool_entropy(args),
+        "relift_winartifacts" => tool_winartifacts(args),
         other => bail!("unknown tool {other:?}; call tools/list to discover available tools"),
     }
 }
@@ -295,6 +305,12 @@ fn tool_scan(args: &Value) -> anyhow::Result<Value> {
         relift_core::carve::parse_format_selection(&optional_str_array(args, "carve_formats")?)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     request.resume = optional_bool(args, "resume").unwrap_or(false);
+    request.jobs = optional_u64(args, "jobs")
+        .map(|v| v.clamp(1, 64) as usize)
+        .unwrap_or(1);
+    request.recursive_depth = optional_u64(args, "recursive_depth")
+        .map(|v| v.clamp(0, 10) as u32)
+        .unwrap_or(0);
     request.manual_volume = match (optional_str(args, "offset"), optional_str(args, "length")) {
         (Some(offset), Some(length)) => Some(ManualVolume {
             offset: parse_bytes(offset, "offset")?,
@@ -607,13 +623,149 @@ fn tool_hash(args: &Value) -> anyhow::Result<Value> {
     }))
 }
 
+fn mcp_window(src: &dyn ReadOnlySource, args: &Value) -> anyhow::Result<(u64, u64)> {
+    let offset = optional_str(args, "offset")
+        .map(|value| parse_bytes(value, "offset"))
+        .transpose()?
+        .unwrap_or(0);
+    if offset > src.len() {
+        bail!(
+            "offset {offset} is beyond the end of the source ({} bytes)",
+            src.len()
+        );
+    }
+    let length = optional_str(args, "length")
+        .map(|value| parse_bytes(value, "length"))
+        .transpose()?
+        .unwrap_or(src.len() - offset)
+        .min(src.len() - offset);
+    Ok((offset, length))
+}
+
+fn tool_fuzzy(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "fuzzy")?;
+    let name = optional_str(args, "algorithm").unwrap_or("ssdeep");
+    let algorithm = FuzzyAlgorithm::parse(name)
+        .ok_or_else(|| anyhow::anyhow!("unknown fuzzy algorithm {name:?}"))?;
+    let (offset, length) = mcp_window(&*src, args)?;
+    let mut reader = WindowReader::new(&*src, offset, length);
+    let digest = fuzzy::hash_reader(algorithm, &mut reader)?;
+    let score =
+        optional_str(args, "compare").map(|expected| fuzzy::compare(algorithm, &digest, expected));
+    Ok(json!({
+        "source": source,
+        "algorithm": algorithm.as_str(),
+        "offset": offset,
+        "length": length,
+        "digest": digest,
+        "score": score,
+    }))
+}
+
+fn tool_sqlite(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "sqlite")?;
+    let (offset, length) = mcp_window(&*src, args)?;
+    let options = SqliteOptions {
+        include_live: optional_bool(args, "include_live").unwrap_or(false),
+        include_schema: optional_bool(args, "include_schema").unwrap_or(false),
+        max_records: optional_u64(args, "max_records")
+            .unwrap_or(10_000)
+            .clamp(1, 1_000_000) as usize,
+        ..SqliteOptions::default()
+    };
+    let mut scan = sqlite::carve(&*src, offset, length, &options)?;
+    let tables = optional_str_array(args, "tables")?;
+    if !tables.is_empty() {
+        scan.records.retain(|record| {
+            record
+                .table
+                .as_ref()
+                .is_some_and(|table| tables.iter().any(|want| want.eq_ignore_ascii_case(table)))
+        });
+    }
+    let mut value = scan.to_json(&options);
+    value["source"] = json!(source);
+    Ok(value)
+}
+
+fn tool_salvage(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "salvage")?;
+    let (offset, length) = mcp_window(&*src, args)?;
+    let options = SalvageOptions {
+        max_entry_bytes: optional_str(args, "max_entry_bytes")
+            .map(|value| parse_bytes(value, "max_entry_bytes"))
+            .transpose()?
+            .unwrap_or(32 * 1024 * 1024) as usize,
+        require_crc: optional_bool(args, "require_crc").unwrap_or(true),
+        max_entries: optional_u64(args, "max_entries")
+            .unwrap_or(1000)
+            .clamp(1, 10_000) as usize,
+    };
+    let report = salvage::salvage_zip(&*src, offset, length, &options)?;
+    let mut value = report.to_json();
+    value["source"] = json!(source);
+    value["note"] = json!(
+        "Listing only. Use the CLI `relift salvage --dest DIR` to write recovered entries after \
+         destination validation."
+    );
+    Ok(value)
+}
+
+fn tool_entropy(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "entropy")?;
+    let (offset, length) = mcp_window(&*src, args)?;
+    let options = EntropyOptions {
+        block_size: optional_u64(args, "block_size")
+            .unwrap_or(4096)
+            .clamp(512, 1024 * 1024) as usize,
+        max_blocks: optional_u64(args, "max_blocks")
+            .unwrap_or(65_536)
+            .clamp(1, 1_000_000) as usize,
+        ..EntropyOptions::default()
+    };
+    let map = entropy::analyze(&*src, offset, length, &options)?;
+    let mut value = map.to_json();
+    if !optional_bool(args, "include_blocks").unwrap_or(false) {
+        value["blocks"] = json!([]);
+        value["blocks_omitted"] = json!(map.blocks.len());
+    }
+    value["source"] = json!(source);
+    Ok(value)
+}
+
+fn tool_winartifacts(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_source(source)?;
+    gate_raw_device(src.as_ref(), args, "winartifacts")?;
+    let (offset, length) = mcp_window(&*src, args)?;
+    let options = WinArtifactOptions {
+        max_records: optional_u64(args, "max_records")
+            .unwrap_or(10_000)
+            .clamp(1, 1_000_000) as usize,
+        min_year: optional_u64(args, "min_year").unwrap_or(1980) as i64,
+        max_year: optional_u64(args, "max_year").unwrap_or(2200) as i64,
+    };
+    let scan = winart::scan(&*src, offset, length, &options)?;
+    let mut value = scan.to_json();
+    value["source"] = json!(source);
+    Ok(value)
+}
+
 fn tool_identify(args: &Value) -> anyhow::Result<Value> {
     use relift_core::carve::{scan_volume, CarveOptions};
     use relift_core::fs::VolumeRef;
     use relift_core::source::{FileSource, ReadOnlySource};
     use std::collections::HashMap;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     let paths = optional_str_array(args, "paths")?;
     if paths.is_empty() {
@@ -621,8 +773,7 @@ fn tool_identify(args: &Value) -> anyhow::Result<Value> {
     }
     let mut results = Vec::new();
     for path in paths {
-        let buf = std::fs::read(&path)
-            .with_context(|| format!("could not read {}", path))?;
+        let buf = std::fs::read(&path).with_context(|| format!("could not read {}", path))?;
         let identified = identify_mcp_bytes(&buf);
         results.push(serde_json::json!({
             "path": path,
@@ -685,7 +836,10 @@ fn tool_triage(args: &Value) -> anyhow::Result<Value> {
         }
 
         let digest = sha256_bytes(&buf);
-        duplicates.entry(digest).or_default().push(path.display().to_string());
+        duplicates
+            .entry(digest)
+            .or_default()
+            .push(path.display().to_string());
     }
 
     let duplicate_groups: Vec<Vec<String>> = duplicates
@@ -708,8 +862,8 @@ fn identify_mcp_bytes(buf: &[u8]) -> IdentifiedMcp {
     use relift_core::carve::{scan_volume, CarveOptions};
     use relift_core::fs::VolumeRef;
     use relift_core::source::{FileSource, ReadOnlySource};
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     let tmp = std::env::temp_dir().join(format!("relift-identify-mcp-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
@@ -730,6 +884,10 @@ fn identify_mcp_bytes(buf: &[u8]) -> IdentifiedMcp {
         block_size: 512,
         block_offset: 0,
         dedup: false,
+        jobs: 1,
+        recursive_depth: 0,
+        embed_max_bytes: 32 * 1024 * 1024,
+        extract_dir: None,
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};
@@ -774,35 +932,37 @@ impl IdentifiedMcp {
 fn category_from_format(format: &str) -> String {
     let lower = format.to_ascii_lowercase();
     match lower.as_str() {
-        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "heic" | "avif" | "tga" | "pcx" |
-        "pbm" | "pgm" | "ppm" | "ico" | "icns" | "cur" | "emf" | "wmf" | "cdr" | "ai" |
-        "eps" | "ps" | "indd" | "xcf" | "psd" | "kra" | "afd" | "mng" | "jng" | "ras" |
-        "jp2" | "j2k" | "glb" | "usdc" | "ani" | "ktx" | "qoi" | "ff" | "ktx2" | "astc" |
-        "pvr" | "blp" | "tif" | "cr2" | "nef" | "arw" | "dng" | "rwl" | "pef" | "3fr" |
-        "bay" | "cap" | "cs1" | "dcr" | "dcs" | "k25" | "kdc" | "mdc" | "mos" | "nrw" |
-        "ptx" | "pxn" | "r3d" | "raw" | "sr2" | "srw" | "dds" | "exr" => "image".to_string(),
-        "pdf" | "djvu" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" |
-        "pub" | "wpd" | "wps" | "xlr" | "mdb" | "accdb" | "one" | "pages" | "numbers" |
-        "key" | "fb2" | "tex" | "lyx" => "document".to_string(),
-        "zip" | "7z" | "rar" | "rar5" | "gz" | "bz2" | "xz" | "zst" | "tar" | "cab" |
-        "ace" | "arj" | "lzh" | "lzo" | "par2" | "rpm" | "xar" | "deb" | "bkf" | "arc" |
-        "zoo" | "wim" | "lz4" | "ar" | "cpio" | "avro" | "pak" | "zim" | "unity3d" | "vpk" |
-        "pck" | "gguf" => "archive".to_string(),
-        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "exr" |
-        "hdr" | "asf" | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" =>
-            "video".to_string(),
-        "mp3" | "wav" | "ogg" | "flac" | "amr" | "aac" | "m4a" | "wma" | "aiff" | "au" |
-        "mid" | "it" | "xm" | "s3m" | "mod" | "ape" | "voc" | "shn" | "spx" | "wv" |
-        "tta" | "rf64" | "sf2" | "qoa" => "audio".to_string(),
-        "exe" | "dll" | "sys" | "com" | "macho" | "class" | "dex" | "pdb" | "psexe" =>
-            "executable".to_string(),
+        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "heic" | "avif" | "tga" | "pcx"
+        | "pbm" | "pgm" | "ppm" | "ico" | "icns" | "cur" | "emf" | "wmf" | "cdr" | "ai" | "eps"
+        | "ps" | "indd" | "xcf" | "psd" | "kra" | "afd" | "mng" | "jng" | "ras" | "jp2" | "j2k"
+        | "glb" | "usdc" | "ani" | "ktx" | "qoi" | "ff" | "ktx2" | "astc" | "pvr" | "blp"
+        | "tif" | "cr2" | "nef" | "arw" | "dng" | "rwl" | "pef" | "3fr" | "bay" | "cap" | "cs1"
+        | "dcr" | "dcs" | "k25" | "kdc" | "mdc" | "mos" | "nrw" | "ptx" | "pxn" | "r3d" | "raw"
+        | "sr2" | "srw" | "dds" | "exr" => "image".to_string(),
+        "pdf" | "djvu" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pub"
+        | "wpd" | "wps" | "xlr" | "mdb" | "accdb" | "one" | "pages" | "numbers" | "key" | "fb2"
+        | "tex" | "lyx" => "document".to_string(),
+        "zip" | "7z" | "rar" | "rar5" | "gz" | "bz2" | "xz" | "zst" | "tar" | "cab" | "ace"
+        | "arj" | "lzh" | "lzo" | "par2" | "rpm" | "xar" | "deb" | "bkf" | "arc" | "zoo"
+        | "wim" | "lz4" | "ar" | "cpio" | "avro" | "pak" | "zim" | "unity3d" | "vpk" | "pck"
+        | "gguf" => "archive".to_string(),
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "exr" | "hdr"
+        | "asf" | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" => {
+            "video".to_string()
+        }
+        "mp3" | "wav" | "ogg" | "flac" | "amr" | "aac" | "m4a" | "wma" | "aiff" | "au" | "mid"
+        | "it" | "xm" | "s3m" | "mod" | "ape" | "voc" | "shn" | "spx" | "wv" | "tta" | "rf64"
+        | "sf2" | "qoa" => "audio".to_string(),
+        "exe" | "dll" | "sys" | "com" | "macho" | "class" | "dex" | "pdb" | "psexe" => {
+            "executable".to_string()
+        }
         "ttf" | "otf" | "woff" | "woff2" | "pfb" | "pcf" => "font".to_string(),
         "sqlite" | "mdf" | "ldf" | "ibd" | "dbf" | "cdx" | "fpt" | "par" => "database".to_string(),
         "ost" | "dbx" | "msg" | "nsf" | "mbx" | "eml" | "pst" => "email".to_string(),
-        "e01" | "gho" | "dar" | "vhd" | "vhdx" | "vmdk" | "qcow" | "qcow2" | "vdi" |
-        "dmg" | "iso" | "squashfs" | "erofs" | "romfs" | "cramfs" | "jfs" | "befs" |
-        "ufs" | "hfsplus" | "reiserfs" | "uimage" | "dtb" | "trx" | "simg" | "npy" | "h5" |
-        "hdf5" | "md2" => "system".to_string(),
+        "e01" | "gho" | "dar" | "vhd" | "vhdx" | "vmdk" | "qcow" | "qcow2" | "vdi" | "dmg"
+        | "iso" | "squashfs" | "erofs" | "romfs" | "cramfs" | "jfs" | "befs" | "ufs"
+        | "hfsplus" | "reiserfs" | "uimage" | "dtb" | "trx" | "simg" | "npy" | "h5" | "hdf5"
+        | "md2" => "system".to_string(),
         _ => "unknown".to_string(),
     }
 }
@@ -952,6 +1112,8 @@ fn tool_definitions() -> Vec<Value> {
                     "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length." },
                     "length": { "type": "string", "description": "Manual volume length, for example 512MiB. Requires offset." },
                     "resume": { "type": "boolean", "default": false },
+                    "jobs": { "type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Worker threads for the signature scan." },
+                    "recursive_depth": { "type": "integer", "minimum": 0, "maximum": 10, "default": 0, "description": "Container nesting levels descended during carving." },
                     "allow_raw_device": { "type": "boolean", "default": false, "description": "Required for a raw device, after human confirmation." }
                 },
                 "required": ["source", "session"],
@@ -1150,6 +1312,96 @@ fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             }),
         ),
+        tool(
+            "relift_fuzzy",
+            "Compute an ssdeep or sdhash-style fuzzy hash of a source window, or compare it with a known digest. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "description": "Byte offset, for example 1MiB." },
+                    "length": { "type": "string", "description": "Byte length; omit for the rest of the source." },
+                    "algorithm": { "type": "string", "enum": ["ssdeep", "sdhash"], "default": "ssdeep" },
+                    "compare": { "type": "string", "description": "Digest to compare against; returns a 0-100 score." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_sqlite",
+            "Carve deleted rows from SQLite databases in a source window (freeblocks, page gaps, freelist pages). Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string" },
+                    "length": { "type": "string" },
+                    "include_live": { "type": "boolean", "default": false },
+                    "include_schema": { "type": "boolean", "default": false },
+                    "tables": { "type": "array", "items": { "type": "string" } },
+                    "max_records": { "type": "integer", "minimum": 1, "default": 10000 },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_salvage",
+            "List recoverable entries from a damaged ZIP by scanning local file headers and verifying CRC-32. Read-only; writing requires the CLI --dest flow.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string" },
+                    "length": { "type": "string" },
+                    "max_entry_bytes": { "type": "string", "default": "32M" },
+                    "require_crc": { "type": "boolean", "default": true },
+                    "max_entries": { "type": "integer", "minimum": 1, "default": 1000 },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_entropy",
+            "Map block-level Shannon entropy to find compressed/encrypted, text-like and zero-filled regions. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string" },
+                    "length": { "type": "string" },
+                    "block_size": { "type": "integer", "minimum": 512, "default": 4096 },
+                    "max_blocks": { "type": "integer", "minimum": 1, "default": 65536 },
+                    "include_blocks": { "type": "boolean", "default": false },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_winartifacts",
+            "Carve Windows deletion artifacts: $Recycle.Bin $I records and $UsnJrnl:$J USN records. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string" },
+                    "length": { "type": "string" },
+                    "min_year": { "type": "integer", "default": 1980 },
+                    "max_year": { "type": "integer", "default": 2200 },
+                    "max_records": { "type": "integer", "minimum": 1, "default": 10000 },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
     ]
 }
 
@@ -1236,6 +1488,11 @@ mod tests {
             "relift_hash",
             "relift_identify",
             "relift_triage",
+            "relift_fuzzy",
+            "relift_sqlite",
+            "relift_salvage",
+            "relift_entropy",
+            "relift_winartifacts",
         ] {
             assert!(
                 names.contains(&expected.to_string()),

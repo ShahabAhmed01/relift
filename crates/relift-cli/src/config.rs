@@ -36,6 +36,10 @@ pub struct ScanConfig {
     pub carve_formats: Option<Vec<String>>,
     /// Skip carved candidates whose content SHA-256 was already emitted.
     pub dedup: Option<bool>,
+    /// Worker threads used for the signature scan; `0` and `1` are sequential.
+    pub jobs: Option<usize>,
+    /// Container nesting levels descended during carving; `0` disables.
+    pub recursive_depth: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

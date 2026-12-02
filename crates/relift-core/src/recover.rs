@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -277,6 +277,7 @@ pub fn run_recovery(
             })?;
             let outcome = recover_one(
                 src,
+                session_dir,
                 &dest,
                 destination_root,
                 &candidate,
@@ -408,6 +409,7 @@ pub fn confidence_rank(label: ConfidenceLabel) -> u8 {
 
 fn recover_one(
     src: &dyn ReadOnlySource,
+    session_dir: &Path,
     root_path: &Path,
     root: &DestinationDirectory,
     candidate: &Candidate,
@@ -431,7 +433,7 @@ fn recover_one(
             cancelled,
             size: candidate.size,
         };
-        write_data(src, &mut ctx, &candidate.data)
+        write_data(src, session_dir, &mut ctx, &candidate.data)
     };
 
     let mut note = None;
@@ -558,7 +560,41 @@ impl CopyCtx<'_> {
     }
 }
 
-fn write_data(src: &dyn ReadOnlySource, ctx: &mut CopyCtx, data: &DataLocation) -> Result<()> {
+/// Validate a session-relative extracted-member path.
+///
+/// Recursive carving writes members under `embedded/`; a session file is
+/// untrusted input, so anything that could escape the session directory is
+/// rejected instead of joined.
+fn safe_extracted_path(path: &str) -> Result<PathBuf> {
+    let candidate = Path::new(path);
+    if candidate.is_absolute() {
+        return Err(Error::invalid(format!(
+            "extracted member path {path:?} must be relative"
+        )));
+    }
+    let mut out = PathBuf::new();
+    for component in candidate.components() {
+        match component {
+            std::path::Component::Normal(part) => out.push(part),
+            _ => {
+                return Err(Error::invalid(format!(
+                    "extracted member path {path:?} contains a traversal component"
+                )))
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(Error::invalid("extracted member path is empty"));
+    }
+    Ok(out)
+}
+
+fn write_data(
+    src: &dyn ReadOnlySource,
+    session_dir: &Path,
+    ctx: &mut CopyCtx,
+    data: &DataLocation,
+) -> Result<()> {
     match data {
         DataLocation::Extents { extents } => {
             for extent in extents {
@@ -594,6 +630,43 @@ fn write_data(src: &dyn ReadOnlySource, ctx: &mut CopyCtx, data: &DataLocation) 
         }
         DataLocation::Raw { offset, length } => {
             copy_extent(src, ctx, *offset, *length)?;
+        }
+        DataLocation::Extracted { path, length } => {
+            let safe = safe_extracted_path(path)?;
+            let full = session_dir.join(safe);
+            let mut file = File::open(&full).map_err(|e| {
+                Error::Other(format!(
+                    "extracted container member {} is missing or unreadable: {e}",
+                    full.display()
+                ))
+            })?;
+            let want = (*length).min(ctx.size);
+            let mut buf = vec![0u8; COPY_CHUNK];
+            let mut left = want;
+            while left > 0 && *ctx.written < ctx.size {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                let take = left.min(buf.len() as u64).min(ctx.size - *ctx.written) as usize;
+                let n = file.read(&mut buf[..take]).map_err(|e| Error::Io {
+                    offset: 0,
+                    source: e,
+                })?;
+                if n == 0 {
+                    return Err(Error::UnexpectedEof {
+                        offset: *ctx.written,
+                        wanted: take,
+                        got: 0,
+                    });
+                }
+                ctx.out.write_all(&buf[..n]).map_err(|e| Error::Io {
+                    offset: 0,
+                    source: e,
+                })?;
+                ctx.hasher.update(&buf[..n]);
+                *ctx.written += n as u64;
+                left -= n as u64;
+            }
         }
         DataLocation::None => {}
     }
@@ -794,6 +867,7 @@ mod tests {
                 manual_volume: None,
                 carve_formats: None,
                 dedup: false,
+                ..SessionOptions::default()
             },
         )
         .unwrap();
@@ -889,6 +963,7 @@ mod tests {
                 manual_volume: None,
                 carve_formats: None,
                 dedup: false,
+                ..SessionOptions::default()
             },
         )
         .unwrap();

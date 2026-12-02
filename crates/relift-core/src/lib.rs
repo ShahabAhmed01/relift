@@ -12,11 +12,13 @@
 pub mod candidate;
 pub mod carve;
 pub mod devices;
+pub mod entropy;
 pub mod error;
 pub mod ewf;
 pub mod exif;
 pub mod filter;
 pub mod fs;
+pub mod fuzzy;
 pub mod hash;
 pub mod hashdb;
 pub mod imaging;
@@ -27,13 +29,16 @@ pub mod recover;
 pub mod report;
 pub mod rescue;
 pub mod safety;
+pub mod salvage;
 pub mod scan;
 pub mod session;
 pub mod source;
+pub mod sqlite;
 pub mod timeline;
 pub mod triage;
 pub mod util;
 pub mod virtual_disk;
+pub mod winart;
 
 pub use candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, Extent, RecoveryMethod,
@@ -44,7 +49,7 @@ pub use partitions::{
     read_partition_table, repair_partition_table, scan_lost_partitions, PartitionScheme,
     PartitionTable, Volume,
 };
-pub use source::{FileSource, ReadOnlySource, SourceIdentity};
+pub use source::{BufferSource, FileSource, ReadOnlySource, SourceIdentity, WindowReader};
 pub use virtual_disk::{
     open_forensic_image, open_virtual_disk, open_virtual_disk_chain, VirtualDiskFormat,
     VirtualDiskInfo, VirtualDiskReader,

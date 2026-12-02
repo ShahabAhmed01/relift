@@ -12,8 +12,9 @@ deliberate, and tracked.
 - Compression (LZ77) and EFS: not decoded; reported as unsupported when
   encountered.
 - `$UsnJrnl`: journal not replayed.
-- `$I30` directory-index slack and `$Recycle.Bin` metadata are not parsed as
-  separate sources.
+- `$I30` directory-index slack is not parsed as a separate source. `$Recycle.Bin`
+  `$I` files (v1 and v2) and `$UsnJrnl:$J` records (v2 and v3) are carved by the
+  dedicated `relift win-artifacts` command instead.
 
 ### ext2/3/4
 - Inline data larger than the inode body (>60 bytes): not implemented.
@@ -35,6 +36,7 @@ deliberate, and tracked.
 - ZIP64 is now a dedicated registered format (`zip64`) with an end-of-central-directory validator (fixes the previous gap where it shared the ZIP validator only).
 - Every emitted carve must pass a structural validator; unvalidated carves are
   never emitted.
+- Recursive/decompression carving is implemented: `relift scan --recursive-depth N` descends into ZIP, gzip, and tar containers up to N levels, extracting members to the session's `embedded/` directory and emitting them as carved candidates. Parallel signature scanning is implemented via `--jobs N` (default 1). Both are configurable under `[scan]` in `relift.toml` (`jobs`, `recursive_depth`, `embed_max_bytes`).
 
 ## Triage gaps
 
