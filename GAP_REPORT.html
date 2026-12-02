@@ -224,9 +224,21 @@ never emitted.</li>
 <ul>
 <li><code>relift strings</code> streams ASCII and UTF-16LE strings with absolute byte
 offsets and spans block boundaries without unbounded memory growth.</li>
-<li><code>relift artifacts</code> extracts unique indicators (email, URL/domain, IPv4, MAC,
-credit card with Luhn validation, Bitcoin address, AWS/Google API keys,
-private keys, JWTs) with first-occurrence offset and occurrence count.</li>
+<li><code>relift artifacts</code> extracts 18 unique indicator kinds (email, URL, domain,
+IPv4, MAC address, phone number, US SSN, IBAN, credit card with Luhn
+validation, Bitcoin address, AWS/Google API keys, private keys, JWTs,
+cookies, USB VID:PID, base64 blobs, CVE IDs) with first-occurrence offset,
+canonicalized value, and occurrence count. Canonicalization de-duplicates the
+same indicator found in different casing or spacing. IBANs are validated with
+the mod-97 algorithm; SSNs reject reserved area/group/serial values.</li>
+<li><code>relift artifacts --histogram --top N</code> emits a bulk_extractor-style
+histogram: per-kind unique/occurrence totals plus the N most frequent values
+globally.</li>
+<li><code>relift artifacts --wordlist --out-dir DIR</code> builds a word frequency list over
+the same streamed strings (alphanumeric runs, optional lowercase folding,
+configurable min/max length and cap) and writes <code>wordlist.txt</code>.</li>
+<li><code>relift artifacts --out-dir DIR</code> additionally writes <code>artifacts.json</code>,
+<code>histogram.txt</code>, and <code>wordlist.txt</code> for the requested sections.</li>
 <li><code>relift exif</code> reads JPEG/TIFF EXIF (make, model, orientation, capture
 datetime, pixel dimensions, GPS coordinates) and attaches provenance notes to
 carved JPEGs/TIFFs during signature carving.</li>
@@ -235,6 +247,22 @@ proportional to attacker-supplied counts.</li>
 <li>Keyword/string search across whole volumes is available via <code>relift strings</code>;
 dedicated artifact scanners (email, URL, IPv4, credit card, BTC, keys) are
 available via <code>relift artifacts</code>.</li>
+</ul>
+<h2 id="boot-sector-redundancy-gaps-closed"><a class="header" href="#boot-sector-redundancy-gaps-closed">Boot-sector redundancy gaps (closed)</a></h2>
+<ul>
+<li><code>relift fs-check</code> inspects every documented redundant boot-sector / superblock
+copy read-only and reports which are intact: FAT32 backup boot sector (sector
+6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), and NTFS
+<code>$MFTMirr</code> (from the boot sector's declared LCN). No media is ever written;
+repair planning remains out of scope (Relift recovers only to a separate
+destination).</li>
+</ul>
+<h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
+<ul>
+<li><code>relift partitions-scan --deep --session DIR</code> deep-scans each signature-found
+partition range into its own <code>{session}/lost-NN</code> sub-session, exactly like
+<code>relift scan --offset/--length</code>. With <code>--carve</code> it also carves each range.
+Table repair remains out of scope (no in-place writes).</li>
 </ul>
 <h2 id="timeline-gaps"><a class="header" href="#timeline-gaps">Timeline gaps</a></h2>
 <ul>

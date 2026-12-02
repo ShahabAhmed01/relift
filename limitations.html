@@ -228,13 +228,13 @@ find content on the underlying bytes.</li>
 <h2 id="carving"><a class="header" href="#carving">Carving</a></h2>
 <h3 id="formats-without-a-dedicated-validator"><a class="header" href="#formats-without-a-dedicated-validator">Formats without a dedicated validator</a></h3>
 <ul>
-<li>ZIP64: shares the <code>PK\x03\x04</code> local-header magic with ZIP and is validated by
-the existing ZIP validator rather than a separate carver. A dedicated ZIP64
-end-of-central-directory validator is not yet implemented.</li>
+<li>ZIP64 shares the <code>PK\x03\x04</code> local-header magic with ZIP and has a
+dedicated end-of-central-directory validator (<code>validate_zip64</code>), so it is
+emitted as <code>zip64</code> rather than masked by ZIP.</li>
+<li>Marker-only entries in the registry do not emit candidates; every emitted
+carve must pass its format-specific validator. Validator coverage and
+maturity vary by format.</li>
 </ul>
-<p>The registry also contains marker-only entries that do not emit candidates.
-Available validators must accept the structure before any carve is emitted;
-validator coverage and maturity vary by format.</p>
 <h3 id="fragmentation"><a class="header" href="#fragmentation">Fragmentation</a></h3>
 <ul>
 <li>Bifragment gap carving is not implemented for most formats.</li>
@@ -303,13 +303,27 @@ fingerprint. Raw-device identity must also match; scans fail early when the
 operating system cannot provide an identifier. Image paths may move if the
 underlying image identity is unchanged.</li>
 </ul>
-<h2 id="performance"><a class="header" href="#performance">Performance</a></h2>
+<h2 id="boot-sector-redundancy-fs-check"><a class="header" href="#boot-sector-redundancy-fs-check">Boot-sector redundancy (<code>fs-check</code>)</a></h2>
 <ul>
-<li>No published benchmark results exist yet. Run <code>cargo bench -p relift-bench</code>
-on your hardware and record the environment described in
-<code>docs/benches/METHODOLOGY.md</code>.</li>
-<li>Carving is single-pass and bounded-memory; very large images are processed
-incrementally rather than mapped whole.</li>
+<li><code>fs-check</code> only inspects the documented redundant copies: FAT32 backup boot
+sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
+(sector 12), and NTFS <code>$MFTMirr</code> (from the boot sector's declared LCN). It is
+read-only and never repairs media. Filesystems without a documented redundant
+copy (e.g. NTFS boot sector itself beyond the <code>$MFTMirr</code> location) report only
+the primary.</li>
+<li>An &quot;intact&quot; copy means the signature and structural markers are present; it
+does not guarantee the filesystem is fully consistent or recoverable.</li>
+</ul>
+<h2 id="lost-partition-deep-scan-partitions-scan---deep"><a class="header" href="#lost-partition-deep-scan-partitions-scan---deep">Lost-partition deep scan (<code>partitions-scan --deep</code>)</a></h2>
+<ul>
+<li>Ranges are estimates from signature matching, not a repaired partition table.
+No MBR/GPT/APM is ever written back to media.</li>
+<li>Deep sub-sessions scan each range independently; overlapping or adjacent
+ranges are not merged beyond the initial lost-partition scan deduplication.</li>
+<li>Recovery-chance scoring (FAT/exFAT/ext) is probabilistic: a cluster or block
+marked free by the allocation metadata may still have been overwritten by a
+later write, and a cluster marked allocated may belong to slack that was never
+reused. Scores are a guide, not a guarantee.</li>
 </ul>
 
                     </main>

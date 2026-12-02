@@ -546,6 +546,15 @@ table. <code>--session</code> writes a catalog-only session and does not scan fi
 <pre><code class="language-sh">relift partitions image.dd --probe
 relift partitions-scan image.dd --max-bytes 500G --session ./partition-catalog
 </code></pre>
+<p>Add <code>--deep --session DIR</code> to deep-scan each found range into its own
+<code>{session}/lost-NN</code> sub-session (read-only), exactly like <code>relift scan --offset/--length</code>. With <code>--carve</code> each range is also carved; <code>--carve-format</code>
+restricts formats:</p>
+<pre><code class="language-sh">relift partitions-scan image.dd --max-bytes 500G --session ./partition-catalog \
+  --deep --carve --carve-format jpg --carve-format pdf
+# Then:
+relift list ./partition-catalog/lost-01 --filter 'ext:jpg,pdf'
+relift recover ./partition-catalog/lost-01 --dest ./out --dry-run
+</code></pre>
 <h3 id="relift-strings"><a class="header" href="#relift-strings"><code>relift strings</code></a></h3>
 <p>Stream printable ASCII and UTF-16LE strings from an image or raw device with
 absolute byte offsets. Read-only.</p>
@@ -565,12 +574,16 @@ relift strings image.dd --utf16_only --offset 1MiB --length 512MiB
 </tbody></table>
 </div>
 <h3 id="relift-artifacts"><a class="header" href="#relift-artifacts"><code>relift artifacts</code></a></h3>
-<p>Extract unique indicators — email addresses, URLs, IPv4 addresses, MAC
-addresses, payment-card numbers (Luhn-validated), Bitcoin addresses, AWS and
-Google API keys, private keys, and JWTs — each with its first-occurrence offset
-and occurrence count. Read-only.</p>
+<p>Extract unique indicators — email addresses, URLs, domains, IPv4 addresses, MAC
+addresses, phone numbers, US SSNs, IBANs, payment-card numbers (Luhn-validated),
+Bitcoin addresses, AWS and Google API keys, private keys, JWTs, cookies, USB
+VID:PID pairs, base64 blobs, and CVE IDs — each with its canonicalized value,
+first-occurrence offset, and occurrence count. Read-only.</p>
+<p>Values are canonicalized so the same indicator found in different casing or
+spacing de-duplicates to one entry; IBANs are validated with the mod-97
+algorithm and SSNs reject reserved area/group/serial values.</p>
 <pre><code class="language-sh">relift artifacts image.dd --type email,url,credit_card --limit 500
-relift artifacts image.dd --min-length 8
+relift artifacts image.dd --min-length 8 --type ssn,iban,phone
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
@@ -579,10 +592,40 @@ relift artifacts image.dd --min-length 8
 <tr><td><code>--type &lt;KIND&gt;</code></td><td>Artifact kind to extract (repeatable or comma-separated); omit for all</td></tr>
 <tr><td><code>--min-length &lt;N&gt;</code></td><td>Minimum string length considered (default: 4)</td></tr>
 <tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum unique artifacts to keep (default: 10,000)</td></tr>
+<tr><td><code>--histogram</code></td><td>Also print a bulk_extractor-style per-kind histogram and top values</td></tr>
+<tr><td><code>--top &lt;N&gt;</code></td><td>How many top values the histogram keeps (default: 100)</td></tr>
+<tr><td><code>--wordlist</code></td><td>Also build a word frequency list over the same strings</td></tr>
+<tr><td><code>--word-min &lt;N&gt;</code></td><td>Minimum word length for --wordlist (default: 4)</td></tr>
+<tr><td><code>--word-max &lt;N&gt;</code></td><td>Maximum word length for --wordlist (default: 64)</td></tr>
+<tr><td><code>--word-limit &lt;N&gt;</code></td><td>Maximum unique words kept (default: 10,000; 0 = 100k cap)</td></tr>
+<tr><td><code>--word-lowercase</code></td><td>Fold wordlist words to lowercase before counting</td></tr>
+<tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>Write artifacts.json, histogram.txt, and wordlist.txt here</td></tr>
 </tbody></table>
 </div>
-<p>Known kinds: <code>email</code>, <code>url</code>, <code>ipv4</code>, <code>mac_address</code>, <code>credit_card</code>,
-<code>bitcoin_address</code>, <code>aws_access_key</code>, <code>google_api_key</code>, <code>private_key</code>, <code>jwt</code>.</p>
+<p>Known kinds: <code>email</code>, <code>url</code>, <code>domain</code>, <code>ipv4</code>, <code>mac_address</code>, <code>phone</code>, <code>ssn</code>,
+<code>iban</code>, <code>credit_card</code>, <code>bitcoin_address</code>, <code>aws_access_key</code>, <code>google_api_key</code>,
+<code>private_key</code>, <code>jwt</code>, <code>cookie</code>, <code>usb</code>, <code>base64</code>, <code>cve</code>.</p>
+<p>When <code>--histogram</code> is given without an explicit <code>--limit</code>, the limit is raised
+to 250,000 so the histogram covers the whole volume rather than just the first
+10,000 hits.</p>
+<h3 id="relift-fs-check"><a class="header" href="#relift-fs-check"><code>relift fs-check</code></a></h3>
+<p>Inspect every documented redundant boot-sector / superblock copy read-only and
+report which are intact. Nothing is ever written to media; repair planning
+remains out of scope (Relift recovers only to a separate destination).</p>
+<p>Currently checked: FAT32 primary + backup boot sector (sector 6) + backup
+FSInfo (sector 7); exFAT primary + backup boot region (sector 12); NTFS
+<code>$MFTMirr</code> (from the boot sector's declared LCN).</p>
+<pre><code class="language-sh">relift fs-check image.dd
+relift fs-check /dev/sdX1 --volume 2 --json
+relift fs-check image.dd --offset 0 --length 100M
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start the volume at this byte offset (requires <code>--length</code>)</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Volume length in bytes (requires <code>--offset</code>)</td></tr>
+<tr><td><code>--volume &lt;INDEX&gt;</code></td><td>Volume index to check (requires a partitioned source)</td></tr>
+</tbody></table>
+</div>
 <h3 id="relift-hex"><a class="header" href="#relift-hex"><code>relift hex</code></a></h3>
 <p>Hex-dump a byte range of an image or device, capped at 16 MiB per invocation.</p>
 <pre><code class="language-sh">relift hex image.dd --offset 0 --length 256
@@ -1406,13 +1449,13 @@ find content on the underlying bytes.</li>
 <h2 id="carving"><a class="header" href="#carving">Carving</a></h2>
 <h3 id="formats-without-a-dedicated-validator"><a class="header" href="#formats-without-a-dedicated-validator">Formats without a dedicated validator</a></h3>
 <ul>
-<li>ZIP64: shares the <code>PK\x03\x04</code> local-header magic with ZIP and is validated by
-the existing ZIP validator rather than a separate carver. A dedicated ZIP64
-end-of-central-directory validator is not yet implemented.</li>
+<li>ZIP64 shares the <code>PK\x03\x04</code> local-header magic with ZIP and has a
+dedicated end-of-central-directory validator (<code>validate_zip64</code>), so it is
+emitted as <code>zip64</code> rather than masked by ZIP.</li>
+<li>Marker-only entries in the registry do not emit candidates; every emitted
+carve must pass its format-specific validator. Validator coverage and
+maturity vary by format.</li>
 </ul>
-<p>The registry also contains marker-only entries that do not emit candidates.
-Available validators must accept the structure before any carve is emitted;
-validator coverage and maturity vary by format.</p>
 <h3 id="fragmentation"><a class="header" href="#fragmentation">Fragmentation</a></h3>
 <ul>
 <li>Bifragment gap carving is not implemented for most formats.</li>
@@ -1481,13 +1524,27 @@ fingerprint. Raw-device identity must also match; scans fail early when the
 operating system cannot provide an identifier. Image paths may move if the
 underlying image identity is unchanged.</li>
 </ul>
-<h2 id="performance"><a class="header" href="#performance">Performance</a></h2>
+<h2 id="boot-sector-redundancy-fs-check"><a class="header" href="#boot-sector-redundancy-fs-check">Boot-sector redundancy (<code>fs-check</code>)</a></h2>
 <ul>
-<li>No published benchmark results exist yet. Run <code>cargo bench -p relift-bench</code>
-on your hardware and record the environment described in
-<code>docs/benches/METHODOLOGY.md</code>.</li>
-<li>Carving is single-pass and bounded-memory; very large images are processed
-incrementally rather than mapped whole.</li>
+<li><code>fs-check</code> only inspects the documented redundant copies: FAT32 backup boot
+sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
+(sector 12), and NTFS <code>$MFTMirr</code> (from the boot sector's declared LCN). It is
+read-only and never repairs media. Filesystems without a documented redundant
+copy (e.g. NTFS boot sector itself beyond the <code>$MFTMirr</code> location) report only
+the primary.</li>
+<li>An &quot;intact&quot; copy means the signature and structural markers are present; it
+does not guarantee the filesystem is fully consistent or recoverable.</li>
+</ul>
+<h2 id="lost-partition-deep-scan-partitions-scan---deep"><a class="header" href="#lost-partition-deep-scan-partitions-scan---deep">Lost-partition deep scan (<code>partitions-scan --deep</code>)</a></h2>
+<ul>
+<li>Ranges are estimates from signature matching, not a repaired partition table.
+No MBR/GPT/APM is ever written back to media.</li>
+<li>Deep sub-sessions scan each range independently; overlapping or adjacent
+ranges are not merged beyond the initial lost-partition scan deduplication.</li>
+<li>Recovery-chance scoring (FAT/exFAT/ext) is probabilistic: a cluster or block
+marked free by the allocation metadata may still have been overwritten by a
+later write, and a cluster marked allocated may belong to slack that was never
+reused. Scores are a guide, not a guarantee.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="relift-claims-ledger"><a class="header" href="#relift-claims-ledger">Relift Claims Ledger</a></h1>
 <p>This ledger maps every public claim about Relift to its source-code evidence and
@@ -1870,9 +1927,21 @@ never emitted.</li>
 <ul>
 <li><code>relift strings</code> streams ASCII and UTF-16LE strings with absolute byte
 offsets and spans block boundaries without unbounded memory growth.</li>
-<li><code>relift artifacts</code> extracts unique indicators (email, URL/domain, IPv4, MAC,
-credit card with Luhn validation, Bitcoin address, AWS/Google API keys,
-private keys, JWTs) with first-occurrence offset and occurrence count.</li>
+<li><code>relift artifacts</code> extracts 18 unique indicator kinds (email, URL, domain,
+IPv4, MAC address, phone number, US SSN, IBAN, credit card with Luhn
+validation, Bitcoin address, AWS/Google API keys, private keys, JWTs,
+cookies, USB VID:PID, base64 blobs, CVE IDs) with first-occurrence offset,
+canonicalized value, and occurrence count. Canonicalization de-duplicates the
+same indicator found in different casing or spacing. IBANs are validated with
+the mod-97 algorithm; SSNs reject reserved area/group/serial values.</li>
+<li><code>relift artifacts --histogram --top N</code> emits a bulk_extractor-style
+histogram: per-kind unique/occurrence totals plus the N most frequent values
+globally.</li>
+<li><code>relift artifacts --wordlist --out-dir DIR</code> builds a word frequency list over
+the same streamed strings (alphanumeric runs, optional lowercase folding,
+configurable min/max length and cap) and writes <code>wordlist.txt</code>.</li>
+<li><code>relift artifacts --out-dir DIR</code> additionally writes <code>artifacts.json</code>,
+<code>histogram.txt</code>, and <code>wordlist.txt</code> for the requested sections.</li>
 <li><code>relift exif</code> reads JPEG/TIFF EXIF (make, model, orientation, capture
 datetime, pixel dimensions, GPS coordinates) and attaches provenance notes to
 carved JPEGs/TIFFs during signature carving.</li>
@@ -1881,6 +1950,22 @@ proportional to attacker-supplied counts.</li>
 <li>Keyword/string search across whole volumes is available via <code>relift strings</code>;
 dedicated artifact scanners (email, URL, IPv4, credit card, BTC, keys) are
 available via <code>relift artifacts</code>.</li>
+</ul>
+<h2 id="boot-sector-redundancy-gaps-closed"><a class="header" href="#boot-sector-redundancy-gaps-closed">Boot-sector redundancy gaps (closed)</a></h2>
+<ul>
+<li><code>relift fs-check</code> inspects every documented redundant boot-sector / superblock
+copy read-only and reports which are intact: FAT32 backup boot sector (sector
+6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), and NTFS
+<code>$MFTMirr</code> (from the boot sector's declared LCN). No media is ever written;
+repair planning remains out of scope (Relift recovers only to a separate
+destination).</li>
+</ul>
+<h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
+<ul>
+<li><code>relift partitions-scan --deep --session DIR</code> deep-scans each signature-found
+partition range into its own <code>{session}/lost-NN</code> sub-session, exactly like
+<code>relift scan --offset/--length</code>. With <code>--carve</code> it also carves each range.
+Table repair remains out of scope (no in-place writes).</li>
 </ul>
 <h2 id="timeline-gaps"><a class="header" href="#timeline-gaps">Timeline gaps</a></h2>
 <ul>
