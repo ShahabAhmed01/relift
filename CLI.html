@@ -237,6 +237,9 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Manual volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--max-candidates &lt;N&gt;</code></td><td>Stop after this many candidates (default: config value or 1,000,000)</td></tr>
 <tr><td><code>--carve-format &lt;FORMAT&gt;</code></td><td>Restrict carving to this format (repeatable); see <code>relift formats</code>. Overrides config <code>scan.carve_formats</code>. Default: all registered formats</td></tr>
+<tr><td><code>--custom-carver &lt;JSON&gt;</code></td><td>Add a user-defined custom carver from a JSON spec (repeatable)</td></tr>
+<tr><td><code>--signature-db &lt;PATH&gt;</code></td><td>Import a foremost-style signature database (.conf) and carve with its formats (repeatable). Invalid lines are reported as warnings</td></tr>
+<tr><td><code>--signature-db-export &lt;PATH&gt;</code></td><td>Export all registered carve formats as a foremost-style signature database (.conf) and exit without touching any source</td></tr>
 <tr><td><code>--jobs &lt;N&gt;</code></td><td>Worker threads for the signature scan (<code>1</code> is sequential). Default: config <code>scan.jobs</code> or <code>1</code>.</td></tr>
 <tr><td><code>--recursive-depth &lt;N&gt;</code></td><td>Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. <code>0</code> disables. Default: config <code>scan.recursive_depth</code> or <code>0</code>.</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>

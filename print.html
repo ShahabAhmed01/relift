@@ -339,6 +339,9 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Manual volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--max-candidates &lt;N&gt;</code></td><td>Stop after this many candidates (default: config value or 1,000,000)</td></tr>
 <tr><td><code>--carve-format &lt;FORMAT&gt;</code></td><td>Restrict carving to this format (repeatable); see <code>relift formats</code>. Overrides config <code>scan.carve_formats</code>. Default: all registered formats</td></tr>
+<tr><td><code>--custom-carver &lt;JSON&gt;</code></td><td>Add a user-defined custom carver from a JSON spec (repeatable)</td></tr>
+<tr><td><code>--signature-db &lt;PATH&gt;</code></td><td>Import a foremost-style signature database (.conf) and carve with its formats (repeatable). Invalid lines are reported as warnings</td></tr>
+<tr><td><code>--signature-db-export &lt;PATH&gt;</code></td><td>Export all registered carve formats as a foremost-style signature database (.conf) and exit without touching any source</td></tr>
 <tr><td><code>--jobs &lt;N&gt;</code></td><td>Worker threads for the signature scan (<code>1</code> is sequential). Default: config <code>scan.jobs</code> or <code>1</code>.</td></tr>
 <tr><td><code>--recursive-depth &lt;N&gt;</code></td><td>Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. <code>0</code> disables. Default: config <code>scan.recursive_depth</code> or <code>0</code>.</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
@@ -1820,9 +1823,13 @@ deliberate, and tracked.</p>
 <h2 id="filesystem-parsing-gaps"><a class="header" href="#filesystem-parsing-gaps">Filesystem parsing gaps</a></h2>
 <h3 id="ntfs-2"><a class="header" href="#ntfs-2">NTFS</a></h3>
 <ul>
-<li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are not followed; only unnamed
-<code>$DATA</code> and resident data are recovered.</li>
-<li>Named alternate data streams: not recovered.</li>
+<li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are followed (bounded to 64
+references per base record); unnamed <code>$DATA</code>, named <code>$DATA</code>, and resident
+data are recovered. Named alternate data streams are recovered as
+<code>file:stream</code> candidates.</li>
+<li>Named alternate data streams: recovered via <code>$ATTRIBUTE_LIST</code> following and
+direct named <code>$DATA</code> attribute parsing. Emitted as <code>file:stream</code> with the
+stream name appended to the candidate name.</li>
 <li>Compression (LZ77) and EFS: not decoded; reported as unsupported when
 encountered.</li>
 <li><code>$UsnJrnl</code>: journal not replayed.</li>
@@ -1839,11 +1846,16 @@ dedicated <code>relift win-artifacts</code> command instead.</li>
 </ul>
 <h3 id="hfs-apfs-btrfs-xfs-1"><a class="header" href="#hfs-apfs-btrfs-xfs-1">HFS+, APFS, Btrfs, XFS</a></h3>
 <ul>
-<li>Parsers are implemented and wired into scan. Deterministic probe fixtures
-now exist and are covered by end-to-end detection tests
-(<code>probe_identifies_hfsplus</code>, <code>probe_identifies_apfs</code>, <code>probe_identifies_btrfs</code>,
-<code>probe_identifies_xfs</code>). Metadata-based deleted-file recovery is not
-implemented; output is experimental and identified-only.</li>
+<li>HFS+: catalog B-tree leaf-node parsing is implemented, including linked
+records (via the offset array) and slack-recovered orphaned records. Live and
+deleted file records are recovered with CNID-based path resolution via thread
+records. End-to-end byte-verified recovery tests exist
+(<code>recovers_hfsplus_catalog_slack_files</code>).</li>
+<li>APFS/Btrfs/XFS: parsers are implemented and wired into scan. Deterministic
+probe fixtures exist and are covered by end-to-end detection tests
+(<code>probe_identifies_apfs</code>, <code>probe_identifies_btrfs</code>, <code>probe_identifies_xfs</code>).
+Metadata-based deleted-file recovery is not implemented; output is
+experimental and identified-only.</li>
 <li>APFS/Btrfs snapshots are not enumerated as separate recovery sources.</li>
 <li>XFS inode-number reconstruction is approximate for B+tree leaf records.</li>
 </ul>
@@ -1946,7 +1958,7 @@ raw physical media has been validated on any platform.</li>
 <li>Public test images or real-volume validation still needed before claiming
 real-media recovery.</li>
 <li><code>cargo-fuzz</code> harnesses for the signature carver and filesystem probes are checked in under <code>fuzz/</code>, and CI runs bounded fuzz executions on Linux runners (nightly + clang). Local Windows execution is blocked because the clang/libFuzzer runtime DLL is not installed on this host; the harnesses compile cleanly. A sustained 24-hour fuzz campaign and crash-minimized corpus remain pending CI execution.</li>
-<li>Code coverage is not measured in CI.</li>
+<li>Code coverage is measured in CI via <code>cargo-tarpaulin</code> and uploaded to Codecov.</li>
 </ul>
 <h2 id="destination-separation"><a class="header" href="#destination-separation">Destination separation</a></h2>
 <ul>
@@ -1995,10 +2007,12 @@ the checksum manifest; v1.0.0 remains unchanged.</li>
 frontend checks, production build, and a full npm audit. This workflow change
 has been exercised locally at the component level but has not yet run on
 GitHub Actions.</li>
-<li>No package-manager submission is accepted. Homebrew, Scoop, and Flathub PRs
-are closed unmerged; winget remains open but unmerged with validation and CLA
-blockers. AUR and Snap have not been submitted. See
-<a href="../../SUBMISSION_GUIDE.html"><code>../../SUBMISSION_GUIDE.md</code></a>.</li>
+<li>Package-manager manifests are maintained under <code>packaging/</code> for Homebrew,
+winget, Scoop, AUR (PKGBUILD and PKGBUILD-bin), Flatpak, Snap, Chocolatey,
+and Nix (default.nix and flake.nix). No package-manager submission has been
+accepted: Homebrew, Scoop, and Flathub PRs are closed unmerged; winget remains
+open but unmerged with validation and CLA blockers; AUR and Snap have not been
+submitted. See <a href="../../SUBMISSION_GUIDE.html"><code>../../SUBMISSION_GUIDE.md</code></a>.</li>
 <li>Linux ARM64 is cross-compiled for the CLI only; GUI bundles are x86_64.</li>
 </ul>
 <h2 id="deliberate-exclusions-not-bugs"><a class="header" href="#deliberate-exclusions-not-bugs">Deliberate exclusions (not bugs)</a></h2>
