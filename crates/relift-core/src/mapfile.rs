@@ -504,4 +504,130 @@ mod tests {
         assert!(s.contains("1500 bytes"));
         assert!(s.contains("500 bytes"));
     }
+
+    /// A realistic GNU ddrescue mapfile (v1.30 grammar) with all status types,
+    /// comments, and a status line. This is the format produced by
+    /// `ddrescue -d -c4096 /dev/sdX image mapfile`.
+    #[test]
+    fn parse_ddrescue_style_mapfile_all_statuses() {
+        let text = r#"
+# Mapfile. Created by GNU ddrescue version 1.30
+# Command line: ddrescue -d -c4096 /dev/sdb rescue.img mapfile
+# Start time:   2026-12-01 10:00:00
+# Current time: 2026-12-01 10:05:30
+# Copying non-tried blocks... Pass 1 (forwards)
+0x00100000     ?               1
+#      pos        size  status
+0x00000000  0x000F0000  +
+0x000F0000  0x00001000  -
+0x000F1000  0x00001000  /
+0x000F2000  0x00001000  *
+0x000F3000  0x00001000  F
+0x000F4000  0x00001000  G
+0x000F5000  0x0000B000  ?
+"#;
+        let mf = parse_mapfile(text).unwrap();
+        assert_eq!(mf.comments.len(), 6);
+        assert!(mf.status_line.is_some());
+        let sl = mf.status_line.as_ref().unwrap();
+        assert_eq!(sl.pos, 0x100000);
+        assert_eq!(sl.status, '?');
+        assert_eq!(sl.pass, 1);
+        assert_eq!(mf.runs.len(), 7);
+
+        // Verify each status maps correctly.
+        assert_eq!(mf.runs[0].status, MapRunStatus::Good); // +
+        assert_eq!(mf.runs[1].status, MapRunStatus::Bad); // -
+        assert_eq!(mf.runs[2].status, MapRunStatus::Unknown); // /
+        assert_eq!(mf.runs[3].status, MapRunStatus::Unknown); // *
+        assert_eq!(mf.runs[4].status, MapRunStatus::Unknown); // F
+        assert_eq!(mf.runs[5].status, MapRunStatus::Unknown); // G
+        assert_eq!(mf.runs[6].status, MapRunStatus::Unknown); // ?
+
+        assert_eq!(mf.bad_bytes(), 0x1000);
+        assert_eq!(mf.bad_run_count(), 1);
+        assert_eq!(mf.total_size(), 0x100000);
+    }
+
+    /// Round-trip: render a mapfile with all status types, then re-parse and
+    /// verify coverage is preserved. ddrescue can read Relift-exported
+    /// mapfiles.
+    #[test]
+    fn render_roundtrip_all_statuses() {
+        let runs = vec![
+            MapRun {
+                pos: 0,
+                size: 0xF0000,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 0xF0000,
+                size: 0x1000,
+                status: MapRunStatus::Bad,
+            },
+            MapRun {
+                pos: 0xF1000,
+                size: 0x1000,
+                status: MapRunStatus::Unknown,
+            },
+        ];
+        let rendered = render_mapfile(&runs, 0x100000, None, "now");
+        let reparsed = parse_mapfile(&rendered).unwrap();
+        assert_eq!(reparsed.total_size(), 0x100000);
+        assert_eq!(reparsed.bad_bytes(), 0x1000);
+        // Good + unknown runs are contiguous: 0..0xF0000 and 0xF1000..0x100000
+        assert!(reparsed.runs.len() >= 2);
+    }
+
+    /// ddrescue allows decimal offsets/sizes without the 0x prefix. Relift's
+    /// parser must accept them for compatibility with externally-produced maps.
+    #[test]
+    fn parse_decimal_offsets_ddrescue_compatible() {
+        let text = "0 1048576 +\n1048576 4096 -\n1052672 4096 ?\n";
+        let mf = parse_mapfile(text).unwrap();
+        assert_eq!(mf.runs.len(), 3);
+        assert_eq!(mf.runs[0].pos, 0);
+        assert_eq!(mf.runs[0].size, 1048576);
+        assert_eq!(mf.runs[0].status, MapRunStatus::Good);
+        assert_eq!(mf.runs[1].pos, 1048576);
+        assert_eq!(mf.runs[1].status, MapRunStatus::Bad);
+        assert_eq!(mf.runs[2].pos, 1052672);
+        assert_eq!(mf.runs[2].status, MapRunStatus::Unknown);
+    }
+
+    /// Empty mapfile (just comments, no runs) parses successfully — ddrescue
+    /// produces this at the start of a rescue.
+    #[test]
+    fn parse_empty_mapfile() {
+        let text = "# Mapfile. Created by GNU ddrescue version 1.30\n# Command line: ddrescue /dev/sdb img map\n";
+        let mf = parse_mapfile(text).unwrap();
+        assert_eq!(mf.runs.len(), 0);
+        assert_eq!(mf.bad_bytes(), 0);
+        assert_eq!(mf.bad_run_count(), 0);
+    }
+
+    /// Non-contiguous runs with gaps are normalized: gaps become unknown.
+    #[test]
+    fn normalize_gaps_become_unknown() {
+        let runs = vec![
+            MapRun {
+                pos: 0,
+                size: 0x1000,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 0x3000,
+                size: 0x1000,
+                status: MapRunStatus::Bad,
+            },
+        ];
+        let merged = normalize_runs(runs, 0x4000);
+        // Gap 0x1000..0x3000 becomes unknown.
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].status, MapRunStatus::Good);
+        assert_eq!(merged[1].pos, 0x1000);
+        assert_eq!(merged[1].size, 0x2000);
+        assert_eq!(merged[1].status, MapRunStatus::Unknown);
+        assert_eq!(merged[2].status, MapRunStatus::Bad);
+    }
 }

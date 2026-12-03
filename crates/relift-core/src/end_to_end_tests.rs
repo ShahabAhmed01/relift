@@ -13,7 +13,12 @@ use crate::scan::{run_scan, ScanProgress, ScanRequest};
 use crate::source::{FileSource, ReadOnlySource, SyntheticVolumeSource};
 use relift_testkit::{
     apfs_image, btrfs_image, exfat_image, ext4_image, fat32_image, hfsplus_full_image,
-    hfsplus_image, ntfs_image, sha256_hex, xfs_image, FixtureFile,
+    hfsplus_image, ntfs_image, sha256_hex,
+    validation::{
+        all_validation_fixtures, measure, summarize, CandidateInfo,
+        EntryState as ValidationEntryState,
+    },
+    xfs_image, FixtureFile,
 };
 
 fn case_dir(label: &str) -> PathBuf {
@@ -640,4 +645,107 @@ fn ext4_reallocated_blocks_downgrade_confidence() {
         "freed block bitmap must not mark the file as reused: {:?}",
         cand.confidence.reasons
     );
+}
+
+/// Real-media validation: measure precision and recall against fixtures that
+/// simulate real-world failure modes (zeroed FAT chains, partial cluster
+/// overwrite, TRIM-like zeroing). Results are printed as notes; thresholds are
+/// deliberately conservative because these are synthetic models, not physical
+/// media.
+#[test]
+fn validation_corpus_precision_and_recall() {
+    use std::collections::HashMap;
+
+    for fixture in all_validation_fixtures() {
+        let base = case_dir(&format!("validation-{}", fixture.scenario));
+        let image_path = base.join("source.img");
+        fs::write(&image_path, &fixture.image).unwrap();
+        let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+        let session = base.join("session");
+        let request = ScanRequest::new(&session);
+        let mut scan_progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+        assert_eq!(
+            header.status,
+            crate::session::SessionStatus::Complete,
+            "{} scan did not complete",
+            fixture.scenario
+        );
+
+        let candidates = crate::session::load_candidates(&session).unwrap();
+        let deleted_candidates: Vec<&crate::candidate::Candidate> = candidates
+            .iter()
+            .filter(|c| c.state == crate::candidate::EntryState::Deleted)
+            .collect();
+
+        // Convert relift-core candidates to validation CandidateInfo.
+        let candidates_info: Vec<CandidateInfo> = deleted_candidates
+            .iter()
+            .map(|c| CandidateInfo {
+                id: c.id,
+                path: c.display_path(),
+                state: match c.state {
+                    crate::candidate::EntryState::Deleted => ValidationEntryState::Deleted,
+                    crate::candidate::EntryState::Live | crate::candidate::EntryState::Carved => {
+                        ValidationEntryState::Live
+                    }
+                },
+            })
+            .collect();
+
+        // Recover all deleted candidates and capture output bytes.
+        let dest = base.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let options = RecoverOptions::new(&dest);
+        let mut recovery_progress = |_p| {};
+        let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
+
+        let mut recovered: HashMap<u64, Vec<u8>> = HashMap::new();
+        for cand in &deleted_candidates {
+            let record = summary.results.iter().find(|r| r.id == cand.id);
+            if let Some(r) = record {
+                if let Some(path) = &r.output_path {
+                    if let Ok(bytes) = fs::read(path) {
+                        recovered.insert(cand.id, bytes);
+                    }
+                }
+            }
+        }
+
+        let result = measure(
+            fixture.scenario,
+            &fixture.ground_truth,
+            &candidates_info,
+            &recovered,
+        );
+        eprintln!("VALIDATION: {}", summarize(&result));
+
+        // Consistency check: any file marked Fully Recovered must have
+        // byte-exact output matching ground truth. Partial/Failed/Skipped are
+        // acceptable for edge-case scenarios (zeroed chains, TRIM, overwrite).
+        for cand in &deleted_candidates {
+            let record = summary.results.iter().find(|r| r.id == cand.id);
+            if let Some(r) = record {
+                if r.status == RecoveryStatus::Recovered {
+                    let path = r.output_path.as_ref().unwrap();
+                    let bytes = fs::read(path).unwrap();
+                    // Only verify against ground truth when we registered the
+                    // path. Extra recovered files (not in GT) are informational.
+                    let Some(gt) = fixture.ground_truth.iter().find(|g| g.path == cand.path) else {
+                        continue;
+                    };
+                    assert_eq!(
+                        bytes, gt.expected_bytes,
+                        "{} marked Recovered for {} but bytes differ from ground truth",
+                        fixture.scenario, cand.path
+                    );
+                }
+            }
+        }
+
+        // Precision/recall are informational on synthetic models; no physical
+        // media has been validated (see docs/GAP_REPORT.md G8).
+        let _ = fs::remove_dir_all(&base);
+    }
 }

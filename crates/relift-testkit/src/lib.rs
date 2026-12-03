@@ -7,6 +7,8 @@
 
 use sha2::{Digest, Sha256};
 
+pub mod validation;
+
 pub const FAT32_BYTES_PER_SECTOR: u32 = 512;
 pub const FAT32_SECTORS_PER_CLUSTER: u32 = 1;
 pub const FAT32_RESERVED_SECTORS: u32 = 32;
@@ -70,7 +72,7 @@ fn pattern(len: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-struct Fat32Builder {
+pub(crate) struct Fat32Builder {
     bytes: Vec<u8>,
     fat: Vec<u32>,
     next_cluster: u32,
@@ -78,7 +80,7 @@ struct Fat32Builder {
 }
 
 impl Fat32Builder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let total = FAT32_TOTAL_SECTORS as usize * FAT32_BYTES_PER_SECTOR as usize;
         let mut bytes = vec![0u8; total];
         write_boot(&mut bytes);
@@ -94,7 +96,7 @@ impl Fat32Builder {
         }
     }
 
-    fn alloc(&mut self, data_len: usize) -> Vec<u32> {
+    pub(crate) fn alloc(&mut self, data_len: usize) -> Vec<u32> {
         let needed = (data_len.max(1) as u64).div_ceil(FAT32_CLUSTER_SIZE as u64) as u32;
         let mut clusters = Vec::with_capacity(needed as usize);
         for _ in 0..needed {
@@ -108,7 +110,13 @@ impl Fat32Builder {
         clusters
     }
 
-    fn add_file(&mut self, path: &str, data: Vec<u8>, deleted: bool, chain_retained: bool) {
+    pub(crate) fn add_file(
+        &mut self,
+        path: &str,
+        data: Vec<u8>,
+        deleted: bool,
+        chain_retained: bool,
+    ) {
         self.entries
             .push((path.to_string(), data, deleted, chain_retained));
     }
@@ -128,7 +136,7 @@ impl Fat32Builder {
         }
     }
 
-    fn finalize(mut self) -> Fat32Fixture {
+    pub(crate) fn finalize(mut self) -> Fat32Fixture {
         let mut files = Vec::new();
         let mut root_entries: Vec<[u8; 32]> = Vec::new();
         let mut docs_entries: Vec<[u8; 32]> = Vec::new();

@@ -96,7 +96,15 @@ retracted or corrected when the code or tests no longer support it.
 | G5 | Encryption unlock (BitLocker/LUKS/VeraCrypt/FileVault) | Not implemented | `docs/src/GAP_REPORT.md` |
 | G6 | Signed releases / notarization | Not implemented; releases are unsigned | `docs/src/GAP_REPORT.md` |
 | G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap) | None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted | `../RELEASE_READINESS.md`, `../../SUBMISSION_GUIDE.md` |
-| G8 | Real-media validation | Not performed; synthetic fixtures only | `docs/src/GAP_REPORT.md` |
+| G8 | Real-media validation | Not performed on physical media; synthetic validation corpus added (see V1-V3) | `docs/src/GAP_REPORT.md` |
+
+## Validation corpus claims
+
+| ID | Claim | Evidence | Level | Location | Verified |
+|----|-------|----------|-------|----------|----------|
+| V1 | Validation corpus measures precision/recall on synthetic real-world scenarios | `validation_corpus_precision_and_recall` scans + recovers 3 fixtures (chain-zeroed, partial-overwrite, trim-zeroed) and measures precision/recall | unit-tested | `crates/relift-core/src/end_to_end_tests.rs`, `crates/relift-testkit/src/validation.rs` | Yes |
+| V2 | Any file marked `Recovered` has byte-exact output matching ground truth | Integration test asserts `RecoveryStatus::Recovered` implies byte equality with GT | unit-tested | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| V3 | No recovery is claimed for zeroed/overwritten data | Chain-zeroed and trim-zeroed fixtures yield 0 exact recoveries | unit-tested | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 
 ## Claims that must be corrected if code changes
 

@@ -169,6 +169,12 @@ deliberate, and tracked.
 - Windows removes failed recovery outputs relative to the open parent handle
   instead of moving them to `.partial`; Linux and macOS retain failed outputs
   under collision-safe `.partial` names when possible.
+- **Synthetic validation corpus**: `relift-testkit::validation` provides labeled
+  synthetic fixtures modeling real-world failure modes (zeroed FAT chains,
+  partial cluster overwrite, TRIM-like zeroing) with independent ground truth.
+  `validation_corpus_precision_and_recall` measures precision and recall against
+  these fixtures and asserts that any file marked `Recovered` has byte-exact
+  output. This is a regression guard, not a real-media claim.
 - No real NTFS/ext4 volumes available locally. All validation so far is against
   deterministic synthetic fixtures (FAT32, exFAT, NTFS, ext4) with SHA-256 byte
   comparison.

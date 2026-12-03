@@ -1701,12 +1701,7 @@ const MARKERS: &[Marker] = &[
         magic: b"RIFF",
         adjust: 0,
     },
-    Marker {
-        format: "icns",
-        ext: "icns",
-        magic: b"icns",
-        adjust: 0,
-    },
+
     Marker {
         format: "ktx",
         ext: "ktx",
@@ -1731,12 +1726,7 @@ const MARKERS: &[Marker] = &[
         magic: b"\xAB\x4B\x54\x58\x20\x32\x30\xBB\x0D\x0A\x1A\x0A",
         adjust: 0,
     },
-    Marker {
-        format: "dds",
-        ext: "dds",
-        magic: b"DDS ",
-        adjust: 0,
-    },
+
     Marker {
         format: "astc",
         ext: "astc",
@@ -1887,12 +1877,7 @@ const MARKERS: &[Marker] = &[
         magic: b"II*\x00",
         adjust: 0,
     },
-    Marker {
-        format: "pef",
-        ext: "pef",
-        magic: b"II*\x00",
-        adjust: 0,
-    },
+
     Marker {
         format: "ptx",
         ext: "ptx",
@@ -2158,12 +2143,7 @@ const MARKERS: &[Marker] = &[
         magic: b"ftyp",
         adjust: -4,
     },
-    Marker {
-        format: "m4a",
-        ext: "m4a",
-        magic: b"ftypM4A",
-        adjust: -4,
-    },
+
     Marker {
         format: "m4v",
         ext: "m4v",
@@ -2238,12 +2218,7 @@ const MARKERS: &[Marker] = &[
         magic: b"regf",
         adjust: 0,
     },
-    Marker {
-        format: "wim",
-        ext: "wim",
-        magic: b"MSWIM",
-        adjust: 0,
-    },
+
     Marker {
         format: "icc",
         ext: "icc",
@@ -2311,12 +2286,7 @@ const MARKERS: &[Marker] = &[
         magic: b"\xAF\x12",
         adjust: 0,
     },
-    Marker {
-        format: "dpx",
-        ext: "dpx",
-        magic: b"SDPX",
-        adjust: 0,
-    },
+
     Marker {
         format: "cin",
         ext: "cin",
