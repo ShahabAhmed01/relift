@@ -182,10 +182,11 @@ tracked work list.</p>
 bounded number of extension records.</li>
 <li>Named alternate data streams are recovered as separate <code>file:stream</code>
 candidates.</li>
+<li><code>$I30</code> directory-index slack is scanned for deleted entries whose
+<code>$FILE_NAME</code> attributes survive in index-block slack space.</li>
 <li>LZNT1 compression and EFS encryption are reported, not decoded.</li>
 <li><code>$LogFile</code> and <code>$UsnJrnl</code> are not replayed.</li>
 <li>Hardlinks/reparse points are not resolved; only the first known name is used.</li>
-<li><code>$I30</code> index slack and <code>$Recycle.Bin</code> are not parsed as separate sources.</li>
 </ul>
 <h3 id="fat121632"><a class="header" href="#fat121632">FAT12/16/32</a></h3>
 <ul>

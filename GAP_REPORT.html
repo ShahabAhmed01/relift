@@ -184,12 +184,15 @@ data are recovered. Named alternate data streams are recovered as
 <li>Named alternate data streams: recovered via <code>$ATTRIBUTE_LIST</code> following and
 direct named <code>$DATA</code> attribute parsing. Emitted as <code>file:stream</code> with the
 stream name appended to the candidate name.</li>
+<li><code>$I30</code> directory-index slack: deleted directory entries that linger in index
+block slack space are recovered via <code>$FILE_NAME</code> attributes found between
+valid entries or in unused index-block tails. Reported as candidates with
+<code>Partial</code> confidence.</li>
 <li>Compression (LZ77) and EFS: not decoded; reported as unsupported when
 encountered.</li>
 <li><code>$UsnJrnl</code>: journal not replayed.</li>
-<li><code>$I30</code> directory-index slack is not parsed as a separate source. <code>$Recycle.Bin</code>
-<code>$I</code> files (v1 and v2) and <code>$UsnJrnl:$J</code> records (v2 and v3) are carved by the
-dedicated <code>relift win-artifacts</code> command instead.</li>
+<li><code>$I30</code> directory-index slack is recovered by the dedicated scanner (see
+above).</li>
 </ul>
 <h3 id="ext234"><a class="header" href="#ext234">ext2/3/4</a></h3>
 <ul>

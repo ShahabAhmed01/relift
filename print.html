@@ -1426,10 +1426,11 @@ tracked work list.</p>
 bounded number of extension records.</li>
 <li>Named alternate data streams are recovered as separate <code>file:stream</code>
 candidates.</li>
+<li><code>$I30</code> directory-index slack is scanned for deleted entries whose
+<code>$FILE_NAME</code> attributes survive in index-block slack space.</li>
 <li>LZNT1 compression and EFS encryption are reported, not decoded.</li>
 <li><code>$LogFile</code> and <code>$UsnJrnl</code> are not replayed.</li>
 <li>Hardlinks/reparse points are not resolved; only the first known name is used.</li>
-<li><code>$I30</code> index slack and <code>$Recycle.Bin</code> are not parsed as separate sources.</li>
 </ul>
 <h3 id="fat121632"><a class="header" href="#fat121632">FAT12/16/32</a></h3>
 <ul>
@@ -1609,8 +1610,9 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>R4</td><td>ext4 deleted files recovered byte-exact</td><td>End-to-end test: scan → recover → SHA-256 vs fixture</td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 <tr><td>R5</td><td>NTFS deleted non-resident file with reallocated clusters is downgraded to <code>Partial</code></td><td>Unit test: <code>cluster_reuse_downgrades_to_partial</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/ntfs.rs</code></td><td>Yes</td></tr>
 <tr><td>R6</td><td>NTFS deleted non-resident file with free clusters stays <code>Likely</code></td><td>Unit test: <code>cluster_free_keeps_likely</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/ntfs.rs</code></td><td>Yes</td></tr>
-<tr><td>R7</td><td>NTFS unavailable bitmap reports <code>unknown</code></td><td>Unit test: <code>bitmap_unavailable_reports_unknown</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/ntfs.rs</code></td><td>Yes</td></tr>
-<tr><td>R8</td><td>Sparse file holes and unwritten extents keep byte offsets</td><td>End-to-end test: <code>recovers_ext4_fixture_bytes</code> checks <code>sparse.bin</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
+<tr><td>R7</td><td>NTFS <code>$I30</code> directory-index slack recovery</td><td>Deleted directory entries surviving in index block slack space are recovered via <code>$FILE_NAME</code> attributes</td><td>unit-tested</td><td><code>crates/relift-core/src/fs/ntfs.rs</code> (tests <code>i30_slack_recovers_deleted_directory_entries</code>, <code>i30_slack_records_deleted_entry_without_name</code>, <code>i30_slack_recover_from_raw_bytes</code>)</td><td>Yes</td></tr>
+<tr><td>R8</td><td>NTFS unavailable bitmap reports <code>unknown</code></td><td>Unit test: <code>bitmap_unavailable_reports_unknown</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/ntfs.rs</code></td><td>Yes</td></tr>
+<tr><td>R9</td><td>Sparse file holes and unwritten extents keep byte offsets</td><td>End-to-end test: <code>recovers_ext4_fixture_bytes</code> checks <code>sparse.bin</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="carving-claims"><a class="header" href="#carving-claims">Carving claims</a></h2>
@@ -1926,12 +1928,15 @@ data are recovered. Named alternate data streams are recovered as
 <li>Named alternate data streams: recovered via <code>$ATTRIBUTE_LIST</code> following and
 direct named <code>$DATA</code> attribute parsing. Emitted as <code>file:stream</code> with the
 stream name appended to the candidate name.</li>
+<li><code>$I30</code> directory-index slack: deleted directory entries that linger in index
+block slack space are recovered via <code>$FILE_NAME</code> attributes found between
+valid entries or in unused index-block tails. Reported as candidates with
+<code>Partial</code> confidence.</li>
 <li>Compression (LZ77) and EFS: not decoded; reported as unsupported when
 encountered.</li>
 <li><code>$UsnJrnl</code>: journal not replayed.</li>
-<li><code>$I30</code> directory-index slack is not parsed as a separate source. <code>$Recycle.Bin</code>
-<code>$I</code> files (v1 and v2) and <code>$UsnJrnl:$J</code> records (v2 and v3) are carved by the
-dedicated <code>relift win-artifacts</code> command instead.</li>
+<li><code>$I30</code> directory-index slack is recovered by the dedicated scanner (see
+above).</li>
 </ul>
 <h3 id="ext234-1"><a class="header" href="#ext234-1">ext2/3/4</a></h3>
 <ul>
