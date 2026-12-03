@@ -1,8 +1,8 @@
 //! Virtual disk image format support.
 //!
 //! Supports reading VHD/VHDX (Hyper-V), VMDK (VMware), QCOW/QCOW2 (QEMU),
-//! VDI (VirtualBox), AFF4 (Advanced Forensic Format), and EWF/E01/S01
-//! (EnCase) formats. DMG/UDIF and Parallels HDD/HDS are not yet implemented.
+//! VDI (VirtualBox), DMG/UDIF (macOS), AFF4 (Advanced Forensic Format), and
+//! EWF/E01/S01 (EnCase) formats. Parallels HDD/HDS are not yet implemented.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -240,9 +240,9 @@ pub fn open_virtual_disk(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
         VirtualDiskFormat::Aff4 => {
             crate::aff4::Aff4Reader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
-        VirtualDiskFormat::Dmg => Err(Error::NotImplemented(
-            "DMG support not yet implemented".into(),
-        )),
+        VirtualDiskFormat::Dmg => {
+            crate::dmg::DmgReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
+        }
         VirtualDiskFormat::Parallels => Err(Error::NotImplemented(
             "Parallels support not yet implemented".into(),
         )),

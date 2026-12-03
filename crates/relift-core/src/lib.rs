@@ -13,6 +13,7 @@ pub mod aff4;
 pub mod candidate;
 pub mod carve;
 pub mod devices;
+pub mod dmg;
 pub mod entropy;
 pub mod error;
 pub mod ewf;

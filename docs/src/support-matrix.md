@@ -52,8 +52,8 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 | Format | Read | Write | Notes |
 |--------|------|-------|-------|
 | Raw image (`.img`, `.dd`, `.001`, any block file) | ✓ | ✓ | Imaging writes a raw image plus SHA-256 manifest |
-| E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, VDI, AFF4 | ✓ | Fixture-tested | Integrated with `scan`/`recover`/`image` through `open_source`; read-only |
-| Ex01 (EWF2), L01, DMG/UDIF, Parallels HDD/HDS | ✗ | ✗ | Not implemented; convert to raw first |
+| E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, VDI, AFF4, DMG/UDIF | ✓ | Fixture-tested | Integrated with `scan`/`recover`/`image` through `open_source`; read-only |
+| Ex01 (EWF2), L01, Parallels HDD/HDS | ✗ | ✗ | Not implemented; convert to raw first |
 
 ## Carved format support
 
