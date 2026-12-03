@@ -125,9 +125,9 @@ deliberate, and tracked.
   `.FAA..ZZZ`) are supported directly; `relift scan evidence.E01` works without
   conversion. `.Ex01` (EWF2) and `.L01` (logical evidence) are rejected with an
   actionable message rather than scanned raw.
-- VHD/VHDX, VMDK, QCOW/QCOW2, VDI, and E01/S01 are integrated with `scan`
-  through the virtual-disk source; DMG/UDIF, Parallels HDD/HDS, AFF4, Ex01
-  (EWF2), and L01 must still be converted to raw before scanning.
+- VHD/VHDX, VMDK, QCOW/QCOW2, VDI, E01/S01, and AFF4 are integrated with `scan`
+  through the virtual-disk source; DMG/UDIF, Parallels HDD/HDS, Ex01 (EWF2),
+  and L01 must still be converted to raw before scanning.
 - Imaging can resume from a versioned JSONL checkpoint map at durable prefix
   boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
   after interruption. Unreadable sectors are retried, still-bad ranges are

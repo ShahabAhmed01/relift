@@ -220,7 +220,7 @@ product features.
 ## Evidence and limitations
 
 - **Validation boundary:** FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. HFS+/APFS/Btrfs/XFS detection is proven on probe fixtures. No physical media has been validated.
-- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. AFF4, Ex01/L01, DMG/UDIF, and Parallels containers are not implemented; convert them to raw.
+- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01, DMG/UDIF, and Parallels containers are not implemented; convert them to raw. AFF4 is supported via `relift scan`.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.
 
@@ -271,7 +271,7 @@ cargo test --workspace --all-targets
 cargo doc --workspace --no-deps
 ```
 
-The 2026-12-01 Windows workspace run passed 190 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
+The 2026-12-01 Windows workspace run passed 165 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
 
 ## Security
 

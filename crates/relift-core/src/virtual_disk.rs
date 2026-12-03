@@ -1,7 +1,8 @@
 //! Virtual disk image format support.
 //!
 //! Supports reading VHD/VHDX (Hyper-V), VMDK (VMware), QCOW/QCOW2 (QEMU),
-//! VDI (VirtualBox), DMG (macOS), and Parallels HDD/HDS formats.
+//! VDI (VirtualBox), AFF4 (Advanced Forensic Format), and EWF/E01/S01
+//! (EnCase) formats. DMG/UDIF and Parallels HDD/HDS are not yet implemented.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ pub enum VirtualDiskFormat {
     Parallels,
     /// EnCase Expert Witness Format (`.E01`/`.S01` segment sets).
     Ewf,
-    /// Advanced Forensic Format 4 (not yet implemented).
+    /// Advanced Forensic Format 4 container.
     Aff4,
 }
 
@@ -236,6 +237,9 @@ pub fn open_virtual_disk(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
         VirtualDiskFormat::Vdi => {
             VdiReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
+        VirtualDiskFormat::Aff4 => {
+            crate::aff4::Aff4Reader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
+        }
         VirtualDiskFormat::Dmg => Err(Error::NotImplemented(
             "DMG support not yet implemented".into(),
         )),
@@ -245,10 +249,6 @@ pub fn open_virtual_disk(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
         VirtualDiskFormat::Ewf => {
             crate::ewf::EwfReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
-        VirtualDiskFormat::Aff4 => return Err(Error::NotImplemented(
-            "AFF/AFF4 support not yet implemented; convert to raw with `aff4imager` or `affuse`"
-                .into(),
-        )),
         VirtualDiskFormat::Raw => {
             RawDiskReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
@@ -2377,10 +2377,8 @@ fn open_ewf(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
     crate::ewf::EwfReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
 }
 
-fn open_aff(_path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
-    Err(Error::NotImplemented(
-        "AFF/AFF4 support not yet implemented; convert to raw with `aff4imager` or `affuse`".into(),
-    ))
+fn open_aff(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
+    crate::aff4::Aff4Reader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
 }
 
 #[cfg(test)]

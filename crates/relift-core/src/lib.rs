@@ -9,6 +9,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![warn(missing_debug_implementations)]
 
+pub mod aff4;
 pub mod candidate;
 pub mod carve;
 pub mod devices;
