@@ -298,9 +298,9 @@ mapfile, and exports a ddrescue-compatible mapfile.</li>
 <code>.FAA..ZZZ</code>) are supported directly; <code>relift scan evidence.E01</code> works without
 conversion. <code>.Ex01</code> (EWF2) and <code>.L01</code> (logical evidence) are rejected with an
 actionable message rather than scanned raw.</li>
-<li>VHD/VHDX, VMDK, QCOW/QCOW2, VDI, E01/S01, AFF4, and DMG/UDIF are integrated
-with <code>scan</code> through the virtual-disk source; Parallels HDD/HDS, Ex01 (EWF2),
-and L01 must still be converted to raw before scanning.</li>
+<li>VHD/VHDX, VMDK, QCOW/QCOW2, VDI, E01/S01, AFF4, DMG/UDIF, and Parallels
+HDD/HDS are integrated with <code>scan</code> through the virtual-disk source; Ex01
+(EWF2) and L01 must still be converted to raw before scanning.</li>
 <li>Imaging can resume from a versioned JSONL checkpoint map at durable prefix
 boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
 after interruption. Unreadable sectors are retried, still-bad ranges are

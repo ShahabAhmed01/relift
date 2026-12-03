@@ -1655,7 +1655,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 </div>
 <h2 id="not-yet-implemented-documented-as-gaps"><a class="header" href="#not-yet-implemented-documented-as-gaps">Not yet implemented (documented as gaps)</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Status</th><th>Location</th></tr></thead><tbody>
-<tr><td>G1</td><td>AFF4/Ex01/L01/DMG/Parallels container support</td><td>Partially implemented: AFF4 and DMG/UDIF are supported via <code>relift scan</code> through the virtual-disk source; Ex01 (EWF2), L01, and Parallels HDD/HDS remain not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G1</td><td>AFF4/Ex01/L01/DMG/Parallels container support</td><td>Fully implemented: AFF4, DMG/UDIF, and Parallels HDD/HDS are supported via <code>relift scan</code> through the virtual-disk source; Ex01 (EWF2) and L01 remain not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G2</td><td>ddrescue mapfile import and full trim/scrape passes</td><td>Implemented: <code>relift image --rescue</code> and <code>--rescue-mapfile</code>; retries, retry passes, and mapfile export also implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G3</td><td>TUI (ratatui)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G4</td><td>RAID assembly</td><td>Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
@@ -2040,9 +2040,9 @@ mapfile, and exports a ddrescue-compatible mapfile.</li>
 <code>.FAA..ZZZ</code>) are supported directly; <code>relift scan evidence.E01</code> works without
 conversion. <code>.Ex01</code> (EWF2) and <code>.L01</code> (logical evidence) are rejected with an
 actionable message rather than scanned raw.</li>
-<li>VHD/VHDX, VMDK, QCOW/QCOW2, VDI, E01/S01, AFF4, and DMG/UDIF are integrated
-with <code>scan</code> through the virtual-disk source; Parallels HDD/HDS, Ex01 (EWF2),
-and L01 must still be converted to raw before scanning.</li>
+<li>VHD/VHDX, VMDK, QCOW/QCOW2, VDI, E01/S01, AFF4, DMG/UDIF, and Parallels
+HDD/HDS are integrated with <code>scan</code> through the virtual-disk source; Ex01
+(EWF2) and L01 must still be converted to raw before scanning.</li>
 <li>Imaging can resume from a versioned JSONL checkpoint map at durable prefix
 boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
 after interruption. Unreadable sectors are retried, still-bad ranges are
