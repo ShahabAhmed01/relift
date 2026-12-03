@@ -11,10 +11,11 @@ tracked work list.
   bounded number of extension records.
 - Named alternate data streams are recovered as separate `file:stream`
   candidates.
+- `$I30` directory-index slack is scanned for deleted entries whose
+  `$FILE_NAME` attributes survive in index-block slack space.
 - LZNT1 compression and EFS encryption are reported, not decoded.
 - `$LogFile` and `$UsnJrnl` are not replayed.
 - Hardlinks/reparse points are not resolved; only the first known name is used.
-- `$I30` index slack and `$Recycle.Bin` are not parsed as separate sources.
 
 ### FAT12/16/32
 - A quick format zeroes the FAT; cluster chains are lost. Deleted files are

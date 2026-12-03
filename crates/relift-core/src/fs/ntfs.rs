@@ -36,6 +36,8 @@ const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_VOLUME_NAME: u32 = 0x60;
 const ATTR_DATA: u32 = 0x80;
+const ATTR_INDEX_ROOT: u32 = 0x90;
+const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 
 const ROOT_RECORD: u64 = 5;
@@ -255,6 +257,10 @@ struct ParsedRecord {
     /// Raw resident $ATTRIBUTE_LIST value, used to find attributes that live
     /// in extension records of this base record.
     attribute_list: Option<Vec<u8>>,
+    /// Raw resident $I30 index root attribute value, if present.
+    index_root: Option<Vec<u8>>,
+    /// Non-resident $I30 index allocation attribute data, if present.
+    index_data: Option<NtfsData>,
     standard_created: Option<String>,
     standard_modified: Option<String>,
     standard_accessed: Option<String>,
@@ -283,6 +289,8 @@ impl ParsedRecord {
             data: None,
             streams: Vec::new(),
             attribute_list: None,
+            index_root: None,
+            index_data: None,
             standard_created: None,
             standard_modified: None,
             standard_accessed: None,
@@ -392,6 +400,8 @@ fn parse_record(
     let mut data: Option<NtfsData> = None;
     let mut streams: Vec<(String, NtfsData)> = Vec::new();
     let mut attribute_list: Option<Vec<u8>> = None;
+    let mut index_root: Option<Vec<u8>> = None;
+    let mut index_data: Option<NtfsData> = None;
     let mut volume_name = None;
     let mut standard_created = None;
     let mut standard_modified = None;
@@ -461,6 +471,20 @@ fn parse_record(
                     }
                 }
             }
+            ATTR_INDEX_ROOT if !non_resident => {
+                if let Some(value) = resident_value(attr, &record) {
+                    if index_root.is_none() && value.len() <= 64 * 1024 * 1024 {
+                        index_root = Some(value.to_vec());
+                    }
+                }
+            }
+            ATTR_INDEX_ALLOCATION => {
+                if non_resident {
+                    if index_data.is_none() {
+                        index_data = parse_nonresident_data(attr, boot, volume, number);
+                    }
+                }
+            }
             ATTR_DATA => {
                 let candidate = if non_resident {
                     parse_nonresident_data(attr, boot, volume, number)
@@ -512,6 +536,8 @@ fn parse_record(
         data,
         streams,
         attribute_list,
+        index_root,
+        index_data,
         standard_created,
         standard_modified,
         standard_accessed,
@@ -597,6 +623,416 @@ fn parse_file_name(value: &[u8]) -> Option<NtfsName> {
         allocated_size: u64_le(value, 40).unwrap_or(0),
         flags: u32_le(value, 56).unwrap_or(0),
     })
+}
+
+/// An index entry parsed from an NTFS `$I30` index block (root or allocation).
+///
+/// Index entries live in directory index buffers. Each entry references an MFT
+/// record and carries a `$FILE_NAME` attribute. When a file is deleted from a
+/// directory, its index entry may remain in slack space between valid entries
+/// or after the last entry in the block.
+#[derive(Debug, Clone)]
+struct I30IndexEntry {
+    /// MFT record number referenced by this entry.
+    mft_ref: u64,
+    /// Sequence number of the referenced MFT record.
+    mft_seq: u16,
+    /// Offset of the next entry within the index block.
+    entry_size: u16,
+    /// Index entry flags: bit 0 = has subnode, bit 1 = deleted/last.
+    flags: u16,
+    /// Parent directory MFT reference (from the embedded $FILE_NAME).
+    parent: u64,
+    /// Parent sequence number.
+    parent_sequence: u16,
+    /// Recovered file name.
+    name: String,
+    /// FILE_NAME namespace (1 = DOS 8.3, 2 = Win32).
+    namespace: u8,
+    /// Timestamps from the embedded $FILE_NAME.
+    created: Option<String>,
+    modified: Option<String>,
+    accessed: Option<String>,
+    /// File sizes from the embedded $FILE_NAME.
+    real_size: u64,
+    allocated_size: u64,
+    /// Whether the entry appears deleted (flag bit 1 set).
+    is_deleted: bool,
+    /// Absolute source offset of the index block containing this entry.
+    block_offset: u64,
+    /// Offset of this entry's start within the index block.
+    entry_offset: u64,
+}
+
+/// Parse `$I30` index entries from a single index block buffer.
+///
+/// Returns valid entries plus "slack" entries that appear to be deleted
+/// remnants found between valid entries or in the unused tail of the block.
+///
+/// `block_offset` is the absolute source offset of this block's start.
+/// `block_end` is the offset of the first byte past the last valid entry
+/// (i.e. the start of slack space).
+fn parse_i30_block(
+    buf: &[u8],
+    block_offset: u64,
+    block_end: u64,
+    entries: &mut Vec<I30IndexEntry>,
+    slack_entries: &mut Vec<I30IndexEntry>,
+) {
+    if buf.len() < 16 {
+        return;
+    }
+    // Index block header (for allocation blocks). Root buffers start with
+    // entries directly; we detect this by checking for the "INDX" magic.
+    let mut at = 0usize;
+    if buf.get(0..4) == Some(b"INDX") {
+        at = u16_le(&buf, 4).unwrap_or(0) as usize;
+        if at < 16 {
+            at = 16;
+        }
+        if at > buf.len() {
+            return;
+        }
+    }
+
+    while at + 18 <= buf.len() {
+        let mft_ref = u64_le(&buf, at).unwrap_or(0);
+        if mft_ref == 0 {
+            // Zero entry: could be slack or a gap. Try to interpret as a
+            // deleted entry anyway if there's a plausible $FILE_NAME after
+            // the fixed header.
+            if let Some(entry) = try_parse_i30_slack_entry(&buf[at..], block_offset, at as u64) {
+                slack_entries.push(entry);
+            }
+            break;
+        }
+        let entry_size = u16_le(&buf, at + 8).unwrap_or(0) as usize;
+        let flags = u16_le(&buf, at + 10).unwrap_or(0);
+        if entry_size == 0 || entry_size > buf.len() - at {
+            // Corrupt entry size: try slack parsing from here.
+            if let Some(entry) = try_parse_i30_slack_entry(&buf[at..], block_offset, at as u64) {
+                slack_entries.push(entry);
+            }
+            at = buf.len(); // Prevent slack scanning from re-processing this region
+            break;
+        }
+        let is_deleted = (flags & 0x0002) != 0;
+
+        // Try to parse the embedded $FILE_NAME attribute (starts at +18).
+        let fname_start = at + 18;
+        let fname_buf = &buf[fname_start..at + entry_size];
+        let name_opt = parse_file_name_from_slice(fname_buf);
+
+        if let Some(name) = name_opt {
+            entries.push(I30IndexEntry {
+                mft_ref: mft_ref & 0x0000_FFFF_FFFF_FFFF,
+                mft_seq: (mft_ref >> 48) as u16,
+                entry_size: entry_size as u16,
+                flags,
+                parent: name.parent,
+                parent_sequence: name.parent_sequence,
+                name: name.name,
+                namespace: name.namespace,
+                created: name.created,
+                modified: name.modified,
+                accessed: name.accessed,
+                real_size: name.real_size,
+                allocated_size: name.allocated_size,
+                is_deleted,
+                block_offset,
+                entry_offset: at as u64,
+            });
+        } else if is_deleted {
+            // Deleted entry with unparseable name: still record it as slack.
+            slack_entries.push(I30IndexEntry {
+                mft_ref: mft_ref & 0x0000_FFFF_FFFF_FFFF,
+                mft_seq: (mft_ref >> 48) as u16,
+                entry_size: entry_size as u16,
+                flags,
+                parent: 0,
+                parent_sequence: 0,
+                name: String::new(),
+                namespace: 0,
+                created: None,
+                modified: None,
+                accessed: None,
+                real_size: 0,
+                allocated_size: 0,
+                is_deleted: true,
+                block_offset,
+                entry_offset: at as u64,
+            });
+        }
+
+        at += entry_size;
+    }
+
+    // Anything from `at` to `block_end` is slack: try to recover $FILE_NAME
+    // attributes from it (deleted entries whose header was wiped but data
+    // remains).
+    if at < block_end as usize && at < buf.len() {
+        let slack_buf = &buf[at..block_end.min(buf.len() as u64) as usize];
+        let mut scan_at = 0usize;
+        while scan_at + 18 <= slack_buf.len() {
+            if let Some(entry) = try_parse_i30_slack_entry(
+                &slack_buf[scan_at..],
+                block_offset,
+                (at + scan_at) as u64,
+            ) {
+                let step = entry.entry_size.max(1) as usize;
+                slack_entries.push(entry);
+                scan_at += step;
+            } else {
+                scan_at += 1;
+            }
+        }
+    }
+}
+
+/// Try to parse a deleted `$I30` entry from a buffer that may start mid-entry.
+/// Returns `None` if no plausible `$FILE_NAME` can be found.
+fn try_parse_i30_slack_entry(
+    buf: &[u8],
+    block_offset: u64,
+    entry_offset: u64,
+) -> Option<I30IndexEntry> {
+    if buf.len() < 18 {
+        return None;
+    }
+    let mft_ref = u64_le(&buf, 0).unwrap_or(0);
+    if mft_ref == 0 {
+        return None;
+    }
+    let entry_size = u16_le(&buf, 8).unwrap_or(0) as usize;
+    let flags = u16_le(&buf, 10).unwrap_or(0);
+    let is_deleted = (flags & 0x0002) != 0;
+
+    let fname_buf = &buf[18..buf.len().min(18 + 120)];
+    let name_opt = parse_file_name_from_slice(fname_buf);
+
+    match name_opt {
+        Some(name) => Some(I30IndexEntry {
+            mft_ref: mft_ref & 0x0000_FFFF_FFFF_FFFF,
+            mft_seq: (mft_ref >> 48) as u16,
+            entry_size: entry_size as u16,
+            flags,
+            parent: name.parent,
+            parent_sequence: name.parent_sequence,
+            name: name.name,
+            namespace: name.namespace,
+            created: name.created,
+            modified: name.modified,
+            accessed: name.accessed,
+            real_size: name.real_size,
+            allocated_size: name.allocated_size,
+            is_deleted,
+            block_offset,
+            entry_offset,
+        }),
+        None => {
+            // Even without a parseable name, record deleted entries with a
+            // valid MFT reference.
+            if is_deleted {
+                Some(I30IndexEntry {
+                    mft_ref: mft_ref & 0x0000_FFFF_FFFF_FFFF,
+                    mft_seq: (mft_ref >> 48) as u16,
+                    entry_size: entry_size as u16,
+                    flags,
+                    parent: 0,
+                    parent_sequence: 0,
+                    name: String::new(),
+                    namespace: 0,
+                    created: None,
+                    modified: None,
+                    accessed: None,
+                    real_size: 0,
+                    allocated_size: 0,
+                    is_deleted: true,
+                    block_offset,
+                    entry_offset,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Parse a `$FILE_NAME` attribute from a slice that starts at the attribute
+/// beginning (not at offset 18 within an index entry).
+fn parse_file_name_from_slice(value: &[u8]) -> Option<NtfsName> {
+    if value.len() < 66 {
+        return None;
+    }
+    let parent_ref = u64_le(value, 0)?;
+    let parent = parent_ref & 0x0000_FFFF_FFFF_FFFF;
+    let parent_sequence = (parent_ref >> 48) as u16;
+    let name_len = u8_at(value, 64)? as usize;
+    if name_len == 0 || name_len > MAX_NAME_UNITS {
+        return None;
+    }
+    let end = 66usize.checked_add(name_len * 2)?;
+    if end > value.len() {
+        return None;
+    }
+    let name = utf16le_to_string(&value[66..end]);
+    if name.is_empty() {
+        return None;
+    }
+    Some(NtfsName {
+        name,
+        parent,
+        parent_sequence,
+        namespace: u8_at(value, 65).unwrap_or(0),
+        created: filetime_to_iso(u64_le(value, 8).unwrap_or(0)),
+        modified: filetime_to_iso(u64_le(value, 16).unwrap_or(0)),
+        accessed: filetime_to_iso(u64_le(value, 32).unwrap_or(0)),
+        real_size: u64_le(value, 48).unwrap_or(0),
+        allocated_size: u64_le(value, 40).unwrap_or(0),
+        flags: u32_le(value, 56).unwrap_or(0),
+    })
+}
+
+/// Read all bytes of a (possibly non-resident) attribute's data.
+fn read_data(
+    data: &NtfsData,
+    src: &dyn ReadOnlySource,
+    boot: &NtfsBoot,
+    volume: &VolumeRef,
+) -> Result<Option<Vec<u8>>> {
+    if data.resident {
+        return Ok(Some(data.resident_bytes.clone()));
+    }
+    let (segments, _complete, _note) = segments_from_data(data, boot, volume);
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(data.real_size as usize);
+    let mut filled = 0u64;
+    for segment in &segments {
+        if filled >= data.real_size {
+            break;
+        }
+        let remaining = data.real_size - filled;
+        match segment {
+            Segment::Data { offset, length } => {
+                let take = (*length).min(remaining) as usize;
+                let mut buf = vec![0u8; take];
+                src.read_exact_at(*offset, &mut buf)?;
+                out.extend_from_slice(&buf);
+                filled += take as u64;
+            }
+            Segment::Zero { length } => {
+                let take = (*length).min(remaining) as usize;
+                out.extend(std::iter::repeat_n(0u8, take));
+                filled += take as u64;
+            }
+        }
+    }
+    out.resize(data.real_size as usize, 0);
+    Ok(Some(out))
+}
+
+/// Scan a directory's `$I30` index root and index allocation for deleted
+/// entries lingering in slack space. Emits one candidate per recovered
+/// `$FILE_NAME` found.
+///
+/// `parsed` must be a directory MFT record with `$I30` attributes already
+/// captured (via `parse_record`).
+fn scan_i30_slack(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+    boot: &NtfsBoot,
+    parsed: &ParsedRecord,
+    mft_index: u64,
+    options: &FsScanOptions,
+    sink: &mut dyn CandidateSink,
+    summary: &mut FsSummary,
+) -> Result<()> {
+    let mut entries = Vec::new();
+    let mut slack_entries = Vec::new();
+
+    // 1. Parse resident $I30 index root (if present).
+    if let Some(root) = &parsed.index_root {
+        let buf = root.as_slice();
+        let block_offset = volume.offset;
+        parse_i30_block(
+            buf,
+            block_offset,
+            u64::MAX,
+            &mut entries,
+            &mut slack_entries,
+        );
+    }
+
+    // 2. Parse non-resident $I30 index allocation blocks (if present).
+    if let Some(data) = &parsed.index_data {
+        if let Ok(Some(bytes)) = read_data(data, src, boot, volume) {
+            let block_size = boot.index_record_size.max(boot.cluster_size);
+            let mut at = 0u64;
+            while at + block_size <= bytes.len() as u64 {
+                let block = &bytes[at as usize..(at + block_size) as usize];
+                let block_offset = volume.offset.checked_add(at).unwrap_or(volume.offset);
+                parse_i30_block(
+                    block,
+                    block_offset,
+                    u64::MAX,
+                    &mut entries,
+                    &mut slack_entries,
+                );
+                at += block_size;
+            }
+        }
+    }
+
+    // Emit candidates for deleted slack entries with parseable names.
+    for entry in slack_entries.iter().chain(entries.iter()) {
+        if !entry.is_deleted || entry.name.is_empty() {
+            continue;
+        }
+        if summary.emitted as usize >= options.max_candidates {
+            break;
+        }
+
+        let mut reasons = vec![
+            "directory index slack entry ($I30 deleted record)".to_string(),
+            format!(
+                "referenced MFT record {} (sequence {})",
+                entry.mft_ref, entry.mft_seq
+            ),
+        ];
+        if entry.namespace == 1 || entry.namespace == 3 {
+            reasons.push("$FILE_NAME is a Win32 name".into());
+        }
+
+        let label = ConfidenceLabel::Partial;
+        let score = 45u8;
+
+        let mut candidate = Candidate::new(
+            entry.name.clone(),
+            entry.real_size,
+            format_from_name(&entry.name),
+            DataLocation::None,
+            RecoveryMethod::MetadataOnly,
+            Confidence::new(label, score, reasons),
+            "ntfs",
+        );
+        candidate.state = EntryState::Deleted;
+        candidate.path = String::new(); // path unknown from slack alone
+        candidate.volume_offset = volume.offset;
+        candidate.record_id = Some(format!(
+            "mft:{}:i30-slack:{}",
+            mft_index, entry.entry_offset
+        ));
+        candidate
+            .validation
+            .push("directory index slack entry parsed".into());
+
+        sink.emit(candidate)?;
+        summary.emitted += 1;
+    }
+
+    Ok(())
 }
 
 fn parse_nonresident_data(
@@ -1304,6 +1740,22 @@ pub fn scan(
             } else {
                 summary.deleted_entries += 1;
             }
+            // Scan $I30 index root and allocation for deleted directory
+            // entries that linger in slack space. This recovers files whose
+            // MFT records are gone but whose $FILE_NAME attributes survive in
+            // directory index blocks.
+            if options.include_live || !parsed.in_use {
+                scan_i30_slack(
+                    src,
+                    volume,
+                    &boot,
+                    &parsed,
+                    index,
+                    options,
+                    sink,
+                    &mut summary,
+                )?;
+            }
             continue;
         }
         let Some(primary) = parsed.primary_name() else {
@@ -1801,4 +2253,154 @@ mod tests {
         assert_eq!(label, ConfidenceLabel::Likely);
         assert!(reasons.iter().any(|r| r.contains("unknown")));
     }
+
+    /// `$I30` slack parsing recovers deleted directory entries whose
+    /// `$FILE_NAME` attributes survive in index block slack space.
+    #[test]
+    fn i30_slack_recovers_deleted_directory_entries() {
+        // Build a resident $I30 index root with:
+        //   - one valid live entry for "keep.txt"
+        //   - slack space containing a deleted entry for "secret.txt"
+        let mut buf = Vec::new();
+
+        // Valid entry for "keep.txt" at offset 0 (index root starts directly
+        // with entries; "INDX" magic is only in index allocation blocks).
+        let keep_entry = build_i30_entry_with_fname(
+            100,    // mft_ref
+            1,      // mft_seq
+            0x0001, // flags (not deleted)
+            "keep.txt", 5, // parent
+            1, // parent_seq
+        );
+        buf.extend_from_slice(&keep_entry);
+
+        // Slack: deleted entry for "secret.txt" right after the valid entry.
+        let secret_entry = build_i30_entry_with_fname(
+            200,    // mft_ref
+            1,      // mft_seq
+            0x0002, // flags (deleted bit set)
+            "secret.txt",
+            5, // parent
+            1, // parent_seq
+        );
+        buf.extend_from_slice(&secret_entry);
+
+        let mut valid_entries = Vec::new();
+        let mut slack_entries = Vec::new();
+        parse_i30_block(&buf, 0, u64::MAX, &mut valid_entries, &mut slack_entries);
+
+        // Valid entry should be in valid_entries, plus the deleted entry
+        // (it has a parseable name, so it's in entries not slack).
+        assert_eq!(valid_entries.len(), 2);
+        assert_eq!(valid_entries[0].name, "keep.txt");
+        assert!(!valid_entries[0].is_deleted);
+
+        // Deleted entry with parseable name is also in valid_entries.
+        let deleted: Vec<_> = valid_entries.iter().filter(|e| e.is_deleted).collect();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].name, "secret.txt");
+        assert_eq!(deleted[0].mft_ref, 200);
+        assert_eq!(deleted[0].mft_seq, 1);
+        assert_eq!(deleted[0].parent, 5);
+
+        // No pure slack entries (nothing without a name).
+        assert!(slack_entries.is_empty());
+    }
+
+    /// `$I30` slack parsing handles entries with no parseable name (deleted
+    /// entries whose `$FILE_NAME` was zeroed but header remains).
+    #[test]
+    fn i30_slack_records_deleted_entry_without_name() {
+        let mut buf = Vec::new();
+
+        // Deleted entry header with no valid $FILE_NAME after it.
+        let entry_size = 48u16;
+        buf.extend_from_slice(&42u64.to_le_bytes()); // mft_ref
+        buf.extend_from_slice(&entry_size.to_le_bytes());
+        buf.extend_from_slice(&0x0002u16.to_le_bytes()); // deleted flag
+        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+
+        let mut valid_entries = Vec::new();
+        let mut slack_entries = Vec::new();
+        parse_i30_block(&buf, 0, u64::MAX, &mut valid_entries, &mut slack_entries);
+
+        assert!(valid_entries.is_empty());
+        assert_eq!(slack_entries.len(), 1);
+        assert!(slack_entries[0].is_deleted);
+        assert_eq!(slack_entries[0].mft_ref, 42);
+        assert!(slack_entries[0].name.is_empty());
+    }
+
+    /// `$I30` slack parsing recovers `$FILE_NAME` attributes found in raw
+    /// slack bytes, even without a valid entry header.
+    #[test]
+    fn i30_slack_recover_from_raw_bytes() {
+        // Raw slack containing a deleted $FILE_NAME with an entry header.
+        let fname = build_file_name_value(
+            5, // parent
+            1, // parent_seq
+            "recovered.txt",
+        );
+        let mut slack = Vec::new();
+        slack.extend_from_slice(&(300u64 | ((1u64) << 48)).to_le_bytes());
+        slack.extend_from_slice(&((18 + fname.len()) as u16).to_le_bytes());
+        slack.extend_from_slice(&0x0002u16.to_le_bytes()); // deleted flag
+        slack.extend_from_slice(&0u32.to_le_bytes()); // reserved 4 bytes
+        slack.extend_from_slice(&0u16.to_le_bytes()); // reserved 2 bytes (total 6 reserved)
+        slack.extend_from_slice(&fname);
+
+        let entry = try_parse_i30_slack_entry(&slack, 0, 0);
+        assert!(entry.is_some());
+        let entry = entry.unwrap();
+        assert_eq!(entry.name, "recovered.txt");
+        assert_eq!(entry.parent, 5);
+        assert_eq!(entry.mft_ref, 300);
+        assert_eq!(entry.mft_seq, 1);
+        assert!(entry.is_deleted);
+    }
+}
+
+/// Build an `$I30` index entry with an embedded `$FILE_NAME` attribute.
+fn build_i30_entry_with_fname(
+    mft_ref: u64,
+    mft_seq: u16,
+    flags: u16,
+    name: &str,
+    parent: u64,
+    parent_seq: u16,
+) -> Vec<u8> {
+    let fname = build_file_name_value(parent, parent_seq, name);
+    let entry_size = 18 + fname.len();
+    let mut e = Vec::new();
+    e.extend_from_slice(&(mft_ref | ((mft_seq as u64) << 48)).to_le_bytes());
+    e.extend_from_slice(&(entry_size as u16).to_le_bytes()); // offset 8
+    e.extend_from_slice(&flags.to_le_bytes()); // offset 10
+    e.extend_from_slice(&0u32.to_le_bytes()); // reserved 4 bytes (offset 12)
+    e.extend_from_slice(&0u16.to_le_bytes()); // reserved 2 bytes (offset 16, total 18)
+    e.extend_from_slice(&fname);
+    e
+}
+
+/// Build a `$FILE_NAME` attribute value.
+fn build_file_name_value(parent: u64, parent_seq: u16, name: &str) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let name_len = units.len() as u8;
+    let mut v = vec![0u8; 66 + units.len() * 2];
+    v[0..8].copy_from_slice(&(parent | ((parent_seq as u64) << 48)).to_le_bytes());
+    v[8..16].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes()); // created
+    v[16..24].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes()); // modified
+    v[24..32].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes()); // accessed
+    v[32..40].copy_from_slice(&(name.len() as u64).to_le_bytes()); // real_size
+    v[40..48].copy_from_slice(&(name.len() as u64).to_le_bytes()); // allocated_size
+    v[48..52].copy_from_slice(&0u32.to_le_bytes()); // flags
+    v[52..56].copy_from_slice(&0u32.to_le_bytes()); // reserved
+    v[56..60].copy_from_slice(&0u32.to_le_bytes()); // reserved
+    v[60..64].copy_from_slice(&0u32.to_le_bytes()); // reserved
+    v[64] = name_len;
+    v[65] = 2; // Win32 namespace
+    for (i, u) in units.iter().enumerate() {
+        v[66 + i * 2..66 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    }
+    v
 }

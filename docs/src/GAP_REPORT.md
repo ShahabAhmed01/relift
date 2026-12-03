@@ -13,12 +13,15 @@ deliberate, and tracked.
 - Named alternate data streams: recovered via `$ATTRIBUTE_LIST` following and
   direct named `$DATA` attribute parsing. Emitted as `file:stream` with the
   stream name appended to the candidate name.
+- `$I30` directory-index slack: deleted directory entries that linger in index
+  block slack space are recovered via `$FILE_NAME` attributes found between
+  valid entries or in unused index-block tails. Reported as candidates with
+  `Partial` confidence.
 - Compression (LZ77) and EFS: not decoded; reported as unsupported when
   encountered.
 - `$UsnJrnl`: journal not replayed.
-- `$I30` directory-index slack is not parsed as a separate source. `$Recycle.Bin`
-  `$I` files (v1 and v2) and `$UsnJrnl:$J` records (v2 and v3) are carved by the
-  dedicated `relift win-artifacts` command instead.
+- `$I30` directory-index slack is recovered by the dedicated scanner (see
+  above).
 
 ### ext2/3/4
 - Inline data larger than the inode body (>60 bytes): not implemented.

@@ -38,8 +38,9 @@ retracted or corrected when the code or tests no longer support it.
 | R4 | ext4 deleted files recovered byte-exact | End-to-end test: scan → recover → SHA-256 vs fixture | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | R5 | NTFS deleted non-resident file with reallocated clusters is downgraded to `Partial` | Unit test: `cluster_reuse_downgrades_to_partial` | unit-tested | `crates/relift-core/src/fs/ntfs.rs` | Yes |
 | R6 | NTFS deleted non-resident file with free clusters stays `Likely` | Unit test: `cluster_free_keeps_likely` | unit-tested | `crates/relift-core/src/fs/ntfs.rs` | Yes |
-| R7 | NTFS unavailable bitmap reports `unknown` | Unit test: `bitmap_unavailable_reports_unknown` | unit-tested | `crates/relift-core/src/fs/ntfs.rs` | Yes |
-| R8 | Sparse file holes and unwritten extents keep byte offsets | End-to-end test: `recovers_ext4_fixture_bytes` checks `sparse.bin` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| R7 | NTFS `$I30` directory-index slack recovery | Deleted directory entries surviving in index block slack space are recovered via `$FILE_NAME` attributes | unit-tested | `crates/relift-core/src/fs/ntfs.rs` (tests `i30_slack_recovers_deleted_directory_entries`, `i30_slack_records_deleted_entry_without_name`, `i30_slack_recover_from_raw_bytes`) | Yes |
+| R8 | NTFS unavailable bitmap reports `unknown` | Unit test: `bitmap_unavailable_reports_unknown` | unit-tested | `crates/relift-core/src/fs/ntfs.rs` | Yes |
+| R9 | Sparse file holes and unwritten extents keep byte offsets | End-to-end test: `recovers_ext4_fixture_bytes` checks `sparse.bin` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 
 ## Carving claims
 
