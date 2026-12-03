@@ -220,7 +220,7 @@ product features.
 ## Evidence and limitations
 
 - **Validation boundary:** FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. HFS+/APFS/Btrfs/XFS detection is proven on probe fixtures. No physical media has been validated.
-- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 and Parallels containers are not implemented; convert them to raw. AFF4 and DMG/UDIF are supported via `relift scan`.
+- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 containers are not implemented; convert them to raw. All other major container formats (VHD/VHDX/VMDK/QCOW/VDI/AFF4/DMG/Parallels) are supported via `relift scan`.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.
 

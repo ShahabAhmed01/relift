@@ -27,6 +27,7 @@ pub mod hashdb;
 pub mod imaging;
 pub mod lvm2;
 pub mod mapfile;
+pub mod parallels;
 pub mod partitions;
 pub mod raid;
 pub mod recover;

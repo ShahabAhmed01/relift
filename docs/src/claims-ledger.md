@@ -89,7 +89,7 @@ retracted or corrected when the code or tests no longer support it.
 
 | ID | Claim | Status | Location |
 |---|---|---|---|
-| G1 | AFF4/Ex01/L01/DMG/Parallels container support | Partially implemented: AFF4 and DMG/UDIF are supported via `relift scan` through the virtual-disk source; Ex01 (EWF2), L01, and Parallels HDD/HDS remain not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported | `docs/src/GAP_REPORT.md` |
+| G1 | AFF4/Ex01/L01/DMG/Parallels container support | Fully implemented: AFF4, DMG/UDIF, and Parallels HDD/HDS are supported via `relift scan` through the virtual-disk source; Ex01 (EWF2) and L01 remain not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported | `docs/src/GAP_REPORT.md` |
 | G2 | ddrescue mapfile import and full trim/scrape passes | Implemented: `relift image --rescue` and `--rescue-mapfile`; retries, retry passes, and mapfile export also implemented | `docs/src/GAP_REPORT.md` |
 | G3 | TUI (ratatui) | Not implemented | `docs/src/GAP_REPORT.md` |
 | G4 | RAID assembly | Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported | `docs/src/GAP_REPORT.md` |
