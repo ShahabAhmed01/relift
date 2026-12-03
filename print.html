@@ -802,6 +802,56 @@ raw-device sources, <code>--html</code> requires <code>--dest</code> on a differ
 <tr><td><code>--min-year &lt;YEAR&gt;</code></td><td>Reject FILETIME timestamps before this year (default: 1980)</td></tr>
 </tbody></table>
 </div>
+<h3 id="relift-serve"><a class="header" href="#relift-serve"><code>relift serve</code></a></h3>
+<p>Serve a local, read-only HTTP API over a recovery session directory. Binds to
+<code>127.0.0.1</code> by default and never writes to the evidence.</p>
+<pre><code>relift serve --session &lt;DIR&gt; [--listen &lt;ADDR&gt;]
+</code></pre>
+<p>Endpoints: <code>GET /</code>, <code>GET /session</code>, <code>GET /candidates[?limit=&amp;cursor=]</code>,
+<code>GET /candidates/:id</code>, <code>GET /preview?path=&amp;max_bytes=</code>,
+<code>GET /evtx?source=&amp;offset=&amp;length=</code>, <code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.</p>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>--session &lt;DIR&gt;</code></td><td>Session directory to expose (defaults to <code>./session</code>)</td></tr>
+<tr><td><code>--listen &lt;ADDR&gt;</code></td><td>Bind address (default: <code>127.0.0.1:8765</code>)</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-session-merge"><a class="header" href="#relift-session-merge"><code>relift session-merge</code></a></h3>
+<p>Merge two recovery sessions into one, deduplicating carved candidates by
+content SHA-256 and metadata candidates by path+offset. Writes the merged
+session to <code>--out</code>.</p>
+<pre><code>relift session-merge &lt;A&gt; &lt;B&gt; --out &lt;DIR&gt; [--json]
+</code></pre>
+<h3 id="relift-session-diff"><a class="header" href="#relift-session-diff"><code>relift session-diff</code></a></h3>
+<p>Diff two recovery sessions: list candidates present in one but not the other,
+matched by path + volume offset.</p>
+<pre><code>relift session-diff &lt;A&gt; &lt;B&gt; [--format json|text] [--json]
+</code></pre>
+<h3 id="relift-preview"><a class="header" href="#relift-preview"><code>relift preview</code></a></h3>
+<p>Generate a bounded, read-only preview of a recovered file (image thumbnail,
+text, PDF info, video/audio head, or hex dump). Never writes to the source.</p>
+<pre><code>relift preview &lt;PATH&gt; [--max-bytes &lt;BYTES&gt;] [--json]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;PATH&gt;</code></td><td>File to preview</td></tr>
+<tr><td><code>--max-bytes &lt;BYTES&gt;</code></td><td>Cap for bytes read (default: <code>1M</code>)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-evtx"><a class="header" href="#relift-evtx"><code>relift evtx</code></a></h3>
+<p>Parse Windows Event Log (EVTX) records from a source or offset.</p>
+<pre><code>relift evtx &lt;SOURCE&gt; [--offset &lt;BYTES&gt;] [--length &lt;BYTES&gt;] [--json]
+</code></pre>
+<h3 id="relift-yara"><a class="header" href="#relift-yara"><code>relift yara</code></a></h3>
+<p>Scan a file or source with embedded YARA rules tuned for recovery/DFIR triage
+(ransomware notes, SSH/PGP keys, crypto miners, exfiltration archives, browser
+cookies, Windows artifacts, bitcoin wallets).</p>
+<pre><code>relift yara &lt;SOURCE&gt; [--rule-file &lt;FILE&gt;] [--max-matches &lt;N&gt;] [--json]
+</code></pre>
+<h3 id="relift-browser"><a class="header" href="#relift-browser"><code>relift browser</code></a></h3>
+<p>Recover browser history, cookies and downloads from Chrome/Edge/Firefox
+SQLite databases found on a source (works on carved/recovered databases too).</p>
+<pre><code>relift browser &lt;SOURCE&gt; [--max-hits &lt;N&gt;] [--json]
+</code></pre>
 <h2 id="exit-codes-1"><a class="header" href="#exit-codes-1">Exit codes</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Code</th><th>Constant</th><th>Meaning</th></tr></thead><tbody>
 <tr><td>0</td><td><code>EXIT_OK</code></td><td>Success</td></tr>
@@ -2124,7 +2174,8 @@ media. Cross-platform runtime coverage for these checks remains needed.</li>
 </ul>
 <h2 id="interface-gaps"><a class="header" href="#interface-gaps">Interface gaps</a></h2>
 <ul>
-<li>No TUI. The CLI and Tauri desktop GUI are the supported interfaces.</li>
+<li>No TUI. The CLI, Tauri desktop GUI, and the read-only local HTTP API
+(<code>relift serve</code>) are the supported interfaces.</li>
 <li>GUI candidate results use keyset pagination with a 100-row page and a
 250-candidate backend heap cap. Search, type/confidence filters, and all
 supported sort columns apply globally; bulk selections use compact query
@@ -2137,7 +2188,28 @@ memory for large sets of manual exceptions have not been measured. See
 <li>The GUI exposes stop/cancel but not live pause/resume for scans; checkpoint
 resume is CLI-only via <code>relift scan --resume</code>.</li>
 <li>The GUI does not export JSON/CSV/HTML reports; use <code>relift report</code> on the
-session directory.</li>
+session directory, or <code>relift serve</code> to expose the session over a local
+read-only HTTP API (<code>/session</code>, <code>/candidates</code>, <code>/preview</code>, <code>/evtx</code>, <code>/yara</code>).</li>
+</ul>
+<h2 id="recently-closed-gaps"><a class="header" href="#recently-closed-gaps">Recently closed gaps</a></h2>
+<p>The following capabilities were added since the last gap report and are
+unit/fixture tested:</p>
+<ul>
+<li><strong>Windows artifact parsing</strong> (<code>relift win-artifacts</code>, <code>relift evtx</code>):
+EVTX event logs, <code>.lnk</code> shortcuts, <code>$Recycle.Bin $I</code>, <code>$UsnJrnl</code>,
+prefetch, Amcache, registry hive headers.</li>
+<li><strong>YARA scanning</strong> (<code>relift yara</code>): embedded DFIR rules tuned for recovery
+triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
+archives, browser cookies, Windows artifacts).</li>
+<li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
+thumbnails, text, PDF info, video/audio head, hex dump.</li>
+<li><strong>Browser forensics</strong> (<code>relift browser</code>): Chrome/Edge/Firefox history,
+cookies, downloads from SQLite databases, including carved/recovered ones.</li>
+<li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
+<li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
+merge sessions deduplicating by content hash; diff by path+offset.</li>
+<li><strong>Expanded carving</strong>: 251 validator-gated formats plus custom carvers,
+foremost-style signature DB import/export, and recursive container carving.</li>
 </ul>
 <h2 id="release-gaps"><a class="header" href="#release-gaps">Release gaps</a></h2>
 <ul>

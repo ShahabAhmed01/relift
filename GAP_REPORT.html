@@ -380,7 +380,8 @@ media. Cross-platform runtime coverage for these checks remains needed.</li>
 </ul>
 <h2 id="interface-gaps"><a class="header" href="#interface-gaps">Interface gaps</a></h2>
 <ul>
-<li>No TUI. The CLI and Tauri desktop GUI are the supported interfaces.</li>
+<li>No TUI. The CLI, Tauri desktop GUI, and the read-only local HTTP API
+(<code>relift serve</code>) are the supported interfaces.</li>
 <li>GUI candidate results use keyset pagination with a 100-row page and a
 250-candidate backend heap cap. Search, type/confidence filters, and all
 supported sort columns apply globally; bulk selections use compact query
@@ -393,7 +394,28 @@ memory for large sets of manual exceptions have not been measured. See
 <li>The GUI exposes stop/cancel but not live pause/resume for scans; checkpoint
 resume is CLI-only via <code>relift scan --resume</code>.</li>
 <li>The GUI does not export JSON/CSV/HTML reports; use <code>relift report</code> on the
-session directory.</li>
+session directory, or <code>relift serve</code> to expose the session over a local
+read-only HTTP API (<code>/session</code>, <code>/candidates</code>, <code>/preview</code>, <code>/evtx</code>, <code>/yara</code>).</li>
+</ul>
+<h2 id="recently-closed-gaps"><a class="header" href="#recently-closed-gaps">Recently closed gaps</a></h2>
+<p>The following capabilities were added since the last gap report and are
+unit/fixture tested:</p>
+<ul>
+<li><strong>Windows artifact parsing</strong> (<code>relift win-artifacts</code>, <code>relift evtx</code>):
+EVTX event logs, <code>.lnk</code> shortcuts, <code>$Recycle.Bin $I</code>, <code>$UsnJrnl</code>,
+prefetch, Amcache, registry hive headers.</li>
+<li><strong>YARA scanning</strong> (<code>relift yara</code>): embedded DFIR rules tuned for recovery
+triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
+archives, browser cookies, Windows artifacts).</li>
+<li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
+thumbnails, text, PDF info, video/audio head, hex dump.</li>
+<li><strong>Browser forensics</strong> (<code>relift browser</code>): Chrome/Edge/Firefox history,
+cookies, downloads from SQLite databases, including carved/recovered ones.</li>
+<li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
+<li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
+merge sessions deduplicating by content hash; diff by path+offset.</li>
+<li><strong>Expanded carving</strong>: 251 validator-gated formats plus custom carvers,
+foremost-style signature DB import/export, and recursive container carving.</li>
 </ul>
 <h2 id="release-gaps"><a class="header" href="#release-gaps">Release gaps</a></h2>
 <ul>
