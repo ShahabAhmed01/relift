@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +36,7 @@ use relift_core::report::{write_report, ReportFormat};
 use relift_core::rescue::{rescue_acquire, RescueOptions};
 use relift_core::salvage::{self, SalvageOptions};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
-use relift_core::session::{load_header, ManualVolume, SessionHeader, SessionStatus};
+use relift_core::session::{load_candidates, load_header, ManualVolume, SessionHeader, SessionStatus};
 use relift_core::source::{hex, open_source, FileSource, ReadOnlySource, WindowReader};
 use relift_core::sqlite::{self, SqliteOptions};
 use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
@@ -45,7 +46,11 @@ use relift_core::triage::{
 };
 use relift_core::util::{human_bytes, human_duration, parse_size};
 use relift_core::virtual_disk::{open_forensic_image, open_virtual_disk};
+use relift_core::preview;
+use relift_core::browser;
 use relift_core::winart::{self, WinArtifactOptions};
+use relift_core::winartifacts;
+use relift_core::yara;
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde::Serialize;
 use serde_json;
@@ -162,6 +167,21 @@ enum Command {
     Entropy(EntropyArgs),
     /// Carve Windows deletion artifacts ($Recycle.Bin $I, $UsnJrnl:$J).
     WinArtifacts(WinArtifactsArgs),
+    /// Serve a local read-only HTTP API over a session directory.
+    Serve(ServeArgs),
+    /// Merge two recovery sessions into one.
+    SessionMerge(SessionMergeArgs),
+    /// Diff two recovery sessions.
+    SessionDiff(SessionDiffArgs),
+    /// Generate a bounded read-only preview of a recovered file.
+    Preview(PreviewArgs),
+    /// Parse Windows Event Log (EVTX) records from a source.
+    Evtx(EvtxArgs),
+    /// Scan a file or source with embedded YARA rules.
+    Yara(YaraArgs),
+    /// Recover browser history, cookies and downloads from Chrome/Edge/Firefox
+    /// SQLite databases on a source.
+    Browser(BrowserArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -680,6 +700,20 @@ struct WinArtifactsArgs {
 }
 
 #[derive(Debug, Args)]
+struct BrowserArgs {
+    /// Disk image, raw device, or directory to scan for browser databases.
+    source: PathBuf,
+
+    /// Maximum history/cookie/download entries per family.
+    #[arg(long, default_value_t = 5000, value_name = "N")]
+    max_hits: usize,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct ReportArgs {
     /// Session directory produced by `relift scan`.
     session: PathBuf,
@@ -988,6 +1022,81 @@ struct McpArgs {
     listen: String,
 }
 
+#[derive(Debug, Args)]
+struct ServeArgs {
+    /// Bind address for the local read-only HTTP API.
+    #[arg(long, default_value = "127.0.0.1:8765")]
+    listen: String,
+
+    /// Session directory to expose.
+    #[arg(long, value_name = "DIR")]
+    session: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct SessionMergeArgs {
+    /// First session directory.
+    a: PathBuf,
+    /// Second session directory.
+    b: PathBuf,
+    /// Output directory for the merged session.
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct SessionDiffArgs {
+    /// First session directory.
+    a: PathBuf,
+    /// Second session directory.
+    b: PathBuf,
+    /// Output format: json or text.
+    #[arg(long, default_value = "json", value_name = "FORMAT")]
+    format: String,
+}
+
+#[derive(Debug, Args)]
+struct PreviewArgs {
+    /// File to preview.
+    path: PathBuf,
+    /// Maximum bytes to read for the preview.
+    #[arg(long, default_value = "1M", value_name = "BYTES")]
+    max_bytes: String,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct EvtxArgs {
+    /// Windows Event Log file or disk image.
+    source: PathBuf,
+    /// Byte offset within the source.
+    #[arg(long, default_value = "0", value_name = "BYTES")]
+    offset: String,
+    /// Maximum bytes to read.
+    #[arg(long, default_value = "64M", value_name = "BYTES")]
+    length: String,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct YaraArgs {
+    /// File or source to scan with embedded YARA rules.
+    source: PathBuf,
+    /// Additional YARA rule file (repeatable).
+    #[arg(long, value_name = "FILE")]
+    rule_file: Vec<PathBuf>,
+    /// Maximum matches per pattern.
+    #[arg(long, default_value_t = 10, value_name = "N")]
+    max_matches: usize,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -1046,6 +1155,13 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Entropy(args) => cmd_entropy(args, cli.json),
         Command::FsCheck(args) => cmd_fs_check(args, cli.json),
         Command::WinArtifacts(args) => cmd_winartifacts(args, cli.json),
+        Command::Serve(args) => cmd_serve(args, cli.json),
+        Command::SessionMerge(args) => cmd_session_merge(args, cli.json),
+        Command::SessionDiff(args) => cmd_session_diff(args, cli.json),
+        Command::Preview(args) => cmd_preview(args, cli.json),
+        Command::Evtx(args) => cmd_evtx(args, cli.json),
+        Command::Yara(args) => cmd_yara(args, cli.json),
+        Command::Browser(args) => cmd_browser(args, cli.json),
     }
 }
 
@@ -4416,5 +4532,435 @@ fn cmd_winartifacts(args: WinArtifactsArgs, json: bool) -> anyhow::Result<u8> {
             .filter(|record| record.is_deletion())
             .count()
     );
+    Ok(EXIT_OK)
+}
+
+/// Serve a local, read-only HTTP API over a recovery session directory.
+///
+/// Endpoints:
+///   GET /                     API index
+///   GET /session              Session header (source, filesystems, summary)
+///   GET /candidates           Paginated candidate list (?limit=, ?cursor=)
+///   GET /candidates/:id       Single candidate by id
+///   GET /preview?path=        Bounded read-only preview of a recovered file
+///   GET /evtx?source=&offset=&length=  EVTX records from a source
+///   GET /yara?source=&rule_file=&   YARA scan of a source
+///
+/// The server binds to 127.0.0.1 by default and never writes to the evidence.
+fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
+    let session_dir = match &args.session {
+        Some(path) => path.clone(),
+        None => std::env::current_dir()?.join("session"),
+    };
+    if !session_dir.is_dir() {
+        anyhow::bail!("session directory {} does not exist", session_dir.display());
+    }
+    let listener = TcpListener::bind(&args.listen)
+        .with_context(|| format!("could not bind to {}", args.listen))?;
+    eprintln!(
+        "relift serve: read-only HTTP API on http://{} (session: {})",
+        args.listen,
+        session_dir.display()
+    );
+    eprintln!("press Ctrl+C to stop");
+    for stream in listener.incoming() {
+        match stream {
+            Ok(mut stream) => {
+                let session_dir = session_dir.clone();
+                if let Err(e) = handle_http_connection(&mut stream, &session_dir) {
+                    let _ = writeln!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    eprintln!("serve error: {e}");
+                }
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            Err(e) => eprintln!("serve connection error: {e}"),
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow::Result<()> {
+    let mut reader = BufReader::new(&mut *stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    let method: String = parts.next().unwrap_or("GET").to_string();
+    let target: String = parts.next().unwrap_or("/").to_string();
+    // Consume the rest of the request headers.
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" {
+            break;
+        }
+    }
+    if method != "GET" {
+        return respond(stream, 405, "text/plain", b"method not allowed");
+    }
+    let (path, query) = split_query(&target);
+    match path {
+        "/" => {
+            let body = serde_json::to_string_pretty(&serde_json::json!({
+                "name": "relift",
+                "version": VERSION,
+                "schema": SCHEMA_VERSION,
+                "endpoints": ["/session", "/candidates", "/candidates/:id", "/preview", "/evtx", "/yara"],
+                "read_only": true,
+            }))?;
+            respond(stream, 200, "application/json", body.as_bytes())
+        }
+        "/session" => {
+            let header = load_header(session_dir)
+                .with_context(|| format!("could not load session {}", session_dir.display()))?;
+            let body = serde_json::to_string_pretty(&header)?;
+            respond(stream, 200, "application/json", body.as_bytes())
+        }
+        "/candidates" => {
+            let limit: usize = query_param(query, "limit")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(100);
+            let cursor = query_param(query, "cursor");
+            let candidates = load_candidates(session_dir)
+                .with_context(|| "could not read candidates")?;
+            let start = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
+            let end = (start + limit).min(candidates.len());
+            let page: Vec<_> = candidates.get(start..end).unwrap_or(&[]).to_vec();
+            let body = serde_json::to_string_pretty(&serde_json::json!({
+                "total": candidates.len(),
+                "start": start,
+                "returned": page.len(),
+                "next_cursor": if end < candidates.len() { Some(end.to_string()) } else { None },
+                "candidates": page,
+            }))?;
+            respond(stream, 200, "application/json", body.as_bytes())
+        }
+        path if path.starts_with("/candidates/") => {
+            let id = path["/candidates/".len()..].parse::<u64>()?;
+            let candidates = load_candidates(session_dir)
+                .with_context(|| "could not read candidates")?;
+            match candidates.iter().find(|c| c.id == id) {
+                Some(c) => {
+                    let body = serde_json::to_string_pretty(c)?;
+                    respond(stream, 200, "application/json", body.as_bytes())
+                }
+                None => respond(stream, 404, "text/plain", b"candidate not found"),
+            }
+        }
+        "/preview" => {
+            let path = query_param(query, "path")
+                .ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
+            let max_bytes: u64 = query_param(query, "max_bytes")
+                .and_then(|v| parse_size(&v))
+                .unwrap_or(1_048_576);
+            let preview = preview::preview_file(Path::new(&path), max_bytes)
+                .with_context(|| format!("could not preview {}", path))?;
+            let body = serde_json::to_string_pretty(&preview)?;
+            respond(stream, 200, "application/json", body.as_bytes())
+        }
+        "/evtx" => {
+            let source = query_param(query, "source")
+                .ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
+            let offset: u64 = query_param(query, "offset")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let length: u64 = query_param(query, "length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64 * 1024 * 1024);
+            let src = open_source(Path::new(&source))
+                .with_context(|| format!("could not open {}", source))?;
+            let (offset, length) = source_window(&*src, Some(&offset.to_string()), Some(&length.to_string()))?;
+            // Read the window into a buffer and scan for artifacts.
+            let buf = src.read_vec(offset, length)?;
+            let buffer_source = relift_core::source::BufferSource::new(buf);
+            let scan = winartifacts::scan(&buffer_source)?;
+            let evtx: Vec<_> = scan
+                .artifacts
+                .into_iter()
+                .filter(|a| matches!(a.kind, winartifacts::ArtifactKind::EvtxRecord))
+                .collect();
+            let body = serde_json::to_string_pretty(&serde_json::json!({
+                "source": source,
+                "offset": offset,
+                "records": evtx,
+            }))?;
+            respond(stream, 200, "application/json", body.as_bytes())
+        }
+        "/yara" => {
+            let source = query_param(query, "source")
+                .ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
+            let max_matches: usize = query_param(query, "max_matches")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(10);
+            let src = open_source(Path::new(&source))
+                .with_context(|| format!("could not open {}", source))?;
+            let rules = yara::compile_rules(&[])?;
+            let res = yara::scan_source(&rules, &*src, 4 * 1024 * 1024, max_matches)?;
+            let body = serde_json::to_string_pretty(&yara::to_json(&res))?;
+            respond(stream, 200, "application/json", body.as_bytes())
+        }
+        _ => respond(stream, 404, "text/plain", b"not found"),
+    }
+}
+
+fn split_query(target: &str) -> (&str, &str) {
+    match target.find('?') {
+        Some(i) => (&target[..i], &target[i + 1..]),
+        None => (target, ""),
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> anyhow::Result<()> {
+    let status_text = match status {
+        200 => "OK",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.write_all(body)?;
+    Ok(())
+}
+
+/// Merge two recovery sessions into one, deduplicating by content SHA-256
+/// (carved candidates) or by path+offset (metadata candidates).
+fn cmd_session_merge(args: SessionMergeArgs, _json: bool) -> anyhow::Result<u8> {
+    let a = load_candidates(&args.a)
+        .with_context(|| format!("could not read session {}", args.a.display()))?;
+    let b = load_candidates(&args.b)
+        .with_context(|| format!("could not read session {}", args.b.display()))?;
+    let header_a = load_header(&args.a)
+        .with_context(|| format!("could not read header {}", args.a.display()))?;
+    let mut seen: HashMap<String, bool> = HashMap::new();
+    let mut merged: Vec<relift_core::candidate::Candidate> = Vec::new();
+    for c in a.into_iter().chain(b) {
+        let key = match &c.content_sha256 {
+            Some(hash) => format!("sha256:{hash}"),
+            None => format!("path:offset:{}@{}", c.path, c.volume_offset),
+        };
+        if seen.contains_key(&key) {
+            continue;
+        }
+        seen.insert(key, true);
+        merged.push(c);
+    }
+    std::fs::create_dir_all(&args.out)
+        .with_context(|| format!("could not create output {}", args.out.display()))?;
+    // Copy header from the first session, update summary/count.
+    let mut header = header_a;
+    header.summary = compute_merge_summary(&merged);
+    header.created = relift_core::session::now_iso();
+    relift_core::session::save_header_to(&args.out, &header)
+        .with_context(|| "could not write merged header")?;
+    let candidates_path = args.out.join("candidates.jsonl");
+    let mut f = std::fs::File::create(&candidates_path)
+        .with_context(|| format!("could not create {}", candidates_path.display()))?;
+    for c in &merged {
+        serde_json::to_writer(&mut f, c)?;
+        f.write_all(b"\n")?;
+    }
+    if _json {
+        print_json(&serde_json::json!({
+            "action": "session-merge",
+            "sessions": [args.a, args.b],
+            "output": args.out,
+            "total": merged.len(),
+        }))?;
+    } else {
+        println!("merged {} candidates -> {}", merged.len(), args.out.display());
+    }
+    Ok(EXIT_OK)
+}
+
+fn compute_merge_summary(candidates: &[relift_core::candidate::Candidate]) -> relift_core::session::SessionSummary {
+    use relift_core::candidate::{ConfidenceLabel, RecoveryMethod};
+    let mut summary = relift_core::session::SessionSummary::default();
+    for c in candidates {
+        summary.candidates += 1;
+        match c.confidence.label {
+            ConfidenceLabel::Verified => *summary.by_confidence.entry("verified".to_string()).or_default() += 1,
+            ConfidenceLabel::Likely => *summary.by_confidence.entry("likely".to_string()).or_default() += 1,
+            ConfidenceLabel::Partial => *summary.by_confidence.entry("partial".to_string()).or_default() += 1,
+            ConfidenceLabel::Unverified => *summary.by_confidence.entry("unverified".to_string()).or_default() += 1,
+        }
+        if c.method == RecoveryMethod::Carved {
+            *summary.by_method.entry("carved".to_string()).or_default() += 1;
+        } else {
+            *summary.by_method.entry("metadata".to_string()).or_default() += 1;
+        }
+        if c.has_content() {
+            summary.with_content += 1;
+        } else {
+            summary.metadata_only += 1;
+        }
+    }
+    summary
+}
+
+/// Diff two recovery sessions: candidates present in one but not the other.
+fn cmd_session_diff(args: SessionDiffArgs, json: bool) -> anyhow::Result<u8> {
+    let a = load_candidates(&args.a)
+        .with_context(|| format!("could not read session {}", args.a.display()))?;
+    let b = load_candidates(&args.b)
+        .with_context(|| format!("could not read session {}", args.b.display()))?;
+    fn diff_key(c: &relift_core::candidate::Candidate) -> String {
+        match &c.content_sha256 {
+            Some(hash) => format!("sha256:{hash}"),
+            None => format!("{}@{}:{}", c.path, c.volume_offset, c.name),
+        }
+    }
+    let b_keys: HashMap<String, bool> = b.iter().map(|c| (diff_key(c), true)).collect();
+    let mut only_a: Vec<_> = a
+        .iter()
+        .filter(|c| !b_keys.contains_key(&diff_key(c)))
+        .collect();
+    let a_keys: HashMap<String, bool> = a.iter().map(|c| (diff_key(c), true)).collect();
+    let mut only_b: Vec<_> = b
+        .iter()
+        .filter(|c| !a_keys.contains_key(&diff_key(c)))
+        .collect();
+    only_a.sort_by_key(|c| c.id);
+    only_b.sort_by_key(|c| c.id);
+    if json {
+        print_json(&serde_json::json!({
+            "session_a": args.a,
+            "session_b": args.b,
+            "only_in_a": only_a,
+            "only_in_b": only_b,
+            "count_a_only": only_a.len(),
+            "count_b_only": only_b.len(),
+        }))?;
+    } else {
+        println!("only in {} ({} candidates):", args.a.display(), only_a.len());
+        for c in &only_a {
+            println!("  id={} path={} format={} size={}", c.id, c.path, c.format, c.size);
+        }
+        println!(
+            "only in {} ({} candidates):",
+            args.b.display(),
+            only_b.len()
+        );
+        for c in &only_b {
+            println!("  id={} path={} format={} size={}", c.id, c.path, c.format, c.size);
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// Generate a bounded read-only preview of a recovered file.
+fn cmd_preview(args: PreviewArgs, json: bool) -> anyhow::Result<u8> {
+    let max_bytes = parse_size(&args.max_bytes)
+        .ok_or_else(|| anyhow::anyhow!("invalid --max-bytes {}", args.max_bytes))?;
+    let preview = preview::preview_file(&args.path, max_bytes)
+        .with_context(|| format!("could not preview {}", args.path.display()))?;
+    if json {
+        print_json(&preview)?;
+    } else {
+        println!("kind: {:?}", preview.kind);
+        println!("size_hint: {:?}", preview.size_hint);
+        println!("truncated: {}", preview.truncated);
+        println!("{}", serde_json::to_string_pretty(&preview.data).unwrap_or_default());
+    }
+    Ok(EXIT_OK)
+}
+
+/// Parse Windows Event Log (EVTX) records from a source.
+fn cmd_evtx(args: EvtxArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, Some(&args.offset), Some(&args.length))?;
+    let buf = src.read_vec(offset, length)?;
+    let buffer_source = relift_core::source::BufferSource::new(buf);
+    let scan = winartifacts::scan(&buffer_source)?;
+    let evtx: Vec<_> = scan
+        .artifacts
+        .into_iter()
+        .filter(|a| matches!(a.kind, winartifacts::ArtifactKind::EvtxRecord))
+        .collect();
+    if json {
+        print_json(&serde_json::json!({
+            "source": args.source,
+            "offset": offset,
+            "records": evtx,
+        }))?;
+    } else {
+        println!("EVTX records from {} at offset {:#x}:", args.source.display(), offset);
+        for rec in &evtx {
+            println!("{}", serde_json::to_string_pretty(&rec.fields).unwrap_or_default());
+        }
+        println!("total: {}", evtx.len());
+    }
+    Ok(EXIT_OK)
+}
+
+/// Scan a file or source with embedded YARA rules.
+fn cmd_yara(args: YaraArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let rule_files: Vec<&std::path::Path> = args.rule_file.iter().map(|p| p.as_path()).collect();
+    let rules = yara::compile_rules(&rule_files)?;
+    let res = yara::scan_source(&rules, &*src, 4 * 1024 * 1024, args.max_matches)?;
+    if json {
+        print_json(&yara::to_json(&res))?;
+    } else {
+        println!("YARA scan of {}: {} bytes scanned, {} matches", args.source.display(), res.scanned_bytes, res.matches.len());
+        for m in &res.matches {
+            println!("  rule={} offset={:#x} length={}", m.rule, m.offset, m.length);
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// Recover browser history, cookies and downloads from Chrome/Edge/Firefox
+/// SQLite databases on a source.
+fn cmd_browser(args: BrowserArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let result = browser::scan(&*src, args.max_hits)
+        .with_context(|| format!("could not scan browser artifacts on {}", args.source.display()))?;
+    if json {
+        print_json(&result)?;
+    } else {
+        println!(
+            "browser artifacts on {}: {} history, {} cookies, {} downloads ({} total)",
+            args.source.display(),
+            result.history.len(),
+            result.cookies.len(),
+            result.downloads.len(),
+            result.total
+        );
+        for entry in &result.history {
+            println!(
+                "  history  {}  {}  {}",
+                entry.offset, entry.url, entry.source_file
+            );
+        }
+        for entry in &result.cookies {
+            println!(
+                "  cookie   {}  {}  {}  {}",
+                entry.offset, entry.name, entry.domain, entry.source_file
+            );
+        }
+        for entry in &result.downloads {
+            println!(
+                "  download {}  {}  {}",
+                entry.offset, entry.url, entry.source_file
+            );
+        }
+    }
     Ok(EXIT_OK)
 }

@@ -44,6 +44,10 @@ pub mod triage;
 pub mod util;
 pub mod virtual_disk;
 pub mod winart;
+pub mod winartifacts;
+pub mod yara;
+pub mod preview;
+pub mod browser;
 
 pub use candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, Extent, RecoveryMethod,

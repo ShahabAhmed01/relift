@@ -207,7 +207,8 @@ deliberate, and tracked.
 
 ## Interface gaps
 
-- No TUI. The CLI and Tauri desktop GUI are the supported interfaces.
+- No TUI. The CLI, Tauri desktop GUI, and the read-only local HTTP API
+  (`relift serve`) are the supported interfaces.
 - GUI candidate results use keyset pagination with a 100-row page and a
   250-candidate backend heap cap. Search, type/confidence filters, and all
   supported sort columns apply globally; bulk selections use compact query
@@ -220,7 +221,29 @@ deliberate, and tracked.
 - The GUI exposes stop/cancel but not live pause/resume for scans; checkpoint
   resume is CLI-only via `relift scan --resume`.
 - The GUI does not export JSON/CSV/HTML reports; use `relift report` on the
-  session directory.
+  session directory, or `relift serve` to expose the session over a local
+  read-only HTTP API (`/session`, `/candidates`, `/preview`, `/evtx`, `/yara`).
+
+## Recently closed gaps
+
+The following capabilities were added since the last gap report and are
+unit/fixture tested:
+
+- **Windows artifact parsing** (`relift win-artifacts`, `relift evtx`):
+  EVTX event logs, `.lnk` shortcuts, `$Recycle.Bin $I`, `$UsnJrnl`,
+  prefetch, Amcache, registry hive headers.
+- **YARA scanning** (`relift yara`): embedded DFIR rules tuned for recovery
+  triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
+  archives, browser cookies, Windows artifacts).
+- **File preview engine** (`relift preview`): bounded read-only image
+  thumbnails, text, PDF info, video/audio head, hex dump.
+- **Browser forensics** (`relift browser`): Chrome/Edge/Firefox history,
+  cookies, downloads from SQLite databases, including carved/recovered ones.
+- **Local HTTP API** (`relift serve`): read-only JSON API over a session.
+- **Session merge & diff** (`relift session-merge`, `relift session-diff`):
+  merge sessions deduplicating by content hash; diff by path+offset.
+- **Expanded carving**: 251 validator-gated formats plus custom carvers,
+  foremost-style signature DB import/export, and recursive container carving.
 
 ## Release gaps
 

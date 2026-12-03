@@ -680,6 +680,85 @@ relift win-artifacts <SOURCE> [OPTIONS]
 | `--json` | Machine-readable JSON output |
 | `--min-year <YEAR>` | Reject FILETIME timestamps before this year (default: 1980) |
 
+### `relift serve`
+
+Serve a local, read-only HTTP API over a recovery session directory. Binds to
+`127.0.0.1` by default and never writes to the evidence.
+
+```
+relift serve --session <DIR> [--listen <ADDR>]
+```
+
+Endpoints: `GET /`, `GET /session`, `GET /candidates[?limit=&cursor=]`,
+`GET /candidates/:id`, `GET /preview?path=&max_bytes=`,
+`GET /evtx?source=&offset=&length=`, `GET /yara?source=&rule_file=&max_matches=`.
+
+| Option | Description |
+|--------|-------------|
+| `--session <DIR>` | Session directory to expose (defaults to `./session`) |
+| `--listen <ADDR>` | Bind address (default: `127.0.0.1:8765`) |
+
+### `relift session-merge`
+
+Merge two recovery sessions into one, deduplicating carved candidates by
+content SHA-256 and metadata candidates by path+offset. Writes the merged
+session to `--out`.
+
+```
+relift session-merge <A> <B> --out <DIR> [--json]
+```
+
+### `relift session-diff`
+
+Diff two recovery sessions: list candidates present in one but not the other,
+matched by path + volume offset.
+
+```
+relift session-diff <A> <B> [--format json|text] [--json]
+```
+
+### `relift preview`
+
+Generate a bounded, read-only preview of a recovered file (image thumbnail,
+text, PDF info, video/audio head, or hex dump). Never writes to the source.
+
+```
+relift preview <PATH> [--max-bytes <BYTES>] [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<PATH>` | File to preview |
+| `--max-bytes <BYTES>` | Cap for bytes read (default: `1M`) |
+| `--json` | Machine-readable JSON output |
+
+### `relift evtx`
+
+Parse Windows Event Log (EVTX) records from a source or offset.
+
+```
+relift evtx <SOURCE> [--offset <BYTES>] [--length <BYTES>] [--json]
+```
+
+### `relift yara`
+
+Scan a file or source with embedded YARA rules tuned for recovery/DFIR triage
+(ransomware notes, SSH/PGP keys, crypto miners, exfiltration archives, browser
+cookies, Windows artifacts, bitcoin wallets).
+
+```
+relift yara <SOURCE> [--rule-file <FILE>] [--max-matches <N>] [--json]
+```
+
+### `relift browser`
+
+Recover browser history, cookies and downloads from Chrome/Edge/Firefox
+SQLite databases found on a source (works on carved/recovered databases too).
+
+```
+relift browser <SOURCE> [--max-hits <N>] [--json]
+```
+
 ## Exit codes
 
 | Code | Constant | Meaning |

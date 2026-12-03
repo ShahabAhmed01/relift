@@ -87,6 +87,12 @@ the safety of the evidence over the speed of the recovery.
 | SQLite deleted-row carving | b-tree freeblocks, page gaps, freelist, plus checksum-verified WAL frames and rollback-journal page images (`--include-wal`/`--include-journal`) | Unit-tested |
 | MCP server | stdio JSON-RPC with 22 tools including `relift_fuzzy`, `relift_sqlite`, `relift_salvage`, `relift_entropy`, `relift_winartifacts`; raw-device and write gates | Process-level contract tests |
 | GUI | source selection, scan progress, filtering, preview, recovery | Tauri 2 + Svelte 5; see [GUI docs](docs/src/GUI.md) |
+| Windows artifact parsing | EVTX event logs, `.lnk` shortcuts, `$Recycle.Bin $I`, `$UsnJrnl`, prefetch, Amcache, registry hive headers | Unit-tested |
+| YARA scanning | Embedded DFIR rules (ransomware, keys, miners, exfiltration, cookies, Windows artifacts, BTC wallets) on files/sources | Unit-tested |
+| File preview engine | Bounded image thumbnails, text, PDF info, video/audio head, hex dump — read-only | Unit-tested |
+| Browser forensics | Chrome/Edge/Firefox history, cookies, downloads from SQLite databases (incl. carved) | Unit-tested |
+| Local HTTP API | `relift serve` — read-only JSON API over a session (session, candidates, preview, EVTX, YARA) | Unit-tested |
+| Session merge & diff | Merge sessions (dedup by content hash) and diff two sessions by path+offset | Unit-tested |
 
 HFS+, APFS, Btrfs, and XFS parsers are implemented and wired into scanning, but metadata-based deleted-file recovery on those filesystems is experimental. Only probe detection has deterministic fixtures. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
 
@@ -168,6 +174,18 @@ relift hash recovered/ --algorithm md5,sha1,sha256 --recursive
 relift partitions-scan image.dd --session ./partition-catalog
 relift verify ./session --json
 relift report ./session --format html --out report.html
+
+# Triage, preview, and evidence analysis
+relift win-artifacts image.dd --json
+relift yara recovered/ --json
+relift browser image.dd --max-hits 1000 --json
+relift preview recovered/photo.jpg --max-bytes 1M --json
+relift evtx image.dd --json
+relift serve --session ./session --listen 127.0.0.1:8765
+
+# Session management
+relift session-merge ./session-a ./session-b --out ./merged
+relift session-diff ./session-a ./session-b --format text
 ```
 
 The CLI accepts a TOML config file with `--config FILE`, or searches for

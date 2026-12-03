@@ -6,6 +6,17 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **S-tier evidence platform**: Windows artifact parsing (EVTX, `.lnk`,
+  `$Recycle.Bin $I`, `$UsnJrnl`, prefetch, Amcache, registry hive headers),
+  YARA DFIR scanning, a bounded file-preview engine (image thumbnails, text,
+  PDF info, video/audio head, hex), browser forensics (Chrome/Edge/Firefox
+  history/cookies/downloads from SQLite incl. carved), a read-only local HTTP
+  API (`relift serve`), and session merge/diff (`relift session-merge`,
+  `relift session-diff`).
+- **Expanded carving**: 251 validator-gated formats (251 -> registered),
+  custom declarative carvers, foremost-style signature DB import/export, and
+  recursive container carving (ZIP/gzip/tar).
+
 - Carve-format selection: `relift scan --carve-format <FMT>` (repeatable),
   `relift formats` to list registered formats, config `scan.carve_formats`,
   MCP `relift_scan` `carve_formats`, and a GUI deep-scan format field. Unknown
