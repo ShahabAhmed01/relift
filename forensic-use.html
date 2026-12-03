@@ -190,8 +190,9 @@ be a different physical volume.</li>
 <li>If appropriate, create a raw image on the separate destination. Relift's
 image command writes a SHA-256 manifest, can resume from durable prefix
 checkpoints, retries unreadable sectors, and can export a ddrescue-compatible
-mapfile. It does not import an existing ddrescue mapfile or implement the
-full trim/scrape state machine, and is not a forensic acquisition substitute.</li>
+mapfile. With <code>--rescue</code> it runs the full copy → trim → sweep → scrape →
+retry state machine, and <code>--rescue-mapfile</code> imports an existing
+ddrescue-compatible mapfile. It is not a forensic acquisition substitute.</li>
 <li>Scan the image, review candidates, and run a dry-run recovery.</li>
 <li>Recover only after confirming the dry-run and destination. Keep the image,
 session directory, report, and recovered output under controlled storage.</li>

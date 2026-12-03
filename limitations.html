@@ -178,9 +178,10 @@ tracked work list.</p>
 <h2 id="filesystem-parsing"><a class="header" href="#filesystem-parsing">Filesystem parsing</a></h2>
 <h3 id="ntfs"><a class="header" href="#ntfs">NTFS</a></h3>
 <ul>
-<li><code>$ATTRIBUTE_LIST</code> is not followed; only the base record's unnamed <code>$DATA</code>
-(resident or non-resident) is recovered.</li>
-<li>Named alternate data streams are not recovered.</li>
+<li><code>$ATTRIBUTE_LIST</code> is followed for unnamed data and named streams, up to a
+bounded number of extension records.</li>
+<li>Named alternate data streams are recovered as separate <code>file:stream</code>
+candidates.</li>
 <li>LZNT1 compression and EFS encryption are reported, not decoded.</li>
 <li><code>$LogFile</code> and <code>$UsnJrnl</code> are not replayed.</li>
 <li>Hardlinks/reparse points are not resolved; only the first known name is used.</li>
@@ -208,7 +209,8 @@ inode fields, directory entries and contiguous-run heuristics.</li>
 <li>Inline data larger than the inode body (&gt;60 bytes) is not recovered.</li>
 <li>fscrypt-encrypted inodes are reported as unverified, not decrypted.</li>
 <li><code>bigalloc</code> is refused as unsupported.</li>
-<li>Journal replay is not performed.</li>
+<li>Journal replay is not performed; the JBD2 journal is read only to recover
+older inode copies when a usable copy is present.</li>
 </ul>
 <h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
 <ul>
@@ -263,7 +265,8 @@ are not carved. See the constants in <code>crates/relift-core/src/carve.rs</code
 <ul>
 <li>Raw block devices normally require root.</li>
 <li>No io_uring or <code>O_DIRECT</code> path; reads use ordinary positioned file I/O.</li>
-<li>LVM/RAID reconstruction is not implemented.</li>
+<li>LVM2 and Linux MD RAID assembly are read-only (<code>relift lvm</code>, <code>relift raid</code>).
+Encrypted members and unsupported RAID layouts are not reconstructed.</li>
 </ul>
 <h2 id="recovery"><a class="header" href="#recovery">Recovery</a></h2>
 <h3 id="destination-safety"><a class="header" href="#destination-safety">Destination safety</a></h3>
@@ -288,8 +291,11 @@ Linux and macOS retain a collision-safe <code>.partial</code> file when possible
 <code>relift image --resume</code>. Checkpoints are 256 MiB apart by default; uncommitted
 bytes are recopied. Resume hashes the saved prefix and re-reads the same
 source range to ensure the bytes still match.</li>
-<li>Imaging stops on unreadable source ranges. It does not record bad-sector
-ranges, retry sectors, or run multiple passes.</li>
+<li>Imaging tolerates unreadable sectors with bounded retries, zero-fills them,
+records a ddrescue-compatible mapfile, and can re-read still-bad ranges with
+<code>--retry-passes</code>. <code>relift image --rescue</code> runs the copy → trim → sweep →
+scrape → retry state machine and imports existing mapfiles. It is not a
+forensic acquisition substitute; hash and validate the result.</li>
 </ul>
 <h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
 <ul>

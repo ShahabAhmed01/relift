@@ -173,15 +173,16 @@
                     <main>
                         <h1 id="troubleshooting"><a class="header" href="#troubleshooting">Troubleshooting</a></h1>
 <p>Use the command reference in <a href="CLI.html"><code>CLI.md</code></a> for available flags. Relift does
-not implement <code>--max-mem</code>, <code>--threads</code>, <code>--rate-limit</code>, bad-sector map files, or
-a forensic mode. Scan and image resume are available through <code>scan --resume</code>
-and <code>image --resume</code>; neither is a live pause control.</p>
+not implement <code>--max-mem</code>, <code>--threads</code>, <code>--rate-limit</code>, or a forensic mode.
+Bad-sector mapfiles are supported (<code>relift mapfile</code>, <code>image --rescue --rescue-mapfile</code>, and <code>--mapfile</code>). Scan and image resume are available through
+<code>scan --resume</code> and <code>image --resume</code>; neither is a live pause control.</p>
 <h2 id="device-access"><a class="header" href="#device-access">Device access</a></h2>
 <ul>
 <li>Raw-device access may require Administrator on Windows or elevated
 permissions on Linux and macOS.</li>
-<li>Prefer a raw image when possible. Only raw image files are supported; convert
-E01/AFF4/VHD/VMDK/QCOW2/DMG containers before scanning.</li>
+<li>Prefer a raw image when possible. E01/S01 (EWF1), VHD/VHDX, VMDK,
+QCOW/QCOW2, and VDI containers can be scanned directly; convert AFF4,
+Ex01/L01, DMG/UDIF, and Parallels HDD/HDS to raw first.</li>
 <li><code>relift devices</code> lists devices visible to the operating system.</li>
 <li><code>relift doctor</code> runs local self-tests and also attempts a read-only open and
 a 512-byte read from a platform-specific raw-device path. Confirm with the

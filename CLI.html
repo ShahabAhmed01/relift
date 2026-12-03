@@ -584,9 +584,11 @@ relift verify ./session --json
 relift session ./session --full
 </code></pre>
 <h3 id="relift-virtual-disk-and-relift-forensic-image"><a class="header" href="#relift-virtual-disk-and-relift-forensic-image"><code>relift virtual-disk</code> and <code>relift forensic-image</code></a></h3>
-<p>These commands inspect container metadata only. They do not make a container
-scannable through <code>relift scan</code>; several formats and virtual-disk readers remain
-incomplete. Convert the input to a raw image before scanning.</p>
+<p>These commands inspect container metadata. Supported containers (E01/S01,
+VHD/VHDX, VMDK, QCOW/QCOW2, and VDI) can also be passed directly to
+<code>relift scan</code>, <code>relift image</code>, and <code>relift recover</code> through the read-only
+virtual-disk source. AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS remain
+unsupported; convert those to a raw image before scanning.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
@@ -630,14 +632,34 @@ repeated sequences internally.</p>
 </div>
 <h3 id="relift-sqlite"><a class="header" href="#relift-sqlite"><code>relift sqlite</code></a></h3>
 <p>Carve deleted rows from SQLite database files by parsing b-tree pages, freeblocks,
-and the freelist. Live rows are optional and off by default.</p>
+the unallocated gap, and the freelist. Live rows are optional and off by default.
+Records are attributed to real table names and column names via <code>sqlite_schema</code>.</p>
+<p>With <code>--include-wal</code> and/or <code>--include-journal</code>, the companion files
+<code>&lt;source&gt;-wal</code> and <code>&lt;source&gt;-journal</code> are parsed read-only as well:</p>
+<ul>
+<li><strong>WAL:</strong> only checksum-valid committed frames are scanned; frames after the
+last commit are ignored, and the WAL header/frame checksums are verified.</li>
+<li><strong>Rollback journal:</strong> each page record's checksum is verified (a stored
+checksum of zero skips verification, as SQLite specifies), and pre-transaction
+page images are carved.</li>
+</ul>
+<p>Companion records carry <code>&quot;source&quot;: &quot;wal&quot;</code> or <code>&quot;source&quot;: &quot;journal&quot;</code> in JSON and
+keep the table/column attribution of the main database.</p>
 <pre><code>relift sqlite &lt;SOURCE&gt; [OPTIONS]
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>SQLite database file</td></tr>
-<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start scanning at this byte offset</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Stop after this many bytes</td></tr>
 <tr><td><code>--live</code></td><td>Include live (non-deleted) rows</td></tr>
+<tr><td><code>--schema</code></td><td>Include the rows of <code>sqlite_schema</code> itself</td></tr>
+<tr><td><code>--include-wal</code></td><td>Also carve committed frames from <code>&lt;source&gt;-wal</code></td></tr>
+<tr><td><code>--include-journal</code></td><td>Also carve checksum-valid pages from <code>&lt;source&gt;-journal</code></td></tr>
+<tr><td><code>--table &lt;NAME&gt;</code></td><td>Only report rows from this table (repeatable)</td></tr>
+<tr><td><code>--max-records &lt;N&gt;</code></td><td>Stop after this many carved records (default: 100000)</td></tr>
+<tr><td><code>--max-payload &lt;BYTES&gt;</code></td><td>Reject payload lengths above this value</td></tr>
 <tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum records to print (0 means all) (default: 5)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-salvage"><a class="header" href="#relift-salvage"><code>relift salvage</code></a></h3>
@@ -694,11 +716,9 @@ raw-device sources, <code>--html</code> requires <code>--dest</code> on a differ
 <li><code>--mode formatted</code>, <code>--mode lost-partition</code></li>
 <li><code>--quiet</code>, <code>--dry-run</code> on <code>scan</code></li>
 <li><code>--preserve-paths</code>, <code>--preserve-times</code>, <code>--on-conflict</code> on <code>recover</code></li>
-<li><code>--map</code>, <code>--rate-limit</code> on <code>image</code>, and ddrescue mapfile import</li>
+<li><code>--map</code> and <code>--rate-limit</code> on <code>image</code></li>
 <li>Filter expressions: <code>mime:</code>, <code>size:</code>, <code>date:</code>, <code>conf:</code>, <code>hash:</code></li>
 <li>JSON Schema files (<code>docs/schemas/</code>)</li>
-<li>Full ddrescue trim/scrape state machine (retries, retry passes, and mapfile
-export are implemented)</li>
 </ul>
 
                     </main>

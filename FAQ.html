@@ -205,20 +205,23 @@ determine that data is recoverable just because metadata remains.</p>
 recovered by software. A quick format may leave some metadata or content; a
 full overwrite generally does not.</p>
 <h3 id="does-relift-support-encryption-or-raid-reconstruction"><a class="header" href="#does-relift-support-encryption-or-raid-reconstruction">Does Relift support encryption or RAID reconstruction?</a></h3>
-<p>No. Relift does not crack or bypass encryption and does not reconstruct RAID,
-LVM, or other multi-device volumes. Decrypt or assemble the source with
-authorized tools first, then provide a supported raw image or device.</p>
+<p>Relift does not crack or bypass encryption (BitLocker, LUKS, VeraCrypt,
+FileVault). It does provide read-only LVM2 and Linux MD RAID assembly:
+<code>relift lvm detect|assemble|scan</code> and <code>relift raid</code> build a virtual read-only
+source for scanning, recovery, or imaging. Unsupported or encrypted members must
+be decrypted or assembled with authorized tools first.</p>
 <h3 id="can-it-read-e01-vhd-vmdk-qcow2-or-dmg-images"><a class="header" href="#can-it-read-e01-vhd-vmdk-qcow2-or-dmg-images">Can it read E01, VHD, VMDK, QCOW2, or DMG images?</a></h3>
-<p>No. Convert those containers to a raw image before scanning. Only raw images
-are supported directly.</p>
+<p>Yes for EnCase E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI: <code>relift scan evidence.E01</code> reads them directly. DMG/UDIF, Parallels HDD/HDS, AFF4, and
+EWF2/Ex01/L01 are not implemented; convert those to raw first.</p>
 <h3 id="how-do-i-handle-a-failing-drive"><a class="header" href="#how-do-i-handle-a-failing-drive">How do I handle a failing drive?</a></h3>
 <p>Stop using it. If it is clicking, beeping, disconnecting, or returning repeated
 read errors, consider professional recovery. Relift's <code>image</code> command can
 resume from durable checkpoints, retry unreadable sectors, re-read still-bad
-ranges with <code>--retry-passes</code>, and export a ddrescue-compatible mapfile. It does
-not import an existing ddrescue mapfile or implement the full trim/scrape state
-machine. Image to a different physical volume before scanning when the device
-is stable enough to read.</p>
+ranges with <code>--retry-passes</code>, and export a ddrescue-compatible mapfile. With
+<code>--rescue</code> it runs the full copy → trim → sweep → scrape → retry state machine,
+and <code>--rescue-mapfile</code> imports an existing ddrescue-compatible mapfile. It is
+not a forensic acquisition substitute. Image to a different physical volume
+before scanning when the device is stable enough to read.</p>
 <h3 id="can-i-pause-or-resume-a-scan"><a class="header" href="#can-i-pause-or-resume-a-scan">Can I pause or resume a scan?</a></h3>
 <p>Relift cannot pause a running scan. If a scan is cancelled or the process
 crashes, <code>relift scan &lt;source&gt; --session &lt;dir&gt; --resume</code> continues it after

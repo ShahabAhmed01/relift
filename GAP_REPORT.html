@@ -220,6 +220,16 @@ experimental and identified-only.</li>
 never emitted.</li>
 <li>Recursive/decompression carving is implemented: <code>relift scan --recursive-depth N</code> descends into ZIP, gzip, and tar containers up to N levels, extracting members to the session's <code>embedded/</code> directory and emitting them as carved candidates. Parallel signature scanning is implemented via <code>--jobs N</code> (default 1). Both are configurable under <code>[scan]</code> in <code>relift.toml</code> (<code>jobs</code>, <code>recursive_depth</code>, <code>embed_max_bytes</code>).</li>
 </ul>
+<h2 id="database-carving-closed"><a class="header" href="#database-carving-closed">Database carving (closed)</a></h2>
+<ul>
+<li><code>relift sqlite</code> carves deleted rows from b-tree freeblocks, the unallocated
+page gap, and freelist pages, with table/column attribution from
+<code>sqlite_schema</code>.</li>
+<li><code>--include-wal</code> verifies the WAL header and frame checksums and carves
+committed frames only; <code>--include-journal</code> verifies rollback-journal page
+checksums and carves pre-transaction page images. Companion records carry
+<code>&quot;source&quot;: &quot;wal&quot;</code> / <code>&quot;source&quot;: &quot;journal&quot;</code>.</li>
+</ul>
 <h2 id="triage-gaps"><a class="header" href="#triage-gaps">Triage gaps</a></h2>
 <ul>
 <li><code>relift strings</code> streams ASCII and UTF-16LE strings with absolute byte
@@ -288,8 +298,9 @@ mapfile, and exports a ddrescue-compatible mapfile.</li>
 <code>.FAA..ZZZ</code>) are supported directly; <code>relift scan evidence.E01</code> works without
 conversion. <code>.Ex01</code> (EWF2) and <code>.L01</code> (logical evidence) are rejected with an
 actionable message rather than scanned raw.</li>
-<li>AFF4, VHD/VHDX, VMDK, QCOW2 and DMG/UDIF must still be converted to raw before
-scanning.</li>
+<li>VHD/VHDX, VMDK, QCOW/QCOW2, VDI, and E01/S01 are integrated with <code>scan</code>
+through the virtual-disk source; DMG/UDIF, Parallels HDD/HDS, AFF4, Ex01
+(EWF2), and L01 must still be converted to raw before scanning.</li>
 <li>Imaging can resume from a versioned JSONL checkpoint map at durable prefix
 boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
 after interruption. Unreadable sectors are retried, still-bad ranges are

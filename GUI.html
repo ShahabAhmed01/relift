@@ -180,8 +180,9 @@ commands.</p>
 <p>The first screen lists devices visible to the operating system and lets the
 user select a raw image file. It shows the device path, type, size, filesystem
 label when available, accessibility status, and any OS-provided note. It does
-not inspect SMART health or reliably determine SSD TRIM status. Only raw image
-files are supported directly.</p>
+not inspect SMART health or reliably determine SSD TRIM status. Raw images,
+E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, and VDI images are supported directly;
+AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS must be converted to raw first.</p>
 <p>The safety notice recommends stopping use of the source and recovering to a
 different volume. Raw-device output separation is checked against physical
 disks. For image-file scans, the core checks that the session and recovery

@@ -686,9 +686,11 @@ relift verify ./session --json
 relift session ./session --full
 </code></pre>
 <h3 id="relift-virtual-disk-and-relift-forensic-image"><a class="header" href="#relift-virtual-disk-and-relift-forensic-image"><code>relift virtual-disk</code> and <code>relift forensic-image</code></a></h3>
-<p>These commands inspect container metadata only. They do not make a container
-scannable through <code>relift scan</code>; several formats and virtual-disk readers remain
-incomplete. Convert the input to a raw image before scanning.</p>
+<p>These commands inspect container metadata. Supported containers (E01/S01,
+VHD/VHDX, VMDK, QCOW/QCOW2, and VDI) can also be passed directly to
+<code>relift scan</code>, <code>relift image</code>, and <code>relift recover</code> through the read-only
+virtual-disk source. AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS remain
+unsupported; convert those to a raw image before scanning.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
@@ -732,14 +734,34 @@ repeated sequences internally.</p>
 </div>
 <h3 id="relift-sqlite"><a class="header" href="#relift-sqlite"><code>relift sqlite</code></a></h3>
 <p>Carve deleted rows from SQLite database files by parsing b-tree pages, freeblocks,
-and the freelist. Live rows are optional and off by default.</p>
+the unallocated gap, and the freelist. Live rows are optional and off by default.
+Records are attributed to real table names and column names via <code>sqlite_schema</code>.</p>
+<p>With <code>--include-wal</code> and/or <code>--include-journal</code>, the companion files
+<code>&lt;source&gt;-wal</code> and <code>&lt;source&gt;-journal</code> are parsed read-only as well:</p>
+<ul>
+<li><strong>WAL:</strong> only checksum-valid committed frames are scanned; frames after the
+last commit are ignored, and the WAL header/frame checksums are verified.</li>
+<li><strong>Rollback journal:</strong> each page record's checksum is verified (a stored
+checksum of zero skips verification, as SQLite specifies), and pre-transaction
+page images are carved.</li>
+</ul>
+<p>Companion records carry <code>&quot;source&quot;: &quot;wal&quot;</code> or <code>&quot;source&quot;: &quot;journal&quot;</code> in JSON and
+keep the table/column attribution of the main database.</p>
 <pre><code>relift sqlite &lt;SOURCE&gt; [OPTIONS]
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>SQLite database file</td></tr>
-<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start scanning at this byte offset</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Stop after this many bytes</td></tr>
 <tr><td><code>--live</code></td><td>Include live (non-deleted) rows</td></tr>
+<tr><td><code>--schema</code></td><td>Include the rows of <code>sqlite_schema</code> itself</td></tr>
+<tr><td><code>--include-wal</code></td><td>Also carve committed frames from <code>&lt;source&gt;-wal</code></td></tr>
+<tr><td><code>--include-journal</code></td><td>Also carve checksum-valid pages from <code>&lt;source&gt;-journal</code></td></tr>
+<tr><td><code>--table &lt;NAME&gt;</code></td><td>Only report rows from this table (repeatable)</td></tr>
+<tr><td><code>--max-records &lt;N&gt;</code></td><td>Stop after this many carved records (default: 100000)</td></tr>
+<tr><td><code>--max-payload &lt;BYTES&gt;</code></td><td>Reject payload lengths above this value</td></tr>
 <tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum records to print (0 means all) (default: 5)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-salvage"><a class="header" href="#relift-salvage"><code>relift salvage</code></a></h3>
@@ -796,11 +818,9 @@ raw-device sources, <code>--html</code> requires <code>--dest</code> on a differ
 <li><code>--mode formatted</code>, <code>--mode lost-partition</code></li>
 <li><code>--quiet</code>, <code>--dry-run</code> on <code>scan</code></li>
 <li><code>--preserve-paths</code>, <code>--preserve-times</code>, <code>--on-conflict</code> on <code>recover</code></li>
-<li><code>--map</code>, <code>--rate-limit</code> on <code>image</code>, and ddrescue mapfile import</li>
+<li><code>--map</code> and <code>--rate-limit</code> on <code>image</code></li>
 <li>Filter expressions: <code>mime:</code>, <code>size:</code>, <code>date:</code>, <code>conf:</code>, <code>hash:</code></li>
 <li>JSON Schema files (<code>docs/schemas/</code>)</li>
-<li>Full ddrescue trim/scrape state machine (retries, retry passes, and mapfile
-export are implemented)</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="mcp-server"><a class="header" href="#mcp-server">MCP Server</a></h1>
 <p>Relift ships a read-only <a href="https://modelcontextprotocol.io">Model Context Protocol</a>
@@ -889,8 +909,9 @@ commands.</p>
 <p>The first screen lists devices visible to the operating system and lets the
 user select a raw image file. It shows the device path, type, size, filesystem
 label when available, accessibility status, and any OS-provided note. It does
-not inspect SMART health or reliably determine SSD TRIM status. Only raw image
-files are supported directly.</p>
+not inspect SMART health or reliably determine SSD TRIM status. Raw images,
+E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, and VDI images are supported directly;
+AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS must be converted to raw first.</p>
 <p>The safety notice recommends stopping use of the source and recovering to a
 different volume. Raw-device output separation is checked against physical
 disks. For image-file scans, the core checks that the session and recovery
@@ -1043,8 +1064,9 @@ be a different physical volume.</li>
 <li>If appropriate, create a raw image on the separate destination. Relift's
 image command writes a SHA-256 manifest, can resume from durable prefix
 checkpoints, retries unreadable sectors, and can export a ddrescue-compatible
-mapfile. It does not import an existing ddrescue mapfile or implement the
-full trim/scrape state machine, and is not a forensic acquisition substitute.</li>
+mapfile. With <code>--rescue</code> it runs the full copy → trim → sweep → scrape →
+retry state machine, and <code>--rescue-mapfile</code> imports an existing
+ddrescue-compatible mapfile. It is not a forensic acquisition substitute.</li>
 <li>Scan the image, review candidates, and run a dry-run recovery.</li>
 <li>Recover only after confirming the dry-run and destination. Keep the image,
 session directory, report, and recovered output under controlled storage.</li>
@@ -1093,15 +1115,16 @@ disabled with <code>--no-verify</code>.</li>
 <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a> for current support and evidence status.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="troubleshooting"><a class="header" href="#troubleshooting">Troubleshooting</a></h1>
 <p>Use the command reference in <a href="CLI.html"><code>CLI.md</code></a> for available flags. Relift does
-not implement <code>--max-mem</code>, <code>--threads</code>, <code>--rate-limit</code>, bad-sector map files, or
-a forensic mode. Scan and image resume are available through <code>scan --resume</code>
-and <code>image --resume</code>; neither is a live pause control.</p>
+not implement <code>--max-mem</code>, <code>--threads</code>, <code>--rate-limit</code>, or a forensic mode.
+Bad-sector mapfiles are supported (<code>relift mapfile</code>, <code>image --rescue --rescue-mapfile</code>, and <code>--mapfile</code>). Scan and image resume are available through
+<code>scan --resume</code> and <code>image --resume</code>; neither is a live pause control.</p>
 <h2 id="device-access"><a class="header" href="#device-access">Device access</a></h2>
 <ul>
 <li>Raw-device access may require Administrator on Windows or elevated
 permissions on Linux and macOS.</li>
-<li>Prefer a raw image when possible. Only raw image files are supported; convert
-E01/AFF4/VHD/VMDK/QCOW2/DMG containers before scanning.</li>
+<li>Prefer a raw image when possible. E01/S01 (EWF1), VHD/VHDX, VMDK,
+QCOW/QCOW2, and VDI containers can be scanned directly; convert AFF4,
+Ex01/L01, DMG/UDIF, and Parallels HDD/HDS to raw first.</li>
 <li><code>relift devices</code> lists devices visible to the operating system.</li>
 <li><code>relift doctor</code> runs local self-tests and also attempts a read-only open and
 a 512-byte read from a platform-specific raw-device path. Confirm with the
@@ -1399,9 +1422,10 @@ tracked work list.</p>
 <h2 id="filesystem-parsing"><a class="header" href="#filesystem-parsing">Filesystem parsing</a></h2>
 <h3 id="ntfs-1"><a class="header" href="#ntfs-1">NTFS</a></h3>
 <ul>
-<li><code>$ATTRIBUTE_LIST</code> is not followed; only the base record's unnamed <code>$DATA</code>
-(resident or non-resident) is recovered.</li>
-<li>Named alternate data streams are not recovered.</li>
+<li><code>$ATTRIBUTE_LIST</code> is followed for unnamed data and named streams, up to a
+bounded number of extension records.</li>
+<li>Named alternate data streams are recovered as separate <code>file:stream</code>
+candidates.</li>
 <li>LZNT1 compression and EFS encryption are reported, not decoded.</li>
 <li><code>$LogFile</code> and <code>$UsnJrnl</code> are not replayed.</li>
 <li>Hardlinks/reparse points are not resolved; only the first known name is used.</li>
@@ -1429,7 +1453,8 @@ inode fields, directory entries and contiguous-run heuristics.</li>
 <li>Inline data larger than the inode body (&gt;60 bytes) is not recovered.</li>
 <li>fscrypt-encrypted inodes are reported as unverified, not decrypted.</li>
 <li><code>bigalloc</code> is refused as unsupported.</li>
-<li>Journal replay is not performed.</li>
+<li>Journal replay is not performed; the JBD2 journal is read only to recover
+older inode copies when a usable copy is present.</li>
 </ul>
 <h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
 <ul>
@@ -1484,7 +1509,8 @@ are not carved. See the constants in <code>crates/relift-core/src/carve.rs</code
 <ul>
 <li>Raw block devices normally require root.</li>
 <li>No io_uring or <code>O_DIRECT</code> path; reads use ordinary positioned file I/O.</li>
-<li>LVM/RAID reconstruction is not implemented.</li>
+<li>LVM2 and Linux MD RAID assembly are read-only (<code>relift lvm</code>, <code>relift raid</code>).
+Encrypted members and unsupported RAID layouts are not reconstructed.</li>
 </ul>
 <h2 id="recovery"><a class="header" href="#recovery">Recovery</a></h2>
 <h3 id="destination-safety"><a class="header" href="#destination-safety">Destination safety</a></h3>
@@ -1509,8 +1535,11 @@ Linux and macOS retain a collision-safe <code>.partial</code> file when possible
 <code>relift image --resume</code>. Checkpoints are 256 MiB apart by default; uncommitted
 bytes are recopied. Resume hashes the saved prefix and re-reads the same
 source range to ensure the bytes still match.</li>
-<li>Imaging stops on unreadable source ranges. It does not record bad-sector
-ranges, retry sectors, or run multiple passes.</li>
+<li>Imaging tolerates unreadable sectors with bounded retries, zero-fills them,
+records a ddrescue-compatible mapfile, and can re-read still-bad ranges with
+<code>--retry-passes</code>. <code>relift image --rescue</code> runs the copy → trim → sweep →
+scrape → retry state machine and imports existing mapfiles. It is not a
+forensic acquisition substitute; hash and validate the result.</li>
 </ul>
 <h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
 <ul>
@@ -1626,10 +1655,10 @@ retracted or corrected when the code or tests no longer support it.</p>
 </div>
 <h2 id="not-yet-implemented-documented-as-gaps"><a class="header" href="#not-yet-implemented-documented-as-gaps">Not yet implemented (documented as gaps)</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Status</th><th>Location</th></tr></thead><tbody>
-<tr><td>G1</td><td>E01/AFF4/VHD/VMDK/QCOW2/DMG container support</td><td>Not implemented; convert to raw first</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
-<tr><td>G2</td><td>ddrescue mapfile import and full trim/scrape passes</td><td>Not implemented; retries, retry passes, and mapfile export are implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G1</td><td>AFF4/Ex01/L01/DMG/Parallels container support</td><td>Not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G2</td><td>ddrescue mapfile import and full trim/scrape passes</td><td>Implemented: <code>relift image --rescue</code> and <code>--rescue-mapfile</code>; retries, retry passes, and mapfile export also implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G3</td><td>TUI (ratatui)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
-<tr><td>G4</td><td>RAID assembly</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G4</td><td>RAID assembly</td><td>Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS/VeraCrypt/FileVault)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G6</td><td>Signed releases / notarization</td><td>Not implemented; releases are unsigned</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G7</td><td>Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap)</td><td>None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted</td><td><code>../RELEASE_READINESS.md</code>, <code>../../SUBMISSION_GUIDE.md</code></td></tr>
@@ -1720,20 +1749,23 @@ determine that data is recoverable just because metadata remains.</p>
 recovered by software. A quick format may leave some metadata or content; a
 full overwrite generally does not.</p>
 <h3 id="does-relift-support-encryption-or-raid-reconstruction"><a class="header" href="#does-relift-support-encryption-or-raid-reconstruction">Does Relift support encryption or RAID reconstruction?</a></h3>
-<p>No. Relift does not crack or bypass encryption and does not reconstruct RAID,
-LVM, or other multi-device volumes. Decrypt or assemble the source with
-authorized tools first, then provide a supported raw image or device.</p>
+<p>Relift does not crack or bypass encryption (BitLocker, LUKS, VeraCrypt,
+FileVault). It does provide read-only LVM2 and Linux MD RAID assembly:
+<code>relift lvm detect|assemble|scan</code> and <code>relift raid</code> build a virtual read-only
+source for scanning, recovery, or imaging. Unsupported or encrypted members must
+be decrypted or assembled with authorized tools first.</p>
 <h3 id="can-it-read-e01-vhd-vmdk-qcow2-or-dmg-images"><a class="header" href="#can-it-read-e01-vhd-vmdk-qcow2-or-dmg-images">Can it read E01, VHD, VMDK, QCOW2, or DMG images?</a></h3>
-<p>No. Convert those containers to a raw image before scanning. Only raw images
-are supported directly.</p>
+<p>Yes for EnCase E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI: <code>relift scan evidence.E01</code> reads them directly. DMG/UDIF, Parallels HDD/HDS, AFF4, and
+EWF2/Ex01/L01 are not implemented; convert those to raw first.</p>
 <h3 id="how-do-i-handle-a-failing-drive"><a class="header" href="#how-do-i-handle-a-failing-drive">How do I handle a failing drive?</a></h3>
 <p>Stop using it. If it is clicking, beeping, disconnecting, or returning repeated
 read errors, consider professional recovery. Relift's <code>image</code> command can
 resume from durable checkpoints, retry unreadable sectors, re-read still-bad
-ranges with <code>--retry-passes</code>, and export a ddrescue-compatible mapfile. It does
-not import an existing ddrescue mapfile or implement the full trim/scrape state
-machine. Image to a different physical volume before scanning when the device
-is stable enough to read.</p>
+ranges with <code>--retry-passes</code>, and export a ddrescue-compatible mapfile. With
+<code>--rescue</code> it runs the full copy → trim → sweep → scrape → retry state machine,
+and <code>--rescue-mapfile</code> imports an existing ddrescue-compatible mapfile. It is
+not a forensic acquisition substitute. Image to a different physical volume
+before scanning when the device is stable enough to read.</p>
 <h3 id="can-i-pause-or-resume-a-scan"><a class="header" href="#can-i-pause-or-resume-a-scan">Can I pause or resume a scan?</a></h3>
 <p>Relift cannot pause a running scan. If a scan is cancelled or the process
 crashes, <code>relift scan &lt;source&gt; --session &lt;dir&gt; --resume</code> continues it after
@@ -1806,9 +1838,9 @@ forensic evidence acquisition; see <a href="forensic-use.html"><code>forensic-us
 <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a>.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="verification-status"><a class="header" href="#verification-status">Verification status</a></h1>
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
-<h2 id="latest-local-audit-run-2026-11-30"><a class="header" href="#latest-local-audit-run-2026-11-30">Latest local audit run (2026-11-30)</a></h2>
-<p>The baseline on commit <code>148b9f5</code> passed 121 tests. The current Windows working
-tree passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets -- -D warnings</code>, <code>cargo doc --workspace --no-deps</code>, and
+<h2 id="historical-local-audit-run-2026-11-30"><a class="header" href="#historical-local-audit-run-2026-11-30">Historical local audit run (2026-11-30)</a></h2>
+<p>The baseline on commit <code>148b9f5</code> passed 121 tests. The then-current Windows
+working tree passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets -- -D warnings</code>, <code>cargo doc --workspace --no-deps</code>, and
 <code>cargo test --workspace --all-targets</code> with 165 tests (131 core tests including
 end-to-end fixtures, 18 CLI unit, 5 CLI contract, 3 MCP stdio, 6 GUI, and 2
 testkit). New regression tests cover moved image
@@ -1828,7 +1860,7 @@ behavior remains unverified.</p>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>Requirement</th><th>Status</th><th>Evidence or remaining work</th></tr></thead><tbody>
 <tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>PASS</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/43701255160">GitHub Actions run 43701255160</a>: frontend, dependency/license, documentation, and Rust jobs passed across Linux, macOS, and Windows on stable and Rust 1.90</td></tr>
 <tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification (end_to_end tests). Probe detection fixtures added for HFS+, APFS, Btrfs, XFS. No representative labeled corpus for recall/precision percentages yet.</td></tr>
-<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>250 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet.</td></tr>
+<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>251 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet.</td></tr>
 <tr><td>G4</td><td>No source writes</td><td>PARTIAL</td><td>Read-only source abstraction and synthetic image hash checks; no physical-device before/after test</td></tr>
 <tr><td>G5</td><td>Refuse destination on source device</td><td>PARTIAL</td><td>Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change</td></tr>
 <tr><td>G6</td><td>Throughput targets</td><td>PARTIAL</td><td>Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. No published hardware baseline or 1 TB device measurement yet.</td></tr>
@@ -1869,7 +1901,7 @@ lockfile's current dependency tree no longer reports it.</p>
 <h2 id="ci-evidence"><a class="header" href="#ci-evidence">CI evidence</a></h2>
 <p>The current release workflow source passed <a href="https://github.com/ShahabAhmed01/relift/actions/runs/43701255160">GitHub Actions run 43701255160</a>. Frontend, dependency/license, documentation, and all configured Rust jobs passed, including Linux, macOS, and Windows with stable and Rust 1.90. The release workflow passed <a href="https://github.com/ShahabAhmed01/relift/actions/runs/43701736196">run 43701736196</a>, building 12 binaries and attaching a SHA256SUMS manifest. All 12 manifest entries were checked against the SHA-256 asset digests reported by GitHub. The benchmark job was skipped because the CI run did not request benchmark execution.</p>
 <h2 id="recovery-evidence-and-limits"><a class="header" href="#recovery-evidence-and-limits">Recovery evidence and limits</a></h2>
-<p>The Rust suite uses deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures with byte-exact SHA-256 verification. Probe detection fixtures were added for HFS+, APFS, Btrfs, and XFS (identified but metadata recovery not implemented). The carver registers 250 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. These tests do not measure precision or recall on a representative corpus and do not exercise physical drives.</p>
+<p>The Rust suite uses deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures with byte-exact SHA-256 verification. Probe detection fixtures were added for HFS+, APFS, Btrfs, and XFS (identified but metadata recovery not implemented). The carver registers 251 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. These tests do not measure precision or recall on a representative corpus and do not exercise physical drives.</p>
 <p>No physical device was accessed during this verification. macOS raw-device behavior remains untested, Windows raw-device enumeration requires elevation, and Linux destination ancestry tests are synthetic/CI-only.</p>
 <h2 id="release-state"><a class="header" href="#release-state">Release state</a></h2>
 <p>The latest GitHub release is <a href="https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0">v1.0.0</a>, marked stable, with unsigned assets and a SHA256SUMS manifest. The checksum file detects byte mismatches but does not authenticate the publisher. No signing or notarization credentials are configured. Release assets still identify the application as <code>0.1.0</code>, while the Git tag is <code>v1.0.0</code>; reconcile this version drift before the next release. Package-manager submissions have not been accepted; the current PR states and blockers are recorded in <code>../RELEASE_READINESS.md</code>.</p>
@@ -1922,6 +1954,16 @@ experimental and identified-only.</li>
 <li>Every emitted carve must pass a structural validator; unvalidated carves are
 never emitted.</li>
 <li>Recursive/decompression carving is implemented: <code>relift scan --recursive-depth N</code> descends into ZIP, gzip, and tar containers up to N levels, extracting members to the session's <code>embedded/</code> directory and emitting them as carved candidates. Parallel signature scanning is implemented via <code>--jobs N</code> (default 1). Both are configurable under <code>[scan]</code> in <code>relift.toml</code> (<code>jobs</code>, <code>recursive_depth</code>, <code>embed_max_bytes</code>).</li>
+</ul>
+<h2 id="database-carving-closed"><a class="header" href="#database-carving-closed">Database carving (closed)</a></h2>
+<ul>
+<li><code>relift sqlite</code> carves deleted rows from b-tree freeblocks, the unallocated
+page gap, and freelist pages, with table/column attribution from
+<code>sqlite_schema</code>.</li>
+<li><code>--include-wal</code> verifies the WAL header and frame checksums and carves
+committed frames only; <code>--include-journal</code> verifies rollback-journal page
+checksums and carves pre-transaction page images. Companion records carry
+<code>&quot;source&quot;: &quot;wal&quot;</code> / <code>&quot;source&quot;: &quot;journal&quot;</code>.</li>
 </ul>
 <h2 id="triage-gaps"><a class="header" href="#triage-gaps">Triage gaps</a></h2>
 <ul>
@@ -1991,8 +2033,9 @@ mapfile, and exports a ddrescue-compatible mapfile.</li>
 <code>.FAA..ZZZ</code>) are supported directly; <code>relift scan evidence.E01</code> works without
 conversion. <code>.Ex01</code> (EWF2) and <code>.L01</code> (logical evidence) are rejected with an
 actionable message rather than scanned raw.</li>
-<li>AFF4, VHD/VHDX, VMDK, QCOW2 and DMG/UDIF must still be converted to raw before
-scanning.</li>
+<li>VHD/VHDX, VMDK, QCOW/QCOW2, VDI, and E01/S01 are integrated with <code>scan</code>
+through the virtual-disk source; DMG/UDIF, Parallels HDD/HDS, AFF4, Ex01
+(EWF2), and L01 must still be converted to raw before scanning.</li>
 <li>Imaging can resume from a versioned JSONL checkpoint map at durable prefix
 boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
 after interruption. Unreadable sectors are retried, still-bad ranges are
