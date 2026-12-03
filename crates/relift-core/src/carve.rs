@@ -440,7 +440,10 @@ pub fn parse_signature_db(text: &str) -> (Vec<CustomCarverConfig>, Vec<String>) 
             }
         };
         if max_size == 0 || max_size > 1024 * 1024 * 1024 * 1024 {
-            warnings.push(format!("line {line_no}: max_size out of range: {}", max_size));
+            warnings.push(format!(
+                "line {line_no}: max_size out of range: {}",
+                max_size
+            ));
             continue;
         }
         let magic = parts[3].to_string();
@@ -455,7 +458,10 @@ pub fn parse_signature_db(text: &str) -> (Vec<CustomCarverConfig>, Vec<String>) 
             let off: u64 = match parts[5].parse() {
                 Ok(v) => v,
                 Err(_) => {
-                    warnings.push(format!("line {line_no}: invalid secondary offset {:?}", parts[5]));
+                    warnings.push(format!(
+                        "line {line_no}: invalid secondary offset {:?}",
+                        parts[5]
+                    ));
                     continue;
                 }
             };
@@ -509,9 +515,7 @@ pub fn parse_signature_db(text: &str) -> (Vec<CustomCarverConfig>, Vec<String>) 
 
 /// Compile `SignatureDbEntry`s (or `CustomCarverConfig`s) into `CustomCarver`s,
 /// reporting compile errors as warnings.
-pub fn compile_signature_db(
-    configs: &[CustomCarverConfig],
-) -> (Vec<CustomCarver>, Vec<String>) {
+pub fn compile_signature_db(configs: &[CustomCarverConfig]) -> (Vec<CustomCarver>, Vec<String>) {
     let mut carvers: Vec<CustomCarver> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -1707,12 +1711,6 @@ const MARKERS: &[Marker] = &[
         format: "ktx",
         ext: "ktx",
         magic: b"\xAB\x4B\x54\x58\x20\x31\x31\xBB\x0D\x0A\x1A\x0A",
-        adjust: 0,
-    },
-    Marker {
-        format: "exr",
-        ext: "exr",
-        magic: b"\x76\x2F\x31\x01",
         adjust: 0,
     },
     Marker {
@@ -7445,19 +7443,11 @@ fn validate_ktx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         return None;
     }
     let endianness = u32_le(&h, 6)?;
-    let _glType = u32_le(&h, 10)?;
+    let _gl_type = u32_le(&h, 10)?;
     if endianness != 0x01020304 && endianness != 0x04030201 {
         return None;
     }
     Some(Validated::new(64, 84).note("KTX header validated"))
-}
-
-fn validate_exr2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 4, limit)?;
-    if h != [0x76, 0x2F, 0x31, 0x01] {
-        return None;
-    }
-    Some(Validated::new(64, 82).note("OpenEXR magic validated"))
 }
 
 fn validate_qoi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -7884,7 +7874,7 @@ fn validate_npy(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         return None;
     }
     let major = h[6];
-    let minor = h[7];
+    let _minor = h[7];
     if major != 1 {
         return None;
     }
@@ -8396,7 +8386,7 @@ pub struct CustomCarver {
 }
 
 #[derive(Debug, Clone)]
-enum CompiledLengthStrategy {
+pub enum CompiledLengthStrategy {
     Fixed {
         size: u64,
     },
@@ -8414,7 +8404,7 @@ enum CompiledLengthStrategy {
 }
 
 #[derive(Debug, Clone)]
-struct CompiledSecondaryCheck {
+pub struct CompiledSecondaryCheck {
     offset: u64,
     bytes: Vec<u8>,
 }
@@ -8636,11 +8626,6 @@ fn validate_custom_carver(
         }
     };
 
-    let adjusted_start = if carver.magic_offset > 0 {
-        start.checked_sub(carver.magic_offset)?
-    } else {
-        start
-    };
     Some(Validated::new(total, 84).note(format!("custom carver '{}' validated", carver.name)))
 }
 
@@ -8987,6 +8972,19 @@ mod tests {
             formats.len(),
             251,
             "registered carve formats changed; update docs/src/formats.md, docs/src/support-matrix.md, README.md, and llms*.txt: {formats:?}"
+        );
+    }
+
+    #[test]
+    fn no_duplicate_format_marker_pairs() {
+        let mut pairs: Vec<(&str, &[u8])> = MARKERS.iter().map(|m| (m.format, m.magic)).collect();
+        pairs.sort_unstable();
+        let registered = pairs.len();
+        pairs.dedup();
+        assert_eq!(
+            registered,
+            pairs.len(),
+            "duplicate (format, magic) markers are registered"
         );
     }
 

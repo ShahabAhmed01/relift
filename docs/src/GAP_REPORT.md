@@ -47,6 +47,16 @@ deliberate, and tracked.
   never emitted.
 - Recursive/decompression carving is implemented: `relift scan --recursive-depth N` descends into ZIP, gzip, and tar containers up to N levels, extracting members to the session's `embedded/` directory and emitting them as carved candidates. Parallel signature scanning is implemented via `--jobs N` (default 1). Both are configurable under `[scan]` in `relift.toml` (`jobs`, `recursive_depth`, `embed_max_bytes`).
 
+## Database carving (closed)
+
+- `relift sqlite` carves deleted rows from b-tree freeblocks, the unallocated
+  page gap, and freelist pages, with table/column attribution from
+  `sqlite_schema`.
+- `--include-wal` verifies the WAL header and frame checksums and carves
+  committed frames only; `--include-journal` verifies rollback-journal page
+  checksums and carves pre-transaction page images. Companion records carry
+  `"source": "wal"` / `"source": "journal"`.
+
 ## Triage gaps
 
 - `relift strings` streams ASCII and UTF-16LE strings with absolute byte
@@ -115,8 +125,9 @@ deliberate, and tracked.
   `.FAA..ZZZ`) are supported directly; `relift scan evidence.E01` works without
   conversion. `.Ex01` (EWF2) and `.L01` (logical evidence) are rejected with an
   actionable message rather than scanned raw.
-- AFF4, VHD/VHDX, VMDK, QCOW2 and DMG/UDIF must still be converted to raw before
-  scanning.
+- VHD/VHDX, VMDK, QCOW/QCOW2, VDI, and E01/S01 are integrated with `scan`
+  through the virtual-disk source; DMG/UDIF, Parallels HDD/HDS, AFF4, Ex01
+  (EWF2), and L01 must still be converted to raw before scanning.
 - Imaging can resume from a versioned JSONL checkpoint map at durable prefix
   boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
   after interruption. Unreadable sectors are retried, still-bad ranges are

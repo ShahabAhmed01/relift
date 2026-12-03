@@ -10,7 +10,7 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 |------------|-------------------|--------|-------|
 | FAT12/16/32 | ✓ | Fixture-validated | Directory entries, LFN, cluster chains |
 | exFAT | ✓ | Fixture-validated | Entry sets, allocation bitmap, NoFatChain |
-| NTFS | ✓ | Fixture-validated | $MFT records, resident/non-resident data, sparse runs |
+| NTFS | ✓ | Fixture-validated | $MFT records, resident/non-resident data, sparse runs, $ATTRIBUTE_LIST extension records, named alternate data streams |
 | ext2/3/4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, extent trees, sparse/unwritten runs, JBD2 journal recovery |
 | HFS+ | ✓ | Fixture-validated | Catalog B-tree leaf-node parsing; linked + slack-recovered orphaned records; CNID-based path resolution via thread records |
 | APFS | ✗ | Experimental (probe-tested) | Container/volume detection fixture exists; deleted-file metadata recovery is not implemented |
@@ -52,7 +52,8 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 | Format | Read | Write | Notes |
 |--------|------|-------|-------|
 | Raw image (`.img`, `.dd`, `.001`, any block file) | ✓ | ✓ | Imaging writes a raw image plus SHA-256 manifest |
-| E01/Ex01, AFF4, VHD/VHDX, VMDK, QCOW2, DMG/UDIF | Partial inspection only | ✗ | Some CLI metadata readers exist, but scanning is not integrated and some readers are incomplete; convert to raw first |
+| E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, VDI | ✓ | Fixture-tested | Integrated with `scan`/`recover`/`image` through `open_source`; read-only |
+| Ex01 (EWF2), L01, AFF4, DMG/UDIF, Parallels HDD/HDS | ✗ | ✗ | Not implemented; convert to raw first |
 
 ## Carved format support
 
@@ -133,7 +134,7 @@ changes, so this table cannot drift silently.
 | `relift self-update` (update status) | ✓ | ✗ | Offline-by-default; `--check` only |
 | `relift mcp` (MCP server, stdio) | ✓ | ✗ | 22 tools; raw-device and write gates enforced |
 | `relift fuzzy` (ssdeep/sdhash) | ✓ | ✗ | `--compare`, `--against`, JSON |
-| `relift sqlite` (deleted-row carver) | ✓ | ✗ | `--live`, `--limit`, JSON |
+| `relift sqlite` (deleted-row carver) | ✓ | ✗ | `--live`, `--limit`, JSON; `--include-wal`/`--include-journal` carve checksum-verified companion page images |
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |
 | `relift entropy` (Shannon heatmap) | ✓ | ✗ | `--summary`, `--html`, JSON |
 | `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON |

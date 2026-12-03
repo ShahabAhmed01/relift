@@ -116,9 +116,9 @@ pub struct LvmScanResult {
 struct PvLabel {
     pv_uuid: String,
     metadata_copies: u16,
-    metadata_start: u64,   // sectors from PV start
-    metadata_size: u64,    // sectors
-    data_start: u64,       // sectors from PV start
+    metadata_start: u64, // sectors from PV start
+    metadata_size: u64,  // sectors
+    data_start: u64,     // sectors from PV start
 }
 
 /// Parse a LVM2 PV label sector (512 bytes). Returns None if not a PV label.
@@ -219,20 +219,23 @@ fn parse_lvm_metadata(text: &str, source_idx: usize) -> Result<Vec<LvmVolumeGrou
                     let mut pv_data_start = 0u64;
                     let mut pv_data_size = 0u64;
 
-                    let mut pv_depth = 1u32;
-                    while pos < bytes.len() && pv_depth > 0 {
+                    while pos < bytes.len() {
                         if text[pos..].starts_with("}") {
-                            pv_depth -= 1;
                             pos += 1;
                             break;
                         }
                         if let Some(uuid) = extract_quoted_field(text, &mut pos, "id = \"") {
                             pv_uuid = uuid;
-                        } else if let Some(dev) = extract_quoted_field(text, &mut pos, "device = \"") {
+                        } else if let Some(dev) =
+                            extract_quoted_field(text, &mut pos, "device = \"")
+                        {
                             pv_device = dev;
-                        } else if let Some(start) = extract_u64_field(text, &mut pos, "data_start = ") {
+                        } else if let Some(start) =
+                            extract_u64_field(text, &mut pos, "data_start = ")
+                        {
                             pv_data_start = start;
-                        } else if let Some(size) = extract_u64_field(text, &mut pos, "data_size = ") {
+                        } else if let Some(size) = extract_u64_field(text, &mut pos, "data_size = ")
+                        {
                             pv_data_size = size;
                         } else {
                             if let Some(nl) = text[pos..].find('\n') {
@@ -275,10 +278,8 @@ fn parse_lvm_metadata(text: &str, source_idx: usize) -> Result<Vec<LvmVolumeGrou
                     let mut lv_size = 0u64;
                     let mut segments: Vec<LvSegment> = Vec::new();
 
-                    let mut lv_depth = 1u32;
-                    while pos < bytes.len() && lv_depth > 0 {
+                    while pos < bytes.len() {
                         if text[pos..].starts_with("}") {
-                            lv_depth -= 1;
                             pos += 1;
                             break;
                         }
@@ -512,7 +513,9 @@ pub fn lvm_detect(members: &[String]) -> Result<LvmScanResult> {
                         for vg in vgs {
                             let mut linked_pvs = Vec::new();
                             for pv_meta in &vg.pvs {
-                                if let Some(found) = pvs.iter().find(|p| p.pv_uuid == pv_meta.pv_uuid) {
+                                if let Some(found) =
+                                    pvs.iter().find(|p| p.pv_uuid == pv_meta.pv_uuid)
+                                {
                                     linked_pvs.push(found.clone());
                                 }
                             }
@@ -527,10 +530,7 @@ pub fn lvm_detect(members: &[String]) -> Result<LvmScanResult> {
         }
     }
 
-    Ok(LvmScanResult {
-        pvs,
-        vgs: all_vgs,
-    })
+    Ok(LvmScanResult { pvs, vgs: all_vgs })
 }
 
 /// Assemble a read-only source for a logical volume, mapping LV logical
@@ -545,6 +545,18 @@ pub struct LvSource {
     pub cancelled: Arc<AtomicBool>,
 }
 
+impl std::fmt::Debug for LvSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LvSource")
+            .field("lv", &self.lv)
+            .field("vg_name", &self.vg_name)
+            .field("members", &self.members.len())
+            .field("pv_data_offsets", &self.pv_data_offsets)
+            .field("cancelled", &self.cancelled)
+            .finish()
+    }
+}
+
 impl ReadOnlySource for LvSource {
     fn len(&self) -> u64 {
         self.lv.size
@@ -556,9 +568,7 @@ impl ReadOnlySource for LvSource {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         if self.cancelled.load(Ordering::Relaxed) {
-            return Err(Error::invalid(
-                "LVM assembly cancelled".to_string(),
-            ));
+            return Err(Error::invalid("LVM assembly cancelled".to_string()));
         }
         if offset >= self.lv.size {
             return Ok(0);
@@ -650,7 +660,7 @@ pub fn assemble_lv(
     lv: &LvLogicalVolume,
     vg_name: &str,
     vg: &LvmVolumeGroup,
-    mut sources: Vec<Box<dyn ReadOnlySource>>,
+    sources: Vec<Box<dyn ReadOnlySource>>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<LvSource> {
     let n_pvs = vg.pvs.len();

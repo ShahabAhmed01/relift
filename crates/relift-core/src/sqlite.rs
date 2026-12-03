@@ -27,11 +27,12 @@
 //! verify them against application context.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
 use crate::error::Result;
-use crate::source::ReadOnlySource;
+use crate::source::{FileSource, ReadOnlySource};
 
 /// The 16-byte header at the start of every SQLite database.
 pub const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -125,6 +126,57 @@ impl SqliteMethod {
     }
 }
 
+/// Which file a carved record came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SqliteSource {
+    /// The main database file.
+    Database,
+    /// The write-ahead log (`<db>-wal`).
+    Wal,
+    /// The rollback journal (`<db>-journal`).
+    Journal,
+}
+
+impl SqliteSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Database => "database",
+            Self::Wal => "wal",
+            Self::Journal => "journal",
+        }
+    }
+}
+
+/// Companion file kind accepted by [`carve_companion`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompanionKind {
+    Wal,
+    Journal,
+}
+
+impl CompanionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wal => "wal",
+            Self::Journal => "journal",
+        }
+    }
+
+    fn source(self) -> SqliteSource {
+        match self {
+            Self::Wal => SqliteSource::Wal,
+            Self::Journal => SqliteSource::Journal,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Wal => "-wal",
+            Self::Journal => "-journal",
+        }
+    }
+}
+
 /// A decoded SQLite value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqliteValue {
@@ -204,6 +256,11 @@ pub struct SqliteDatabase {
     /// One-based page numbers on the freelist.
     pub freelist_pages: Vec<u32>,
     pub tables: Vec<SqliteTable>,
+    /// Page bytes available to b-tree content (page size minus reserved bytes).
+    pub usable: usize,
+    /// Zero-based page number to table name/columns, for attributing records
+    /// recovered from WAL frames and journal page images.
+    pub page_tables: BTreeMap<u32, (String, Vec<String>)>,
     pub warnings: Vec<String>,
 }
 
@@ -228,10 +285,12 @@ pub struct SqliteRecord {
     pub database_offset: u64,
     /// One-based page number.
     pub page: u32,
-    /// Absolute offset of the cell within the database.
+    /// Absolute offset of the cell within the database page image.
     pub cell_offset: u64,
     pub rowid: i64,
     pub method: SqliteMethod,
+    /// Which file (database, WAL, or rollback journal) supplied the page.
+    pub source: SqliteSource,
     pub table: Option<String>,
     pub columns: Vec<String>,
     pub values: Vec<SqliteValue>,
@@ -245,9 +304,31 @@ impl SqliteRecord {
             "cell_offset": self.cell_offset,
             "rowid": self.rowid,
             "method": self.method.as_str(),
+            "source": self.source.as_str(),
             "table": self.table,
             "columns": self.columns,
             "values": self.values.iter().map(|v| v.to_json(options)).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Records recovered from a WAL or rollback journal companion file.
+#[derive(Debug, Clone)]
+pub struct CompanionScan {
+    pub kind: CompanionKind,
+    /// Page images scanned (committed WAL frames or journal page records).
+    pub pages_scanned: u32,
+    pub records: Vec<SqliteRecord>,
+    pub warnings: Vec<String>,
+}
+
+impl CompanionScan {
+    pub fn to_json(&self, options: &SqliteOptions) -> serde_json::Value {
+        json!({
+            "kind": self.kind.as_str(),
+            "pages_scanned": self.pages_scanned,
+            "records": self.records.iter().map(|r| r.to_json(options)).collect::<Vec<_>>(),
+            "warnings": self.warnings,
         })
     }
 }
@@ -257,6 +338,7 @@ impl SqliteRecord {
 pub struct SqliteScan {
     pub databases: Vec<SqliteDatabase>,
     pub records: Vec<SqliteRecord>,
+    pub companions: Vec<CompanionScan>,
     pub warnings: Vec<String>,
 }
 
@@ -265,6 +347,7 @@ impl SqliteScan {
         json!({
             "databases": self.databases.iter().map(SqliteDatabase::to_json).collect::<Vec<_>>(),
             "records": self.records.iter().map(|r| r.to_json(options)).collect::<Vec<_>>(),
+            "companions": self.companions.iter().map(|c| c.to_json(options)).collect::<Vec<_>>(),
             "warnings": self.warnings,
         })
     }
@@ -315,6 +398,357 @@ pub fn carve(
     scan.records
         .sort_by_key(|r| (r.database_offset, r.page, r.cell_offset));
     Ok(scan)
+}
+
+/// Carve deleted rows from a SQLite WAL or rollback journal.
+///
+/// `database` supplies the page size, encoding, schema/table map, and freelist
+/// discovered by [`carve`], so records recovered from companion page images
+/// keep their real column names. Only committed WAL frames and
+/// checksum-valid journal page records are scanned. Read-only.
+pub fn carve_companion(
+    source: &dyn ReadOnlySource,
+    base: u64,
+    length: u64,
+    database: &SqliteDatabase,
+    kind: CompanionKind,
+    options: &SqliteOptions,
+) -> Result<CompanionScan> {
+    let end = base.saturating_add(length).min(source.len());
+    let mut scan = CompanionScan {
+        kind,
+        pages_scanned: 0,
+        records: Vec::new(),
+        warnings: Vec::new(),
+    };
+    if end <= base {
+        scan.warnings.push("empty companion window".into());
+        return Ok(scan);
+    }
+    match kind {
+        CompanionKind::Wal => scan_wal(source, base, end, database, options, &mut scan)?,
+        CompanionKind::Journal => scan_journal(source, base, end, database, options, &mut scan)?,
+    }
+    Ok(scan)
+}
+
+/// Open `<path>-wal` or `<path>-journal` when it exists and carve it.
+///
+/// Returns `Ok(None)` when the companion file is absent.
+pub fn carve_companion_file(
+    path: &Path,
+    kind: CompanionKind,
+    database: &SqliteDatabase,
+    options: &SqliteOptions,
+) -> Result<Option<CompanionScan>> {
+    let companion = PathBuf::from(format!("{}{}", path.display(), kind.suffix()));
+    if !companion.is_file() {
+        return Ok(None);
+    }
+    let source = FileSource::open(&companion)?;
+    let length = source.len();
+    carve_companion(&source, 0, length, database, kind, options).map(Some)
+}
+
+const WAL_HEADER_LEN: u64 = 32;
+const WAL_FRAME_HEADER_LEN: u64 = 24;
+/// WAL magic for little-endian checksums.
+const WAL_MAGIC_LE: u32 = 0x377f_0682;
+/// WAL magic for big-endian checksums.
+const WAL_MAGIC_BE: u32 = 0x377f_0683;
+const JOURNAL_MAGIC: &[u8; 8] = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7";
+const JOURNAL_HEADER_LEN: u64 = 28;
+
+struct WalFrame {
+    page_no: u32,
+    data_offset: u64,
+    commit_size: u32,
+}
+
+fn scan_wal(
+    source: &dyn ReadOnlySource,
+    base: u64,
+    end: u64,
+    database: &SqliteDatabase,
+    options: &SqliteOptions,
+    scan: &mut CompanionScan,
+) -> Result<()> {
+    if end - base < WAL_HEADER_LEN {
+        scan.warnings.push("WAL is shorter than its header".into());
+        return Ok(());
+    }
+    let header = source.read_vec(base, WAL_HEADER_LEN)?;
+    let magic = be32(&header, 0);
+    let big_endian = match magic {
+        WAL_MAGIC_BE => true,
+        WAL_MAGIC_LE => false,
+        _ => {
+            scan.warnings
+                .push("not a SQLite WAL (bad magic number)".into());
+            return Ok(());
+        }
+    };
+    let page_size = be32(&header, 8) as usize;
+    if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+        scan.warnings
+            .push(format!("WAL declares an invalid page size {page_size}"));
+        return Ok(());
+    }
+    if page_size != database.page_size as usize {
+        scan.warnings.push(format!(
+            "WAL page size {page_size} does not match database page size {}",
+            database.page_size
+        ));
+        return Ok(());
+    }
+    let salt1 = be32(&header, 16);
+    let salt2 = be32(&header, 20);
+    let (mut s0, mut s1) = (0u32, 0u32);
+    wal_checksum(&header[..24], big_endian, &mut s0, &mut s1);
+    if s0 != be32(&header, 24) || s1 != be32(&header, 28) {
+        scan.warnings.push("WAL header checksum mismatch".into());
+        return Ok(());
+    }
+
+    let mut frames = Vec::new();
+    let mut pos = base + WAL_HEADER_LEN;
+    while pos + WAL_FRAME_HEADER_LEN + page_size as u64 <= end {
+        let frame_header = source.read_vec(pos, WAL_FRAME_HEADER_LEN)?;
+        if be32(&frame_header, 8) != salt1 || be32(&frame_header, 12) != salt2 {
+            break;
+        }
+        let page_no = be32(&frame_header, 0);
+        if page_no == 0 {
+            break;
+        }
+        let data_offset = pos + WAL_FRAME_HEADER_LEN;
+        let page = source.read_vec(data_offset, page_size as u64)?;
+        if page.len() < page_size {
+            break;
+        }
+        let (mut c0, mut c1) = (s0, s1);
+        wal_checksum(&frame_header[..8], big_endian, &mut c0, &mut c1);
+        wal_checksum(&page, big_endian, &mut c0, &mut c1);
+        if c0 != be32(&frame_header, 16) || c1 != be32(&frame_header, 20) {
+            scan.warnings.push(format!(
+                "WAL frame at {data_offset:#x} has a bad checksum; stopping"
+            ));
+            break;
+        }
+        s0 = c0;
+        s1 = c1;
+        frames.push(WalFrame {
+            page_no,
+            data_offset,
+            commit_size: be32(&frame_header, 4),
+        });
+        if frames.len() as u64 >= options.max_pages {
+            scan.warnings
+                .push(format!("WAL frame limit {} reached", options.max_pages));
+            break;
+        }
+        pos = data_offset + page_size as u64;
+    }
+
+    let Some(last_commit) = frames.iter().rposition(|frame| frame.commit_size != 0) else {
+        scan.warnings.push("WAL has no committed frames".into());
+        return Ok(());
+    };
+    let source_kind = CompanionKind::Wal.source();
+    for frame in &frames[..=last_commit] {
+        if scan.records.len() >= options.max_records {
+            scan.warnings
+                .push(format!("record limit {} reached", options.max_records));
+            break;
+        }
+        let page = source.read_vec(frame.data_offset, page_size as u64)?;
+        if page.len() < page_size {
+            break;
+        }
+        let page_no = frame.page_no - 1;
+        let table = database.page_tables.get(&page_no);
+        let is_freelist =
+            database.freelist_pages.contains(&frame.page_no) || page.first() == Some(&0);
+        let mut seen = HashSet::new();
+        scan_page(
+            page_no,
+            &page,
+            page_size,
+            database.usable,
+            database.encoding,
+            table,
+            is_freelist,
+            options,
+            frame.data_offset,
+            source_kind,
+            &mut scan.records,
+            &mut seen,
+        );
+        scan.pages_scanned += 1;
+    }
+    Ok(())
+}
+
+fn scan_journal(
+    source: &dyn ReadOnlySource,
+    base: u64,
+    end: u64,
+    database: &SqliteDatabase,
+    options: &SqliteOptions,
+    scan: &mut CompanionScan,
+) -> Result<()> {
+    let source_kind = CompanionKind::Journal.source();
+    let mut pos = base;
+    let mut first_header = true;
+    while pos + JOURNAL_HEADER_LEN <= end {
+        let header = source.read_vec(pos, JOURNAL_HEADER_LEN)?;
+        if &header[..8] != JOURNAL_MAGIC {
+            if first_header {
+                scan.warnings
+                    .push("not a SQLite rollback journal (bad magic number)".into());
+            }
+            break;
+        }
+        first_header = false;
+        let nrec = be32(&header, 8);
+        let cksum_init = be32(&header, 12);
+        let mut sector_size = be32(&header, 20) as usize;
+        let mut page_size = be32(&header, 24) as usize;
+        if page_size == 0 {
+            page_size = database.page_size as usize;
+        }
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+            scan.warnings
+                .push(format!("journal declares an invalid page size {page_size}"));
+            break;
+        }
+        if page_size != database.page_size as usize {
+            scan.warnings.push(format!(
+                "journal page size {page_size} does not match database page size {}",
+                database.page_size
+            ));
+            break;
+        }
+        if !sector_size.is_power_of_two() || !(512..=65536).contains(&sector_size) {
+            sector_size = 512;
+        }
+        let records_start = pos + sector_size as u64;
+        if records_start >= end {
+            break;
+        }
+        let available = end - records_start;
+        let max_records = (available / (page_size as u64 + 4)) as u32;
+        let count = if nrec == u32::MAX {
+            max_records
+        } else {
+            nrec.min(max_records)
+        };
+        if count == 0 {
+            break;
+        }
+
+        let mut rec_pos = records_start;
+        let mut stop = false;
+        for _ in 0..count {
+            if rec_pos + 4 + page_size as u64 + 4 > end {
+                scan.warnings.push("journal ends mid-record".into());
+                stop = true;
+                break;
+            }
+            let page_header = source.read_vec(rec_pos, 4)?;
+            let page_no = be32(&page_header, 0);
+            if page_no == 0 {
+                stop = true;
+                break;
+            }
+            let data_offset = rec_pos + 4;
+            let page = source.read_vec(data_offset, page_size as u64)?;
+            let checksum = source.read_vec(data_offset + page_size as u64, 4)?;
+            let stored = be32(&checksum, 0);
+            let computed = journal_checksum(&page, cksum_init);
+            if stored != 0 && stored != computed {
+                scan.warnings.push(format!(
+                    "journal page at {data_offset:#x} has a bad checksum; stopping"
+                ));
+                stop = true;
+                break;
+            }
+            let page_no = page_no - 1;
+            let table = database.page_tables.get(&page_no);
+            let is_freelist =
+                database.freelist_pages.contains(&(page_no + 1)) || page.first() == Some(&0);
+            let mut seen = HashSet::new();
+            scan_page(
+                page_no,
+                &page,
+                page_size,
+                database.usable,
+                database.encoding,
+                table,
+                is_freelist,
+                options,
+                data_offset,
+                source_kind,
+                &mut scan.records,
+                &mut seen,
+            );
+            scan.pages_scanned += 1;
+            if scan.records.len() >= options.max_records {
+                scan.warnings
+                    .push(format!("record limit {} reached", options.max_records));
+                stop = true;
+                break;
+            }
+            rec_pos = data_offset + page_size as u64 + 4;
+        }
+        if stop {
+            break;
+        }
+        let next = align_up(rec_pos, sector_size as u64);
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    Ok(())
+}
+
+/// SQLite rollback-journal page checksum: a sparse sum over every 200th byte,
+/// seeded with the `cksumInit` value from the journal header.
+fn journal_checksum(page: &[u8], init: u32) -> u32 {
+    let mut sum = init;
+    let mut i = page.len().saturating_sub(200);
+    while i > 0 {
+        sum = sum.wrapping_add(u32::from(page[i]));
+        i = i.saturating_sub(200);
+    }
+    sum
+}
+
+fn wal_checksum(bytes: &[u8], big_endian: bool, s0: &mut u32, s1: &mut u32) {
+    for pair in bytes.chunks_exact(8) {
+        let (x0, x1) = if big_endian {
+            (
+                u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]),
+                u32::from_be_bytes([pair[4], pair[5], pair[6], pair[7]]),
+            )
+        } else {
+            (
+                u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]),
+                u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]),
+            )
+        };
+        *s0 = s0.wrapping_add(x0).wrapping_add(*s1);
+        *s1 = s1.wrapping_add(x1).wrapping_add(*s0);
+    }
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    if align == 0 {
+        value
+    } else {
+        value.div_ceil(align) * align
+    }
 }
 
 const FIND_CHUNK: u64 = 1024 * 1024;
@@ -456,6 +890,7 @@ fn scan_database(
                 freelist_set.contains(&page_no),
                 options,
                 offset,
+                SqliteSource::Database,
                 &mut records,
                 seen,
             );
@@ -475,6 +910,8 @@ fn scan_database(
         encoding,
         freelist_pages,
         tables,
+        usable,
+        page_tables,
         warnings,
     };
     Ok(Some((database, records)))
@@ -550,6 +987,7 @@ fn scan_page(
     is_freelist: bool,
     options: &SqliteOptions,
     db_offset: u64,
+    source: SqliteSource,
     records: &mut Vec<SqliteRecord>,
     seen: &mut HashSet<(u32, u64)>,
 ) {
@@ -580,6 +1018,7 @@ fn scan_page(
                 options,
                 SqliteMethod::Freelist,
                 db_offset,
+                source,
                 records,
                 seen,
             );
@@ -633,6 +1072,7 @@ fn scan_page(
                     cell.rowid,
                     values,
                     SqliteMethod::Live,
+                    source,
                     table,
                     db_offset,
                     records,
@@ -669,6 +1109,7 @@ fn scan_page(
             options,
             SqliteMethod::Freeblock,
             db_offset,
+            source,
             records,
             seen,
         );
@@ -690,6 +1131,7 @@ fn scan_page(
             options,
             SqliteMethod::Unallocated,
             db_offset,
+            source,
             records,
             seen,
         );
@@ -709,6 +1151,7 @@ fn scan_region(
     options: &SqliteOptions,
     method: SqliteMethod,
     db_offset: u64,
+    source: SqliteSource,
     records: &mut Vec<SqliteRecord>,
     seen: &mut HashSet<(u32, u64)>,
 ) {
@@ -742,7 +1185,7 @@ fn scan_region(
         let absolute = page_no as u64 * page_size as u64 + at as u64;
         if seen.insert((page_no, absolute)) {
             push_record(
-                page_no, absolute, cell.rowid, values, method, table, db_offset, records,
+                page_no, absolute, cell.rowid, values, method, source, table, db_offset, records,
             );
         }
         at = cell.end.max(at + 1);
@@ -756,6 +1199,7 @@ fn push_record(
     rowid: i64,
     values: Vec<SqliteValue>,
     method: SqliteMethod,
+    source: SqliteSource,
     table: Option<&(String, Vec<String>)>,
     db_offset: u64,
     records: &mut Vec<SqliteRecord>,
@@ -770,6 +1214,7 @@ fn push_record(
         cell_offset,
         rowid,
         method,
+        source,
         table: table_name,
         columns,
         values,
@@ -1437,6 +1882,226 @@ mod tests {
         );
         db[p4..p4 + free_cell.len()].copy_from_slice(&free_cell);
         db
+    }
+
+    fn page_two_with_deleted(text: &str) -> Vec<u8> {
+        let db = test_database();
+        let mut page = db[512..1024].to_vec();
+        let cell = table_leaf_cell(
+            2,
+            &encode_record(&[TestValue::Int(2), TestValue::Text(text)]),
+        );
+        assert!(cell.len() <= 56, "test cell does not fit the freeblock");
+        page[454..510].fill(0);
+        page[454..454 + cell.len()].copy_from_slice(&cell);
+        page
+    }
+
+    fn build_wal(page_size: usize, frames: &[(u32, u32, Vec<u8>)], big_endian: bool) -> Vec<u8> {
+        let mut header = vec![0u8; 32];
+        let magic = if big_endian {
+            WAL_MAGIC_BE
+        } else {
+            WAL_MAGIC_LE
+        };
+        header[0..4].copy_from_slice(&magic.to_be_bytes());
+        header[4..8].copy_from_slice(&3_007_000u32.to_be_bytes());
+        header[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+        header[12..16].copy_from_slice(&1u32.to_be_bytes());
+        header[16..20].copy_from_slice(&0x1111_1111u32.to_be_bytes());
+        header[20..24].copy_from_slice(&0x2222_2222u32.to_be_bytes());
+        let (mut s0, mut s1) = (0u32, 0u32);
+        wal_checksum(&header[..24], big_endian, &mut s0, &mut s1);
+        header[24..28].copy_from_slice(&s0.to_be_bytes());
+        header[28..32].copy_from_slice(&s1.to_be_bytes());
+        let mut out = header;
+        for (page_no, commit_size, page) in frames {
+            assert_eq!(page.len(), page_size);
+            let mut frame_header = vec![0u8; 24];
+            frame_header[0..4].copy_from_slice(&page_no.to_be_bytes());
+            frame_header[4..8].copy_from_slice(&commit_size.to_be_bytes());
+            frame_header[8..12].copy_from_slice(&0x1111_1111u32.to_be_bytes());
+            frame_header[12..16].copy_from_slice(&0x2222_2222u32.to_be_bytes());
+            let (mut c0, mut c1) = (s0, s1);
+            wal_checksum(&frame_header[..8], big_endian, &mut c0, &mut c1);
+            wal_checksum(page, big_endian, &mut c0, &mut c1);
+            frame_header[16..20].copy_from_slice(&c0.to_be_bytes());
+            frame_header[20..24].copy_from_slice(&c1.to_be_bytes());
+            s0 = c0;
+            s1 = c1;
+            out.extend_from_slice(&frame_header);
+            out.extend_from_slice(page);
+        }
+        out
+    }
+
+    fn build_journal(page_size: usize, pages: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let sector_size = 512usize;
+        let mut out = vec![0u8; sector_size];
+        out[..8].copy_from_slice(JOURNAL_MAGIC);
+        out[8..12].copy_from_slice(&(pages.len() as u32).to_be_bytes());
+        out[12..16].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        out[16..20].copy_from_slice(&4u32.to_be_bytes());
+        out[20..24].copy_from_slice(&(sector_size as u32).to_be_bytes());
+        out[24..28].copy_from_slice(&(page_size as u32).to_be_bytes());
+        for (page_no, page) in pages {
+            assert_eq!(page.len(), page_size);
+            out.extend_from_slice(&page_no.to_be_bytes());
+            out.extend_from_slice(page);
+            let sum = journal_checksum(page, 0x1234_5678);
+            out.extend_from_slice(&sum.to_be_bytes());
+        }
+        out
+    }
+
+    fn database_context() -> SqliteDatabase {
+        let db = test_database();
+        let source = BufferSource::new(db);
+        let scan = carve(&source, 0, source.len(), &SqliteOptions::default()).unwrap();
+        scan.databases.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn carves_deleted_rows_from_wal() {
+        let database = database_context();
+        let wal = build_wal(512, &[(2, 4, page_two_with_deleted("wal-row"))], true);
+        let source = BufferSource::new(wal);
+        let companion = carve_companion(
+            &source,
+            0,
+            source.len(),
+            &database,
+            CompanionKind::Wal,
+            &SqliteOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(companion.kind, CompanionKind::Wal);
+        assert_eq!(companion.pages_scanned, 1);
+        let record = companion
+            .records
+            .iter()
+            .find(|record| record.rowid == 2)
+            .expect("WAL row missing");
+        assert_eq!(record.source, SqliteSource::Wal);
+        assert_eq!(
+            record.values,
+            vec![SqliteValue::Integer(2), SqliteValue::Text("wal-row".into())]
+        );
+        assert_eq!(record.table.as_deref(), Some("t"));
+        assert_eq!(record.columns, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn carves_deleted_rows_from_little_endian_wal() {
+        // SQLite on x86 writes magic 0x377f0682 and little-endian checksums.
+        // Real-world WALs use this variant, so keep it covered.
+        let database = database_context();
+        let wal = build_wal(512, &[(2, 4, page_two_with_deleted("wal-le"))], false);
+        let source = BufferSource::new(wal);
+        let companion = carve_companion(
+            &source,
+            0,
+            source.len(),
+            &database,
+            CompanionKind::Wal,
+            &SqliteOptions::default(),
+        )
+        .unwrap();
+        assert!(companion.warnings.is_empty(), "{:?}", companion.warnings);
+        assert_eq!(companion.pages_scanned, 1);
+        assert!(companion.records.iter().any(|record| {
+            record.source == SqliteSource::Wal
+                && record.values
+                    == vec![SqliteValue::Integer(2), SqliteValue::Text("wal-le".into())]
+        }));
+    }
+
+    #[test]
+    fn wal_ignores_frames_after_last_commit() {
+        let database = database_context();
+        let wal = build_wal(
+            512,
+            &[
+                (2, 4, page_two_with_deleted("committed")),
+                (2, 0, page_two_with_deleted("uncommitted")),
+            ],
+            true,
+        );
+        let source = BufferSource::new(wal);
+        let companion = carve_companion(
+            &source,
+            0,
+            source.len(),
+            &database,
+            CompanionKind::Wal,
+            &SqliteOptions::default(),
+        )
+        .unwrap();
+        assert!(companion.records.iter().any(|record| record.values
+            == vec![
+                SqliteValue::Integer(2),
+                SqliteValue::Text("committed".into())
+            ]));
+        assert!(!companion.records.iter().any(|record| record.values
+            == vec![
+                SqliteValue::Integer(2),
+                SqliteValue::Text("uncommitted".into())
+            ]));
+    }
+
+    #[test]
+    fn carves_deleted_rows_from_rollback_journal() {
+        let database = database_context();
+        let journal = build_journal(512, &[(2, page_two_with_deleted("journal-row"))]);
+        let source = BufferSource::new(journal);
+        let companion = carve_companion(
+            &source,
+            0,
+            source.len(),
+            &database,
+            CompanionKind::Journal,
+            &SqliteOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(companion.kind, CompanionKind::Journal);
+        assert_eq!(companion.pages_scanned, 1);
+        let record = companion
+            .records
+            .iter()
+            .find(|record| record.rowid == 2)
+            .expect("journal row missing");
+        assert_eq!(record.source, SqliteSource::Journal);
+        assert_eq!(
+            record.values,
+            vec![
+                SqliteValue::Integer(2),
+                SqliteValue::Text("journal-row".into())
+            ]
+        );
+        assert_eq!(record.table.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn journal_rejects_bad_checksum() {
+        let database = database_context();
+        let mut journal = build_journal(512, &[(2, page_two_with_deleted("journal-row"))]);
+        let last = journal.len() - 1;
+        journal[last] ^= 0xff;
+        let source = BufferSource::new(journal);
+        let companion = carve_companion(
+            &source,
+            0,
+            source.len(),
+            &database,
+            CompanionKind::Journal,
+            &SqliteOptions::default(),
+        )
+        .unwrap();
+        assert!(companion.records.is_empty());
+        assert!(companion
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("checksum")));
     }
 
     #[test]

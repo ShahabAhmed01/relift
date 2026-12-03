@@ -761,7 +761,8 @@ pub fn scan(
                         continue;
                     }
                     if let Some(rec) = parse_linked_record(record_data, 0, record_data.len()) {
-                        if seen_keys.insert((rec.record_type, rec.key_parent, rec.key_name.clone())) {
+                        if seen_keys.insert((rec.record_type, rec.key_parent, rec.key_name.clone()))
+                        {
                             all_records.push(rec);
                         }
                     }
@@ -853,7 +854,11 @@ pub fn scan(
         let path = if node_info.contains_key(&file.cnid) {
             let full = resolve_path(&node_info, file.cnid);
             if let Some(idx) = full.rfind('/') {
-                if idx == 0 { "/".to_string() } else { full[..idx].to_string() }
+                if idx == 0 {
+                    "/".to_string()
+                } else {
+                    full[..idx].to_string()
+                }
             } else {
                 "/".to_string()
             }

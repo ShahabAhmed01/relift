@@ -820,7 +820,9 @@ fn accept_value(kind: ArtifactKind, value: &str) -> bool {
             value.len() >= 40
                 && value.len() % 4 == 0
                 && (value.ends_with('=')
-                    || value.chars().any(|ch| ch.is_ascii_digit() || ch == '+' || ch == '/'))
+                    || value
+                        .chars()
+                        .any(|ch| ch.is_ascii_digit() || ch == '+' || ch == '/'))
         }
         _ => true,
     }
@@ -829,8 +831,7 @@ fn accept_value(kind: ArtifactKind, value: &str) -> bool {
 /// IBAN validation: move the first four characters to the end, convert
 /// letters to numbers (A=10 .. Z=35) and check the result mod 97 == 1.
 fn iban_mod97(value: &str) -> u32 {
-    if value.len() < 15 || value.len() > 34 || !value.chars().all(|ch| ch.is_ascii_alphanumeric())
-    {
+    if value.len() < 15 || value.len() > 34 || !value.chars().all(|ch| ch.is_ascii_alphanumeric()) {
         return 0;
     }
     let rearranged = format!("{}{}", &value[4..], &value[..4]);
@@ -1010,18 +1011,46 @@ mod tests {
                 .map(|a| a.value.as_str())
                 .collect()
         };
-        assert!(values("domain").contains(&"evil-example.ru"), "{:?}", values("domain"));
-        assert!(values("phone").iter().any(|v| v.contains("555")), "{:?}", values("phone"));
-        assert!(values("ssn").contains(&"078-05-1120"), "{:?}", values("ssn"));
-        assert!(!values("ssn").contains(&"000-12-3456"), "{:?}", values("ssn"));
-        assert!(values("iban").contains(&"DE89370400440532013000"), "{:?}", values("iban"));
-        assert!(values("cookie").contains(&"session=abc123def456"), "{:?}", values("cookie"));
+        assert!(
+            values("domain").contains(&"evil-example.ru"),
+            "{:?}",
+            values("domain")
+        );
+        assert!(
+            values("phone").iter().any(|v| v.contains("555")),
+            "{:?}",
+            values("phone")
+        );
+        assert!(
+            values("ssn").contains(&"078-05-1120"),
+            "{:?}",
+            values("ssn")
+        );
+        assert!(
+            !values("ssn").contains(&"000-12-3456"),
+            "{:?}",
+            values("ssn")
+        );
+        assert!(
+            values("iban").contains(&"DE89370400440532013000"),
+            "{:?}",
+            values("iban")
+        );
+        assert!(
+            values("cookie").contains(&"session=abc123def456"),
+            "{:?}",
+            values("cookie")
+        );
         assert!(
             values("usb").contains(&"vid_0x046d&pid_0xc52b"),
             "{:?}",
             values("usb")
         );
-        assert!(values("cve").contains(&"CVE-2021-44228"), "{:?}", values("cve"));
+        assert!(
+            values("cve").contains(&"CVE-2021-44228"),
+            "{:?}",
+            values("cve")
+        );
         assert!(
             values("base64").iter().any(|v| v.starts_with("aGVsbG8")),
             "{:?}",

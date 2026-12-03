@@ -308,6 +308,47 @@ fn fuzzy_compare_contract() {
     assert!(compare["against"].as_str().is_some(), "{compare}");
 }
 
+fn wal_checksum(bytes: &[u8], s0: &mut u32, s1: &mut u32) {
+    for pair in bytes.chunks_exact(8) {
+        let x0 = u32::from_be_bytes([pair[0], pair[1], pair[2], pair[3]]);
+        let x1 = u32::from_be_bytes([pair[4], pair[5], pair[6], pair[7]]);
+        *s0 = s0.wrapping_add(x0).wrapping_add(*s1);
+        *s1 = s1.wrapping_add(x1).wrapping_add(*s0);
+    }
+}
+
+fn build_wal(page_size: usize, page_no: u32, page: &[u8]) -> Vec<u8> {
+    let salt1 = 0x0bad_c0deu32;
+    let salt2 = 0x0ddb_a11eu32;
+    let mut header = vec![0u8; 32];
+    header[0..4].copy_from_slice(&0x377f_0683u32.to_be_bytes());
+    header[4..8].copy_from_slice(&3_007_000u32.to_be_bytes());
+    header[8..12].copy_from_slice(&(page_size as u32).to_be_bytes());
+    header[12..16].copy_from_slice(&1u32.to_be_bytes());
+    header[16..20].copy_from_slice(&salt1.to_be_bytes());
+    header[20..24].copy_from_slice(&salt2.to_be_bytes());
+    let (mut s0, mut s1) = (0u32, 0u32);
+    wal_checksum(&header[..24], &mut s0, &mut s1);
+    header[24..28].copy_from_slice(&s0.to_be_bytes());
+    header[28..32].copy_from_slice(&s1.to_be_bytes());
+
+    let mut frame_header = vec![0u8; 24];
+    frame_header[0..4].copy_from_slice(&page_no.to_be_bytes());
+    frame_header[4..8].copy_from_slice(&3u32.to_be_bytes()); // commit marker
+    frame_header[8..12].copy_from_slice(&salt1.to_be_bytes());
+    frame_header[12..16].copy_from_slice(&salt2.to_be_bytes());
+    let (mut c0, mut c1) = (s0, s1);
+    wal_checksum(&frame_header[..8], &mut c0, &mut c1);
+    wal_checksum(page, &mut c0, &mut c1);
+    frame_header[16..20].copy_from_slice(&c0.to_be_bytes());
+    frame_header[20..24].copy_from_slice(&c1.to_be_bytes());
+
+    let mut out = header;
+    out.extend_from_slice(&frame_header);
+    out.extend_from_slice(page);
+    out
+}
+
 #[test]
 fn sqlite_command_contract() {
     let temp = TestDirectory::new();
@@ -363,6 +404,60 @@ fn sqlite_command_contract() {
     let value: Value = serde_json::from_slice(&output.stdout).expect("sqlite JSON");
     assert!(value["databases"].as_array().is_some(), "{value}");
     assert!(value["databases"][0]["tables"].as_array().is_some());
+
+    // Companion flags are accepted even when no -wal/-journal file exists.
+    let output = run_cli(&[
+        "--json",
+        "sqlite",
+        db.to_str().unwrap(),
+        "--include-wal",
+        "--include-journal",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("sqlite JSON");
+    assert!(value["companions"].as_array().is_some(), "{value}");
+
+    // Build a valid one-frame WAL whose page 3 image holds a distinct deleted
+    // row, then confirm the CLI carves it through the companion path.
+    let wal_text = "wal-companion-row";
+    let mut wal_page = vec![0u8; page_size as usize];
+    wal_page[0] = 0x0D; // table leaf
+    wal_page[3..5].copy_from_slice(&1u16.to_be_bytes());
+    let mut wal_record = Vec::new();
+    wal_record.push(2u8); // record header size
+    wal_record.push((2 * wal_text.len() + 13) as u8); // text serial type
+    wal_record.extend_from_slice(wal_text.as_bytes());
+    let mut wal_cell = Vec::new();
+    wal_cell.push(wal_record.len() as u8); // payload length
+    wal_cell.push(9u8); // rowid
+    wal_cell.extend_from_slice(&wal_record);
+    wal_page[100..100 + wal_cell.len()].copy_from_slice(&wal_cell);
+    let wal = build_wal(page_size as usize, 3, &wal_page);
+    fs::write(format!("{}-wal", db.display()), &wal).unwrap();
+
+    let output = run_cli(&["--json", "sqlite", db.to_str().unwrap(), "--include-wal"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("sqlite WAL JSON");
+    assert_eq!(value["companions"][0]["kind"], "wal", "{value}");
+    assert_eq!(value["companions"][0]["pages_scanned"], 1, "{value}");
+    assert!(
+        value["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|record| record["source"] == "wal" && record["values"][0] == "wal-companion-row"),
+        "{value}"
+    );
 }
 
 #[test]
@@ -464,7 +559,10 @@ fn partitions_scan_deep_requires_session_and_exposes_flags() {
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("--deep"), "partitions-scan help was:\n{help}");
-    assert!(help.contains("--carve"), "partitions-scan help was:\n{help}");
+    assert!(
+        help.contains("--carve"),
+        "partitions-scan help was:\n{help}"
+    );
 
     // --deep without --session is a usage error (exit code 2).
     let temp = TestDirectory::new();
@@ -504,12 +602,7 @@ fn artifacts_help_exposes_histogram_and_wordlist() {
     let temp = TestDirectory::new();
     let src = temp.path().join("blob.bin");
     fs::write(&src, b"nothing here").unwrap();
-    let output = run_cli(&[
-        "artifacts",
-        src.to_str().unwrap(),
-        "--type",
-        "not-a-kind",
-    ]);
+    let output = run_cli(&["artifacts", src.to_str().unwrap(), "--type", "not-a-kind"]);
     assert_eq!(output.status.code(), Some(1));
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("unknown artifact kind"), "stderr was:\n{err}");

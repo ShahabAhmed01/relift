@@ -7,9 +7,10 @@ tracked work list.
 ## Filesystem parsing
 
 ### NTFS
-- `$ATTRIBUTE_LIST` is not followed; only the base record's unnamed `$DATA`
-  (resident or non-resident) is recovered.
-- Named alternate data streams are not recovered.
+- `$ATTRIBUTE_LIST` is followed for unnamed data and named streams, up to a
+  bounded number of extension records.
+- Named alternate data streams are recovered as separate `file:stream`
+  candidates.
 - LZNT1 compression and EFS encryption are reported, not decoded.
 - `$LogFile` and `$UsnJrnl` are not replayed.
 - Hardlinks/reparse points are not resolved; only the first known name is used.
@@ -34,7 +35,8 @@ tracked work list.
 - Inline data larger than the inode body (>60 bytes) is not recovered.
 - fscrypt-encrypted inodes are reported as unverified, not decrypted.
 - `bigalloc` is refused as unsupported.
-- Journal replay is not performed.
+- Journal replay is not performed; the JBD2 journal is read only to recover
+  older inode copies when a usable copy is present.
 
 ### HFS+, APFS, Btrfs, XFS
 - Parsers are implemented and probe fixtures exist, but metadata-based
@@ -85,7 +87,8 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
 ### Linux
 - Raw block devices normally require root.
 - No io_uring or `O_DIRECT` path; reads use ordinary positioned file I/O.
-- LVM/RAID reconstruction is not implemented.
+- LVM2 and Linux MD RAID assembly are read-only (`relift lvm`, `relift raid`).
+  Encrypted members and unsupported RAID layouts are not reconstructed.
 
 ## Recovery
 
@@ -108,8 +111,11 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
   `relift image --resume`. Checkpoints are 256 MiB apart by default; uncommitted
   bytes are recopied. Resume hashes the saved prefix and re-reads the same
   source range to ensure the bytes still match.
-- Imaging stops on unreadable source ranges. It does not record bad-sector
-  ranges, retry sectors, or run multiple passes.
+- Imaging tolerates unreadable sectors with bounded retries, zero-fills them,
+  records a ddrescue-compatible mapfile, and can re-read still-bad ranges with
+  `--retry-passes`. `relift image --rescue` runs the copy → trim → sweep →
+  scrape → retry state machine and imports existing mapfiles. It is not a
+  forensic acquisition substitute; hash and validate the result.
 
 ### Sessions
 - Sessions are directories with `session.json`, `candidates.jsonl`, and

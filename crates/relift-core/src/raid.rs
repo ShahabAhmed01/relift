@@ -945,7 +945,7 @@ mod tests {
             let mut file = std::fs::File::create(&m0).unwrap();
             let mut buf = vec![0u8; member_size as usize];
             for (i, b) in buf.iter_mut().enumerate().take(16) {
-                *b = (i as u8 + 1);
+                *b = i as u8 + 1;
             }
             file.write_all(&buf).unwrap();
         }

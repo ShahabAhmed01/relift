@@ -1,16 +1,18 @@
 # Troubleshooting
 
 Use the command reference in [`CLI.md`](CLI.md) for available flags. Relift does
-not implement `--max-mem`, `--threads`, `--rate-limit`, bad-sector map files, or
-a forensic mode. Scan and image resume are available through `scan --resume`
-and `image --resume`; neither is a live pause control.
+not implement `--max-mem`, `--threads`, `--rate-limit`, or a forensic mode.
+Bad-sector mapfiles are supported (`relift mapfile`, `image --rescue
+--rescue-mapfile`, and `--mapfile`). Scan and image resume are available through
+`scan --resume` and `image --resume`; neither is a live pause control.
 
 ## Device access
 
 - Raw-device access may require Administrator on Windows or elevated
   permissions on Linux and macOS.
-- Prefer a raw image when possible. Only raw image files are supported; convert
-  E01/AFF4/VHD/VMDK/QCOW2/DMG containers before scanning.
+- Prefer a raw image when possible. E01/S01 (EWF1), VHD/VHDX, VMDK,
+  QCOW/QCOW2, and VDI containers can be scanned directly; convert AFF4,
+  Ex01/L01, DMG/UDIF, and Parallels HDD/HDS to raw first.
 - `relift devices` lists devices visible to the operating system.
 - `relift doctor` runs local self-tests and also attempts a read-only open and
   a 512-byte read from a platform-specific raw-device path. Confirm with the

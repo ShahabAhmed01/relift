@@ -1106,7 +1106,9 @@ impl<'a> ExtScan<'a> {
         let jsb_blocksize = self.boot.block_size;
         let mut blocks: Vec<u64> = Vec::new();
         for run in &runs {
-            let Some(physical) = run.physical else { continue };
+            let Some(physical) = run.physical else {
+                continue;
+            };
             let start = run.logical;
             let end = run.logical.saturating_add(run.clusters);
             if blocks.len() < start as usize {
@@ -1277,15 +1279,13 @@ impl<'a> ExtScan<'a> {
     /// Rebuild a deleted inode's data map from the newest journaled copy of
     /// the inode-table block that contains it. Returns segments plus a
     /// provenance note when a usable older inode was found.
-    fn journal_inode_segments(
-        &mut self,
-        inode: &Inode,
-    ) -> Option<(Vec<Segment>, bool, String)> {
+    fn journal_inode_segments(&mut self, inode: &Inode) -> Option<(Vec<Segment>, bool, String)> {
         let index = inode.number.checked_sub(1)?;
         let group = index / self.boot.inodes_per_group;
         let local = index % self.boot.inodes_per_group;
         let off_in_table = local as u64 * self.boot.inode_size as u64;
-        let blk = self.groups.get(group as usize)?.inode_table + off_in_table / self.boot.block_size;
+        let blk =
+            self.groups.get(group as usize)?.inode_table + off_in_table / self.boot.block_size;
         let off_in_blk = (off_in_table % self.boot.block_size) as usize;
         // Snapshot the journal data we need so the map borrow ends before the
         // &mut self mapping calls below.
@@ -1519,12 +1519,7 @@ impl<'a> ExtScan<'a> {
                         // Recovery-chance scoring: deleted files whose blocks
                         // were reallocated since deletion get lower confidence.
                         if deleted {
-                            self.check_block_reuse(
-                                &segments,
-                                &mut reasons,
-                                &mut label,
-                                &mut score,
-                            );
+                            self.check_block_reuse(&segments, &mut reasons, &mut label, &mut score);
                         }
                         data = DataLocation::segments(segments);
                         if inode.flags & EXT4_EXTENTS_FL != 0 {

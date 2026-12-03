@@ -119,6 +119,18 @@ Notable changes to Relift are recorded here.
   spacing); IBANs use mod-97 validation and SSNs reject reserved area/group/
   serial values.
 
+### Added (SQLite WAL / journal carving)
+
+- `relift sqlite --include-wal`: parse `<source>-wal`, verify the WAL header and
+  frame checksums, and carve deleted rows from committed frames only (frames
+  after the last commit are ignored). Records keep their table/column names and
+  are marked `"source": "wal"`.
+- `relift sqlite --include-journal`: parse `<source>-journal` headers and page
+  records, verify each page checksum (zero means unverified, per the SQLite
+  format), and carve the pre-transaction page images. Records are marked
+  `"source": "journal"`.
+- MCP `relift_sqlite` accepts `include_wal` and `include_journal`.
+
 ### Added (recovery-chance scoring extended)
 
 - exFAT: deleted-file cluster-reuse assessment. Clusters whose FAT entries are

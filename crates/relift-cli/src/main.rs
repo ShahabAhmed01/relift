@@ -22,6 +22,7 @@ use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
 use relift_core::exif;
 use relift_core::filter::CandidateFilter;
+use relift_core::fs::VolumeRef;
 use relift_core::fuzzy::{self};
 use relift_core::hash::{hash_file_with, HashAlgorithm};
 use relift_core::hashdb::HashDb;
@@ -33,7 +34,6 @@ use relift_core::recover::{run_recovery, RecoverOptions, RecoveryStatus, Recover
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::rescue::{rescue_acquire, RescueOptions};
 use relift_core::salvage::{self, SalvageOptions};
-use relift_core::fs::VolumeRef;
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{load_header, ManualVolume, SessionHeader, SessionStatus};
 use relift_core::source::{hex, open_source, FileSource, ReadOnlySource, WindowReader};
@@ -539,6 +539,14 @@ struct SqliteArgs {
     /// Include the rows of `sqlite_schema` itself.
     #[arg(long)]
     schema: bool,
+
+    /// Also carve the SQLite write-ahead log (`<source>-wal`) when present.
+    #[arg(long)]
+    include_wal: bool,
+
+    /// Also carve the SQLite rollback journal (`<source>-journal`) when present.
+    #[arg(long)]
+    include_journal: bool,
 
     /// Only report rows from this table (case-insensitive; repeatable).
     #[arg(long = "table", value_name = "NAME")]
@@ -1046,8 +1054,12 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     // touching any source.
     if let Some(export_path) = &args.signature_db_export {
         let conf = relift_core::carve::export_signature_db();
-        std::fs::write(export_path, &conf)
-            .with_context(|| format!("could not write signature DB to {:#?}", export_path.display()))?;
+        std::fs::write(export_path, &conf).with_context(|| {
+            format!(
+                "could not write signature DB to {:#?}",
+                export_path.display()
+            )
+        })?;
         if json {
             println!(
                 "{}",
@@ -1152,10 +1164,17 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
             let text = std::fs::read_to_string(db_path)
                 .with_context(|| format!("could not read signature DB {:#?}", db_path.display()))?;
             let (configs, warnings) = relift_core::carve::parse_signature_db(&text);
-            all_warnings.extend(warnings.into_iter().map(|w| format!("{}: {w}", db_path.display())));
-            let (carvers, compile_warnings) =
-                relift_core::carve::compile_signature_db(&configs);
-            all_warnings.extend(compile_warnings.into_iter().map(|w| format!("{}: {w}", db_path.display())));
+            all_warnings.extend(
+                warnings
+                    .into_iter()
+                    .map(|w| format!("{}: {w}", db_path.display())),
+            );
+            let (carvers, compile_warnings) = relift_core::carve::compile_signature_db(&configs);
+            all_warnings.extend(
+                compile_warnings
+                    .into_iter()
+                    .map(|w| format!("{}: {w}", db_path.display())),
+            );
             imported.extend(carvers);
         }
         let mut merged = imported;
@@ -1682,7 +1701,9 @@ fn cmd_artifacts(args: ArtifactsArgs, json: bool) -> anyhow::Result<u8> {
         limit,
     };
     let summary = scan_artifacts(&*src, &options)?;
-    let histogram = args.histogram.then(|| histogram_from(&summary.artifacts, args.top));
+    let histogram = args
+        .histogram
+        .then(|| histogram_from(&summary.artifacts, args.top));
     let wordlist = if args.wordlist {
         Some(scan_wordlist(
             &*src,
@@ -1702,10 +1723,7 @@ fn cmd_artifacts(args: ArtifactsArgs, json: bool) -> anyhow::Result<u8> {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("could not create output directory {}", dir.display()))?;
         let artifacts_path = dir.join("artifacts.json");
-        std::fs::write(
-            &artifacts_path,
-            serde_json::to_string_pretty(&summary)?,
-        )?;
+        std::fs::write(&artifacts_path, serde_json::to_string_pretty(&summary)?)?;
         if let Some(histogram) = &histogram {
             std::fs::write(dir.join("histogram.txt"), render_histogram_text(histogram))?;
         }
@@ -2225,14 +2243,12 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
         session.header_mut().partition_table = Some(relift_core::partitions::PartitionTable {
             scheme: relift_core::partitions::PartitionScheme::None,
             volumes: volumes.clone(),
-            warnings: vec![
-                if args.deep {
-                    "Reconstructed from signature scan; each range was deep-scanned into a lost-NN sub-session".into()
-                } else {
-                    "Reconstructed from signature scan; catalog only, no file recovery scan was run"
-                        .into()
-                },
-            ],
+            warnings: vec![if args.deep {
+                "Reconstructed from signature scan; each range was deep-scanned into a lost-NN sub-session".into()
+            } else {
+                "Reconstructed from signature scan; catalog only, no file recovery scan was run"
+                    .into()
+            }],
         });
         session.finish(relift_core::session::SessionStatus::Complete)?;
         Some(session_dir.display().to_string())
@@ -2244,9 +2260,12 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
     // sub-session, exactly like `relift scan --offset/--length`. Read-only.
     let mut deep_sessions: Vec<serde_json::Value> = Vec::new();
     if args.deep {
-        let session_dir = args.session.as_ref().expect("clap requires --session with --deep");
-        let format_names = parse_format_selection(&args.carve_format)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let session_dir = args
+            .session
+            .as_ref()
+            .expect("clap requires --session with --deep");
+        let format_names =
+            parse_format_selection(&args.carve_format).map_err(|e| anyhow::anyhow!("{e}"))?;
         for vol in &volumes {
             let sub_dir = session_dir.join(format!("lost-{:02}", vol.index));
             let mut request = ScanRequest::new(&sub_dir);
@@ -2371,7 +2390,9 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
             println!("deep scans:   {session}/lost-NN (one sub-session per found partition)");
             println!("next:         relift list {session}/lost-NN   or   relift recover {session}/lost-NN --dest DIR");
         } else {
-            println!("next:         relift session {session}   (add --deep to scan each partition)");
+            println!(
+                "next:         relift session {session}   (add --deep to scan each partition)"
+            );
         }
     }
 
@@ -3433,7 +3454,7 @@ fn cmd_triage(args: TriageArgs) -> anyhow::Result<u8> {
 fn identify_bytes(buf: &[u8]) -> IdentifiedFile {
     use relift_core::carve::{scan_volume, CarveOptions};
     use relift_core::source::FileSource;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     let tmp = std::env::temp_dir().join(format!("relift-identify-{}", std::process::id()));
@@ -3511,10 +3532,8 @@ fn category_from_format(format: &str) -> String {
         | "arj" | "lzh" | "lzo" | "par2" | "rpm" | "xar" | "deb" | "bkf" | "arc" | "zoo"
         | "wim" | "lz4" | "ar" | "cpio" | "avro" | "pak" | "zim" | "unity3d" | "vpk" | "pck"
         | "gguf" => "archive".to_string(),
-        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "exr" | "hdr"
-        | "asf" | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" => {
-            "video".to_string()
-        }
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "hdr" | "asf"
+        | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" => "video".to_string(),
         "mp3" | "wav" | "ogg" | "flac" | "amr" | "aac" | "m4a" | "wma" | "aiff" | "au" | "mid"
         | "it" | "xm" | "s3m" | "mod" | "ape" | "voc" | "shn" | "spx" | "wv" | "tta" | "rf64"
         | "sf2" | "qoa" => "audio".to_string(),
@@ -3701,7 +3720,11 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
 
 /// Discover and assemble Linux LVM2 volume groups and logical volumes read-only.
 fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
-    let pv_paths: Vec<String> = args.pv.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    let pv_paths: Vec<String> = args
+        .pv
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
     if pv_paths.is_empty() {
         anyhow::bail!("lvm: at least one --pv is required");
     }
@@ -3737,7 +3760,11 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                     })
                 );
             } else {
-                println!("LVM2 detection: {} PVs, {} VGs", result.pvs.len(), result.vgs.len());
+                println!(
+                    "LVM2 detection: {} PVs, {} VGs",
+                    result.pvs.len(),
+                    result.vgs.len()
+                );
                 for pv in &result.pvs {
                     println!(
                         "  PV {} uuid={} data_offset={} data_size={}",
@@ -3782,8 +3809,10 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                 .find(|vg| vg.name == vg_name)
                 .ok_or_else(|| anyhow::anyhow!("lvm: volume group {vg_name} not found"))?;
 
-            let lv = relift_core::lvm2::find_lv(&result.vgs, vg_name, lv_name)
-                .ok_or_else(|| anyhow::anyhow!("lvm: logical volume {vg_name}/{lv_name} not found"))?;
+            let lv =
+                relift_core::lvm2::find_lv(&result.vgs, vg_name, lv_name).ok_or_else(|| {
+                    anyhow::anyhow!("lvm: logical volume {vg_name}/{lv_name} not found")
+                })?;
 
             // Open PV sources in vg.pvs order.
             let mut sources: Vec<Box<dyn ReadOnlySource>> = Vec::new();
@@ -3831,7 +3860,8 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                 } else {
                     println!(
                         "lvm: scan complete: status={:?} filesystems={}",
-                        header.status, header.filesystems.len()
+                        header.status,
+                        header.filesystems.len()
                     );
                 }
             }
@@ -3992,6 +4022,49 @@ fn cmd_sqlite(args: SqliteArgs, json: bool) -> anyhow::Result<u8> {
         ..SqliteOptions::default()
     };
     let mut scan = sqlite::carve(&*src, offset, length, &options)?;
+    if args.include_wal || args.include_journal {
+        if args.source.is_file() {
+            if let Some(database) = scan.databases.first().cloned() {
+                for (kind, enabled) in [
+                    (sqlite::CompanionKind::Wal, args.include_wal),
+                    (sqlite::CompanionKind::Journal, args.include_journal),
+                ] {
+                    if !enabled {
+                        continue;
+                    }
+                    match sqlite::carve_companion_file(&args.source, kind, &database, &options) {
+                        Ok(Some(mut companion)) => {
+                            let room = options.max_records.saturating_sub(scan.records.len());
+                            if companion.records.len() > room {
+                                companion.records.truncate(room);
+                                companion
+                                    .warnings
+                                    .push(format!("record limit {} reached", options.max_records));
+                            }
+                            scan.records.append(&mut companion.records);
+                            scan.companions.push(companion);
+                        }
+                        Ok(None) => eprintln!(
+                            "note: no {} companion found for {}",
+                            kind.as_str(),
+                            args.source.display()
+                        ),
+                        Err(err) => scan.warnings.push(format!(
+                            "{}-{}: {err}",
+                            args.source.display(),
+                            kind.as_str()
+                        )),
+                    }
+                }
+            } else {
+                scan.warnings
+                    .push("no SQLite database found; companion files were not scanned".into());
+            }
+        } else {
+            scan.warnings
+                .push("companion scanning requires a database file path, not a raw device".into());
+        }
+    }
     if !args.table.is_empty() {
         scan.records.retain(|record| {
             record.table.as_ref().is_some_and(|table| {
@@ -4022,6 +4095,17 @@ fn cmd_sqlite(args: SqliteArgs, json: bool) -> anyhow::Result<u8> {
                 table.root_page,
                 table.columns.join(", ")
             );
+        }
+    }
+    for companion in &scan.companions {
+        println!(
+            "{} companion: {} page images scanned, {} carved records",
+            companion.kind.as_str(),
+            companion.pages_scanned,
+            companion.records.len()
+        );
+        for warning in &companion.warnings {
+            eprintln!("warning: {}: {warning}", companion.kind.as_str());
         }
     }
     let shown = if args.limit == 0 {

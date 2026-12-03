@@ -84,6 +84,7 @@ the safety of the evidence over the speed of the recovery.
 | Lost-partition deep scan (`partitions-scan --deep`) | Signature-found ranges scanned into `{session}/lost-NN` sub-sessions; read-only | Fixture-tested end-to-end |
 | Recovery-chance scoring | FAT/exFAT/ext deleted files downgraded to Partial when clusters/blocks were reallocated | Fixture-tested |
 | Extended artifacts (`artifacts --histogram/--wordlist/--out-dir`) | 18 indicator kinds; bulk_extractor-style histograms and wordlists | Unit-tested |
+| SQLite deleted-row carving | b-tree freeblocks, page gaps, freelist, plus checksum-verified WAL frames and rollback-journal page images (`--include-wal`/`--include-journal`) | Unit-tested |
 | MCP server | stdio JSON-RPC with 22 tools including `relift_fuzzy`, `relift_sqlite`, `relift_salvage`, `relift_entropy`, `relift_winartifacts`; raw-device and write gates | Process-level contract tests |
 | GUI | source selection, scan progress, filtering, preview, recovery | Tauri 2 + Svelte 5; see [GUI docs](docs/src/GUI.md) |
 
@@ -219,7 +220,7 @@ product features.
 ## Evidence and limitations
 
 - **Validation boundary:** FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. HFS+/APFS/Btrfs/XFS detection is proven on probe fixtures. No physical media has been validated.
-- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, RAID/multi-device volumes, AFF4/VHD/VMDK/QCOW2/DMG containers, and real-world fragmentation.
+- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. AFF4, Ex01/L01, DMG/UDIF, and Parallels containers are not implemented; convert them to raw.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.
 
@@ -227,7 +228,7 @@ Full detail: [verification record](docs/src/VERIFICATION.md), [support matrix](d
 
 ## Comparison
 
-No reproducible head-to-head recovery or performance comparison has been run. Relift's claims are limited to the evidence in the [support matrix](docs/src/support-matrix.md) and [verification record](docs/src/VERIFICATION.md). Choose a tool based on its tested support for your filesystem and recovery case. Relift is not a replacement for partition repair, RAID reconstruction, or a certified forensic suite.
+No reproducible head-to-head recovery or performance comparison has been run. Relift's claims are limited to the evidence in the [support matrix](docs/src/support-matrix.md) and [verification record](docs/src/VERIFICATION.md). Choose a tool based on its tested support for your filesystem and recovery case. Relift performs read-only LVM2/MD RAID assembly but is not a replacement for in-place partition repair or a certified forensic suite.
 
 ## Benchmarks
 

@@ -26,7 +26,7 @@ avoids inferring absence from a feature page that does not discuss it.
 
 | Product | Cost and platforms | Metadata and original paths | Signature carving | Imaging / failing-media workflow | Comparative quality evidence |
 |---|---|---|---|---|---|
-| **Relift** | Free, GPL-3.0-or-later; Windows, macOS, Linux releases | Partial: deterministic fixtures for FAT, exFAT, NTFS, ext2/3/4; HFS+, APFS, Btrfs, XFS probes only | Validator-gated candidates; 251 registry identifiers, including marker-only entries | Partial: raw imaging, durable prefix resume, bounded retries, retry passes, and ddrescue mapfile export; no mapfile import or full trim/scrape state machine | Synthetic fixtures only; no real-media accuracy study; GUI uses bounded candidate pages; a local 500k-row backend query measured 585 ms, while full GUI response and memory remain unmeasured |
+| **Relift** | Free, GPL-3.0-or-later; Windows, macOS, Linux releases | Partial: deterministic fixtures for FAT, exFAT, NTFS, ext2/3/4; HFS+, APFS, Btrfs, XFS probes only | Validator-gated candidates; 251 registry identifiers, including marker-only entries | Partial: raw imaging, durable prefix resume, bounded retries, retry passes, ddrescue mapfile import/export, and a copy → trim → sweep → scrape → retry rescue state machine | Synthetic fixtures only; no real-media accuracy study; GUI uses bounded candidate pages; a local 500k-row backend query measured 585 ms, while full GUI response and memory remain unmeasured |
 | **TestDisk / PhotoRec** | Free, open source; Windows, macOS, Linux | TestDisk supports filesystem-oriented undelete/copy workflows. PhotoRec carving does not preserve original filenames or directory structure. | PhotoRec documents more than 480 extensions across about 300 file families, format selection, and resume | Not the primary bad-media imaging workflow | Long-established upstream project; not run against Relift's fixtures |
 | **RecovMe** | Free, GPL-3.0 project; GUI and CLI | Quick metadata-oriented workflow through established tools | Deep workflow coordinates PhotoRec | Adds other device-specific workflows; not compared as an imager | No shared corpus or independent run in this review |
 | **Windows File Recovery** | Free Microsoft Store app; Windows 10/11 CLI | Regular/Extensive modes with path/name filters; non-NTFS requires Extensive | Extensive mode is documented for broader recovery; no validator comparison performed | Not a disk-imaging tool | No shared corpus or independent run in this review |
@@ -88,7 +88,7 @@ session sizes are not measured. No overall superiority claim is supported.
 | P1 | Validate large-session GUI responsiveness and memory | Backend pagination and global selection correctness are covered on generated 500,000-row data; local query timing is recorded. Measure full Tauri response time, process RSS, and manual-exception memory before making a GUI scale claim |
 | P1 | Align release and package metadata; exercise clean install/uninstall | Versioned source and manifests match an actual release; clean install evidence per claimed OS; signatures/provenance where available |
 | P1 | Build a redistributable real-media validation corpus | Published ground truth, provenance, hashes, false-positive and byte-accuracy results |
-| P2 | Add ddrescue mapfile import and the full trim/scrape state machine; retries, retry passes, mapfile export, and fault-injection tests are implemented | Compatibility tests against ddrescue maps; no source writes |
+| P2 | Validate ddrescue mapfile compatibility and the full trim/scrape state machine against real ddrescue maps; implementation, retries, retry passes, mapfile export, and fault-injection tests exist | Compatibility tests against ddrescue maps; no source writes |
 | P2 | Expand metadata recovery through native parsers or reviewed adapters | License/supply-chain review and fixture coverage before a filesystem is described as supported |
 
 The image-file output-volume check is implemented in the current working tree.
@@ -104,7 +104,7 @@ No speed, accuracy, or safety ranking is implied by this table.
 
 | Project | Role | Relevant capability | Integration consideration |
 |---|---|---|---|
-| [GNU ddrescue](https://www.gnu.org/software/ddrescue/manual/ddrescue_manual.html) | Disk acquisition, not deleted-file recovery | Persistent mapfile, resumable copying, bad-area handling, and selective retries/passes | Relift imaging checkpoints a durable prefix, retries unreadable sectors, runs bounded retry passes, and exports a ddrescue-compatible mapfile. It lacks mapfile import and the full trim/scrape state machine. |
+| [GNU ddrescue](https://www.gnu.org/software/ddrescue/manual/ddrescue_manual.html) | Disk acquisition, not deleted-file recovery | Persistent mapfile, resumable copying, bad-area handling, and selective retries/passes | Relift imaging checkpoints a durable prefix, retries unreadable sectors, runs bounded retry passes, imports/exports a ddrescue-compatible mapfile, and runs a copy → trim → sweep → scrape → retry state machine. Cross-tool mapfile compatibility still needs validation against real ddrescue maps. |
 | [The Sleuth Kit](https://github.com/sleuthkit/sleuthkit) | Forensic filesystem analysis library and command-line tools | Mature filesystem analysis used by other forensic workflows | Review licenses component by component, along with binary provenance, result attribution, packaging, and read-only guarantees before any adapter. |
 | [Foremost](https://github.com/korczis/foremost) | Configurable command-line file carving | Header/footer signature rules and configurable formats | A signature match alone is weak evidence. Preserve Relift's validator requirement and distinguish confidence levels. |
 
@@ -126,12 +126,13 @@ No speed, accuracy, or safety ranking is implied by this table.
   Candidates are emitted only where a format validator accepts them.
 - Scan sessions resume at volume checkpoints. Imaging resumes from checksummed
   prefix checkpoints. A checkpointed prefix is reread and compared on resume.
-  Bad-sector retries and bounded retry passes are implemented; mapfile import
-  and full trim/scrape passes are not.
+  Bad-sector retries, bounded retry passes, mapfile import/export, and the
+  copy → trim → sweep → scrape → retry state machine are implemented.
 - Recovery verifies output bytes by default. `relift verify` independently
   streams SHA-256 checks and confines paths to the session's recorded output.
-- Virtual/forensic image inspection is partial and is not integrated with
-  scanning. The scan source supports raw image files and raw devices.
+- Scanning accepts raw images, raw devices, E01/S01, VHD/VHDX, VMDK,
+  QCOW/QCOW2, and VDI. AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS still
+  require conversion to raw.
 
 See the [support matrix](../src/support-matrix.md),
 [verification record](../src/VERIFICATION.md), and
@@ -141,9 +142,9 @@ See the [support matrix](../src/support-matrix.md),
 
 1. **Prioritize trustworthy outcomes.** Grow format coverage only with
    validators, malformed-input tests, and fixtures with known expected bytes.
-2. **Improve acquisition resilience.** Add ddrescue mapfile import and the full
-   trim/scrape state machine (bounded retries, retry passes, and mapfile export
-   are implemented) before claiming parity with ddrescue-style rescue
+2. **Improve acquisition resilience.** Validate the implemented ddrescue
+   mapfile import/export and copy → trim → sweep → scrape → retry state machine
+   against real ddrescue maps before claiming parity with ddrescue-style rescue
    workflows.
 3. **Make large scans usable.** Add bounded-memory candidate pagination and
    preserve global filtering/sorting semantics across pages.

@@ -8,9 +8,10 @@
 //! 0, applies the update-sequence fixup to each record, reconstructs resident
 //! data or non-resident data runs, and resolves parent directory paths.
 //!
-//! Deliberately not implemented here: `$ATTRIBUTE_LIST` continuation records,
-//! NTFS compression, EFS encryption, `$UsnJrnl` replay, and named alternate
-//! data streams. Those cases are reported as unsupported instead of being
+//! `$ATTRIBUTE_LIST` continuation records are followed for data and named
+//! streams, and named alternate data streams are emitted as separate
+//! candidates. NTFS compression, EFS encryption, and `$UsnJrnl` replay are not
+//! implemented; those cases are reported as unsupported instead of being
 //! emitted as if the bytes were complete.
 
 use std::collections::{BTreeMap, HashMap, HashSet};

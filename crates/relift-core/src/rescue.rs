@@ -187,17 +187,6 @@ pub fn rescue_acquire(
     // Normalize: ensure contiguous coverage from 0 to total.
     runs = normalize_rescue_runs(runs, total);
 
-    let mut good = 0u64;
-    let mut bad = 0u64;
-    let mut unknown = 0u64;
-    for r in &runs {
-        match r.status {
-            '+' => good += r.size,
-            '-' => bad += r.size,
-            _ => unknown += r.size,
-        }
-    }
-
     let mut phases = Vec::new();
 
     // Phase 1: copy — try every non-tried block in large chunks.
@@ -208,7 +197,6 @@ pub fn rescue_acquire(
         RescuePhase::Copy,
         1,
         options,
-        total,
         progress,
     )?;
     phases.push(copy_summary);
@@ -221,7 +209,6 @@ pub fn rescue_acquire(
         RescuePhase::Trim,
         1,
         options,
-        total,
         progress,
     )?;
     phases.push(trim_summary);
@@ -234,7 +221,6 @@ pub fn rescue_acquire(
         RescuePhase::Sweep,
         1,
         options,
-        total,
         progress,
     )?;
     phases.push(sweep_summary);
@@ -247,7 +233,6 @@ pub fn rescue_acquire(
         RescuePhase::Scrape,
         1,
         options,
-        total,
         progress,
     )?;
     phases.push(scrape_summary);
@@ -265,17 +250,16 @@ pub fn rescue_acquire(
             RescuePhase::Retry,
             pass,
             options,
-            total,
             progress,
         )?;
         retry_summaries.push(summary.clone());
         phases.push(summary);
     }
 
-    // Recompute totals from final runs.
-    good = 0;
-    bad = 0;
-    unknown = 0;
+    // Compute totals from final runs.
+    let mut good = 0u64;
+    let mut bad = 0u64;
+    let mut unknown = 0u64;
     for r in &runs {
         match r.status {
             '+' => good += r.size,
@@ -307,7 +291,6 @@ fn rescue_phase(
     phase: RescuePhase,
     pass: u32,
     options: &RescueOptions,
-    total: u64,
     progress: &mut dyn FnMut(RescuePhaseSummary),
 ) -> Result<RescuePhaseSummary> {
     let started = Instant::now();
@@ -332,11 +315,8 @@ fn rescue_phase(
         }
 
         let len = ((r.size as usize).min(options.block_size as usize)) as u64;
-        let start_time = Instant::now();
         let mut buf = vec![0u8; len as usize];
-        let mut read_ok = false;
         let mut n = 0usize;
-        let mut sub_bad: Vec<(u64, u64)> = Vec::new();
 
         // Respect reverse direction.
         let pos = if options.reverse {
@@ -346,20 +326,19 @@ fn rescue_phase(
         };
 
         // Try the whole block.
-        match src.read_at(pos, &mut buf[..len as usize]) {
+        let mut read_ok = match src.read_at(pos, &mut buf[..len as usize]) {
             Ok(m) => {
                 n = m;
-                read_ok = true;
+                true
             }
-            Err(_) => read_ok = false,
-        }
+            Err(_) => false,
+        };
 
         if !read_ok {
             // Split into sub-blocks.
-            let (done, bad_subs) =
+            let (done, _bad_subs) =
                 read_block_tolerant(src, pos, len as usize, options.sector_size)?;
             n = done;
-            sub_bad = bad_subs;
             read_ok = n > 0;
         }
 
@@ -394,7 +373,6 @@ fn rescue_phase(
             i += 1;
         }
 
-        let _ = start_time;
         progress(RescuePhaseSummary {
             phase,
             pass,

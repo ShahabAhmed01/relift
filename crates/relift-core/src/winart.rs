@@ -28,7 +28,8 @@ use crate::source::ReadOnlySource;
 /// Largest USN record accepted by the scanner (the format uses a `u32`, but
 /// real records are far smaller; the bound limits false positives).
 const MAX_USN_RECORD: usize = 64 * 1024;
-/// Size of a version-1 `$I` record.
+/// Size of a version-1 `$I` record (test fixture helper).
+#[cfg(test)]
 const RECYCLE_V1_LEN: usize = 544;
 /// Maximum characters in a version-2 `$I` path.
 const RECYCLE_V2_MAX_CHARS: usize = 32 * 1024;

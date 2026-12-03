@@ -29,7 +29,7 @@ A desktop package can be built with:
 - crates/relift-gui/src-tauri: Tauri command and desktop backend.
 - crates/relift-bench: Criterion benchmarks.
 
-Sessions use JSON and JSONL files. A cancelled or crashed scan can be continued with `relift scan --resume`; the checkpoint is volume-level, so the interrupted volume is rescanned. Imaging resumes from durable prefix checkpoints with `relift image --resume`, but it does not retry unreadable sectors. Check docs/CLI.md and docs/GAP_REPORT.md before relying on a capability.
+Sessions use JSON and JSONL files. A cancelled or crashed scan can be continued with `relift scan --resume`; the checkpoint is volume-level, so the interrupted volume is rescanned. Imaging resumes from durable prefix checkpoints with `relift image --resume` and retries unreadable sectors; `--rescue` adds the full copy → trim → sweep → scrape → retry state machine and ddrescue mapfile import/export. Check docs/CLI.md and docs/GAP_REPORT.md before relying on a capability.
 
 ## Safety requirements
 

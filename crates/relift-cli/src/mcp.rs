@@ -517,7 +517,12 @@ fn tool_artifacts(args: &Value) -> anyhow::Result<Value> {
             .unwrap_or(if histogram { 250_000 } else { 10_000 }),
     };
     let summary = scan_artifacts(&*src, &options)?;
-    let histogram = histogram.then(|| histogram_from(&summary.artifacts, optional_u64(args, "top").unwrap_or(100) as usize));
+    let histogram = histogram.then(|| {
+        histogram_from(
+            &summary.artifacts,
+            optional_u64(args, "top").unwrap_or(100) as usize,
+        )
+    });
     let wordlist = if optional_bool(args, "wordlist").unwrap_or(false) {
         Some(scan_wordlist(
             &*src,
@@ -525,7 +530,9 @@ fn tool_artifacts(args: &Value) -> anyhow::Result<Value> {
                 strings: strings_options,
                 min_length: optional_u64(args, "word_min").unwrap_or(4).clamp(1, 256) as usize,
                 max_length: optional_u64(args, "word_max").unwrap_or(64).clamp(1, 4096) as usize,
-                limit: optional_u64(args, "word_limit").unwrap_or(10_000).min(100_000) as usize,
+                limit: optional_u64(args, "word_limit")
+                    .unwrap_or(10_000)
+                    .min(100_000) as usize,
                 lowercase: optional_bool(args, "word_lowercase").unwrap_or(false),
             },
         )?)
@@ -705,7 +712,48 @@ fn tool_sqlite(args: &Value) -> anyhow::Result<Value> {
             .clamp(1, 1_000_000) as usize,
         ..SqliteOptions::default()
     };
+    let include_wal = optional_bool(args, "include_wal").unwrap_or(false);
+    let include_journal = optional_bool(args, "include_journal").unwrap_or(false);
     let mut scan = sqlite::carve(&*src, offset, length, &options)?;
+    if include_wal || include_journal {
+        if Path::new(source).is_file() {
+            if let Some(database) = scan.databases.first().cloned() {
+                for (kind, enabled) in [
+                    (sqlite::CompanionKind::Wal, include_wal),
+                    (sqlite::CompanionKind::Journal, include_journal),
+                ] {
+                    if !enabled {
+                        continue;
+                    }
+                    match sqlite::carve_companion_file(Path::new(source), kind, &database, &options)
+                    {
+                        Ok(Some(mut companion)) => {
+                            let room = options.max_records.saturating_sub(scan.records.len());
+                            if companion.records.len() > room {
+                                companion.records.truncate(room);
+                                companion
+                                    .warnings
+                                    .push(format!("record limit {} reached", options.max_records));
+                            }
+                            scan.records.append(&mut companion.records);
+                            scan.companions.push(companion);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            scan.warnings
+                                .push(format!("{}-{}: {err}", source, kind.as_str()))
+                        }
+                    }
+                }
+            } else {
+                scan.warnings
+                    .push("no SQLite database found; companion files were not scanned".into());
+            }
+        } else {
+            scan.warnings
+                .push("companion scanning requires a database file path, not a raw device".into());
+        }
+    }
     let tables = optional_str_array(args, "tables")?;
     if !tables.is_empty() {
         scan.records.retain(|record| {
@@ -788,13 +836,6 @@ fn tool_winartifacts(args: &Value) -> anyhow::Result<Value> {
 }
 
 fn tool_identify(args: &Value) -> anyhow::Result<Value> {
-    use relift_core::carve::{scan_volume, CarveOptions};
-    use relift_core::fs::VolumeRef;
-    use relift_core::source::{FileSource, ReadOnlySource};
-    use std::collections::HashMap;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Arc;
-
     let paths = optional_str_array(args, "paths")?;
     if paths.is_empty() {
         bail!("identify requires a non-empty paths array");
@@ -974,10 +1015,8 @@ fn category_from_format(format: &str) -> String {
         | "arj" | "lzh" | "lzo" | "par2" | "rpm" | "xar" | "deb" | "bkf" | "arc" | "zoo"
         | "wim" | "lz4" | "ar" | "cpio" | "avro" | "pak" | "zim" | "unity3d" | "vpk" | "pck"
         | "gguf" => "archive".to_string(),
-        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "exr" | "hdr"
-        | "asf" | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" => {
-            "video".to_string()
-        }
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "flv" | "swf" | "mxf" | "dpx" | "hdr" | "asf"
+        | "vob" | "avi" | "ts" | "webm" | "fli" | "cin" | "ivf" | "y4m" => "video".to_string(),
         "mp3" | "wav" | "ogg" | "flac" | "amr" | "aac" | "m4a" | "wma" | "aiff" | "au" | "mid"
         | "it" | "xm" | "s3m" | "mod" | "ape" | "voc" | "shn" | "spx" | "wv" | "tta" | "rf64"
         | "sf2" | "qoa" => "audio".to_string(),
@@ -1375,6 +1414,8 @@ fn tool_definitions() -> Vec<Value> {
                     "length": { "type": "string" },
                     "include_live": { "type": "boolean", "default": false },
                     "include_schema": { "type": "boolean", "default": false },
+                    "include_wal": { "type": "boolean", "default": false, "description": "Also carve committed frames from <source>-wal." },
+                    "include_journal": { "type": "boolean", "default": false, "description": "Also carve checksum-valid pages from <source>-journal." },
                     "tables": { "type": "array", "items": { "type": "string" } },
                     "max_records": { "type": "integer", "minimum": 1, "default": 10000 },
                     "allow_raw_device": { "type": "boolean", "default": false }

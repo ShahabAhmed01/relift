@@ -20,11 +20,19 @@ is not separately emitted (it shares the `PK\x03\x04` local-header magic with ZI
 and is validated by the existing ZIP validator). The registry includes
 marker-only entries; validator coverage and maturity vary by format.
 
-Only raw images are supported. Imaging can resume from durable prefix checkpoints with `relift image --resume`; it does not retry unreadable sectors. Sessions use JSON and JSONL files; a cancelled or crashed scan can be continued with `relift scan --resume` (volume-level checkpoint). The GUI supports source selection, scan progress, result filtering and recovery; imaging, report export, and resume remain CLI-only.
+Only raw images, E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI images
+are supported directly. Imaging can resume from durable prefix checkpoints with
+`relift image --resume`; it retries unreadable sectors, runs bounded retry
+passes, imports/exports ddrescue-compatible mapfiles, and supports the full
+copy → trim → sweep → scrape → retry rescue state machine. Sessions use JSON and
+JSONL files; a cancelled or crashed scan can be continued with
+`relift scan --resume` (volume-level checkpoint). The GUI supports source
+selection, scan progress, result filtering and recovery; imaging, report export,
+and resume remain CLI-only.
 
 ## Verification
 
-The current Rust workspace has 165 tests; the full workspace suite, Svelte and TypeScript checks, frontend production build, and Windows x64 Tauri MSI/NSIS bundle build passed on 2026-11-28. The installers were built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 154 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
+The Rust workspace test suite passes; the full workspace suite, Svelte and TypeScript checks, frontend production build, and Windows x64 Tauri MSI/NSIS bundle build passed on 2026-11-28. The installers were built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 251 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
 
 All recovery accuracy evidence is synthetic. No physical drive or representative real-media corpus has been validated. Open release gates are listed in docs/GAP_REPORT.md.
 

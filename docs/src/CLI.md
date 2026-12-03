@@ -534,9 +534,11 @@ relift session ./session --full
 
 ### `relift virtual-disk` and `relift forensic-image`
 
-These commands inspect container metadata only. They do not make a container
-scannable through `relift scan`; several formats and virtual-disk readers remain
-incomplete. Convert the input to a raw image before scanning.
+These commands inspect container metadata. Supported containers (E01/S01,
+VHD/VHDX, VMDK, QCOW/QCOW2, and VDI) can also be passed directly to
+`relift scan`, `relift image`, and `relift recover` through the read-only
+virtual-disk source. AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS remain
+unsupported; convert those to a raw image before scanning.
 
 ### `relift mcp`
 
@@ -593,7 +595,20 @@ relift fuzzy <SOURCE> [OPTIONS]
 ### `relift sqlite`
 
 Carve deleted rows from SQLite database files by parsing b-tree pages, freeblocks,
-and the freelist. Live rows are optional and off by default.
+the unallocated gap, and the freelist. Live rows are optional and off by default.
+Records are attributed to real table names and column names via `sqlite_schema`.
+
+With `--include-wal` and/or `--include-journal`, the companion files
+`<source>-wal` and `<source>-journal` are parsed read-only as well:
+
+- **WAL:** only checksum-valid committed frames are scanned; frames after the
+  last commit are ignored, and the WAL header/frame checksums are verified.
+- **Rollback journal:** each page record's checksum is verified (a stored
+  checksum of zero skips verification, as SQLite specifies), and pre-transaction
+  page images are carved.
+
+Companion records carry `"source": "wal"` or `"source": "journal"` in JSON and
+keep the table/column attribution of the main database.
 
 ```
 relift sqlite <SOURCE> [OPTIONS]
@@ -602,9 +617,17 @@ relift sqlite <SOURCE> [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `<SOURCE>` | SQLite database file |
-| `--json` | Machine-readable JSON output |
+| `--offset <BYTES>` | Start scanning at this byte offset |
+| `--length <BYTES>` | Stop after this many bytes |
 | `--live` | Include live (non-deleted) rows |
+| `--schema` | Include the rows of `sqlite_schema` itself |
+| `--include-wal` | Also carve committed frames from `<source>-wal` |
+| `--include-journal` | Also carve checksum-valid pages from `<source>-journal` |
+| `--table <NAME>` | Only report rows from this table (repeatable) |
+| `--max-records <N>` | Stop after this many carved records (default: 100000) |
+| `--max-payload <BYTES>` | Reject payload lengths above this value |
 | `--limit <N>` | Maximum records to print (0 means all) (default: 5) |
+| `--json` | Machine-readable JSON output |
 
 ### `relift salvage`
 
@@ -675,8 +698,6 @@ The following options and services are not part of the current CLI:
 - `--mode formatted`, `--mode lost-partition`
 - `--quiet`, `--dry-run` on `scan`
 - `--preserve-paths`, `--preserve-times`, `--on-conflict` on `recover`
-- `--map`, `--rate-limit` on `image`, and ddrescue mapfile import
+- `--map` and `--rate-limit` on `image`
 - Filter expressions: `mime:`, `size:`, `date:`, `conf:`, `hash:`
 - JSON Schema files (`docs/schemas/`)
-- Full ddrescue trim/scrape state machine (retries, retry passes, and mapfile
-  export are implemented)

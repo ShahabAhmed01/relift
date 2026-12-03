@@ -192,7 +192,11 @@ fn recovers_ext4_zeroed_extents_from_jbd2_journal() {
     let options = RecoverOptions::new(&dest);
     let mut recovery_progress = |_p| {};
     let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
-    assert_eq!(summary.failed, 0, "recovery failures: {:?}", summary.results);
+    assert_eq!(
+        summary.failed, 0,
+        "recovery failures: {:?}",
+        summary.results
+    );
     let record = summary
         .results
         .iter()
@@ -200,7 +204,10 @@ fn recovers_ext4_zeroed_extents_from_jbd2_journal() {
         .expect("recovery record for journal.txt");
     assert_eq!(record.status, RecoveryStatus::Recovered);
     let bytes = fs::read(record.output_path.as_ref().unwrap()).unwrap();
-    assert_eq!(bytes, fixture.files[0].data, "journal-recovered bytes mismatch");
+    assert_eq!(
+        bytes, fixture.files[0].data,
+        "journal-recovered bytes mismatch"
+    );
     assert_eq!(sha256_hex(&bytes), fixture.files[0].sha256);
 
     let _ = fs::remove_dir_all(&base);
@@ -229,7 +236,10 @@ fn ext4_journal_disabled_reports_unmapped_data() {
         .find(|c| c.display_path() == "journal.txt")
         .expect("journal.txt candidate exists");
     assert!(
-        !candidate.validation.iter().any(|n| n.contains("jbd2 journal")),
+        !candidate
+            .validation
+            .iter()
+            .any(|n| n.contains("jbd2 journal")),
         "journal recovery must be off: {:?}",
         candidate.validation
     );
@@ -405,11 +415,10 @@ fn lost_partition_signature_scan_then_range_scan_recovers_files() {
     fs::write(&image_path, &image).unwrap();
     let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
 
-    let mut found = Vec::new();
-    {
+    let found = {
         let mut progress = |_done: u64, _total: u64| {};
-        found = scan_lost_partitions(&src, None, &mut progress).unwrap();
-    }
+        scan_lost_partitions(&src, None, &mut progress).unwrap()
+    };
     let vol = found
         .iter()
         .find(|v| v.offset == offset)
@@ -446,7 +455,11 @@ fn lost_partition_signature_scan_then_range_scan_recovers_files() {
     let options = RecoverOptions::new(&dest);
     let mut recovery_progress = |_p| {};
     let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
-    assert_eq!(summary.failed, 0, "recovery failures: {:?}", summary.results);
+    assert_eq!(
+        summary.failed, 0,
+        "recovery failures: {:?}",
+        summary.results
+    );
     fn find_output(dir: &Path, name: &str) -> Option<PathBuf> {
         for entry in fs::read_dir(dir).ok()?.flatten() {
             let path = entry.path();
@@ -465,8 +478,8 @@ fn lost_partition_signature_scan_then_range_scan_recovers_files() {
             continue;
         }
         let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-        let output = find_output(&dest, name)
-            .unwrap_or_else(|| panic!("no output for {}", file.path));
+        let output =
+            find_output(&dest, name).unwrap_or_else(|| panic!("no output for {}", file.path));
         let bytes = fs::read(output).unwrap();
         assert_eq!(bytes, file.data, "byte mismatch for {}", file.path);
     }
@@ -510,7 +523,9 @@ fn exfat_reallocated_clusters_downgrade_confidence() {
     let items = scan(fixture.image());
     let base = items
         .iter()
-        .find(|c| c.state == EntryState::Deleted && c.name == deleted.path.rsplit('/').next().unwrap())
+        .find(|c| {
+            c.state == EntryState::Deleted && c.name == deleted.path.rsplit('/').next().unwrap()
+        })
         .unwrap_or_else(|| panic!("deleted file {} not found", deleted.path));
     assert_eq!(
         base.confidence.label,
@@ -528,7 +543,9 @@ fn exfat_reallocated_clusters_downgrade_confidence() {
     let items = scan(&patched);
     let reused = items
         .iter()
-        .find(|c| c.state == EntryState::Deleted && c.name == deleted.path.rsplit('/').next().unwrap())
+        .find(|c| {
+            c.state == EntryState::Deleted && c.name == deleted.path.rsplit('/').next().unwrap()
+        })
         .expect("deleted file present after patching");
     assert_eq!(
         reused.confidence.label,
@@ -586,7 +603,12 @@ fn ext4_reallocated_blocks_downgrade_confidence() {
     let cand = items
         .iter()
         .find(|c| c.state == EntryState::Deleted && c.name == name)
-        .unwrap_or_else(|| panic!("deleted ext4 file {name} not found; have {:?}", items.iter().map(|c| (&c.name, c.state)).collect::<Vec<_>>()));
+        .unwrap_or_else(|| {
+            panic!(
+                "deleted ext4 file {name} not found; have {:?}",
+                items.iter().map(|c| (&c.name, c.state)).collect::<Vec<_>>()
+            )
+        });
     assert_eq!(
         cand.confidence.label,
         crate::candidate::ConfidenceLabel::Partial,
@@ -594,7 +616,10 @@ fn ext4_reallocated_blocks_downgrade_confidence() {
         cand.confidence.reasons
     );
     assert!(
-        cand.confidence.reasons.iter().any(|r| r.contains("reallocated")),
+        cand.confidence
+            .reasons
+            .iter()
+            .any(|r| r.contains("reallocated")),
         "missing reallocation reason: {:?}",
         cand.confidence.reasons
     );

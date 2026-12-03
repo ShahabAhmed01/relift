@@ -29,8 +29,8 @@ current safety instructions take precedence over aspirational alternatives.
 | HFS+, APFS, Btrfs, XFS | Detection fixtures exist; deleted-file recovery is experimental or unimplemented | Probe tests establish identification only, not deleted-file recovery |
 | Other filesystems | Detection only or unsupported | See `docs/src/support-matrix.md` and `docs/src/GAP_REPORT.md` |
 | Carving | Emit only formats with structural validators | Validated formats and unimplemented formats are listed in `docs/src/support-matrix.md` |
-| Container images | Scanning accepts raw images and raw devices | Virtual/forensic image inspection is partial and not integrated with scan; convert supported container images to raw before scanning |
-| In-progress resume | Implemented for scans and CLI imaging; no live pause | `relift scan --resume` uses volume checkpoints. `relift image --resume` verifies the checkpointed output against the current source before continuing. Bad-sector retries, retry passes, and mapfile export are implemented; ddrescue map import and full trim/scrape passes are not |
+| Container images | Scanning accepts raw images, raw devices, E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, and VDI | AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS remain unsupported; convert them to raw before scanning |
+| In-progress resume | Implemented for scans and CLI imaging; no live pause | `relift scan --resume` uses volume checkpoints. `relift image --resume` verifies the checkpointed output against the current source before continuing. Bad-sector retries, retry passes, mapfile import/export, and the copy → trim → sweep → scrape → retry state machine are implemented |
 
 ## Decision records
 

@@ -236,17 +236,21 @@ The following are tracked in `docs/src/GAP_REPORT.md`:
 
 - **TUI**: no terminal user interface; CLI, GUI and MCP are the supported interfaces.
 - **Self-update** (`relift self-update`): status stub; no update check or install.
-- **Scanning virtual/forensic images**: VHD, VHDX, QCOW2, and VDI images are
-  auto-detected by extension and scanned through `VirtualDiskReader` via
-  `relift scan`. E01/AFF4/DMG/Parallels remain stubs; convert those to raw
-  before scanning.
+- **Scanning virtual/forensic images**: E01/S01 (EWF1), VHD/VHDX, VMDK,
+  QCOW/QCOW2, and VDI images are auto-detected by extension and scanned through
+  `VirtualDiskReader` via `relift scan`. AFF4, Ex01/L01, DMG/UDIF, and
+  Parallels HDD/HDS are not implemented; convert those to raw before scanning.
 - **Lost-partition recovery**: `relift partitions-scan` reports signature-based
-  candidate ranges but does not repair a partition table or scan those ranges.
+  candidate ranges, and `partitions-scan --deep --session DIR` scans each range
+  into its own `{session}/lost-NN` sub-session. It does not repair a partition
+  table (no in-place writes).
 - **Bad-sector-aware imaging**: `relift image` tolerates unreadable sectors
   with bounded retries, zero-fills them, writes a ddrescue-compatible
-  `--mapfile`, and runs `--retry-passes` over still-unreadable ranges. It does
-  not import an existing ddrescue mapfile or implement the full trim/scrape
-  state machine.
+  `--mapfile`, and runs `--retry-passes` over still-unreadable ranges.
+  `--rescue` runs the full copy → trim → sweep → scrape → retry state machine
+  and `--rescue-mapfile` imports an existing ddrescue-compatible mapfile. It is
+  not a forensic acquisition substitute; validate the mapfile and hash the
+  result.
 - **Code signing / notarization**: release artifacts are unsigned.
 
 ### MCP server (implemented, stdio)

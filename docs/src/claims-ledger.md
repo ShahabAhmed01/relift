@@ -89,10 +89,10 @@ retracted or corrected when the code or tests no longer support it.
 
 | ID | Claim | Status | Location |
 |---|---|---|---|
-| G1 | E01/AFF4/VHD/VMDK/QCOW2/DMG container support | Not implemented; convert to raw first | `docs/src/GAP_REPORT.md` |
-| G2 | ddrescue mapfile import and full trim/scrape passes | Not implemented; retries, retry passes, and mapfile export are implemented | `docs/src/GAP_REPORT.md` |
+| G1 | AFF4/Ex01/L01/DMG/Parallels container support | Not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported | `docs/src/GAP_REPORT.md` |
+| G2 | ddrescue mapfile import and full trim/scrape passes | Implemented: `relift image --rescue` and `--rescue-mapfile`; retries, retry passes, and mapfile export also implemented | `docs/src/GAP_REPORT.md` |
 | G3 | TUI (ratatui) | Not implemented | `docs/src/GAP_REPORT.md` |
-| G4 | RAID assembly | Not implemented | `docs/src/GAP_REPORT.md` |
+| G4 | RAID assembly | Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported | `docs/src/GAP_REPORT.md` |
 | G5 | Encryption unlock (BitLocker/LUKS/VeraCrypt/FileVault) | Not implemented | `docs/src/GAP_REPORT.md` |
 | G6 | Signed releases / notarization | Not implemented; releases are unsigned | `docs/src/GAP_REPORT.md` |
 | G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap) | None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted | `../RELEASE_READINESS.md`, `../../SUBMISSION_GUIDE.md` |

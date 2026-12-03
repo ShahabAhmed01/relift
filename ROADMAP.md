@@ -20,10 +20,12 @@ This roadmap lists open work only. The authoritative support and release gaps ar
 
 ## Priority 3: Product scope
 
-- Add checkpoint-based scan resume.
-- Add ddrescue mapfile import and full trim/scrape passes (retries, retry
-  passes, and mapfile export are implemented).
-- Consider E01/AFF4/VHD/VMDK/QCOW2/DMG input after format-specific validation.
+- Validate ddrescue mapfile import/export and the rescue state machine against
+  real ddrescue maps and failing-media behavior.
+- Add AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS image readers with
+  format-specific validation and fixtures.
+- Add metadata recovery for ReFS, F2FS, ZFS, and ReiserFS only with native
+  parsers, deterministic fixtures, and support-matrix evidence.
 - Add additional carvers only with structural validation and deterministic fixtures.
 - Consider GUI report export, pause/resume, accessibility review, and large-result testing.
 - MCP is implemented over stdio (`relift mcp`). Reassess a TUI only when there

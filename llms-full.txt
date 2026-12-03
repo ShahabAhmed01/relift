@@ -1,14 +1,14 @@
 # Relift technical reference
 
-Relift is a GPL-3.0-or-later Rust workspace with a CLI and a Tauri desktop frontend. It scans raw images and operating-system raw device paths using read-only source access. Recovery output must pass destination-separation checks.
+Relift is a GPL-3.0-or-later Rust workspace with a CLI and a Tauri desktop frontend. It scans raw images, raw device paths, and supported container images (E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, VDI) using read-only source access. Recovery output must pass destination-separation checks.
 
 ## Interfaces
 
-The CLI supports scanning, recovery, imaging, device listing, candidate listing, reports, diagnostics, and shell completions. Consult docs/src/CLI.md for exact flags, JSON shapes, and exit codes. The desktop GUI supports source selection, scan progress, candidate filtering, metadata preview, and recovery. Imaging, report export, and checkpoint resume remain CLI-only. Scans resume at volume boundaries; imaging resumes from durable prefix checkpoints. Imaging does not retry unreadable sectors.
+The CLI supports scanning, recovery, imaging, device listing, candidate listing, reports, diagnostics, and shell completions. Consult docs/src/CLI.md for exact flags, JSON shapes, and exit codes. The desktop GUI supports source selection, scan progress, candidate filtering, metadata preview, and recovery. Imaging, report export, and checkpoint resume remain CLI-only. Scans resume at volume boundaries; imaging resumes from durable prefix checkpoints. Imaging retries unreadable sectors, runs bounded `--retry-passes`, imports/exports ddrescue-compatible mapfiles, and supports the `--rescue` copy → trim → sweep → scrape → retry state machine.
 
 ## Data and sessions
 
-Sessions use a JSON header and JSONL records. A completed session can be reused. An interrupted scan can be resumed with `relift scan --resume`; the source size and fingerprint are revalidated and completed volumes are skipped. Interrupted imaging can be resumed with `relift image --resume`; a JSONL map records durable prefix hashes. A normal image run retries unreadable sectors, performs bounded `--retry-passes` over still-bad ranges, and can export a ddrescue-compatible mapfile. Importing an existing ddrescue mapfile is not implemented.
+Sessions use a JSON header and JSONL records. A completed session can be reused. An interrupted scan can be resumed with `relift scan --resume`; the source size and fingerprint are revalidated and completed volumes are skipped. Interrupted imaging can be resumed with `relift image --resume`; a JSONL map records durable prefix hashes. A normal image run retries unreadable sectors, performs bounded `--retry-passes` over still-bad ranges, and can export a ddrescue-compatible mapfile. `--rescue` runs the full copy → trim → sweep → scrape → retry state machine and `--rescue-mapfile` imports an existing ddrescue-compatible mapfile.
 
 ## Evidence boundaries
 

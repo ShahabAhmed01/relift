@@ -47,24 +47,28 @@ full overwrite generally does not.
 
 ### Does Relift support encryption or RAID reconstruction?
 
-No. Relift does not crack or bypass encryption and does not reconstruct RAID,
-LVM, or other multi-device volumes. Decrypt or assemble the source with
-authorized tools first, then provide a supported raw image or device.
+Relift does not crack or bypass encryption (BitLocker, LUKS, VeraCrypt,
+FileVault). It does provide read-only LVM2 and Linux MD RAID assembly:
+`relift lvm detect|assemble|scan` and `relift raid` build a virtual read-only
+source for scanning, recovery, or imaging. Unsupported or encrypted members must
+be decrypted or assembled with authorized tools first.
 
 ### Can it read E01, VHD, VMDK, QCOW2, or DMG images?
 
-No. Convert those containers to a raw image before scanning. Only raw images
-are supported directly.
+Yes for EnCase E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI: `relift
+scan evidence.E01` reads them directly. DMG/UDIF, Parallels HDD/HDS, AFF4, and
+EWF2/Ex01/L01 are not implemented; convert those to raw first.
 
 ### How do I handle a failing drive?
 
 Stop using it. If it is clicking, beeping, disconnecting, or returning repeated
 read errors, consider professional recovery. Relift's `image` command can
 resume from durable checkpoints, retry unreadable sectors, re-read still-bad
-ranges with `--retry-passes`, and export a ddrescue-compatible mapfile. It does
-not import an existing ddrescue mapfile or implement the full trim/scrape state
-machine. Image to a different physical volume before scanning when the device
-is stable enough to read.
+ranges with `--retry-passes`, and export a ddrescue-compatible mapfile. With
+`--rescue` it runs the full copy → trim → sweep → scrape → retry state machine,
+and `--rescue-mapfile` imports an existing ddrescue-compatible mapfile. It is
+not a forensic acquisition substitute. Image to a different physical volume
+before scanning when the device is stable enough to read.
 
 ### Can I pause or resume a scan?
 

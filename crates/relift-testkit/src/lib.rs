@@ -1858,11 +1858,7 @@ pub fn ext4_journal_image() -> Ext4Fixture {
     let content = b"content recoverable only through the jbd2 journal\n".to_vec();
     b.write_block(data_block, &content);
 
-    let root_entries = [
-        (".", 2u32, 2u8),
-        ("..", 2, 2),
-        ("journal.txt", 11, 1),
-    ];
+    let root_entries = [(".", 2u32, 2u8), ("..", 2, 2), ("journal.txt", 11, 1)];
     b.write_block(root_block, &ext4_directory(&root_entries));
 
     let dir = |size: u64, block: u32| Ext4Inode {
@@ -2137,16 +2133,13 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
     let vo = VOLUME_HEADER_OFF as usize;
     bytes[vo..vo + 2].copy_from_slice(&0x482Bu16.to_be_bytes()); // signature 'H+'
     bytes[vo + 40..vo + 44].copy_from_slice(&(BLOCK_SIZE as u32).to_be_bytes()); // block_size
-    bytes[vo + 44..vo + 48]
-        .copy_from_slice(&((16384u64 / BLOCK_SIZE) as u32).to_be_bytes()); // total_blocks
+    bytes[vo + 44..vo + 48].copy_from_slice(&((16384u64 / BLOCK_SIZE) as u32).to_be_bytes()); // total_blocks
 
     // catalog_file BTreeRef at offset 208 within header
     let cbo = vo + 208;
     bytes[cbo + 0..cbo + 2].copy_from_slice(&0u16.to_be_bytes()); // tree_depth
-    bytes[cbo + 2..cbo + 6]
-        .copy_from_slice(&(CATALOG_NODE_NUM as u32).to_be_bytes()); // root_node
-    bytes[cbo + 14..cbo + 16]
-        .copy_from_slice(&(BLOCK_SIZE as u16).to_be_bytes()); // node_size
+    bytes[cbo + 2..cbo + 6].copy_from_slice(&(CATALOG_NODE_NUM as u32).to_be_bytes()); // root_node
+    bytes[cbo + 14..cbo + 16].copy_from_slice(&(BLOCK_SIZE as u16).to_be_bytes()); // node_size
     bytes[cbo + 18..cbo + 22].copy_from_slice(&1u32.to_be_bytes()); // total_nodes
     bytes[cbo + 36] = 0; // btree_type
     bytes[cbo + 37] = 0; // key_compare_type
@@ -2200,7 +2193,7 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
         buf[*pos..*pos + body.len()].copy_from_slice(body);
         *pos += body.len();
         let total_len = *pos - record_start - 2; // length after the total_len field
-        // Fill in total length at the start.
+                                                 // Fill in total length at the start.
         buf[record_start..record_start + 2].copy_from_slice(&(total_len as u16).to_be_bytes());
         record_offsets.push(record_start - node_data_start);
     }
@@ -2259,7 +2252,7 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
     file_body[0..2].copy_from_slice(&1u16.to_be_bytes());
     file_body[10..14].copy_from_slice(&6u32.to_be_bytes()); // cnid
     file_body[18..22].copy_from_slice(&1704164646u32.to_be_bytes()); // content_mod_date
-    // data_fork at offset 150 within body
+                                                                     // data_fork at offset 150 within body
     file_body[150..158].copy_from_slice(&(data1.len() as u64).to_be_bytes()); // logical_size
     file_body[162..166].copy_from_slice(&1u32.to_be_bytes()); // total_blocks
     file_body[166..170].copy_from_slice(&(DATA_BLOCK_1_NUM as u32).to_be_bytes()); // extent start_block
@@ -2301,8 +2294,8 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
     slack_file_body[162..166].copy_from_slice(&1u32.to_be_bytes()); // total_blocks
     slack_file_body[166..170].copy_from_slice(&(DATA_BLOCK_2_NUM as u32).to_be_bytes()); // extent start_block
     slack_file_body[170..174].copy_from_slice(&1u32.to_be_bytes()); // extent block_count
-    // Write slack record at data_pos (after all linked records)
-    // record_type = file (0x0004)
+                                                                    // Write slack record at data_pos (after all linked records)
+                                                                    // record_type = file (0x0004)
     bytes[data_pos..data_pos + 2].copy_from_slice(&0x0004u16.to_be_bytes());
     data_pos += 2;
     // key
@@ -2320,7 +2313,6 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
     }
     // body
     bytes[data_pos..data_pos + slack_file_body.len()].copy_from_slice(&slack_file_body);
-    data_pos += slack_file_body.len();
 
     // ---- Data blocks ----
     let data1_off = (DATA_BLOCK_1_NUM * BLOCK_SIZE) as usize;

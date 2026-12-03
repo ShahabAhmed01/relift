@@ -15,11 +15,8 @@
 //!
 //! See [`check_volume`] for the entry point.
 
-use std::collections::BTreeMap;
-
-use crate::candidate::Candidate;
 use crate::error::{Error, Result};
-use crate::fs::{read_at_volume, VolumeRef};
+use crate::fs::VolumeRef;
 use crate::source::ReadOnlySource;
 
 /// One boot-sector/superblock copy found at `offset` within a volume.
@@ -60,10 +57,7 @@ pub struct FsCheckReport {
 /// # Read-only guarantee
 ///
 /// This function only calls [`ReadOnlySource::read_vec`]. It never writes.
-pub fn check_volume(
-    src: &dyn ReadOnlySource,
-    volume: &VolumeRef,
-) -> Result<FsCheckReport> {
+pub fn check_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<FsCheckReport> {
     let probes = probe_copies(src, volume)?;
     let mut copies = Vec::with_capacity(probes.len());
     let mut any_intact = false;
@@ -107,9 +101,7 @@ trait BootCopyProbe {
 }
 
 #[derive(Debug, Clone)]
-struct PrimaryProbe {
-    fs: String,
-}
+struct PrimaryProbe;
 
 impl BootCopyProbe for PrimaryProbe {
     fn label(&self) -> &str {
@@ -123,7 +115,9 @@ impl BootCopyProbe for PrimaryProbe {
                     offset: volume.offset,
                     label: self.label().into(),
                     intact: false,
-                    failure: Some("no recognized filesystem signature at the primary offset".into()),
+                    failure: Some(
+                        "no recognized filesystem signature at the primary offset".into(),
+                    ),
                     summary: "no recognized filesystem signature".into(),
                 };
             }
@@ -143,12 +137,14 @@ fn probe_copies(
     volume: &VolumeRef,
 ) -> Result<Vec<Box<dyn BootCopyProbe>>> {
     let mut probes: Vec<Box<dyn BootCopyProbe>> = Vec::new();
-    probes.push(Box::new(PrimaryProbe {
-        fs: "unknown".into(),
-    }));
+    probes.push(Box::new(PrimaryProbe));
     // FAT32 backup boot sector at sector 6 (and its FSInfo at sector 7) are
     // the documented redundant copies Relift can inspect read-only.
-    if let Some(buf) = src.read_vec(volume.offset, 512).ok().filter(|b| b.len() >= 90) {
+    if let Some(buf) = src
+        .read_vec(volume.offset, 512)
+        .ok()
+        .filter(|b| b.len() >= 90)
+    {
         if buf.get(82..90) == Some(b"FAT32   ") {
             probes.push(Box::new(Fat32BackupCopy));
             probes.push(Box::new(Fat32FsinfoBackup));
@@ -156,7 +152,11 @@ fn probe_copies(
     }
     // exFAT keeps a repeating 12-sector boot region: main at offset 0 and a
     // backup at sector 12.
-    if let Some(buf) = src.read_vec(volume.offset, 512).ok().filter(|b| b.len() >= 11) {
+    if let Some(buf) = src
+        .read_vec(volume.offset, 512)
+        .ok()
+        .filter(|b| b.len() >= 11)
+    {
         if buf.get(3..11) == Some(b"EXFAT   ") {
             probes.push(Box::new(ExfatBackupCopy));
         }
@@ -164,7 +164,11 @@ fn probe_copies(
     // NTFS: the boot sector is at offset 0; NTFS does not store a second
     // boot sector, but the MFT mirror ($MFTMirr) is the redundant structure
     // worth flagging — point the report at its declared location.
-    if let Some(buf) = src.read_vec(volume.offset, 512).ok().filter(|b| b.len() >= 512) {
+    if let Some(buf) = src
+        .read_vec(volume.offset, 512)
+        .ok()
+        .filter(|b| b.len() >= 512)
+    {
         if buf.get(3..11) == Some(b"NTFS    ") {
             probes.push(Box::new(NtfsMirrorProbe));
         }
@@ -387,7 +391,9 @@ fn hex_prefix(buf: &[u8]) -> String {
 
 fn u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     let b = bytes.get(offset..offset + 8)?;
-    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    Some(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
 }
 
 impl FsCheckReport {
@@ -397,7 +403,9 @@ impl FsCheckReport {
     pub fn note(&self) -> String {
         format!(
             "{} boot-sector/superblock redundancy check: {}. {} intact copy(s).",
-            self.kind, self.verdict, self.copies.iter().filter(|c| c.intact).count()
+            self.kind,
+            self.verdict,
+            self.copies.iter().filter(|c| c.intact).count()
         )
     }
 }
@@ -407,7 +415,6 @@ mod tests {
     use super::*;
     use crate::source::FileSource;
     use relift_testkit::fat32_image;
-    use std::io::Write;
     use std::path::PathBuf;
 
     fn temp_image(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
@@ -426,8 +433,7 @@ mod tests {
         let report = check_volume(&src, &vol).unwrap();
         assert!(report.any_intact);
         assert_eq!(
-            report.copies[0].label,
-            "primary",
+            report.copies[0].label, "primary",
             "primary first: {:?}",
             report.copies
         );
@@ -460,11 +466,7 @@ mod tests {
             .unwrap();
         assert!(!backup.intact);
         assert!(backup.failure.is_some());
-        let primary = report
-            .copies
-            .iter()
-            .find(|c| c.label == "primary")
-            .unwrap();
+        let primary = report.copies.iter().find(|c| c.label == "primary").unwrap();
         assert!(primary.intact);
     }
 
