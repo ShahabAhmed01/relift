@@ -251,7 +251,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 </div>
 <h2 id="not-yet-implemented-documented-as-gaps"><a class="header" href="#not-yet-implemented-documented-as-gaps">Not yet implemented (documented as gaps)</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Status</th><th>Location</th></tr></thead><tbody>
-<tr><td>G1</td><td>AFF4/Ex01/L01/DMG/Parallels container support</td><td>Not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G1</td><td>AFF4/Ex01/L01/DMG/Parallels container support</td><td>Partially implemented: AFF4 is supported via <code>relift scan</code> through the virtual-disk source; Ex01 (EWF2), L01, DMG/UDIF, and Parallels HDD/HDS remain not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G2</td><td>ddrescue mapfile import and full trim/scrape passes</td><td>Implemented: <code>relift image --rescue</code> and <code>--rescue-mapfile</code>; retries, retry passes, and mapfile export also implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G3</td><td>TUI (ratatui)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G4</td><td>RAID assembly</td><td>Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
