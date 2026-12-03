@@ -342,6 +342,12 @@ under their final names while being written.</li>
 <li>Windows removes failed recovery outputs relative to the open parent handle
 instead of moving them to <code>.partial</code>; Linux and macOS retain failed outputs
 under collision-safe <code>.partial</code> names when possible.</li>
+<li><strong>Synthetic validation corpus</strong>: <code>relift-testkit::validation</code> provides labeled
+synthetic fixtures modeling real-world failure modes (zeroed FAT chains,
+partial cluster overwrite, TRIM-like zeroing) with independent ground truth.
+<code>validation_corpus_precision_and_recall</code> measures precision and recall against
+these fixtures and asserts that any file marked <code>Recovered</code> has byte-exact
+output. This is a regression guard, not a real-media claim.</li>
 <li>No real NTFS/ext4 volumes available locally. All validation so far is against
 deterministic synthetic fixtures (FAT32, exFAT, NTFS, ext4) with SHA-256 byte
 comparison.</li>

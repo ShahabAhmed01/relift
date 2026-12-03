@@ -258,7 +258,14 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS/VeraCrypt/FileVault)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G6</td><td>Signed releases / notarization</td><td>Not implemented; releases are unsigned</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G7</td><td>Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap)</td><td>None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted</td><td><code>../RELEASE_READINESS.md</code>, <code>../../SUBMISSION_GUIDE.md</code></td></tr>
-<tr><td>G8</td><td>Real-media validation</td><td>Not performed; synthetic fixtures only</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G8</td><td>Real-media validation</td><td>Not performed on physical media; synthetic validation corpus added (see V1-V3)</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+</tbody></table>
+</div>
+<h2 id="validation-corpus-claims"><a class="header" href="#validation-corpus-claims">Validation corpus claims</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Evidence</th><th>Level</th><th>Location</th><th>Verified</th></tr></thead><tbody>
+<tr><td>V1</td><td>Validation corpus measures precision/recall on synthetic real-world scenarios</td><td><code>validation_corpus_precision_and_recall</code> scans + recovers 3 fixtures (chain-zeroed, partial-overwrite, trim-zeroed) and measures precision/recall</td><td>unit-tested</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code>, <code>crates/relift-testkit/src/validation.rs</code></td><td>Yes</td></tr>
+<tr><td>V2</td><td>Any file marked <code>Recovered</code> has byte-exact output matching ground truth</td><td>Integration test asserts <code>RecoveryStatus::Recovered</code> implies byte equality with GT</td><td>unit-tested</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
+<tr><td>V3</td><td>No recovery is claimed for zeroed/overwritten data</td><td>Chain-zeroed and trim-zeroed fixtures yield 0 exact recoveries</td><td>unit-tested</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="claims-that-must-be-corrected-if-code-changes"><a class="header" href="#claims-that-must-be-corrected-if-code-changes">Claims that must be corrected if code changes</a></h2>
