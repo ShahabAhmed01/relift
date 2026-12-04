@@ -22,7 +22,7 @@ anyhow = "1"
 cap-fs-ext = "=4.0.3"
 cap-std = "=4.0.3"
 rustix = { version = "=1.1.6", features = ["fs"] }
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 clap = { version = "4.4", features = ["derive"] }
 clap_complete = "4.5"
 crc32fast = "1"
