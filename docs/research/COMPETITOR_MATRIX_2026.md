@@ -20,7 +20,7 @@ Conventions: **Yes** = documented and plausible from the reviewed source;
 
 ### Relift baseline used for comparison
 
-Relift is GPL-3.0-or-later, Rust 1.90+, with CLI, Tauri/Svelte GUI, local HTTP API, and a 22-tool stdio MCP server. Public claim boundary: 251 carve-registry identifiers (including marker-only entries), validator-gated emission, fixture-validated metadata recovery for FAT12/16/32, exFAT, NTFS, and ext2/3/4, HFS+ parser tests with contradictory public status, probe-only APFS/Btrfs/XFS, synthetic-media-only evidence, and no physical-media validation. Read-only LVM2 and Linux MD RAID assembly, no encryption unlock, no in-place repair [S31][S32][S33].
+Relift is GPL-3.0-or-later, Rust 1.90+, with CLI, Tauri/Svelte GUI, local HTTP API, and a 22-tool stdio MCP server. Public claim boundary: 320 carve-registry identifiers (including marker-only entries), validator-gated emission, fixture-validated metadata recovery for FAT12/16/32, exFAT, NTFS, and ext2/3/4, HFS+ parser tests with contradictory public status, probe-only APFS/Btrfs/XFS, synthetic-media-only evidence, and no physical-media validation. Read-only LVM2 and Linux MD RAID assembly, no encryption unlock, no in-place repair [S31][S32][S33].
 
 ## Executive read
 
@@ -53,7 +53,7 @@ Relift is GPL-3.0-or-later, Rust 1.90+, with CLI, Tauri/Svelte GUI, local HTTP A
 | **afro 0.1.0** | GPL-3.0 [S28] | Python; APFS [S28] | APFS NXSB/APSB/node parsing; deleted-file recovery; requires partition offset [S28] | APFS node carving; no general format carver [S28] | Works on images; no imager [S28] | APFS only; snapshots/encryption/compression not documented [S28] | CLI [S28] | B/D |
 | **Unearth 0.4.1** | MIT [S29] | Rust: cross-platform [S29] | FAT/exFAT/NTFS/ext/HFS+ undelete with names, paths, timestamps [S29] | 150+ formats; per-scan custom carvers; bounds-checked sizing [S29] | Bad-sector-tolerant imaging; lost-partition recovery [S29] | Lost partitions; no RAID/encryption documented [S29] | CLI + MCP [S29] | A/B |
 | **Unlost** | MIT [S30] | Windows 10/11 [S30] | NTFS `$MFT`; Recycle Bin `$I/$R`; existing VSS; honest file states [S30] | None yet (roadmap) [S30] | Planned, not implemented [S30] | No RAID; BitLocker-locked drives rated, not unlocked [S30] | WinUI [S30] | A/B |
-| **Relift 1.0.0** | GPL-3.0+ [S31] | Windows, macOS, Linux [S31] | FAT/exFAT/NTFS/ext2-4 fixture-validated; HFS+ tests exist but docs conflict; APFS/Btrfs/XFS probe-only [S31][S32][S33] | 251 identifiers (incl. marker-only), validator-gated; 22 MCP tools [S31] | Raw imaging, resume, retries, ddrescue mapfile, rescue state machine; `partitions-scan --deep`; `fs-check`; LVM2/MD RAID [S31][S32] | Read-only LVM2/MD RAID linear/0/1/4/5/6/10; no encryption unlock; no in-place repair [S33] | CLI, GUI, HTTP, MCP [S31] | A (synthetic only) |
+| **Relift 1.0.0** | GPL-3.0+ [S31] | Windows, macOS, Linux [S31] | FAT/exFAT/NTFS/ext2-4 fixture-validated; HFS+ tests exist but docs conflict; APFS/Btrfs/XFS probe-only [S31][S32][S33] | 320 identifiers (incl. marker-only), validator-gated; 22 MCP tools [S31] | Raw imaging, resume, retries, ddrescue mapfile, rescue state machine; `partitions-scan --deep`; `fs-check`; LVM2/MD RAID [S31][S32] | Read-only LVM2/MD RAID linear/0/1/4/5/6/10; no encryption unlock; no in-place repair [S33] | CLI, GUI, HTTP, MCP [S31] | A (synthetic only) |
 
 ## Capability matrix: commercial products
 
@@ -222,7 +222,7 @@ Digler is Go, not Rust, but belongs in the same modern open-source cohort becaus
 ### Relift
 
 **License/platforms:** GPL-3.0-or-later; Rust; Windows, macOS, Linux. Release tag is v1.0.0, but packaged application metadata still reports 0.1.0 [S31].  
-**Metadata/carving:** Fixture-validated metadata recovery for FAT/exFAT/NTFS/ext2-4; HFS+ has a parser and end-to-end tests, but README, support matrix, and claims ledger disagree about its status; APFS/Btrfs/XFS are probe-only. Carving uses 251 registered identifiers, with emission only after a format validator accepts the candidate [S31][S32][S33].  
+**Metadata/carving:** Fixture-validated metadata recovery for FAT/exFAT/NTFS/ext2-4; HFS+ has a parser and end-to-end tests, but README, support matrix, and claims ledger disagree about its status; APFS/Btrfs/XFS are probe-only. Carving uses 320 registered identifiers, with emission only after a format validator accepts the candidate [S31][S32][S33].  
 **Imaging/partitions/RAID/crypto:** Raw imaging with checksummed resume, bounded bad-sector retries, ddrescue-compatible mapfile import/export, and a copy â†’ trim â†’ sweep â†’ scrape â†’ retry rescue state machine. `partitions-scan --deep` scans signature-found ranges into sub-sessions. `fs-check` verifies FAT32/exFAT/NTFS boot-sector redundancy. Read-only LVM2 and Linux MD RAID assembly covers linear/0/1/4/5/6/10, including single-member parity reconstruction; other RAID layouts and encrypted members are not supported. No BitLocker/LUKS/VeraCrypt/FileVault unlock [S31][S32][S33].  
 **UX/evidence:** CLI, GUI, local HTTP API, and 22 MCP tools. The strongest transparency story in this review (claims ledger, support matrix, SHA-256 verification), but the weakest field-evidence story: synthetic fixtures only, no physical-media validation, and no independent accuracy study [S31][S32].
 
@@ -303,7 +303,7 @@ Digler is Go, not Rust, but belongs in the same modern open-source cohort becaus
 | Read-only source handling | `ReadOnlySource`; OS read-only handles [S32] | HFSExplorer, GetDataBack, Unlost | **Parity** on intent; Relift exposes it as an API boundary. |
 | FAT/exFAT/NTFS/ext4 metadata undelete | Fixture-validated, SHA-256 byte comparison [S32] | TestDisk, ntfs-3g, ext4magic | **Parity** for common deletions; narrower than commercial suites. |
 | HFS+ metadata recovery | Parser and end-to-end tests exist; README says experimental, support matrix says fixture-validated, claims ledger says not implemented [S31][S32][S33] | HFSExplorer (access only), R-Studio/UFS (commercial) | **Unresolved**; do not market until docs agree. |
-| Validator-gated carving | 251 identifiers; only validator-accepted candidates emit [S31][S32] | PhotoRec "paranoid" mode | **Comparable validation discipline**; far narrower breadth (480+ extensions). |
+| Validator-gated carving | 320 identifiers; only validator-accepted candidates emit [S31][S32] | PhotoRec "paranoid" mode | **Comparable validation discipline**; far narrower breadth (480+ extensions). |
 | Bad-media imaging and resume | Checksummed prefix resume, retries, retry passes, mapfile, rescue state machine [S31][S32] | GNU ddrescue | **Partial parity**; ddrescue has reverse/fill/generate/domain modes and decades of field use. |
 | Lost-partition discovery | `partitions-scan`, `--deep` sub-sessions [S31][S32] | TestDisk, DMDE, R-Studio, UFS | **Partial parity** on finding; no table repair by design. |
 | Boot-sector redundancy check | `fs-check` for FAT32 backup boot/FSInfo, exFAT backup boot, NTFS `$MFTMirr` [S31] | TestDisk repair workflows | **Differentiator** in read-only form; limited filesystem coverage. |
@@ -338,7 +338,7 @@ Digler is Go, not Rust, but belongs in the same modern open-source cohort becaus
 | # | Feature | Impact | Difficulty | Why it matters | Acceptance evidence |
 |---|---|---|---|---|---|
 | P1-1 | **Btrfs and XFS metadata undelete** | 4 | 5 | Linux users expect more than probe detection; R-Studio/UFS document these filesystems. | Fixture and real-image tests for deleted inodes/extents; names/paths where available; explicit partial states. |
-| P1-2 | **Custom carver/signature API** | 4 | 3 | Foremost, Scalpel, R-Studio, Digler, and Unearth let users add formats; Relift's 251-entry registry is closed. | Declarative, bounds-checked signature spec; sandboxed plugin or config; per-scan custom carvers; validator requirement; docs and tests. |
+| P1-2 | **Custom carver/signature API** | 4 | 3 | Foremost, Scalpel, R-Studio, Digler, and Unearth let users add formats; Relift's 320-entry registry is closed. | Declarative, bounds-checked signature spec; sandboxed plugin or config; per-scan custom carvers; validator requirement; docs and tests. |
 | P1-3 | **Case reporting and chain-of-custody export** | 4 | 3 | Autopsy and commercial forensic tools own this workflow; Relift has DFXML but not a full case narrative. | HTML/PDF report; source hashes, tool version, timestamps, operator notes; evidence inventory; reproducible manifest; no unsupported "court-ready" claim. |
 | P1-4 | **Read-only partition-table export and virtual mount** | 4 | 3 | TestDisk repairs; Relift refuses to write. A read-only export would close the usability gap without violating the safety model. | Export MBR/GPT/APM map as a file; mount reconstructed volumes read-only; no source writes; tests for overlapping/malformed tables. |
 | P1-5 | **ext4 journal forensics (magic/disaster modes, time windows)** | 3 | 3 | ext4magic goes deeper than Relift's JBD2 recovery; forensic users need journal timelines. | Journal transaction listing; inode-copy browsing; time-window filters; disaster-mode superblock backup use; fixture tests. |
@@ -361,7 +361,7 @@ Digler is Go, not Rust, but belongs in the same modern open-source cohort becaus
 
 | Do not say | Why it is wrong or unproven | Say instead |
 |---|---|---|
-| "Relift supports 251 formats." | 251 is a registry count including marker-only entries; only validator-backed formats emit, and only a subset has fixtures [S31][S32]. | "251 registered identifiers; validator-gated emission; fixture coverage is narrower." |
+| "Relift supports 320 formats." | 320 is a registry count including marker-only entries; only validator-backed formats emit, and only a subset has fixtures [S31][S32]. | "320 registered identifiers; validator-gated emission; fixture coverage is narrower." |
 | "Relift recovers APFS/Btrfs/XFS deleted files." | Those are probe-only; deleted-file metadata recovery is not implemented/validated [S32]. | "APFS/Btrfs/XFS detection is implemented; deleted-file recovery is experimental or absent." |
 | "HFS+ is fully supported." | README calls it experimental, the support matrix says fixture-validated, and the claims ledger says not implemented [S31][S32][S33]. | "HFS+ has parser and fixture tests, but public status is unresolved; do not rely on it until reconciled." |
 | "Relift is forensic-grade / court-ready." | No chain-of-custody, no independent validation, no real-media study, unsigned releases [S31][S33]. | "Read-only, hash-verifying recovery suitable for investigation; not a certified forensic suite." |

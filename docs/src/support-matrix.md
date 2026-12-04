@@ -58,7 +58,7 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 ## Carved format support
 
 Every emitted carve must pass a structural validator. The registry contains
-251 format identifiers, including marker-only entries that cannot emit
+320 format identifiers, including marker-only entries that cannot emit
 candidates yet. This count is not the number of equally mature, fixture-tested,
 or end-to-end-validated formats.
 
@@ -99,6 +99,24 @@ never proof.
 
 The `registered_format_count_is_stable` unit test fails when the marker set
 changes, so this table cannot drift silently.
+
+## Encrypted-volume unlock
+
+Relift supports credential-based decryption (no key cracking) for encrypted
+volumes. Scan an encrypted image or raw device with `--unlock` plus a
+credential:
+
+| Scheme | CLI | Credential | Notes |
+|---|---|---|---|
+| BitLocker | `--unlock bitlocker` | `--unlock-cred` recovery key (48 digits) or password | Reads FVE metadata, derives FVEK, decrypts sectors with AES-CBC |
+| LUKS1 | `--unlock luks1` | `--unlock-cred` passphrase or `--unlock-cred-file` keyfile | PBKDF2-SHA512 keyslot, AES-XTS per-sector tweak |
+| LUKS2 | `--unlock luks2` | `--unlock-cred` passphrase or `--unlock-cred-file` keyfile | PBKDF2-SHA512 keyslot, AES-XTS per-sector tweak |
+| APFS FileVault | `--unlock apfs-fv` | `--unlock-cred` password | PBKDF2-SHA512 per-volume key, AES-XTS per-block tweak |
+
+Wrong credentials are rejected before any source data is read. The source is
+never modified; decryption happens through a transparent read-only wrapper
+(`DecryptedSource`) so scan, carve, and recovery work unchanged on unlocked
+media.
 
 ## Feature matrix
 

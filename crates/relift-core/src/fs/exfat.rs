@@ -478,7 +478,7 @@ impl<'a> ExfatScan<'a> {
             return (Vec::new(), false);
         }
         let needed = length.div_ceil(self.boot.cluster_size);
-        let available = (self.boot.cluster_count as u64 + 1).saturating_sub(start as u64);
+        let available = (self.boot.cluster_count as u64 + 2).saturating_sub(start as u64);
         let take = needed.min(available);
         let mut out = Vec::with_capacity(take.min(1_000_000) as usize);
         for i in 0..take {

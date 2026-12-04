@@ -10,8 +10,12 @@ SD). It uses:
 
 - **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext4
   inodes, APFS B-trees) for original names/paths/timestamps
-- **Signature carving** (251 registered format identifiers; some are markers
+- **Signature carving** (320 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
+- **Encrypted-volume unlock** (`relift scan --unlock bitlocker|luks1|luks2|apfs-fv
+  --unlock-cred <cred>`): credential-based decryption for BitLocker, LUKS1/LUKS2,
+  and APFS FileVault volumes. No key cracking or bypass; wrong credentials are
+  rejected before any data is read.
 - **Boot-sector redundancy check** (`relift fs-check`): read-only inspection of
   the primary boot/superblock and every documented redundant copy (FAT32 backup
   boot sector + FSInfo, exFAT backup boot region, NTFS $MFTMirr), reporting

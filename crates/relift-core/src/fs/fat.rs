@@ -405,7 +405,7 @@ fn contiguous_chain(boot: &FatBoot, start: u32, needed: u64) -> (Vec<u32>, bool)
     if start < 2 || start > boot.cluster_count.saturating_add(1) {
         return (Vec::new(), false);
     }
-    let available = (boot.cluster_count as u64 + 1).saturating_sub(start as u64);
+    let available = (boot.cluster_count as u64 + 2).saturating_sub(start as u64);
     let take = needed.min(available);
     let mut out = Vec::with_capacity(take as usize);
     for i in 0..take {

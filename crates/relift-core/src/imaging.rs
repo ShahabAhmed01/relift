@@ -192,6 +192,44 @@ pub fn create_image(
     }
     let image_path = canonical_parent.join(&image_name);
     let partial = canonical_parent.join(&partial_name);
+
+    // Preflight auxiliary output before reading or writing anything. The map is
+    // created later with create-new/no-follow semantics, so `--mapfile` can
+    // never truncate the evidence or replace an existing file.
+    let mapfile_output = if let Some(map_path) = &options.mapfile {
+        let parent = map_path.parent().unwrap_or_else(|| Path::new("."));
+        let map_parent = safety::validate_destination(&source_identity, parent)?;
+        let ddrescue_name = PathBuf::from(map_path.file_name().ok_or_else(|| {
+            Error::UnsafeDestination(format!(
+                "mapfile destination {} does not name a file",
+                map_path.display()
+            ))
+        })?);
+        let map_root = DestinationDirectory::open(&map_parent)?;
+        let full_path = map_parent.join(&ddrescue_name);
+        for reserved in [
+            &image_path,
+            &partial,
+            &canonical_parent.join(&map_name),
+            &canonical_parent.join(&manifest_name),
+        ] {
+            if &full_path == reserved {
+                return Err(Error::UnsafeDestination(format!(
+                    "mapfile {} conflicts with an imaging output",
+                    full_path.display()
+                )));
+            }
+        }
+        if map_root.entry_exists(&ddrescue_name)? {
+            return Err(Error::UnsafeDestination(format!(
+                "{} already exists; refusing to overwrite it",
+                full_path.display()
+            )));
+        }
+        Some((map_root, ddrescue_name, full_path))
+    } else {
+        None
+    };
     let started = std::time::Instant::now();
     let total = src.len();
 
@@ -435,9 +473,9 @@ pub fn create_image(
     for run in &merged {
         bad_bytes = bad_bytes.saturating_add(run.length);
     }
-    let mapfile_path = if let Some(map_path) = &options.mapfile {
-        write_mapfile(map_path, &merged, total)?;
-        Some(map_path.clone())
+    let mapfile_path = if let Some((map_root, map_name, full_path)) = &mapfile_output {
+        write_mapfile(map_root, map_name, &merged, total)?;
+        Some(full_path.clone())
     } else {
         None
     };
@@ -899,36 +937,45 @@ fn retry_bad_runs(
 /// Each line covers a contiguous run of the image with a status character:
 /// `+` for known-good, `-` for known-bad, `?` for never-attempted.
 /// Positions and lengths are hexadecimal with a `0x` prefix.
-fn write_mapfile(path: &Path, bad_runs: &[MapRun], total: u64) -> Result<()> {
-    let mut file = std::fs::File::create(path).map_err(|source| Error::Io { offset: 0, source })?;
+fn write_mapfile(
+    destination: &DestinationDirectory,
+    name: &Path,
+    bad_runs: &[MapRun],
+    total: u64,
+) -> Result<()> {
+    let mut output = destination.create_new_file(name)?;
+    let file = output.file.as_mut().ok_or_else(|| {
+        Error::Other("new ddrescue mapfile did not contain a file handle".into())
+    })?;
 
-    // Build a complete coverage of [0, total) by merging bad runs with
-    // implicit good gaps between them.
-    let mut pos: u64 = 0;
-    let mut lines: Vec<String> = Vec::new();
+    // Build complete coverage of [0, total) without collecting an additional
+    // line per run in memory. The anchored create-new handle refuses symlinks,
+    // hard-linked evidence, existing outputs, and last-second replacement.
+    let mut pos = 0u64;
     for run in bad_runs {
         if run.start > pos {
-            lines.push(format!(
+            writeln!(
+                file,
                 "0x{:08x} 0x{:08x} {}",
                 pos,
                 run.start - pos,
                 MapStatus::Good.as_char()
-            ));
+            )
+            .map_err(|source| Error::Io { offset: 0, source })?;
         }
-        lines.push(format!(
+        writeln!(
+            file,
             "0x{:08x} 0x{:08x} {}",
             run.start,
             run.length,
             run.status.as_char()
-        ));
+        )
+        .map_err(|source| Error::Io { offset: 0, source })?;
         pos = run.start.saturating_add(run.length);
     }
     if pos < total {
-        lines.push(format!("0x{:08x} 0x{:08x} +", pos, total - pos));
-    }
-
-    for line in lines {
-        writeln!(file, "{line}").map_err(|source| Error::Io { offset: 0, source })?;
+        writeln!(file, "0x{:08x} 0x{:08x} +", pos, total - pos)
+            .map_err(|source| Error::Io { offset: 0, source })?;
     }
     file.sync_all()
         .map_err(|source| Error::Io { offset: 0, source })?;

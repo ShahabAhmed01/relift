@@ -7,7 +7,7 @@ complete, uncorrupted, or openable in every application.
 
 The implementation is in
 [`crates/relift-core/src/carve.rs`](https://github.com/ShahabAhmed01/relift/blob/main/crates/relift-core/src/carve.rs).
-The 251 identifiers below are registered for carving; marker-only entries
+The 320 identifiers below are registered for carving; marker-only entries
 without a working validator are not emitted. Signatures are matched in a single
 pass over each chunk; when several formats share one start offset (ZIP/OOXML,
 RIFF subtypes, `ftyp` brands, OLE), every matching validator runs and the
@@ -17,30 +17,38 @@ candidate with the strongest evidence wins.
 
 | Group | Formats |
 |---|---|
-| Images | JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF, TGA, PCX, PBM, PGM, PPM, ICO, ICNS, CUR, EMF, WMF, PSD, XCF, CDR, AI, EPS, PS, EXR, HDR, ORF, RW2, X3F, CRW, CR3, RAF, MRW, DDS |
-| Documents | PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, PUB, WPD, WPS, XLR, ODP, ODS, ODT, RTF, EPUB, TEX, LYX, FB2, PAGES, NUMBERS, KEY |
-| Archives and containers | ZIP, ZIP64, 7z, RAR4, RAR5, gzip, bzip2, xz, zstd, TAR, ISO 9660, CAB, ACE, ARJ, LZH, LZO, PAR2, RPM, XAR, DEB, BKF, ARC, ZOO, WIM, APK |
-| Video | MP4/ISO-BMFF, MKV, MPEG-TS, FLV, SWF, MXF, DPX, VOB, ASF, AVI |
-| Audio | MP3, WAV/RIFF, Ogg, FLAC, AMR, AAC, M4A, WMA, AIFF, AU, MID, IT, XM, S3M, MOD, APE, VOC, SPX, WV, TTA |
+| Images | JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF, JXL, HEIF, AVIFS, BPG, PSB, SVG, FITS, JXR, FLIF, IFF, SGI, TGA, PCX, PBM, PGM, PPM, ICO, ICNS, CUR, EMF, WMF, PSD, XCF, CDR, AI, EPS, PS, EXR, HDR, ORF, RW2, X3F, CRW, CR3, RAF, MRW, DDS |
+| Documents | PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, PUB, WPD, WPS, XLR, ODP, ODS, ODT, DOCM, XLSM, PPTM, RTF, EPUB, TEX, LYX, FB2, PAGES, NUMBERS, KEY, XPS, OXPS, MOBI, AZW, AZW3, CHM |
+| Archives and containers | ZIP, ZIP64, 7z, RAR4, RAR5, gzip, bzip2, xz, zstd, TAR, ISO 9660, CAB, ACE, ARJ, LZH, LZO, LZMA, LZIP, PAR2, RPM, XAR, DEB, BKF, ARC, ZOO, WIM, APK, IPA, XPI, JAR, APPX, MSIX, VSIX, MSI, CRX |
+| Disk images / containers | QCOW2, VHDX, VMDK, VDI |
+| Video | MP4/ISO-BMFF, MKV, WEBM, MKA, MPEG-TS, M2TS, MTS, FLV, SWF, MXF, DPX, VOB, ASF, WMV, DIVX, MPG, MPEG, M2V, RM, RMVB, 3G2, OGV |
+| Audio | MP3, WAV/RIFF, Ogg, FLAC, AMR, AAC, M4A, WMA, AIFF, AU, MID, IT, XM, S3M, MOD, APE, VOC, SPX, WV, TTA, OGA, OPUS |
 | Databases | SQLite, MDB, ACCDB, IBd |
-| System files | PST/OST, LNK, EVTX, DBX, MSG, MBX, EML, NSF |
+| System files | PST/OST, LNK, EVTX, DBX, MSG, MBX, EML, NSF, EDB/SRUM, PREFETCH (PF), THUMBS.DB |
 | Executables | PE (EXE/DLL/SYS), ELF, Mach-O, Java Class, DEX, COM |
 | Fonts | TTF, OTF, WOFF, WOFF2, PFB |
-| Disk / forensic | E01 (EnCase), GHO, DAR |
 | Apple | Plist (binary and XML), AppleSingle |
-| Game / ROM | NES |
+| Game / ROM | NES, N64, GBA, SFC |
+| Metadata / web | VCF, ICS, GPX, KML, URL shortcut, REG |
+| Not carved (marker-only) | FLAC, FLAC OGG, JS, JSON, CSS, HTML, XML, CSV, TXT, LOG, MD, PDF text-extract only |
 
-The MP4/ISO-BMFF validator does not separately classify MOV. WebM is handled by
-the MKV/Matroska validator. RIFF subtypes are validated separately: WAVE needs
-`fmt `+`data`, WebP needs a VP8/VP8L/VP8X chunk, and AVI needs a `LIST hdrl`
-with `avih` plus `movi`/`idx1`. DOCX/XLSX/PPTX are checked as ZIP containers
-with expected package entries (brand probed within the first 16 MiB).
+The MP4/ISO-BMFF validator does not separately classify MOV, M4V, or 3GP — they
+share the MP4 validator via `ftyp` brands. WebM/MKA share the MKV/Matroska
+validator. OGG/OGA/OPUS share the Ogg validator. RIFF subtypes are validated
+separately: WAVE needs `fmt `+`data`, WebP needs a VP8/VP8L/VP8X chunk, and AVI
+needs a `LIST hdrl` with `avih` plus `movi`/`idx1`. DOCX/XLSX/PPTX and their
+macro variants (DOCM/XLSM/PPTM) are checked as ZIP containers with expected
+package entries (brand probed within the first 16 MiB). EPUB, ODF, APK, IPA,
+XPI, JAR, APPX, MSIX, VSIX are all ZIP containers with a specific brand entry.
 Relift does not extract archive members.
 
 ## Not emitted
 
-- Shn (Shorten), NSF (Lotus Notes), EML, VFD, ROM, N64, GBA, SFC, BIN have no
-  working validator in this build and are not emitted despite having markers.
+- Formats that have a marker but no working validator in this build are not
+  emitted despite being registered (e.g. SHN short audio, ROM/N64/GBA/SFC/BIN
+  ROMs, VFD floppy images).
+- Marker-only entries that cannot emit candidates are not counted as supported
+  formats. Use `relift formats` for the machine-readable registry.
 - Formats without a registered validator are likewise not emitted.
 
 See [`support-matrix.md`](support-matrix.md) and

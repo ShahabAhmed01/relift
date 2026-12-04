@@ -636,20 +636,20 @@ impl Candidate {
     }
 }
 
-/// Coalesce adjacent extents. Keeps session files smaller and recovery reads
-/// sequential where the filesystem laid a file out contiguously.
-pub fn coalesce_extents(mut extents: Vec<Extent>) -> Vec<Extent> {
-    extents.retain(|e| e.length > 0);
-    extents.sort_by_key(|e| e.offset);
+/// Coalesce physically adjacent extents without changing their logical order.
+///
+/// FAT and exFAT chains describe file order, not ascending disk order. Sorting
+/// by physical offset silently scrambles non-monotonic fragmented files.
+pub fn coalesce_extents(extents: Vec<Extent>) -> Vec<Extent> {
     let mut out: Vec<Extent> = Vec::with_capacity(extents.len());
-    for e in extents {
+    for extent in extents.into_iter().filter(|extent| extent.length > 0) {
         if let Some(last) = out.last_mut() {
-            if last.end() == Some(e.offset) {
-                last.length = last.length.saturating_add(e.length);
+            if last.end() == Some(extent.offset) {
+                last.length = last.length.saturating_add(extent.length);
                 continue;
             }
         }
-        out.push(e);
+        out.push(extent);
     }
     out
 }
@@ -677,15 +677,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extents_coalesce_and_sort() {
+    fn extents_coalesce_without_reordering_a_fragmented_chain() {
         let got = coalesce_extents(vec![
             Extent::new(100, 10),
-            Extent::new(0, 10),
-            Extent::new(110, 5),
-            Extent::new(10, 0),
-            Extent::new(10, 10),
+            Extent::new(20, 10),
+            Extent::new(30, 5),
+            Extent::new(80, 0),
+            Extent::new(80, 10),
         ]);
-        assert_eq!(got, vec![Extent::new(0, 20), Extent::new(100, 15)]);
+        assert_eq!(
+            got,
+            vec![
+                Extent::new(100, 10),
+                Extent::new(20, 15),
+                Extent::new(80, 10),
+            ]
+        );
     }
 
     #[test]

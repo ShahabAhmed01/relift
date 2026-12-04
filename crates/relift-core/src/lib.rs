@@ -16,6 +16,7 @@ pub mod carve;
 pub mod content;
 pub mod devices;
 pub mod dmg;
+pub mod encryption;
 pub mod entropy;
 pub mod error;
 pub mod ewf;
@@ -61,6 +62,9 @@ pub use partitions::{
     PartitionRepairPlan, PartitionScheme, PartitionTable, RepairAction, RepairActionKind, Volume,
 };
 pub use source::{BufferSource, FileSource, ReadOnlySource, SourceIdentity, WindowReader};
+pub use encryption::{
+    Credentials, DecryptedSource, EncryptionKind, UnlockedVolume, unlock as unlock_volume,
+};
 pub use virtual_disk::{
     open_forensic_image, open_virtual_disk, open_virtual_disk_chain, VirtualDiskFormat,
     VirtualDiskInfo, VirtualDiskReader,

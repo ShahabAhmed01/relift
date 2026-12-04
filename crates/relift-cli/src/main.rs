@@ -291,6 +291,29 @@ struct ScanArgs {
     /// deleted inodes whose extent tree was zeroed on deletion).
     #[arg(long)]
     no_journal: bool,
+
+    /// Unlock an encrypted volume before scanning: bitlocker, luks1, luks2,
+    /// or apfs-fv. Requires --unlock-cred or --unlock-cred-file.
+    #[arg(long, value_enum)]
+    unlock: Option<UnlockKind>,
+
+    /// Credential string for the encrypted volume (recovery key, password,
+    /// or passphrase depending on the scheme).
+    #[arg(long, requires = "unlock")]
+    unlock_cred: Option<String>,
+
+    /// Read the credential from a file (one line; trailing newline stripped).
+    #[arg(long, requires = "unlock", conflicts_with = "unlock_cred")]
+    unlock_cred_file: Option<PathBuf>,
+}
+
+/// Encryption kinds supported for credential-based unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+enum UnlockKind {
+    BitLocker,
+    Luks1,
+    Luks2,
+    ApfsFv,
 }
 
 #[derive(Debug, Args)]
@@ -1176,6 +1199,37 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
     }
 }
 
+/// Read the unlock credential from --unlock-cred or --unlock-cred-file.
+fn read_unlock_credential(args: &ScanArgs) -> anyhow::Result<relift_core::encryption::Credentials> {
+    let cred_text = match (&args.unlock_cred, &args.unlock_cred_file) {
+        (Some(cred), None) => cred.clone(),
+        (None, Some(path)) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("could not read credential file {:#?}", path.display()))?;
+            text.trim_end_matches(['\n', '\r']).to_string()
+        }
+        _ => unreachable!("clap enforces exactly one"),
+    };
+    let creds = match args.unlock.unwrap() {
+        UnlockKind::BitLocker => {
+            // Try as recovery key (digits) first, then as password.
+            let digits: String = cred_text.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 48 {
+                relift_core::encryption::Credentials::BitLockerRecoveryKey(digits)
+            } else {
+                relift_core::encryption::Credentials::BitLockerPassword(cred_text)
+            }
+        }
+        UnlockKind::Luks1 | UnlockKind::Luks2 => {
+            relift_core::encryption::Credentials::LuksPassphrase(cred_text)
+        }
+        UnlockKind::ApfsFv => {
+            relift_core::encryption::Credentials::ApfsPassword(cred_text)
+        }
+    };
+    Ok(creds)
+}
+
 fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Result<u8> {
     // --signature-db-export writes a foremost-style conf and exits without
     // touching any source.
@@ -1214,7 +1268,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         (None, None) => None,
         _ => unreachable!("clap enforces --offset/--length together"),
     };
-    let src = open_source(&args.source)
+    let mut src = open_source(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let identity = src.identity();
     if identity.kind == relift_core::source::SourceKind::RawDevice {
@@ -1224,6 +1278,33 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
             args.source.display()
         );
     }
+
+    // Encrypted-volume unlock: detect encryption, require credentials before
+    // scanning, and wrap the source in a transparent decryption layer.
+    if args.unlock.is_some() {
+        let kind = match args.unlock.unwrap() {
+            UnlockKind::BitLocker => relift_core::encryption::EncryptionKind::BitLocker,
+            UnlockKind::Luks1 => relift_core::encryption::EncryptionKind::Luks1,
+            UnlockKind::Luks2 => relift_core::encryption::EncryptionKind::Luks2,
+            UnlockKind::ApfsFv => relift_core::encryption::EncryptionKind::ApfsFileVault,
+        };
+        let creds = read_unlock_credential(&args)?;
+        let unlocked = relift_core::encryption::unlock(kind, src.as_ref(), &creds)
+            .with_context(|| format!("could not unlock {kind:?} volume with supplied credentials"))?;
+        eprintln!("info: unlocked encrypted volume ({})", unlocked.method);
+        let decrypted = relift_core::encryption::DecryptedSource::new(src, &unlocked)?;
+        src = Box::new(decrypted) as Box<dyn relift_core::source::ReadOnlySource>;
+    } else if let Some((det_kind, note)) =
+        relift_core::encryption::detect(src.as_ref(), 0)
+    {
+        eprintln!(
+            "warning: {} appears to be {note}. Use --unlock {det_kind:?} --unlock-cred <cred> \
+             to scan it. Refusing to scan encrypted media without explicit unlock.",
+            args.source.display()
+        );
+        return Ok(EXIT_USAGE);
+    }
+
     let mut request = ScanRequest::new(&args.session);
     // Config-file values are defaults; explicit CLI flags take precedence.
     request.include_live = if args.live {
@@ -3483,6 +3564,45 @@ mod tests {
         assert_eq!(content_type_for_format("png"), "image/png");
         assert_eq!(content_type_for_format("exe"), "application/octet-stream");
     }
+
+    #[test]
+    fn serve_accepts_only_loopback_host_headers() {
+        for accepted in [
+            "127.0.0.1",
+            "127.0.0.1:8765",
+            "[::1]:8765",
+            "::1",
+            "localhost",
+            "localhost:8765",
+        ] {
+            assert!(!is_not_loopback_host(accepted), "rejected {accepted}");
+        }
+        for rejected in [
+            "example.com",
+            "127.0.0.1.example.com",
+            "192.168.1.20:8765",
+            "0.0.0.0:8765",
+            "localhost:invalid",
+            "",
+        ] {
+            assert!(is_not_loopback_host(rejected), "accepted {rejected}");
+        }
+    }
+
+    #[test]
+    fn http_lines_are_bounded_and_preserve_buffered_input() {
+        let mut reader = BufReader::new(&b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n"[..]);
+        assert_eq!(
+            read_http_line(&mut reader, 1024).unwrap(),
+            "GET / HTTP/1.1\r\n"
+        );
+        assert_eq!(
+            read_http_line(&mut reader, 1024).unwrap(),
+            "Host: 127.0.0.1\r\n"
+        );
+        let mut oversized = BufReader::new(&b"0123456789\nrest"[..]);
+        assert!(read_http_line(&mut oversized, 5).is_err());
+    }
 }
 
 /// Identify a file's type from its contents by running the carve validators.
@@ -5137,9 +5257,7 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
                     )
                 }
             };
-            let header = load_header(session_dir)?;
-            let source = open_source(Path::new(&header.source.path))
-                .with_context(|| format!("could not reopen source {}", header.source.path))?;
+            let source = open_recorded_source(session_dir, None)?;
             let bytes = match relift_core::content::read_candidate_range(
                 &*source,
                 session_dir,
@@ -5168,8 +5286,8 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
         "/raw" => {
             let path =
                 query_param(query, "path").ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
-            let file_path = Path::new(&path);
-            let metadata = match std::fs::metadata(file_path) {
+            let file_path = recorded_recovery_output(session_dir, &path)?;
+            let metadata = match std::fs::metadata(&file_path) {
                 Ok(metadata) if metadata.is_file() => metadata,
                 _ => return respond(stream, 404, "text/plain; charset=utf-8", b"file not found"),
             };
@@ -5190,9 +5308,9 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
                     )
                 }
             };
-            let mut file = File::open(file_path)?;
+            let mut file = File::open(&file_path)?;
             file.seek(SeekFrom::Start(range.start))?;
-            let content_type = content_type_for_path(file_path);
+            let content_type = content_type_for_path(&file_path);
             let headers = range_headers(&range, metadata.len());
             write_headers(
                 stream,
@@ -5213,8 +5331,9 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
             let max_bytes: u64 = query_param(query, "max_bytes")
                 .and_then(|v| parse_size(&v))
                 .unwrap_or(1_048_576);
-            let preview = preview::preview_file(Path::new(&path), max_bytes)
-                .with_context(|| format!("could not preview {}", path))?;
+            let path = recorded_recovery_output(session_dir, &path)?;
+            let preview = preview::preview_file(&path, max_bytes)
+                .with_context(|| format!("could not preview {}", path.display()))?;
             let body = serde_json::to_string_pretty(&preview)?;
             respond(stream, 200, "application/json", body.as_bytes())
         }
@@ -5227,8 +5346,7 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
             let length: u64 = query_param(query, "length")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(64 * 1024 * 1024);
-            let src = open_source(Path::new(&source))
-                .with_context(|| format!("could not open {}", source))?;
+            let src = open_recorded_source(session_dir, Some(&source))?;
             let (offset, length) =
                 source_window(&*src, Some(&offset.to_string()), Some(&length.to_string()))?;
             let buf = src.read_vec(offset, length)?;
@@ -5252,8 +5370,7 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
             let max_matches: usize = query_param(query, "max_matches")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10);
-            let src = open_source(Path::new(&source))
-                .with_context(|| format!("could not open {}", source))?;
+            let src = open_recorded_source(session_dir, Some(&source))?;
             let rules = yara::compile_rules(&[])?;
             let res = yara::scan_source(&rules, &*src, 4 * 1024 * 1024, max_matches)?;
             let body = serde_json::to_string_pretty(&yara::to_json(&res))?;
@@ -5484,7 +5601,7 @@ fn write_headers(
     content_length: u64,
 ) -> anyhow::Result<()> {
     let mut response = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nCross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n",
         status_text(status)
     );
     for (name, value) in headers {
@@ -5503,9 +5620,13 @@ fn status_text(status: u16) -> &'static str {
         200 => "OK",
         206 => "Partial Content",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         416 => "Range Not Satisfiable",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }

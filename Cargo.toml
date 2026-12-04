@@ -22,7 +22,7 @@ anyhow = "1"
 cap-fs-ext = "=4.0.3"
 cap-std = "=4.0.3"
 rustix = { version = "=1.1.6", features = ["fs"] }
-windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem"] }
 clap = { version = "4.4", features = ["derive"] }
 clap_complete = "4.5"
 crc32fast = "1"
@@ -48,6 +48,14 @@ toml = "1.2"
 yara-x = { version = "1.25", default-features = false, features = ["string-module"] }
 # Compact base64 encoding for preview data URIs. MIT.
 base64 = "0.23"
+# Cryptographic primitives for encrypted-volume unlock (BitLocker, LUKS, FileVault).
+# All are pure-Rust, audited crates. No key cracking — only credential-based decryption.
+aes = "0.9"
+cipher = "0.5"
+hybrid-array = "0.4"
+pbkdf2 = { version = "0.13", features = ["sha2"] }
+typenum = "1"
+hmac = "0.13"
 
 [profile.release]
 lto = "fat"

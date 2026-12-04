@@ -283,7 +283,7 @@ unit/fixture tested:
 - **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
   `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
   threading, safe content types.
-- **Expanded carving**: 251 validator-gated formats plus custom carvers,
+- **Expanded carving**: 320 validator-gated formats plus custom carvers,
   foremost-style signature DB import/export, and recursive container carving.
 
 ## Release gaps

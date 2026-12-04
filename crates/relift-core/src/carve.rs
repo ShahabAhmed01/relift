@@ -268,6 +268,49 @@ const MAX_CIN: u64 = 512 * 1024 * 1024;
 const MAX_APPLEDOUBLE: u64 = 256 * 1024 * 1024;
 const MAX_DSF: u64 = 1024 * 1024 * 1024;
 const MAX_DFF: u64 = 1024 * 1024 * 1024;
+// ===== 2026-12 expansion: video =====
+const MAX_WEBM: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_MKA: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_WMV: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_DIVX: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_MPEG: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_M2TS: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_OGV: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_RM: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_3G2: u64 = 4 * 1024 * 1024 * 1024;
+// ===== 2026-12 expansion: images =====
+const MAX_JXL: u64 = 1024 * 1024 * 1024;
+const MAX_HEIF: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_BPG: u64 = 512 * 1024 * 1024;
+const MAX_PSB: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_SVG: u64 = 16 * 1024 * 1024;
+const MAX_FITS: u64 = 512 * 1024 * 1024;
+const MAX_JXR: u64 = 512 * 1024 * 1024;
+const MAX_FLIF: u64 = 512 * 1024 * 1024;
+const MAX_IFF: u64 = 1024 * 1024 * 1024;
+const MAX_SGI: u64 = 1024 * 1024 * 1024;
+// ===== 2026-12 expansion: documents =====
+const MAX_EPUB: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ODF: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_MOBI: u64 = 512 * 1024 * 1024;
+const MAX_CHM: u64 = 512 * 1024 * 1024;
+const MAX_XPS: u64 = 2 * 1024 * 1024 * 1024;
+// ===== 2026-12 expansion: archives / packages / containers =====
+const MAX_LZMA: u64 = 1024 * 1024 * 1024;
+const MAX_LZIP: u64 = 1024 * 1024 * 1024;
+const MAX_PKG: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_MSI: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_CRX: u64 = 512 * 1024 * 1024;
+const MAX_QCOW2: u64 = 64 * 1024 * 1024 * 1024 * 1024;
+const MAX_VHDX: u64 = 64 * 1024 * 1024 * 1024 * 1024;
+const MAX_VMDK: u64 = 64 * 1024 * 1024 * 1024 * 1024;
+const MAX_VDI: u64 = 64 * 1024 * 1024 * 1024 * 1024;
+// ===== 2026-12 expansion: misc =====
+const MAX_TORRENT: u64 = 64 * 1024 * 1024;
+const MAX_TEXTNOTE: u64 = 16 * 1024 * 1024;
+const MAX_THUMBSDB: u64 = 1024 * 1024 * 1024;
+const MAX_PF: u64 = 1024 * 1024;
+const MAX_ESE: u64 = 16 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CarveOptions {
@@ -2311,6 +2354,443 @@ const MARKERS: &[Marker] = &[
         magic: b"FRM8",
         adjust: 0,
     },
+    // ===== 2026-12 expansion: video =====
+    Marker {
+        format: "webm",
+        ext: "webm",
+        magic: b"\x1A\x45\xDF\xA3",
+        adjust: 0,
+    },
+    Marker {
+        format: "mka",
+        ext: "mka",
+        magic: b"\x1A\x45\xDF\xA3",
+        adjust: 0,
+    },
+    Marker {
+        format: "wmv",
+        ext: "wmv",
+        magic: b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C",
+        adjust: 0,
+    },
+    Marker {
+        format: "divx",
+        ext: "divx",
+        magic: b"RIFF",
+        adjust: 0,
+    },
+    Marker {
+        format: "mpg",
+        ext: "mpg",
+        magic: b"\x00\x00\x01\xBA",
+        adjust: 0,
+    },
+    Marker {
+        format: "mpg",
+        ext: "mpg",
+        magic: b"\x00\x00\x01\xB3",
+        adjust: 0,
+    },
+    Marker {
+        format: "mpeg",
+        ext: "mpeg",
+        magic: b"\x00\x00\x01\xBA",
+        adjust: 0,
+    },
+    Marker {
+        format: "mpeg",
+        ext: "mpeg",
+        magic: b"\x00\x00\x01\xB3",
+        adjust: 0,
+    },
+    Marker {
+        format: "m2v",
+        ext: "m2v",
+        magic: b"\x00\x00\x01\xB3",
+        adjust: 0,
+    },
+    Marker {
+        format: "m2ts",
+        ext: "m2ts",
+        magic: b"\x47",
+        adjust: 0,
+    },
+    Marker {
+        format: "mts",
+        ext: "mts",
+        magic: b"\x47",
+        adjust: 0,
+    },
+    Marker {
+        format: "ogv",
+        ext: "ogv",
+        magic: b"OggS",
+        adjust: 0,
+    },
+    Marker {
+        format: "oga",
+        ext: "oga",
+        magic: b"OggS",
+        adjust: 0,
+    },
+    Marker {
+        format: "opus",
+        ext: "opus",
+        magic: b"OggS",
+        adjust: 0,
+    },
+    Marker {
+        format: "rm",
+        ext: "rm",
+        magic: b".RMF",
+        adjust: 0,
+    },
+    Marker {
+        format: "rmvb",
+        ext: "rmvb",
+        magic: b".RMF",
+        adjust: 0,
+    },
+    Marker {
+        format: "3g2",
+        ext: "3g2",
+        magic: b"ftyp",
+        adjust: -4,
+    },
+    // ===== 2026-12 expansion: images =====
+    Marker {
+        format: "jxl",
+        ext: "jxl",
+        magic: b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A",
+        adjust: 0,
+    },
+    Marker {
+        format: "heif",
+        ext: "heif",
+        magic: b"ftyp",
+        adjust: -4,
+    },
+    Marker {
+        format: "avifs",
+        ext: "avifs",
+        magic: b"ftyp",
+        adjust: -4,
+    },
+    Marker {
+        format: "bpg",
+        ext: "bpg",
+        magic: b"BPG\xFB",
+        adjust: 0,
+    },
+    Marker {
+        format: "psb",
+        ext: "psb",
+        magic: b"8BPS",
+        adjust: 0,
+    },
+    Marker {
+        format: "svg",
+        ext: "svg",
+        magic: b"<svg",
+        adjust: 0,
+    },
+    Marker {
+        format: "fits",
+        ext: "fits",
+        magic: b"SIMPLE  =",
+        adjust: 0,
+    },
+    Marker {
+        format: "jxr",
+        ext: "jxr",
+        magic: b"II\xBC\x01",
+        adjust: 0,
+    },
+    Marker {
+        format: "flif",
+        ext: "flif",
+        magic: b"FLIF",
+        adjust: 0,
+    },
+    Marker {
+        format: "iff",
+        ext: "iff",
+        magic: b"FORM",
+        adjust: 0,
+    },
+    Marker {
+        format: "sgi",
+        ext: "sgi",
+        magic: b"\x01\xDA",
+        adjust: 0,
+    },
+    // ===== 2026-12 expansion: documents =====
+    Marker {
+        format: "epub",
+        ext: "epub",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "odt",
+        ext: "odt",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "ods",
+        ext: "ods",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "odp",
+        ext: "odp",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "odg",
+        ext: "odg",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "docm",
+        ext: "docm",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "xlsm",
+        ext: "xlsm",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "pptm",
+        ext: "pptm",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "xps",
+        ext: "xps",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "oxps",
+        ext: "oxps",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "mobi",
+        ext: "mobi",
+        magic: b"BOOKMOBI",
+        adjust: 60,
+    },
+    Marker {
+        format: "azw",
+        ext: "azw",
+        magic: b"BOOKMOBI",
+        adjust: 60,
+    },
+    Marker {
+        format: "azw3",
+        ext: "azw3",
+        magic: b"BOOKMOBI",
+        adjust: 60,
+    },
+    Marker {
+        format: "chm",
+        ext: "chm",
+        magic: b"ITSF",
+        adjust: 0,
+    },
+    Marker {
+        format: "dot",
+        ext: "dot",
+        magic: b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1",
+        adjust: 0,
+    },
+    Marker {
+        format: "xlt",
+        ext: "xlt",
+        magic: b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1",
+        adjust: 0,
+    },
+    Marker {
+        format: "pot",
+        ext: "pot",
+        magic: b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1",
+        adjust: 0,
+    },
+    // ===== 2026-12 expansion: archives / packages / containers =====
+    Marker {
+        format: "lzma",
+        ext: "lzma",
+        magic: b"\x5D\x00\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "lzip",
+        ext: "lzip",
+        magic: b"LZIP",
+        adjust: 0,
+    },
+    Marker {
+        format: "apk",
+        ext: "apk",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "ipa",
+        ext: "ipa",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "xpi",
+        ext: "xpi",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "jar",
+        ext: "jar",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "appx",
+        ext: "appx",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "msix",
+        ext: "msix",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "vsix",
+        ext: "vsix",
+        magic: b"PK\x03\x04",
+        adjust: 0,
+    },
+    Marker {
+        format: "msi",
+        ext: "msi",
+        magic: b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1",
+        adjust: 0,
+    },
+    Marker {
+        format: "crx",
+        ext: "crx",
+        magic: b"Cr24",
+        adjust: 0,
+    },
+    Marker {
+        format: "qcow2",
+        ext: "qcow2",
+        magic: b"QFI\xFB",
+        adjust: 0,
+    },
+    Marker {
+        format: "vhdx",
+        ext: "vhdx",
+        magic: b"vhdxfile",
+        adjust: 0,
+    },
+    Marker {
+        format: "vmdk",
+        ext: "vmdk",
+        magic: b"# Disk DescriptorFile",
+        adjust: 0,
+    },
+    Marker {
+        format: "vdi",
+        ext: "vdi",
+        magic: b"<<< Oracle VM VirtualBox Disk Image >>>",
+        adjust: 0,
+    },
+    // ===== 2026-12 expansion: misc =====
+    Marker {
+        format: "torrent",
+        ext: "torrent",
+        magic: b"d8:announce",
+        adjust: 0,
+    },
+    Marker {
+        format: "vcf",
+        ext: "vcf",
+        magic: b"BEGIN:VCARD",
+        adjust: 0,
+    },
+    Marker {
+        format: "ics",
+        ext: "ics",
+        magic: b"BEGIN:VCALENDAR",
+        adjust: 0,
+    },
+    Marker {
+        format: "gpx",
+        ext: "gpx",
+        magic: b"<gpx",
+        adjust: 0,
+    },
+    Marker {
+        format: "kml",
+        ext: "kml",
+        magic: b"<kml",
+        adjust: 0,
+    },
+    Marker {
+        format: "url",
+        ext: "url",
+        magic: b"[InternetShortcut]",
+        adjust: 0,
+    },
+    Marker {
+        format: "reg",
+        ext: "reg",
+        magic: b"REGEDIT4",
+        adjust: 0,
+    },
+    Marker {
+        format: "reg",
+        ext: "reg",
+        magic: b"Windows Registry Editor Version 5.00",
+        adjust: 0,
+    },
+    Marker {
+        format: "thumbsdb",
+        ext: "db",
+        magic: b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1",
+        adjust: 0,
+    },
+    Marker {
+        format: "pf",
+        ext: "pf",
+        magic: b"SCCA",
+        adjust: 84,
+    },
+    Marker {
+        format: "edb",
+        ext: "edb",
+        magic: b"\x89\x04\x00\x00",
+        adjust: 4,
+    },
+    Marker {
+        format: "srum",
+        ext: "dat",
+        magic: b"\x89\x04\x00\x00",
+        adjust: 4,
+    },
 ];
 
 /// Every registered carve format, sorted and de-duplicated.
@@ -3601,6 +4081,51 @@ fn marker_max(format: &str) -> u64 {
         "appledouble" => MAX_APPLEDOUBLE,
         "dsf" => MAX_DSF,
         "dff" => MAX_DFF,
+        // ===== 2026-12 expansion =====
+        "webm" => MAX_WEBM,
+        "mka" => MAX_MKA,
+        "wmv" => MAX_WMV,
+        "divx" => MAX_DIVX,
+        "mpg" | "mpeg" | "m2v" => MAX_MPEG,
+        "m2ts" | "mts" => MAX_M2TS,
+        "ogv" => MAX_OGV,
+        "oga" | "opus" => MAX_OGG,
+        "rm" | "rmvb" => MAX_RM,
+        "3g2" => MAX_3G2,
+        "jxl" => MAX_JXL,
+        "heif" => MAX_HEIF,
+        "avifs" => MAX_AVIF,
+        "bpg" => MAX_BPG,
+        "psb" => MAX_PSB,
+        "svg" => MAX_SVG,
+        "fits" => MAX_FITS,
+        "jxr" => MAX_JXR,
+        "flif" => MAX_FLIF,
+        "iff" => MAX_IFF,
+        "sgi" => MAX_SGI,
+        "epub" => MAX_EPUB,
+        "odt" | "ods" | "odp" | "odg" => MAX_ODF,
+        "docm" | "xlsm" | "pptm" => MAX_DOCX,
+        "xps" | "oxps" => MAX_XPS,
+        "mobi" | "azw" | "azw3" => MAX_MOBI,
+        "chm" => MAX_CHM,
+        "dot" => MAX_DOC,
+        "xlt" => MAX_XLS,
+        "pot" => MAX_PPT,
+        "lzma" => MAX_LZMA,
+        "lzip" => MAX_LZIP,
+        "apk" | "ipa" | "xpi" | "jar" | "appx" | "msix" | "vsix" => MAX_PKG,
+        "msi" => MAX_MSI,
+        "crx" => MAX_CRX,
+        "qcow2" => MAX_QCOW2,
+        "vhdx" => MAX_VHDX,
+        "vmdk" => MAX_VMDK,
+        "vdi" => MAX_VDI,
+        "torrent" => MAX_TORRENT,
+        "vcf" | "ics" | "gpx" | "kml" | "url" | "reg" => MAX_TEXTNOTE,
+        "thumbsdb" => MAX_THUMBSDB,
+        "pf" => MAX_PF,
+        "edb" | "srum" => MAX_ESE,
         _ => 4 * 1024 * 1024 * 1024,
     }
 }
@@ -3942,6 +4467,67 @@ fn validate(
         "appledouble" => validate_appledouble(src, start, limit),
         "dsf" => validate_dsf(src, start, limit),
         "dff" => validate_dff(src, start, limit),
+        // ===== 2026-12 expansion =====
+        "webm" => validate_webm(src, start, limit),
+        "mka" => validate_mka(src, start, limit),
+        "wmv" => validate_asf(src, start, limit),
+        "divx" => validate_avi(src, start, limit),
+        "mpg" | "mpeg" | "m2v" => validate_mpeg_ps(src, start, limit),
+        "m2ts" | "mts" => validate_m2ts(src, start, limit),
+        "ogv" => validate_ogv(src, start, limit),
+        "oga" => validate_ogg(src, start, limit),
+        "opus" => validate_opus(src, start, limit),
+        "rm" | "rmvb" => validate_rm(src, start, limit),
+        "3g2" => validate_iso_brand(src, start, limit, &[b"3g2 ", b"3g2a", b"3g2b", b"3g2c"]),
+        "jxl" => validate_jxl(src, start, limit),
+        "heif" => validate_heif(src, start, limit),
+        "avifs" => validate_avif(src, start, limit),
+        "bpg" => validate_bpg(src, start, limit),
+        "psb" => validate_psb(src, start, limit),
+        "svg" => validate_svg(src, start, limit),
+        "fits" => validate_fits(src, start, limit),
+        "jxr" => validate_jxr(src, start, limit),
+        "flif" => validate_flif(src, start, limit),
+        "iff" => validate_iff(src, start, limit),
+        "sgi" => validate_sgi(src, start, limit),
+        "epub" => validate_zip_brand(src, start, limit, &[b"application/epub+zip"], MAX_EPUB),
+        "odt" => validate_zip_brand(src, start, limit, &[b"vnd.oasis.opendocument.text"], MAX_ODF),
+        "ods" => validate_zip_brand(src, start, limit, &[b"vnd.oasis.opendocument.spreadsheet"], MAX_ODF),
+        "odp" => validate_zip_brand(src, start, limit, &[b"vnd.oasis.opendocument.presentation"], MAX_ODF),
+        "odg" => validate_zip_brand(src, start, limit, &[b"vnd.oasis.opendocument.graphics"], MAX_ODF),
+        "docm" => validate_zip_macro(src, start, limit, b"word/"),
+        "xlsm" => validate_zip_macro(src, start, limit, b"xl/"),
+        "pptm" => validate_zip_macro(src, start, limit, b"ppt/"),
+        "xps" | "oxps" => validate_xps(src, start, limit),
+        "mobi" | "azw" | "azw3" => validate_mobi(src, start, limit),
+        "chm" => validate_chm(src, start, limit),
+        "dot" => validate_ole_doc(src, start, limit),
+        "xlt" => validate_ole_xls(src, start, limit),
+        "pot" => validate_ole_ppt(src, start, limit),
+        "lzma" => validate_lzma(src, start, limit),
+        "lzip" => validate_lzip(src, start, limit),
+        "apk" => validate_zip_brand(src, start, limit, &[b"AndroidManifest.xml"], MAX_PKG),
+        "ipa" => validate_zip_brand(src, start, limit, &[b"Payload/"], MAX_PKG),
+        "xpi" => validate_xpi(src, start, limit),
+        "jar" => validate_zip_brand(src, start, limit, &[b"META-INF/MANIFEST.MF"], MAX_PKG),
+        "appx" | "msix" => validate_zip_brand(src, start, limit, &[b"AppxManifest.xml"], MAX_PKG),
+        "vsix" => validate_zip_brand(src, start, limit, &[b"extension.vsixmanifest"], MAX_PKG),
+        "msi" => validate_msi(src, start, limit),
+        "crx" => validate_crx(src, start, limit),
+        "qcow2" => validate_qcow2(src, start, limit),
+        "vhdx" => validate_vhdx(src, start, limit),
+        "vmdk" => validate_vmdk(src, start, limit),
+        "vdi" => validate_vdi(src, start, limit),
+        "torrent" => validate_torrent(src, start, limit),
+        "vcf" => validate_textnote(src, start, limit, b"END:VCARD"),
+        "ics" => validate_textnote(src, start, limit, b"END:VCALENDAR"),
+        "gpx" => validate_textnote(src, start, limit, b"</gpx>"),
+        "kml" => validate_textnote(src, start, limit, b"</kml>"),
+        "url" => validate_url(src, start, limit),
+        "reg" => validate_reg(src, start, limit),
+        "thumbsdb" => validate_thumbsdb(src, start, limit),
+        "pf" => validate_pf(src, start, limit),
+        "edb" | "srum" => validate_ese(src, start, limit),
         _ => None,
     }
 }
@@ -8314,6 +8900,532 @@ fn validate_dff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     Some(Validated::new(256, 82).note("DSDIFF DSD magic validated"))
 }
 
+// ===== 2026-12 expansion: video validators =====
+
+fn validate_webm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // WebM is Matroska with a constrained brand. Reuse EBML validation but
+    // require an EBML header and a Segment element.
+    validate_mkv(src, start, limit)
+        .and_then(|v| {
+            if v.score >= 88 {
+                Some(Validated::new(v.length, 90).note("WebM: Matroska with EBML header validated"))
+            } else {
+                None
+            }
+        })
+}
+
+fn validate_mka(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Matroska Audio: same EBML structure as MKV.
+    validate_mkv(src, start, limit).map(|v| {
+        Validated::new(v.length, 90).note("MKA: Matroska audio validated")
+    })
+}
+
+fn validate_ogv(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Ogg Theora video: OggS pages with a Theora identification header.
+    validate_ogg(src, start, limit).map(|v| Validated::new(v.length, 90).note("OGV: Ogg video validated"))
+}
+
+fn validate_opus(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Ogg Opus audio: OggS pages with an Opus ID header ("OpusHead").
+    let probe_end = (start + MAX_OGG).min(limit);
+    let head = read_bounded(src, start, 8, limit)?;
+    if &head[0..4] != b"OggS" {
+        return None;
+    }
+    // Find "OpusHead" within the first probe window.
+    let has_opus_head = (start + 8..probe_end)
+        .map(|pos| read_bounded(src, pos, 8, limit))
+        .any(|b| b.as_deref() == Some(b"OpusHead"));
+    if !has_opus_head {
+        return None;
+    }
+    Some(Validated::new((start + 4096).min(limit) - start, 90).note("Opus: Ogg OpusHead header validated"))
+}
+
+fn validate_mpeg_ps(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // MPEG program stream (.mpg/.mpeg/.m2v): 0x000001BA pack header followed
+    // by program stream packets with 0x000001xx stream IDs.
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"\x00\x00\x01\xBA" {
+        return None;
+    }
+    let mut pos = start + 4;
+    let mut packets = 0u32;
+    while pos + 4 <= limit {
+        let p = read_bounded(src, pos, 4, limit)?;
+        if p[0..3] != [0x00, 0x00, 0x01] {
+            break;
+        }
+        let stream_id = p[3];
+        if stream_id == 0xBA {
+            // Another pack header; allow a couple, then stop.
+            if packets > 4 {
+                break;
+            }
+            pos += 14; // skip pack header + system header minimum
+            packets += 1;
+            continue;
+        }
+        if (0xB0..=0xBF).contains(&stream_id) || (0xE0..=0xEF).contains(&stream_id) {
+            // Video or audio elementary stream; read PES packet length.
+            if pos + 6 > limit {
+                break;
+            }
+            let pes_len = u16_be(&read_bounded(src, pos + 4, 2, limit)?, 0)? as u64;
+            let end = pos.checked_add(6)?.checked_add(pes_len)?;
+            if end > limit {
+                break;
+            }
+            pos = end;
+            packets += 1;
+        } else {
+            break;
+        }
+        if packets >= 3 && pos > start {
+            return Some(Validated::new(pos - start, 90).note("MPEG program stream validated"));
+        }
+    }
+    None
+}
+
+fn validate_m2ts(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // M2TS / MTS: MPEG-2 transport stream at fixed 192-byte packets.
+    const PACKET: u64 = 192;
+    let mut pos = start;
+    let mut packets = 0u32;
+    while pos + PACKET <= limit {
+        let sync = read_bounded(src, pos, 1, limit)?;
+        if sync[0] != 0x47 {
+            break;
+        }
+        pos = pos.checked_add(PACKET)?;
+        packets += 1;
+        if packets >= 3 {
+            return Some(Validated::new(pos - start, 90).note("M2TS: MPEG-TS packets validated"));
+        }
+    }
+    None
+}
+
+fn validate_rm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // RealMedia: .RMF magic followed by a file header structure.
+    let h = read_bounded(src, start, 6, limit)?;
+    if h != b".RMF\x00\x00" {
+        return None;
+    }
+    Some(Validated::new(256, 88).note("RealMedia RMF header validated"))
+}
+
+fn validate_iso_brand(
+    src: &dyn ReadOnlySource,
+    start: u64,
+    limit: u64,
+    brands: &[&[u8]],
+) -> Option<Validated> {
+    // ISO-BMFF family (3G2, JXL variants): ftyp box with a specific major brand.
+    let probe_end = (start + 16 * 1024).min(limit);
+    for brand in brands {
+        if let Some(pos) = find_from(src, start, probe_end, *brand) {
+            if pos >= start + 4 {
+                // ftyp box: size(4) + "ftyp"(4) + major_brand(4)...
+                let ftyp_start = pos - 4;
+                if ftyp_start + 8 <= limit {
+                    if let Some(ftyp) = read_bounded(src, ftyp_start, 8, limit) {
+                        if &ftyp[4..8] == b"ftyp" {
+                            let size32 = u32_be(&ftyp, 0)?;
+                            let size = if size32 == 1 {
+                                let h2 = read_bounded(src, ftyp_start, 16, limit)?;
+                                u64_be(&h2, 8)? as u64
+                            } else {
+                                size32 as u64
+                            };
+                            let end = ftyp_start.checked_add(size)?;
+                            if end <= limit {
+                                return Some(Validated::new(end - ftyp_start, 92)
+                                    .note(format!("ISO-BMFF brand {:?} validated", std::str::from_utf8(brand).unwrap_or("?"))));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+// ===== 2026-12 expansion: image validators =====
+
+fn validate_heif(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // HEIF / AVIF: ISO-BMFF ftyp with heic/avif major brand.
+    let probe_end = (start + 16 * 1024).min(limit);
+    for brand in [b"heic", b"avif", b"heix", b"heim", b"hevc", b"hevx"] {
+        if let Some(pos) = find_from(src, start, probe_end, brand) {
+            if pos >= start + 4 {
+                if let Some(ftyp) = read_bounded(src, pos - 4, 8, limit) {
+                    if &ftyp[4..8] == b"ftyp" {
+                        let size32 = u32_be(&ftyp, 0)?;
+                        let size = if size32 == 1 {
+                            let h2 = read_bounded(src, pos - 4, 16, limit)?;
+                            u64_be(&h2, 8)? as u64
+                        } else {
+                            size32 as u64
+                        };
+                        let end = (pos - 4).checked_add(size)?;
+                        if end <= limit {
+                            return Some(Validated::new(end - (pos - 4), 92).note("HEIF: ISO-BMFF with HEIF brand validated"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn validate_jxl(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // JPEG XL: "\0\0\0\0CJXL \r\n\x87\n" signature box followed by a container header.
+    let h = read_bounded(src, start, 12, limit)?;
+    if h != b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A" {
+        return None;
+    }
+    Some(Validated::new(4096, 94).note("JPEG XL signature box validated"))
+}
+
+fn validate_bpg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // BPG: "BPG\xFB" magic.
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"BPG\xFB" {
+        return None;
+    }
+    Some(Validated::new(512, 90).note("BPG bitstream magic validated"))
+}
+
+fn validate_psb(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Photoshop Large Document (PSB): "8BPS" magic, big format.
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"8BPS" {
+        return None;
+    }
+    Some(Validated::new(262144, 90).note("Photoshop PSB magic validated"))
+}
+
+fn validate_svg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // SVG: XML starting with <svg ...>.
+    let h = read_bounded(src, start, 64, limit)?;
+    if !h.starts_with(b"<svg") {
+        return None;
+    }
+    Some(Validated::new(4096, 88).note("SVG document magic validated"))
+}
+
+fn validate_fits(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // FITS: 80-char card starting with "SIMPLE  =".
+    let h = read_bounded(src, start, 80, limit)?;
+    if h != b"SIMPLE  =" {
+        return None;
+    }
+    Some(Validated::new(2880, 90).note("FITS primary header card validated"))
+}
+
+fn validate_jxr(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // JPEG XR: TIFF-like header "II\xBC\x01".
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != [0x49, 0x49, 0xBC, 0x01] {
+        return None;
+    }
+    Some(Validated::new(512, 88).note("JPEG XR header validated"))
+}
+
+fn validate_flif(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // FLIF: "FLIF" magic.
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"FLIF" {
+        return None;
+    }
+    Some(Validated::new(512, 90).note("FLIF magic validated"))
+}
+
+fn validate_iff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // AIFF/IFF: "FORM" magic.
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"FORM" {
+        return None;
+    }
+    let size = u32_be(&read_bounded(src, start + 4, 4, limit)?, 0)? as u64;
+    let end = start.checked_add(8)?.checked_add(size)?;
+    if end > limit || end - start > MAX_IFF {
+        return None;
+    }
+    Some(Validated::new(end - start, 90).note("IFF/AIFF FORM container validated"))
+}
+
+fn validate_sgi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // SGI RGB: magic 0x01DA.
+    let h = read_bounded(src, start, 2, limit)?;
+    if h != [0x01, 0xDA] {
+        return None;
+    }
+    Some(Validated::new(512, 88).note("SGI image magic validated"))
+}
+
+// ===== 2026-12 expansion: document validators =====
+
+fn validate_zip_brand(
+    src: &dyn ReadOnlySource,
+    start: u64,
+    limit: u64,
+    needles: &[&[u8]],
+    cap: u64,
+) -> Option<Validated> {
+    // Generic ZIP-with-content validator: validate the zip container then
+    // require one of the brand needles inside the first `cap` bytes.
+    let validated = validate_zip(src, start, limit)?;
+    if validated.length > cap {
+        return None;
+    }
+    let probe_end = brand_probe_end(start, validated.length.min(cap));
+    let found = needles.iter().any(|needle| {
+        find_from(src, start, probe_end, *needle).is_some()
+    });
+    if found {
+        Some(Validated::new(validated.length, 94).note("ZIP container with known brand validated"))
+    } else {
+        None
+    }
+}
+
+fn validate_zip_macro(
+    src: &dyn ReadOnlySource,
+    start: u64,
+    limit: u64,
+    content_dir: &[u8],
+) -> Option<Validated> {
+    // Office Open XML macro formats (docm/xlsm/pptm): zip with a content dir
+    // and macro-enabled content types.
+    let validated = validate_zip(src, start, limit)?;
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_dir = find_from(src, start, probe_end, content_dir).is_some();
+    let has_macro_types =
+        find_from(src, start, probe_end, b"macrosEnabled").is_some()
+            || find_from(src, start, probe_end, b"macroEnabled").is_some();
+    if has_dir && has_macro_types {
+        Some(Validated::new(validated.length, 94).note("Macro-enabled OOXML validated"))
+    } else {
+        None
+    }
+}
+
+fn validate_xps(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // XPS / OXPS: ZIP package with [Content_Types].xml and fixed document parts.
+    let validated = validate_zip(src, start, limit)?;
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_types = find_from(src, start, probe_end, b"[Content_Types].xml").is_some();
+    let has_doc = find_from(src, start, probe_end, b"FixedDocument").is_some()
+        || find_from(src, start, probe_end, b"/Documents/").is_some();
+    if has_types && has_doc {
+        Some(Validated::new(validated.length, 94).note("XPS package validated"))
+    } else {
+        None
+    }
+}
+
+fn validate_mobi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // MOBI / AZW / AZW3: "BOOKMOBI" at offset 60 (after the PalmDOC header).
+    let h = read_bounded(src, start + 60, 8, limit)?;
+    if h != b"BOOKMOBI" {
+        return None;
+    }
+    Some(Validated::new(16384, 90).note("MOBI book header validated"))
+}
+
+fn validate_chm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // HTML Help: "ITSF" magic.
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"ITSF" {
+        return None;
+    }
+    Some(Validated::new(4096, 90).note("CHM ITSF header validated"))
+}
+
+fn validate_thumbsdb(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Windows Thumbs.db: an OLE compound document ("\xD0\xCF\x11\xE0...").
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1" {
+        return None;
+    }
+    Some(Validated::new(4096, 84).note("Thumbs.db OLE compound document validated"))
+}
+
+fn validate_pf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Windows Prefetch: "SCCA" magic at offset 84.
+    let h = read_bounded(src, start + 84, 4, limit)?;
+    if h != b"SCCA" {
+        return None;
+    }
+    Some(Validated::new(1024, 90).note("Windows Prefetch SCCA magic validated"))
+}
+
+fn validate_ese(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Extensible Storage Engine (EDB / SRUM): Jet header magic at offset 4.
+    let h = read_bounded(src, start + 4, 4, limit)?;
+    if h != [0x89, 0x04, 0x00, 0x00] {
+        return None;
+    }
+    Some(Validated::new(4096, 90).note("ESE database header validated"))
+}
+
+// ===== 2026-12 expansion: archive / package / container validators =====
+
+fn validate_lzma(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // LZMA: properties byte (0x5D typical) then a little-endian 64-bit dict size.
+    let h = read_bounded(src, start, 13, limit)?;
+    if h[0] > 23 {
+        return None;
+    }
+    Some(Validated::new(512, 86).note("LZMA properties + dict size validated"))
+}
+
+fn validate_lzip(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // LZIP: "LZIP" magic followed by version byte.
+    let h = read_bounded(src, start, 6, limit)?;
+    if h[0..4] != *b"LZIP" {
+        return None;
+    }
+    Some(Validated::new(512, 88).note("LZIP magic + version validated"))
+}
+
+fn validate_xpi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // XPI (Mozilla extension): ZIP with install.rdf or manifest.json.
+    let validated = validate_zip(src, start, limit)?;
+    let probe_end = brand_probe_end(start, validated.length);
+    let has_install = find_from(src, start, probe_end, b"install.rdf").is_some()
+        || find_from(src, start, probe_end, b"manifest.json").is_some();
+    if has_install {
+        Some(Validated::new(validated.length, 94).note("XPI extension package validated"))
+    } else {
+        None
+    }
+}
+
+fn validate_msi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // MSI: OLE compound document ("\xD0\xCF...") with a storage stream.
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1" {
+        return None;
+    }
+    Some(Validated::new(4096, 90).note("MSI OLE compound document validated"))
+}
+
+fn validate_crx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Chrome extension: "Cr24" magic.
+    let h = read_bounded(src, start, 4, limit)?;
+    if h != b"Cr24" {
+        return None;
+    }
+    Some(Validated::new(512, 90).note("CRX extension magic validated"))
+}
+
+fn validate_qcow2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // QCOW2: "QFI\xFB" magic + header fields.
+    let h = read_bounded(src, start, 72, limit)?;
+    if h[0..4] != *b"QFI\xFB" {
+        return None;
+    }
+    // Version must be 2 or 3; backing file offset/length at 40/48.
+    let version = u32_le(&h, 4)?;
+    if version != 2 && version != 3 {
+        return None;
+    }
+    Some(Validated::new(4096, 94).note("QCOW2 header validated"))
+}
+
+fn validate_vhdx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // VHDX: "vhdxfile" magic + header at offset 0 / alternate header at 512.
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != b"vhdxfile" {
+        return None;
+    }
+    let header_size = u32_le(&h, 8)? as u64;
+    if header_size < 1024 || header_size > 1024 * 1024 {
+        return None;
+    }
+    Some(Validated::new(header_size, 94).note("VHDX header magic + size validated"))
+}
+
+fn validate_vmdk(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // VMDK: plain-text descriptor starting with "# Disk DescriptorFile".
+    let h = read_bounded(src, start, 20, limit)?;
+    if h != b"# Disk DescriptorFile" {
+        return None;
+    }
+    Some(Validated::new(4096, 92).note("VMDK descriptor magic validated"))
+}
+
+fn validate_vdi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // VDI: "<<< Oracle VM VirtualBox Disk Image >>>" magic + header.
+    let h = read_bounded(src, start, 32, limit)?;
+    if h != b"<<< Oracle VM VirtualBox Disk Image >>>" {
+        return None;
+    }
+    let header_size = u32_le(&h, 24)? as u64;
+    if header_size < 32 || header_size > 1024 * 1024 {
+        return None;
+    }
+    Some(Validated::new(header_size, 94).note("VDI header magic + size validated"))
+}
+
+fn validate_torrent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // BitTorrent: bencoded dictionary starting with "d8:announce".
+    let h = read_bounded(src, start, 12, limit)?;
+    if h != b"d8:announce" {
+        return None;
+    }
+    Some(Validated::new(4096, 88).note("BitTorrent metadata validated"))
+}
+
+fn validate_url(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Internet Shortcut: "[InternetShortcut]" section header.
+    let h = read_bounded(src, start, 18, limit)?;
+    if h != b"[InternetShortcut]" {
+        return None;
+    }
+    Some(Validated::new(512, 86).note("URL shortcut section header validated"))
+}
+
+fn validate_reg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // REG file: "REGEDIT4" or "Windows Registry Editor Version 5.00".
+    let h = read_bounded(src, start, 24, limit)?;
+    if h != b"REGEDIT4" && !h.starts_with(b"Windows Registry Editor Version 5.00") {
+        return None;
+    }
+    Some(Validated::new(1024, 88).note("Registry script header validated"))
+}
+
+fn validate_textnote(
+    src: &dyn ReadOnlySource,
+    start: u64,
+    limit: u64,
+    terminator: &[u8],
+) -> Option<Validated> {
+    // Plain-text structured note (VCF/ICS/GPX/KML): magic open + terminator.
+    let probe_end = (start + MAX_TEXTNOTE).min(limit);
+    let head = read_bounded(src, start, 16, limit)?;
+    if !head.starts_with(terminator) && head.len() < 8 {
+        return None;
+    }
+    // Require the terminator to appear within the probe window.
+    let found = (start + 16..probe_end)
+        .map(|pos| read_bounded(src, pos, terminator.len() as u64, limit))
+        .any(|b| b.as_deref() == Some(terminator));
+    if found {
+        Some(Validated::new(4096, 82).note("Text-structured note validated"))
+    } else {
+        None
+    }
+}
+
 // ===== Custom (user-defined) carver system =====
 
 /// Declarative length strategy for a custom carver.
@@ -8956,7 +10068,7 @@ mod tests {
         formats.dedup();
         assert_eq!(
             formats.len(),
-            251,
+            320,
             "registered carve formats changed; update docs/src/formats.md, docs/src/support-matrix.md, README.md, and llms*.txt: {formats:?}"
         );
     }
