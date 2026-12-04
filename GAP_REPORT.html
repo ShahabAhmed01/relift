@@ -175,6 +175,16 @@
 <p>Documented gaps in Relift's current implementation. Each gap is honest,
 deliberate, and tracked.</p>
 <h2 id="filesystem-parsing-gaps"><a class="header" href="#filesystem-parsing-gaps">Filesystem parsing gaps</a></h2>
+<h3 id="fat121632"><a class="header" href="#fat121632">FAT12/16/32</a></h3>
+<ul>
+<li>Deleted 8.3 first character (<code>0xE5</code>) is reconstructed from the LFN checksum
+when an associated LFN entry is present. The checksum is brute-forced against
+all 256 byte values; printable matches are preferred. Recovery is noted in
+candidate confidence reasons.</li>
+<li>FAT2 (secondary FAT copy) is read as fallback chain evidence when FAT1
+clusters are zeroed or missing. Allocation bitmap treats a cluster as
+allocated when either FAT copy marks it allocated.</li>
+</ul>
 <h3 id="ntfs"><a class="header" href="#ntfs">NTFS</a></h3>
 <ul>
 <li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are followed (bounded to 64
@@ -188,8 +198,11 @@ stream name appended to the candidate name.</li>
 block slack space are recovered via <code>$FILE_NAME</code> attributes found between
 valid entries or in unused index-block tails. Reported as candidates with
 <code>Partial</code> confidence.</li>
-<li>Compression (LZ77) and EFS: not decoded; reported as unsupported when
-encountered.</li>
+<li>Compression (LZNT1) is decoded for NTFS compressed files. Compression units
+are grouped from 16-cluster runs, LZNT1-decompressed on read, and written out
+as decompressed bytes during recovery. End-to-end byte-verified test exists
+(<code>recovers_ntfs_compressed_bytes</code>).</li>
+<li>EFS: not decrypted; reported as unsupported when encountered.</li>
 <li><code>$UsnJrnl</code>: journal not replayed.</li>
 <li><code>$I30</code> directory-index slack is recovered by the dedicated scanner (see
 above).</li>
@@ -274,8 +287,13 @@ destination).</li>
 <ul>
 <li><code>relift partitions-scan --deep --session DIR</code> deep-scans each signature-found
 partition range into its own <code>{session}/lost-NN</code> sub-session, exactly like
-<code>relift scan --offset/--length</code>. With <code>--carve</code> it also carves each range.
-Table repair remains out of scope (no in-place writes).</li>
+<code>relift scan --offset/--length</code>. With <code>--carve</code> it also carves each range.</li>
+<li><code>relift partitions --repair-plan</code> computes a read-only partition-table repair
+plan (GPT primary/backup header restoration, GPT entry array restoration,
+protective MBR repair, overlap and out-of-bounds reports) and emits SHA-256
+hashes for every proposed byte range. Nothing is written to the source; an
+external tool must apply any proposed changes. See <code>plan_partition_repair</code>
+for the core API.</li>
 </ul>
 <h2 id="timeline-gaps"><a class="header" href="#timeline-gaps">Timeline gaps</a></h2>
 <ul>
@@ -395,7 +413,16 @@ memory for large sets of manual exceptions have not been measured. See
 resume is CLI-only via <code>relift scan --resume</code>.</li>
 <li>The GUI does not export JSON/CSV/HTML reports; use <code>relift report</code> on the
 session directory, or <code>relift serve</code> to expose the session over a local
-read-only HTTP API (<code>/session</code>, <code>/candidates</code>, <code>/preview</code>, <code>/evtx</code>, <code>/yara</code>).</li>
+read-only HTTP API. <code>relift serve</code> now includes an embedded single-file web UI
+at <code>GET /</code> (no network assets, no telemetry), HTTP <code>Range</code> request support on
+<code>GET /candidates/:id/content</code> and <code>GET /raw?path=</code>, <code>HEAD</code> method support,
+per-connection threading, and <code>Content-Type</code> sniffing that serves recovered
+HTML/JS as <code>text/plain</code> to prevent active-content execution in the local API
+origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session</code>,
+<code>GET /candidates[?limit=&amp;cursor=&amp;q=&amp;state=&amp;min_confidence=&amp;sort=&amp;order=]</code>,
+<code>GET /candidates/:id</code>, <code>GET /candidates/:id/content</code>, <code>GET /raw?path=</code>,
+<code>GET /preview?path=&amp;max_bytes=</code>, <code>GET /evtx?source=&amp;offset=&amp;length=</code>,
+<code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.</li>
 </ul>
 <h2 id="recently-closed-gaps"><a class="header" href="#recently-closed-gaps">Recently closed gaps</a></h2>
 <p>The following capabilities were added since the last gap report and are
@@ -414,6 +441,19 @@ cookies, downloads from SQLite databases, including carved/recovered ones.</li>
 <li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
 <li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
 merge sessions deduplicating by content hash; diff by path+offset.</li>
+<li><strong>NTFS LZNT1 compression</strong> (<code>crates/relift-core/src/lznt1.rs</code>): variable-width
+phrase offsets, bounded decompressor, compression-unit grouping from 16-cluster
+runs, decompressing recovery writer. Fixture-validated end-to-end recovery of
+an 8 KiB zero file stored in two 4096-byte LZNT1 chunks.</li>
+<li><strong>FAT first-character recovery + FAT2 fallback</strong>: deleted 8.3 first byte
+reconstructed from LFN checksum; secondary FAT copy used as fallback chain
+evidence; allocation bitmap ORs both FAT copies.</li>
+<li><strong>Partition repair plan</strong> (<code>plan_partition_repair</code>): read-only GPT header/entry
+restoration, protective MBR repair, overlap and out-of-bounds reports with
+SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --repair-plan</code>.</li>
+<li><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
+<code>GET /</code>, Range requests on content endpoints, <code>HEAD</code> support, per-connection
+threading, safe content types.</li>
 <li><strong>Expanded carving</strong>: 251 validator-gated formats plus custom carvers,
 foremost-style signature DB import/export, and recursive container carving.</li>
 </ul>

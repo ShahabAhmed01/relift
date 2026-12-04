@@ -701,16 +701,31 @@ raw-device sources, <code>--html</code> requires <code>--dest</code> on a differ
 </tbody></table>
 </div>
 <h3 id="relift-serve"><a class="header" href="#relift-serve"><code>relift serve</code></a></h3>
-<p>Serve a local, read-only HTTP API over a recovery session directory. Binds to
-<code>127.0.0.1</code> by default and never writes to the evidence.</p>
+<p>Serve a local, read-only HTTP API and embedded web UI over a recovery session
+directory. Binds to <code>127.0.0.1</code> by default and never writes to the evidence.</p>
 <pre><code>relift serve --session &lt;DIR&gt; [--listen &lt;ADDR&gt;]
 </code></pre>
-<p>Endpoints: <code>GET /</code>, <code>GET /session</code>, <code>GET /candidates[?limit=&amp;cursor=]</code>,
-<code>GET /candidates/:id</code>, <code>GET /preview?path=&amp;max_bytes=</code>,
-<code>GET /evtx?source=&amp;offset=&amp;length=</code>, <code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.</p>
+<p>Endpoints: <code>GET /</code> (embedded web UI), <code>GET /api</code> (API index), <code>GET /session</code>,
+<code>GET /candidates[?limit=&amp;cursor=&amp;q=&amp;state=&amp;min_confidence=&amp;sort=&amp;order=]</code>,
+<code>GET /candidates/:id</code>, <code>GET /candidates/:id/content</code> (HTTP Range supported),
+<code>GET /raw?path=</code> (HTTP Range supported), <code>GET /preview?path=&amp;max_bytes=</code>,
+<code>GET /evtx?source=&amp;offset=&amp;length=</code>, <code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.
+<code>HEAD</code> is supported on all GET routes. Recovered HTML/JS is served as
+<code>text/plain</code> to prevent active-content execution in the local API origin.</p>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>--session &lt;DIR&gt;</code></td><td>Session directory to expose (defaults to <code>./session</code>)</td></tr>
 <tr><td><code>--listen &lt;ADDR&gt;</code></td><td>Bind address (default: <code>127.0.0.1:8765</code>)</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-partitions"><a class="header" href="#relift-partitions"><code>relift partitions</code></a></h3>
+<p>Read or plan-repair a partition table. Nothing is ever written to the source.</p>
+<pre><code>relift partitions &lt;SOURCE&gt; [--probe] [--repair-plan] [--json]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
+<tr><td><code>--probe</code></td><td>Also probe filesystem on each partition</td></tr>
+<tr><td><code>--repair-plan</code></td><td>Compute a read-only repair plan (GPT headers, entries, protective MBR, overlaps) with SHA-256 hashes per proposed byte range</td></tr>
+<tr><td><code>--json</code></td><td>Emit machine-readable JSON on stdout</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-session-merge"><a class="header" href="#relift-session-merge"><code>relift session-merge</code></a></h3>

@@ -803,16 +803,31 @@ raw-device sources, <code>--html</code> requires <code>--dest</code> on a differ
 </tbody></table>
 </div>
 <h3 id="relift-serve"><a class="header" href="#relift-serve"><code>relift serve</code></a></h3>
-<p>Serve a local, read-only HTTP API over a recovery session directory. Binds to
-<code>127.0.0.1</code> by default and never writes to the evidence.</p>
+<p>Serve a local, read-only HTTP API and embedded web UI over a recovery session
+directory. Binds to <code>127.0.0.1</code> by default and never writes to the evidence.</p>
 <pre><code>relift serve --session &lt;DIR&gt; [--listen &lt;ADDR&gt;]
 </code></pre>
-<p>Endpoints: <code>GET /</code>, <code>GET /session</code>, <code>GET /candidates[?limit=&amp;cursor=]</code>,
-<code>GET /candidates/:id</code>, <code>GET /preview?path=&amp;max_bytes=</code>,
-<code>GET /evtx?source=&amp;offset=&amp;length=</code>, <code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.</p>
+<p>Endpoints: <code>GET /</code> (embedded web UI), <code>GET /api</code> (API index), <code>GET /session</code>,
+<code>GET /candidates[?limit=&amp;cursor=&amp;q=&amp;state=&amp;min_confidence=&amp;sort=&amp;order=]</code>,
+<code>GET /candidates/:id</code>, <code>GET /candidates/:id/content</code> (HTTP Range supported),
+<code>GET /raw?path=</code> (HTTP Range supported), <code>GET /preview?path=&amp;max_bytes=</code>,
+<code>GET /evtx?source=&amp;offset=&amp;length=</code>, <code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.
+<code>HEAD</code> is supported on all GET routes. Recovered HTML/JS is served as
+<code>text/plain</code> to prevent active-content execution in the local API origin.</p>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>--session &lt;DIR&gt;</code></td><td>Session directory to expose (defaults to <code>./session</code>)</td></tr>
 <tr><td><code>--listen &lt;ADDR&gt;</code></td><td>Bind address (default: <code>127.0.0.1:8765</code>)</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-partitions"><a class="header" href="#relift-partitions"><code>relift partitions</code></a></h3>
+<p>Read or plan-repair a partition table. Nothing is ever written to the source.</p>
+<pre><code>relift partitions &lt;SOURCE&gt; [--probe] [--repair-plan] [--json]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
+<tr><td><code>--probe</code></td><td>Also probe filesystem on each partition</td></tr>
+<tr><td><code>--repair-plan</code></td><td>Compute a read-only repair plan (GPT headers, entries, protective MBR, overlaps) with SHA-256 hashes per proposed byte range</td></tr>
+<tr><td><code>--json</code></td><td>Emit machine-readable JSON on stdout</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-session-merge"><a class="header" href="#relift-session-merge"><code>relift session-merge</code></a></h3>
@@ -1663,6 +1678,9 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>R7</td><td>NTFS <code>$I30</code> directory-index slack recovery</td><td>Deleted directory entries surviving in index block slack space are recovered via <code>$FILE_NAME</code> attributes</td><td>unit-tested</td><td><code>crates/relift-core/src/fs/ntfs.rs</code> (tests <code>i30_slack_recovers_deleted_directory_entries</code>, <code>i30_slack_records_deleted_entry_without_name</code>, <code>i30_slack_recover_from_raw_bytes</code>)</td><td>Yes</td></tr>
 <tr><td>R8</td><td>NTFS unavailable bitmap reports <code>unknown</code></td><td>Unit test: <code>bitmap_unavailable_reports_unknown</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/ntfs.rs</code></td><td>Yes</td></tr>
 <tr><td>R9</td><td>Sparse file holes and unwritten extents keep byte offsets</td><td>End-to-end test: <code>recovers_ext4_fixture_bytes</code> checks <code>sparse.bin</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
+<tr><td>R10</td><td>NTFS LZNT1-compressed deleted files are decompressed to original bytes</td><td>End-to-end test: <code>recovers_ntfs_compressed_bytes</code> recovers an 8 KiB zero file stored in two LZNT1 chunks</td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code>, <code>crates/relift-core/src/lznt1.rs</code></td><td>Yes</td></tr>
+<tr><td>R11</td><td>FAT deleted 8.3 first character is reconstructed from LFN checksum</td><td>Unit test: <code>first_short_byte_is_reconstructed_from_checksum</code>, <code>deleted_lfn_and_first_character_are_recovered_together</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/fat.rs</code></td><td>Yes</td></tr>
+<tr><td>R12</td><td>FAT chain reconstruction falls back to FAT2 when FAT1 clusters are zeroed</td><td>Unit test: <code>deleted_chain_is_recovered_from_the_secondary_fat</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/fat.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="carving-claims"><a class="header" href="#carving-claims">Carving claims</a></h2>
@@ -1703,6 +1721,21 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>I1</td><td>Image is opened with <code>create_new</code> (existing file never overwritten)</td><td>Unit tests: <code>existing_manifest_is_never_overwritten</code>, <code>final_image_name_collision_does_not_replace_existing_file</code></td><td>unit-tested</td><td><code>crates/relift-core/src/imaging.rs</code></td><td>Yes</td></tr>
 <tr><td>I2</td><td>Image SHA-256 verified by re-read</td><td>Unit test: <code>image_roundtrip_and_manifest</code></td><td>unit-tested</td><td><code>crates/relift-core/src/imaging.rs</code></td><td>Yes</td></tr>
 <tr><td>I3</td><td>Interrupted imaging resumes from a durable prefix checkpoint</td><td>Synthetic tests cover cancellation, torn map tail, changed source bytes, partial-image tampering, source/output hard-link refusal, and manifest finalization after rename</td><td>unit-tested</td><td><code>crates/relift-core/src/imaging.rs</code></td><td>Yes</td></tr>
+</tbody></table>
+</div>
+<h2 id="interface-claims"><a class="header" href="#interface-claims">Interface claims</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Evidence</th><th>Level</th><th>Location</th><th>Verified</th></tr></thead><tbody>
+<tr><td>I4</td><td><code>relift serve</code> embedded web UI at <code>GET /</code> is a single-file HTML page with no network assets</td><td><code>include_str!(&quot;webui.html&quot;)</code> served on <code>/</code>; unit tests check content types</td><td>unit-tested</td><td><code>crates/relift-cli/src/main.rs</code>, <code>crates/relift-cli/src/webui.html</code></td><td>Yes</td></tr>
+<tr><td>I5</td><td><code>relift serve</code> supports HTTP <code>Range</code> requests on <code>candidates/:id/content</code> and <code>raw?path=</code></td><td><code>resolve_byte_range</code> parses <code>bytes=start-end</code>, <code>bytes=start-</code>, <code>bytes=-N</code>; unit-tested</td><td>unit-tested</td><td><code>crates/relift-cli/src/main.rs</code></td><td>Yes</td></tr>
+<tr><td>I6</td><td>Recovered HTML/JS is served as <code>text/plain</code> in the local API origin</td><td><code>content_type_for_format(&quot;html&quot;)</code> returns <code>text/plain</code>; unit-tested</td><td>unit-tested</td><td><code>crates/relift-cli/src/main.rs</code></td><td>Yes</td></tr>
+</tbody></table>
+</div>
+<h2 id="partition-repair-claims"><a class="header" href="#partition-repair-claims">Partition repair claims</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Evidence</th><th>Level</th><th>Location</th><th>Verified</th></tr></thead><tbody>
+<tr><td>P1</td><td><code>plan_partition_repair</code> is read-only: never opens the source for writing</td><td><code>read_only: true</code> always set; all reads via <code>ReadOnlySource</code></td><td>unit-tested</td><td><code>crates/relift-core/src/partitions.rs</code></td><td>Yes</td></tr>
+<tr><td>P2</td><td><code>plan_partition_repair</code> proposes GPT backup header restoration from valid primary</td><td>Unit test: <code>plan_partition_repair_is_read_only_and_covers_gpt_backup</code></td><td>unit-tested</td><td><code>crates/relift-core/src/partitions.rs</code></td><td>Yes</td></tr>
+<tr><td>P3</td><td><code>plan_partition_repair</code> reports overlapping MBR partitions</td><td>Unit test: <code>plan_partition_repair_reports_overlapping_mbr_partitions</code></td><td>unit-tested</td><td><code>crates/relift-core/src/partitions.rs</code></td><td>Yes</td></tr>
+<tr><td>P4</td><td>Every proposed repair byte range carries a SHA-256 hash</td><td><code>proposed_action</code> computes <code>hash_bytes_with(HashAlgorithm::Sha256, proposed)</code></td><td>unit-tested</td><td><code>crates/relift-core/src/partitions.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="not-yet-implemented-documented-as-gaps"><a class="header" href="#not-yet-implemented-documented-as-gaps">Not yet implemented (documented as gaps)</a></h2>
@@ -1969,6 +2002,16 @@ lockfile's current dependency tree no longer reports it.</p>
 <p>Documented gaps in Relift's current implementation. Each gap is honest,
 deliberate, and tracked.</p>
 <h2 id="filesystem-parsing-gaps"><a class="header" href="#filesystem-parsing-gaps">Filesystem parsing gaps</a></h2>
+<h3 id="fat121632-1"><a class="header" href="#fat121632-1">FAT12/16/32</a></h3>
+<ul>
+<li>Deleted 8.3 first character (<code>0xE5</code>) is reconstructed from the LFN checksum
+when an associated LFN entry is present. The checksum is brute-forced against
+all 256 byte values; printable matches are preferred. Recovery is noted in
+candidate confidence reasons.</li>
+<li>FAT2 (secondary FAT copy) is read as fallback chain evidence when FAT1
+clusters are zeroed or missing. Allocation bitmap treats a cluster as
+allocated when either FAT copy marks it allocated.</li>
+</ul>
 <h3 id="ntfs-2"><a class="header" href="#ntfs-2">NTFS</a></h3>
 <ul>
 <li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are followed (bounded to 64
@@ -1982,8 +2025,11 @@ stream name appended to the candidate name.</li>
 block slack space are recovered via <code>$FILE_NAME</code> attributes found between
 valid entries or in unused index-block tails. Reported as candidates with
 <code>Partial</code> confidence.</li>
-<li>Compression (LZ77) and EFS: not decoded; reported as unsupported when
-encountered.</li>
+<li>Compression (LZNT1) is decoded for NTFS compressed files. Compression units
+are grouped from 16-cluster runs, LZNT1-decompressed on read, and written out
+as decompressed bytes during recovery. End-to-end byte-verified test exists
+(<code>recovers_ntfs_compressed_bytes</code>).</li>
+<li>EFS: not decrypted; reported as unsupported when encountered.</li>
 <li><code>$UsnJrnl</code>: journal not replayed.</li>
 <li><code>$I30</code> directory-index slack is recovered by the dedicated scanner (see
 above).</li>
@@ -2068,8 +2114,13 @@ destination).</li>
 <ul>
 <li><code>relift partitions-scan --deep --session DIR</code> deep-scans each signature-found
 partition range into its own <code>{session}/lost-NN</code> sub-session, exactly like
-<code>relift scan --offset/--length</code>. With <code>--carve</code> it also carves each range.
-Table repair remains out of scope (no in-place writes).</li>
+<code>relift scan --offset/--length</code>. With <code>--carve</code> it also carves each range.</li>
+<li><code>relift partitions --repair-plan</code> computes a read-only partition-table repair
+plan (GPT primary/backup header restoration, GPT entry array restoration,
+protective MBR repair, overlap and out-of-bounds reports) and emits SHA-256
+hashes for every proposed byte range. Nothing is written to the source; an
+external tool must apply any proposed changes. See <code>plan_partition_repair</code>
+for the core API.</li>
 </ul>
 <h2 id="timeline-gaps"><a class="header" href="#timeline-gaps">Timeline gaps</a></h2>
 <ul>
@@ -2189,7 +2240,16 @@ memory for large sets of manual exceptions have not been measured. See
 resume is CLI-only via <code>relift scan --resume</code>.</li>
 <li>The GUI does not export JSON/CSV/HTML reports; use <code>relift report</code> on the
 session directory, or <code>relift serve</code> to expose the session over a local
-read-only HTTP API (<code>/session</code>, <code>/candidates</code>, <code>/preview</code>, <code>/evtx</code>, <code>/yara</code>).</li>
+read-only HTTP API. <code>relift serve</code> now includes an embedded single-file web UI
+at <code>GET /</code> (no network assets, no telemetry), HTTP <code>Range</code> request support on
+<code>GET /candidates/:id/content</code> and <code>GET /raw?path=</code>, <code>HEAD</code> method support,
+per-connection threading, and <code>Content-Type</code> sniffing that serves recovered
+HTML/JS as <code>text/plain</code> to prevent active-content execution in the local API
+origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session</code>,
+<code>GET /candidates[?limit=&amp;cursor=&amp;q=&amp;state=&amp;min_confidence=&amp;sort=&amp;order=]</code>,
+<code>GET /candidates/:id</code>, <code>GET /candidates/:id/content</code>, <code>GET /raw?path=</code>,
+<code>GET /preview?path=&amp;max_bytes=</code>, <code>GET /evtx?source=&amp;offset=&amp;length=</code>,
+<code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.</li>
 </ul>
 <h2 id="recently-closed-gaps"><a class="header" href="#recently-closed-gaps">Recently closed gaps</a></h2>
 <p>The following capabilities were added since the last gap report and are
@@ -2208,6 +2268,19 @@ cookies, downloads from SQLite databases, including carved/recovered ones.</li>
 <li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
 <li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
 merge sessions deduplicating by content hash; diff by path+offset.</li>
+<li><strong>NTFS LZNT1 compression</strong> (<code>crates/relift-core/src/lznt1.rs</code>): variable-width
+phrase offsets, bounded decompressor, compression-unit grouping from 16-cluster
+runs, decompressing recovery writer. Fixture-validated end-to-end recovery of
+an 8 KiB zero file stored in two 4096-byte LZNT1 chunks.</li>
+<li><strong>FAT first-character recovery + FAT2 fallback</strong>: deleted 8.3 first byte
+reconstructed from LFN checksum; secondary FAT copy used as fallback chain
+evidence; allocation bitmap ORs both FAT copies.</li>
+<li><strong>Partition repair plan</strong> (<code>plan_partition_repair</code>): read-only GPT header/entry
+restoration, protective MBR repair, overlap and out-of-bounds reports with
+SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --repair-plan</code>.</li>
+<li><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
+<code>GET /</code>, Range requests on content endpoints, <code>HEAD</code> support, per-connection
+threading, safe content types.</li>
 <li><strong>Expanded carving</strong>: 251 validator-gated formats plus custom carvers,
 foremost-style signature DB import/export, and recursive container carving.</li>
 </ul>
