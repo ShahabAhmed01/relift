@@ -47,7 +47,7 @@ toml = "0.8"
 # enabled; PE/ELF/dotnet/vt modules are off to keep the build lean.
 yara-x = { version = "0.15", default-features = false, features = ["string-module"] }
 # Compact base64 encoding for preview data URIs. MIT.
-base64 = "0.22"
+base64 = "0.23"
 
 [profile.release]
 lto = "fat"
