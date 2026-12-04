@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Relift Accuracy Report - 2026-12-04</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 40px; line-height: 1.6; }
+        h1, h2, h3 { color: #1a1a2e; }
+        table { border-collapse: collapse; width: 100%; margin: 20px 0; font-size: 14px; }
+        th, td { border: 1px solid #ddd; padding: 8px 12px; text-align: right; }
+        th { background-color: #1a1a2e; color: white; text-align: center; }
+        tr:nth-child(even) { background-color: #f9f9f9; }
+        tr:hover { background-color: #f0f0f0; }
+        .tool-name { text-align: left; font-weight: bold; }
+        .metric-good { color: #2e7d32; font-weight: bold; }
+        .metric-ok { color: #f57f17; font-weight: bold; }
+        .metric-bad { color: #c62828; font-weight: bold; }
+        .summary-box { background: #f5f5f5; border-radius: 8px; padding: 20px; margin: 20px 0; }
+        .note { color: #666; font-size: 13px; }
+    </style>
+</head>
+<body>
+    <h1>Relift Accuracy Report</h1>
+    <div class="summary-box">
+        <strong>Generated:</strong> 2026-12-04 17:19:01 UTC<br>
+        <strong>Relift Version:</strong> 1.0.0<br>
+        <strong>Corpus Images:</strong> 72<br>
+        <strong>Ground Truth Files:</strong> 286
+    </div>
+
+    <h2>Per-Tool Overall Metrics</h2>
+    <table>
+        <thead><tr><th>Tool</th><th>Precision</th><th>Recall</th><th>F1</th><th>TP</th><th>FP</th><th>FN</th><th>Images</th><th>Avg Duration</th></tr></thead>
+        <tbody>
+            <tr><td class='tool-name'>relift</td><td class='metric-good'>95.6%</td><td class='metric-good'>99.7%</td><td class='metric-good'>97.6%</td><td>284</td><td>12</td><td>0</td><td>72</td><td>202ms</td></tr>
+        </tbody>
+    </table>
+
+    <h2>Per-Filesystem Breakdown</h2>
+    <h3>relift</h3><table><thead><tr><th>Filesystem</th><th>Precision</th><th>Recall</th><th>F1</th><th>TP</th><th>FP</th><th>FN</th></tr></thead><tbody><tr><td class='tool-name'>fat32</td><td class='metric-good'>95.5%</td><td class='metric-good'>95.5%</td><td class='metric-good'>95.5%</td><td>20</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>exfat</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>36</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>ntfs</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>96</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>ext4</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>108</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>hfsplus</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>24</td><td>0</td><td>0</td></tr></tbody></table>
+
+    <h2>Per-Scenario Breakdown</h2>
+    <h3>relift</h3><table><thead><tr><th>Scenario</th><th>Precision</th><th>Recall</th><th>F1</th><th>TP</th><th>FP</th><th>FN</th></tr></thead><tbody><tr><td class='tool-name'>SimpleDelete</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>48</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>DirectoryDelete</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>54</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>QuickFormat</td><td class='metric-good'>97.8%</td><td class='metric-good'>97.8%</td><td class='metric-good'>97.8%</td><td>44</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>PartialOverwrite</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>46</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>TrimZeroed</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>46</td><td>0</td><td>0</td></tr><tr><td class='tool-name'>FragmentedFiles</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td class='metric-good'>100.0%</td><td>46</td><td>0</td><td>0</td></tr></tbody></table>
+
+    <h2>Cross-Tool Comparison</h2>
+    <h3>Precision by Filesystem</h3>
+    <table>
+        <thead><tr><th>Tool</th><th>fat32</th><th>exfat</th><th>ntfs</th><th>ext4</th><th>hfsplus</th><th>apfs</th></tr></thead>
+        <tbody>
+            <tr><td class='tool-name'>relift</td><td>95.5%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>N/A</td></tr>
+        </tbody>
+    </table>
+
+    <h3>Recall by Filesystem</h3>
+    <table>
+        <thead><tr><th>Tool</th><th>fat32</th><th>exfat</th><th>ntfs</th><th>ext4</th><th>hfsplus</th><th>apfs</th></tr></thead>
+        <tbody>
+            <tr><td class='tool-name'>relift</td><td>95.5%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>N/A</td></tr>
+        </tbody>
+    </table>
+
+    <h3>F1 by Filesystem</h3>
+    <table>
+        <thead><tr><th>Tool</th><th>fat32</th><th>exfat</th><th>ntfs</th><th>ext4</th><th>hfsplus</th><th>apfs</th></tr></thead>
+        <tbody>
+            <tr><td class='tool-name'>relift</td><td>95.5%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>N/A</td></tr>
+        </tbody>
+    </table>
+
+    <div class="note">
+        <h3>Notes</h3>
+        <ul>
+            <li>All validation against deterministic synthetic fixtures</li>
+<li>No physical media tested</li>
+<li>Precision/Recall weighted: Exact=1.0, Partial=0.5</li>
+        </ul>
+    </div>
+</body>
+</html>

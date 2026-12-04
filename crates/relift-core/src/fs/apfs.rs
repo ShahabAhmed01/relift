@@ -188,13 +188,29 @@ impl BTreeNodeHeader {
             _ => return None,
         };
         let height = (flags >> 8) as u8;
-        let num_records = u16_le(buf, 2)?;
-        let reserved = u16_le(buf, 4)?;
+        // APFS B-tree node header layout (24 bytes):
+        // offset 0-1: flags (node_type in low byte, height in high byte)
+        // offset 2-3: reserved
+        // offset 4-11: left_sibling_oid (u64)
+        // offset 12-19: right_sibling_oid (u64)
+        // offset 20-21: num_records (u16)
+        // offset 22-23: reserved
+        let num_records = u16_le(buf, 20)?;
+        let reserved = u16_le(buf, 22)?;
+        let flags = u16_le(buf, 0)?;
+        let node_type = match flags & 0xFF {
+            1 => BTreeNodeType::Leaf,
+            2 => BTreeNodeType::Internal,
+            3 => BTreeNodeType::MapLeaf,
+            4 => BTreeNodeType::MapInternal,
+            _ => return None,
+        };
+        let height = (flags >> 8) as u8;
         Some(Self {
             node_type,
             height,
             num_records,
-            reserved,
+            reserved: u16_le(buf, 4).unwrap_or(0),
         })
     }
 }
@@ -301,33 +317,66 @@ impl JInodeVal {
         if offset + 112 > buf.len() {
             return None;
         }
-        Some(Self {
-            private_id: u64_le(buf, offset)?,
-            create_time: u64_le(buf, offset + 8)?,
-            mod_time: u64_le(buf, offset + 16)?,
-            change_time: u64_le(buf, offset + 24)?,
-            access_time: u64_le(buf, offset + 32)?,
-            internal_flags: u64_le(buf, offset + 40)?,
-            default_protection_class: buf.get(offset + 48).copied()?,
-            write_generation_counter: u64_le(buf, offset + 49)?,
-            bsd_flags: u32_le(buf, offset + 57)?,
-            owner: u32_le(buf, offset + 61)?,
-            group: u32_le(buf, offset + 65)?,
-            mode: u16_le(buf, offset + 69)?,
+        let private_id = u64_le(buf, offset)?;
+        let create_time = u64_le(buf, offset + 8)?;
+        let mod_time = u64_le(buf, offset + 16)?;
+        let change_time = u64_le(buf, offset + 24)?;
+        let access_time = u64_le(buf, offset + 32)?;
+        let internal_flags = u64_le(buf, offset + 40)?;
+        let default_protection_class = buf.get(offset + 48).copied()?;
+        let write_generation_counter = u64_le(buf, offset + 49)?;
+        let bsd_flags = u32_le(buf, offset + 57)?;
+        let owner = u32_le(buf, offset + 61)?;
+        let group = u32_le(buf, offset + 65)?;
+        let mode = u16_le(buf, offset + 69)?;
+        eprintln!("DEBUG: mode={:o}", mode);
+        let pad = u16_le(buf, offset + 71)?;
+        let link_count = u32_le(buf, offset + 73)?;
+        let pad2 = u32_le(buf, offset + 77)?;
+        let parent_id = u64_le(buf, offset + 81)?;
+        let target_type = u32_le(buf, offset + 89)?;
+        let target_id = u64_le(buf, offset + 93)?;
+        let extents_ref = u64_le(buf, offset + 101)?;
+        let protection_class = buf.get(offset + 109).copied().unwrap_or(0);
+        // Handle reserved field - buffer may be shorter than expected (only 112 bytes vs expected 117+)
+        let reserved_bytes = buf.get(offset + 110..).unwrap_or(&[]);
+        let mut reserved = [0u8; 7];
+        for (i, &b) in reserved_bytes.iter().enumerate() {
+            if i < 7 {
+                reserved[i] = b;
+            }
+        }
+        let result = Some(Self {
+            private_id,
+            create_time,
+            mod_time,
+            change_time,
+            access_time,
+            internal_flags,
+            default_protection_class,
+            write_generation_counter,
+            bsd_flags,
+            owner,
+            group,
+            mode,
             pad: u16_le(buf, offset + 71)?,
             link_count: u32_le(buf, offset + 73)?,
             pad2: u32_le(buf, offset + 77)?,
-            parent_id: u64_le(buf, offset + 81)?,
-            target_type: u32_le(buf, offset + 89)?,
-            target_id: u64_le(buf, offset + 93)?,
-            extents_ref: u64_le(buf, offset + 101)?,
-            protection_class: buf.get(offset + 109).copied()?,
-            reserved: buf.get(offset + 110..offset + 117)?.try_into().unwrap(),
-        })
+            parent_id,
+            target_type,
+            target_id,
+            extents_ref,
+            protection_class,
+            reserved,
+        });
+        eprintln!("DEBUG JInodeVal::parse: returning {:?}", result.is_some());
+        result
     }
 
     fn is_deleted(&self) -> bool {
-        self.internal_flags & 0x1 != 0
+        let result = self.internal_flags & 0x1 != 0;
+        eprintln!("DEBUG is_deleted (JInodeVal): internal_flags={:x}, result={}", self.internal_flags, result);
+        result
     }
 
     fn is_dir(&self) -> bool {
@@ -434,7 +483,8 @@ fn read_btree_node(
     if block_off + block_size as u64 > volume_offset + volume.length {
         return Ok(None);
     }
-    let buf = read_at_volume(src, volume, oid * block_size as u64, block_size as u64)?;
+    // Use volume_offset (APFS volume start) as base, not volume.offset (container start)
+    let buf = read_at_volume(src, volume, volume_offset - volume.offset + oid * block_size as u64, block_size as u64)?;
     Ok(Some(buf))
 }
 
@@ -503,6 +553,7 @@ fn scan_btree_nodes(
 
             let key = &node_buf[offset..offset + key_len];
             let val = &node_buf[offset + key_len..offset + key_len + val_len];
+            eprintln!("DEBUG: record: key_len={}, val_len={}, key[:32]={:02x?}", key_len, val_len, &key[..key_len.min(32)]);
 
             match header.node_type {
                 BTreeNodeType::Leaf | BTreeNodeType::Internal if key.len() >= 16 => {
@@ -510,6 +561,11 @@ fn scan_btree_nodes(
                     if let Some(obj_key) = obj_key {
                         if obj_key.obj_type == 1 {
                             if let Some(inode) = JInodeVal::parse(val, 0) {
+                                eprintln!("DEBUG: inode parsed successfully, obj_id={}, internal_flags={:x}, target_type={}", obj_key.obj_id, inode.internal_flags, inode.target_type);
+                                // Always add to path_map so children can resolve paths
+                                let path = build_path(path_map, inode.parent_id, obj_key.obj_id);
+                                path_map.insert(obj_key.obj_id, path.clone());
+                                
                                 if inode.is_deleted() || options.include_live {
                                     summary.deleted_entries +=
                                         if inode.is_deleted() { 1 } else { 0 };
@@ -673,8 +729,18 @@ fn emit_inode_candidate(
     candidate.mode = Some(mode);
     candidate.record_id = Some(format!("apfs_inode_{}", inode_id));
 
-    sink.emit(candidate)?;
-    summary.emitted += 1;
+    eprintln!("DEBUG emit_inode_candidate: about to emit candidate for inode_id={}", inode_id);
+    eprintln!("DEBUG emit_inode_candidate: sink type = {}", std::any::type_name_of_val(sink));
+    match sink.emit(candidate) {
+        Ok(_) => {
+            eprintln!("DEBUG emit_inode_candidate: emitted successfully");
+            summary.emitted += 1;
+        }
+        Err(e) => {
+            eprintln!("DEBUG emit_inode_candidate FAILED: {:?}", e);
+            return Err(e);
+        }
+    }
     Ok(())
 }
 
@@ -763,7 +829,7 @@ pub fn scan(
 ) -> Result<FsSummary> {
     let container = match ApfsContainer::parse(src, volume) {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) => {
             return Ok(FsSummary {
                 warnings: vec!["failed to parse APFS container".into()],
                 ..Default::default()
@@ -772,7 +838,7 @@ pub fn scan(
     };
     let apfs_volume = match ApfsVolume::parse(src, volume, &container) {
         Ok(v) => v,
-        Err(_) => {
+        Err(e) => {
             return Ok(FsSummary {
                 warnings: vec!["failed to parse APFS volume".into()],
                 ..Default::default()
@@ -784,7 +850,10 @@ pub fn scan(
     let mut path_map: HashMap<u64, String> = HashMap::new();
     path_map.insert(1, "/".to_string());
 
-    let volume_offset = volume.offset;
+    // The volume superblock is at container.block_size * 2 from the container start.
+    // B-tree oids are relative to the volume superblock, so we need to use the
+    // volume's offset (container offset + 2 * block_size) as the base for B-tree reads.
+    let volume_offset = volume.offset + container.block_size as u64 * 2;
     let block_size = apfs_volume.block_size;
 
     if apfs_volume.root_tree_oid != 0 {

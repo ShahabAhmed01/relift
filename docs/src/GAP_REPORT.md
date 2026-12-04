@@ -285,6 +285,11 @@ unit/fixture tested:
   threading, safe content types.
 - **Expanded carving**: 320 validator-gated formats plus custom carvers,
   foremost-style signature DB import/export, and recursive container carving.
+- **Credentialed encryption unlock** (`relift scan --unlock bitlocker|luks1|luks2|apfs-fv`):
+  BitLocker (recovery key 48 digits or password), LUKS1/LUKS2 (passphrase or keyfile),
+  APFS FileVault (password); credential-based only, no cracking or bypass.
+  `DecryptedSource` wraps the read-only source so scan, carve, and recovery work
+  unchanged on unlocked media. Fixture-validated synthetic tests exist.
 
 ## Release gaps
 

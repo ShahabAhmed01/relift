@@ -39,12 +39,19 @@ tracked work list.
 - Journal replay is not performed; the JBD2 journal is read only to recover
   older inode copies when a usable copy is present.
 
-### HFS+, APFS, Btrfs, XFS
+### HFS+
+- Catalog B-tree leaf-node parsing implemented, including linked records and
+  slack-recovered orphaned records. Live and deleted file records recovered with
+  CNID-based path resolution via thread records. End-to-end byte-verified
+  recovery tests exist (`recovers_hfsplus_catalog_slack_files`).
+- Journal replay and hardlink/alias resolution not implemented.
+
+### APFS, Btrfs, XFS
 - Parsers are implemented and probe fixtures exist, but metadata-based
-  deleted-file recovery has no deterministic end-to-end test yet.
+  deleted-file recovery is not implemented; only probe detection is validated.
 - APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.
-- APFS clone extents and FileVault-encrypted volumes are not decoded.
-- HFS+ journal replay and hardlink/alias resolution are not implemented.
+- APFS clone extents and FileVault-encrypted volumes are not decoded (requires
+  `--unlock apfs-fv`).
 - Btrfs compressed extents (zstd/lzo) are not decompressed.
 - XFS inode numbers from B+tree leaves are approximate.
 

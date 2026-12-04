@@ -76,9 +76,10 @@ the safety of the evidence over the speed of the recovery.
 | Area | Implemented | Evidence status |
 |---|---|---|
 | Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Fixture-validated end to end with SHA-256 |
-| Filesystem detection | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | HFS+/APFS/Btrfs/XFS have probe fixtures; the rest are detection-only |
+| Filesystem metadata recovery (experimental) | HFS+ | Fixture-validated end to end with SHA-256 (catalog B-tree slack recovery) |
+| Filesystem detection | APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | APFS/Btrfs/XFS have probe fixtures; metadata recovery not implemented; others detection-only |
 | Signature carving | 329 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
-| Encrypted-volume unlock | BitLocker, LUKS1/LUKS2, APFS FileVault via `--unlock` + `--unlock-cred` | Synthetic-fixture validated; credential-based only, no cracking |
+| Encrypted-volume unlock | BitLocker, LUKS1/LUKS2, APFS FileVault via `--unlock` + `--unlock-cred` | Implemented; credential-based only (recovery key, password, or keyfile), no cracking or bypass; synthetic-fixture validated |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | CLI | scan, recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, session, self-update, completions, mcp | Process-level contract tests |
 | Boot-sector redundancy (`fs-check`) | FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS `$MFTMirr`; read-only, nothing written to media | Fixture-tested |
@@ -95,7 +96,7 @@ the safety of the evidence over the speed of the recovery.
 | Local HTTP API | `relift serve` — read-only JSON API over a session (session, candidates, preview, EVTX, YARA) | Unit-tested |
 | Session merge & diff | Merge sessions (dedup by content hash) and diff two sessions by path+offset | Unit-tested |
 
-HFS+, APFS, Btrfs, and XFS parsers are implemented and wired into scanning, but metadata-based deleted-file recovery on those filesystems is experimental. Only probe detection has deterministic fixtures. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
+HFS+ has fixture-validated metadata recovery via catalog B-tree leaf-node parsing and slack-recovered orphaned records. APFS, Btrfs, and XFS parsers are implemented and wired into scanning, but metadata-based deleted-file recovery on those filesystems is not implemented; only probe detection has deterministic fixtures. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
 
 ## Install
 
@@ -238,7 +239,7 @@ product features.
 
 ## Evidence and limitations
 
-- **Validation boundary:** FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. HFS+/APFS/Btrfs/XFS detection is proven on probe fixtures. No physical media has been validated.
+- **Validation boundary:** FAT32, exFAT, NTFS, ext4, and HFS+ recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. APFS/Btrfs/XFS detection is proven on probe fixtures; metadata recovery not implemented. No physical media has been validated.
 - **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 containers are not implemented; convert them to raw. All other major container formats (VHD/VHDX/VMDK/QCOW/VDI/AFF4/DMG/Parallels) are supported via `relift scan`.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.

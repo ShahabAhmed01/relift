@@ -63,12 +63,12 @@ The competitor matrix (`docs/research/COMPETITOR_MATRIX_2026.md`) identifies the
 |----|---------|------------|---------|
 | P0-1 | Real-media validation corpus | 4 | No physical media available locally |
 | P0-2 | APFS deleted-file recovery | 5 | Complex B-tree/node structures |
-| P0-3 | Credentialed encryption unlock (BitLocker/LUKS/FileVault) | 5 | Requires credentials; no cracking |
+| P0-3 | Credentialed encryption unlock (BitLocker/LUKS/FileVault) | 5 | **COMPLETED** — implemented in `encryption.rs`, CLI wired, `DecryptedSource` wraps scan/carve/recover |
 | P0-4 | Bootable rescue media | 3 | Packaging/signing infrastructure |
 | P0-5 | RAID 5/6 degraded + missing-member auto-detection | 4 | MD RAID only covers linear/0/1/4/5/6/10 |
 | P0-6 | Per-drive/per-file recoverability triage | 2 | Needs SSD/TRIM detection |
 | P0-7 | ddrescue compatibility suite (real mapfiles) | 2 | Real-map round-trip tests pending |
-| P0-8 | HFS+ status reconciliation | 1 | Docs conflict (README vs support matrix vs claims ledger) |
+| P0-8 | HFS+ status reconciliation | 1 | **COMPLETED** — README, support matrix, claims ledger, GAP_REPORT all agree: fixture-validated (catalog B-tree + slack) |
 
 ---
 

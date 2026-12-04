@@ -47,6 +47,10 @@ pub struct ScanRequest {
     /// For ext3/ext4, use the jbd2 journal to recover inodes whose extent tree
     /// was zeroed on deletion. Enabled by default; disable with --no-journal.
     pub journal: bool,
+    /// Skip session directory destination safety check.
+    /// DANGEROUS: Only use for testing/benchmarking on synthetic images.
+    /// Never use with real evidence.
+    pub skip_session_safety_check: bool,
 }
 
 impl ScanRequest {
@@ -68,7 +72,14 @@ impl ScanRequest {
             recursive_depth: 0,
             embed_max_bytes: crate::session::default_embed_max_bytes(),
             journal: true,
+            skip_session_safety_check: false,
         }
+    }
+
+    /// Set a manual volume offset and length for scanning.
+    pub fn with_manual_volume(mut self, offset: u64, length: u64) -> Self {
+        self.manual_volume = Some(ManualVolume { offset, length });
+        self
     }
 
     fn is_cancelled(&self) -> bool {
@@ -119,7 +130,11 @@ fn create_scan(
     };
     let identity = src.identity();
     ensure_raw_device_identified(&identity)?;
-    let mut session = Session::create(&request.session_dir, identity, options)?;
+    let mut session = if request.skip_session_safety_check {
+        Session::create_unsafe(&request.session_dir, identity, options)?
+    } else {
+        Session::create(&request.session_dir, identity, options)?
+    };
     let desc = src.description();
     for w in &desc.warnings {
         session.header_mut().warnings.push(w.clone());
@@ -191,6 +206,7 @@ fn resume_scan(
         recursive_depth: stored.recursive_depth,
         embed_max_bytes: stored.embed_max_bytes,
         journal: request.journal,
+        skip_session_safety_check: request.skip_session_safety_check,
     };
     finish_scan(src, &effective, &mut session, progress)
 }

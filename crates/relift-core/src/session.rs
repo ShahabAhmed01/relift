@@ -327,6 +327,80 @@ impl Session {
         Ok(session)
     }
 
+    /// Create a session without destination safety checks.
+    ///
+    /// # Safety
+    ///
+    /// This bypasses the check that ensures the session directory is on a different
+    /// storage volume from the source. **Only use for testing/benchmarking on
+    /// synthetic images.** Using this with real evidence violates Relift's safety
+    /// guarantees and risks overwriting source data.
+    pub fn create_unsafe(
+        dir: impl AsRef<Path>,
+        source: SourceIdentity,
+        options: SessionOptions,
+    ) -> Result<Self> {
+        let dir = dir.as_ref();
+        if dir.exists() {
+            let meta = fs::metadata(dir).map_err(|e| Error::Session(e.to_string()))?;
+            if !meta.is_dir() {
+                return Err(Error::Session(format!(
+                    "{} exists and is not a directory",
+                    dir.display()
+                )));
+            }
+            let mut entries = fs::read_dir(dir)
+                .map_err(|e| Error::Session(format!("{}: {e}", dir.display())))?;
+            if entries.next().is_some() {
+                return Err(Error::Session(format!(
+                    "{} is not empty; choose a new session directory",
+                    dir.display()
+                )));
+            }
+        } else {
+            fs::create_dir_all(dir)
+                .map_err(|e| Error::Session(format!("create {}: {e}", dir.display())))?;
+        }
+
+        let created = now_iso();
+        let session_id = make_session_id(&created, &source.path);
+        let header = SessionHeader {
+            schema: SCHEMA_VERSION,
+            tool: "relift".to_string(),
+            tool_version: VERSION.to_string(),
+            session_id,
+            created,
+            finished: None,
+            status: SessionStatus::Scanning,
+            source,
+            options,
+            checkpoint: Some(ScanCheckpoint::default()),
+            partition_table: None,
+            filesystems: Vec::new(),
+            summary: SessionSummary::default(),
+            destination: None,
+            recovery: None,
+            warnings: Vec::new(),
+            error: None,
+        };
+        let candidates_path = dir.join(CANDIDATES_FILE);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidates_path)
+            .map_err(|e| Error::Session(format!("create {}: {e}", candidates_path.display())))?;
+        let session = Self {
+            dir: dir.to_path_buf(),
+            header,
+            candidates: BufWriter::new(file),
+            next_id: 1,
+            since_flush: 0,
+        };
+        session.write_readme()?;
+        session.save_header()?;
+        Ok(session)
+    }
+
     /// Reopen an interrupted session for writing.
     ///
     /// Candidates beyond the last checkpoint are truncated, the summary is
@@ -473,14 +547,21 @@ impl Session {
     }
 
     pub fn finish(&mut self, status: SessionStatus) -> Result<()> {
+        eprintln!("DEBUG Session::finish: flushing candidates");
         self.flush()?;
-        self.candidates
-            .get_ref()
-            .sync_all()
-            .map_err(|e| Error::Session(format!("sync candidates: {e}")))?;
+        eprintln!("DEBUG Session::finish: flushed");
+        let file = self.candidates.get_ref();
+        let meta = file.metadata()?;
+        eprintln!("DEBUG Session::finish: file size after flush = {}", meta.len());
+        file.sync_all()?;
+        eprintln!("DEBUG Session::finish: synced");
+        let meta = file.metadata()?;
+        eprintln!("DEBUG Session::finish: file size after sync = {}", meta.len());
         self.header.status = status;
         self.header.finished = Some(now_iso());
-        self.save_header()
+        self.save_header()?;
+        eprintln!("DEBUG Session::finish: done");
+        Ok(())
     }
 
     pub fn fail(&mut self, message: impl Into<String>) -> Result<()> {

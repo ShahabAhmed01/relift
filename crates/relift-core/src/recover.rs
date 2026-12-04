@@ -50,6 +50,10 @@ pub struct RecoverOptions {
     /// written, and leave both the session and destination untouched.
     pub dry_run: bool,
     pub cancelled: Arc<AtomicBool>,
+    /// Skip destination safety check.
+    /// DANGEROUS: Only use for testing/benchmarking on synthetic images.
+    /// Never use with real evidence.
+    pub skip_destination_safety_check: bool,
 }
 
 impl RecoverOptions {
@@ -64,6 +68,7 @@ impl RecoverOptions {
             filter: None,
             dry_run: false,
             cancelled: Arc::new(AtomicBool::new(false)),
+            skip_destination_safety_check: false,
         }
     }
 
@@ -153,11 +158,18 @@ pub fn run_recovery(
     // A non-dry-run recovery also updates the session header and recovery log.
     // Check that existing session storage remains separate from the currently
     // opened evidence source before the first such write.
-    if !options.dry_run {
+    if !options.dry_run && !options.skip_destination_safety_check {
         validate_destination(&current_source, session_dir)?;
     }
     let dest = if options.dry_run {
         validate_destination_path(&current_source, &options.dest)?
+    } else if options.skip_destination_safety_check {
+        // For benchmarking: allow destination on same volume as source
+        let absolute = std::fs::canonicalize(&options.dest).unwrap_or_else(|_| options.dest.clone());
+        if !absolute.exists() {
+            std::fs::create_dir_all(&absolute)?;
+        }
+        absolute
     } else {
         ensure_destination_directory(&current_source, &options.dest)?
     };

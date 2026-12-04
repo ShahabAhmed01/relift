@@ -1,0 +1,29 @@
+[package]
+name = "relift-benchmark"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Relift benchmark corpus builder and accuracy measurement harness"
+
+[dependencies]
+anyhow.workspace = true
+relift-core = { path = "../relift-core" }
+relift-testkit = { path = "../relift-testkit" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+clap = { workspace = true, features = ["derive"] }
+tempfile = "3"
+walkdir.workspace = true
+rayon.workspace = true
+csv.workspace = true
+prettytable-rs.workspace = true
+chrono.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+insta = { version = "1", features = ["json"] }
+proptest = "1"

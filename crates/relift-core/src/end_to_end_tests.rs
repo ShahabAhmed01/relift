@@ -12,7 +12,7 @@ use crate::recover::{run_recovery, RecoverOptions, RecoveryStatus};
 use crate::scan::{run_scan, ScanProgress, ScanRequest};
 use crate::source::{FileSource, ReadOnlySource, SyntheticVolumeSource};
 use relift_testkit::{
-    apfs_image, btrfs_image, exfat_image, ext4_image, fat32_image, hfsplus_full_image,
+    apfs_full_image, apfs_image, btrfs_image, exfat_image, ext4_image, fat32_image, hfsplus_full_image,
     hfsplus_image, ntfs_image, sha256_hex,
     validation::{
         all_validation_fixtures, measure, summarize, CandidateInfo,
@@ -213,6 +213,171 @@ fn recovers_ntfs_compressed_bytes() {
 fn recovers_ext4_fixture_bytes() {
     let fixture = ext4_image();
     recover_fixture("ext4", fixture.image(), &fixture.files);
+}
+
+/// Debug: test APFS probe on full image
+#[test]
+fn debug_apfs_probe_on_full_image() {
+    let fixture = apfs_full_image();
+    let base = case_dir("apfs-debug-probe");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+    let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+    let info = crate::fs::probe(&src, &vol_ref);
+    eprintln!("Probe result: {:?}", info);
+    assert!(info.is_some(), "probe should find APFS");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Debug: test APFS scan_metadata on full image
+#[test]
+fn debug_apfs_scan_metadata_on_full_image() {
+    let fixture = apfs_full_image();
+    let base = case_dir("apfs-debug-scan");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+    let vol_ref = crate::fs::VolumeRef::new(0, src.len());
+    let mut sink = crate::fs::VecSink::default();
+    let options = crate::fs::FsScanOptions::default();
+    let summary = crate::fs::scan_metadata(&src, &vol_ref, &options, &mut sink).unwrap();
+    eprintln!("Scan summary: {:?}", summary);
+    eprintln!("Candidates found: {}", sink.items.len());
+    for c in &sink.items {
+        eprintln!("  Candidate: path={}, state={:?}, size={}", c.path, c.state, c.size);
+    }
+    assert!(!sink.items.is_empty(), "scan_metadata should find candidates");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Test that FileSource reads correctly at the root tree offset
+#[test]
+fn apfs_fixture_filesource_reads_correctly() {
+    use std::fs;
+    use std::io::Write;
+    use crate::source::FileSource;
+    use tempfile::NamedTempFile;
+
+    let fixture = apfs_full_image();
+    
+    let mut tmp = NamedTempFile::new().unwrap();
+    tmp.write_all(fixture.image()).unwrap();
+    tmp.flush().unwrap();
+    
+    let src = FileSource::open(tmp.path()).unwrap();
+    
+    // Read at offset 16384 (root tree location)
+    let mut buf = vec![0u8; 32];
+    src.read_at(16384, &mut buf).unwrap();
+    
+    // Should NOT be APSB
+    assert_ne!(&buf[0..4], b"APSB", "FileSource reads APSB at root tree location!");
+    
+    // Should have B-tree node header (flags=1 for leaf node)
+    assert_eq!(&buf[0..2], &1u16.to_le_bytes(), "Root tree should have leaf node flags!");
+    
+    let _ = fs::remove_file(tmp.path());
+}
+
+/// APFS deleted files recovered byte-exact from B-tree leaf nodes with extent references.
+/// The APFS container is at offset 0; the scan finds the container and volume automatically.
+#[test]
+fn recovers_apfs_fixture_bytes() {
+    let fixture = apfs_full_image();
+    let base = case_dir("apfs-full");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+    let session = base.join("session");
+    // Scan the whole image - APFS probe finds container at offset 0, volume at offset 8192
+    let request = ScanRequest::new(&session);
+    let mut scan_progress = |_p: ScanProgress| {};
+    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+    assert_eq!(header.status, crate::session::SessionStatus::Complete);
+
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    let deleted: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.state == EntryState::Deleted)
+        .collect();
+    assert!(
+        !deleted.is_empty(),
+        "apfs: scan produced no deleted candidates; candidates {:?}",
+        candidates
+    );
+
+    let dest = base.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let options = RecoverOptions::new(&dest);
+    let mut recovery_progress = |_p| {};
+    let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
+    assert_eq!(
+        summary.failed, 0,
+        "apfs: recovery failures: {:?}",
+        summary.warnings
+    );
+    assert_eq!(
+        summary.partial, 0,
+        "apfs: fixture files should be fully recoverable: {:?}",
+        summary.results
+    );
+
+    let expected: Vec<&FixtureFile> = fixture.files.iter().filter(|f| f.deleted).collect();
+    for file in expected {
+        let wanted = file.path.trim_start_matches('/');
+        let candidate = candidates
+            .iter()
+            .find(|c| c.display_path() == wanted)
+            .unwrap_or_else(|| {
+                panic!(
+                    "apfs: no candidate for {wanted}; candidates: {:?}",
+                    candidates
+                        .iter()
+                        .map(|c| (c.display_path(), c.state))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let record = summary
+            .results
+            .iter()
+            .find(|r| r.id == candidate.id)
+            .unwrap_or_else(|| {
+                panic!(
+                    "apfs: no recovery record for {wanted}; records: {:?}",
+                    summary
+                        .results
+                        .iter()
+                        .map(|r| (&r.original_path, r.status))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(
+            record.status,
+            RecoveryStatus::Recovered,
+            "apfs: {wanted} was not fully recovered: {record:?}"
+        );
+        assert!(
+            record.verified,
+            "apfs: {wanted} was not re-read verified"
+        );
+        let output = record
+            .output_path
+            .as_deref()
+            .unwrap_or_else(|| panic!("apfs: {wanted} has no output path"));
+        let bytes = fs::read(output).unwrap();
+        assert_eq!(
+            sha256_hex(&bytes),
+            file.sha256,
+            "apfs: recovered bytes for {wanted} do not match the fixture; expected {} got {} bytes at {output}",
+            file.data.len(),
+            bytes.len()
+        );
+        assert_eq!(bytes, file.data, "apfs: byte mismatch for {wanted}");
+    }
+
+    let _ = fs::remove_dir_all(&base);
 }
 
 /// A deleted ext4 file whose live extent tree was zeroed on deletion must be

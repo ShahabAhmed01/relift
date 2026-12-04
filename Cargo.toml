@@ -6,10 +6,11 @@ members = [
     "crates/relift-testkit",
     "crates/relift-gui/src-tauri",
     "crates/relift-bench",
+    "crates/relift-benchmark",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.90"
 license = "GPL-3.0-or-later"
@@ -56,6 +57,13 @@ hybrid-array = "0.4"
 pbkdf2 = { version = "0.13", features = ["sha2"] }
 typenum = "1"
 hmac = "0.13"
+# Benchmark dependencies
+chrono = { version = "0.4", features = ["serde"] }
+csv = "1"
+prettytable-rs = "0.10"
+rayon = "1"
+walkdir = "2"
+hex = "0.4"
 
 [profile.release]
 lto = "fat"

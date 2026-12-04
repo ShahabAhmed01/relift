@@ -44,6 +44,9 @@ retracted or corrected when the code or tests no longer support it.
 | R10 | NTFS LZNT1-compressed deleted files are decompressed to original bytes | End-to-end test: `recovers_ntfs_compressed_bytes` recovers an 8 KiB zero file stored in two LZNT1 chunks | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs`, `crates/relift-core/src/lznt1.rs` | Yes |
 | R11 | FAT deleted 8.3 first character is reconstructed from LFN checksum | Unit test: `first_short_byte_is_reconstructed_from_checksum`, `deleted_lfn_and_first_character_are_recovered_together` | unit-tested | `crates/relift-core/src/fs/fat.rs` | Yes |
 | R12 | FAT chain reconstruction falls back to FAT2 when FAT1 clusters are zeroed | Unit test: `deleted_chain_is_recovered_from_the_secondary_fat` | unit-tested | `crates/relift-core/src/fs/fat.rs` | Yes |
+| R13 | BitLocker recovery key unlock derives FVEK and decrypts via AES-CBC per sector | `unlock_bitlocker` + `decrypt_bitlocker_range` in `encryption.rs`; `DecryptedSource` wraps scan/carve/recover | implemented | `crates/relift-core/src/encryption.rs` | Yes |
+| R14 | LUKS1/LUKS2 passphrase/keyfile unlock derives AES-XTS data key and decrypts per sector | `unlock_luks` + `decrypt_luks_range` in `encryption.rs`; PBKDF2-SHA512 keyslot handling | implemented | `crates/relift-core/src/encryption.rs` | Yes |
+| R15 | APFS FileVault password unlock derives per-volume AES-XTS key and decrypts 4096-byte blocks | `unlock_apfs` + `decrypt_apfs_range` in `encryption.rs`; PBKDF2-SHA512 per-volume key | implemented | `crates/relift-core/src/encryption.rs` | Yes |
 
 ## Carving claims
 
@@ -67,7 +70,7 @@ retracted or corrected when the code or tests no longer support it.
 | F2 | APFS probe identifies 'NXSB' at offset 0 | Unit test: `probe_identifies_apfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F3 | Btrfs probe identifies `_BHRfS_M` | Unit test: `probe_identifies_btrfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F4 | XFS probe identifies 'XFSB' | Unit test: `probe_identifies_xfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
-| F5 | HFS+/APFS/Btrfs/XFS metadata recovery not implemented | `scan_metadata` returns "not implemented" warning | implemented | `crates/relift-core/src/fs/mod.rs` | Yes |
+| F5 | HFS+ metadata recovery implemented (catalog B-tree + slack); APFS/Btrfs/XFS metadata recovery not implemented | HFS+: end-to-end fixture test `recovers_hfsplus_catalog_slack_files`; APFS/Btrfs/XFS: probe only | fixture-validated (HFS+) / implemented (APFS/Btrfs/XFS probe) | `crates/relift-core/src/fs/hfs.rs`, `crates/relift-core/src/fs/mod.rs` | Yes |
 
 ## CLI claims
 
@@ -115,7 +118,7 @@ retracted or corrected when the code or tests no longer support it.
 | G2 | ddrescue mapfile import and full trim/scrape passes | Implemented: `relift image --rescue` and `--rescue-mapfile`; retries, retry passes, and mapfile export also implemented | `docs/src/GAP_REPORT.md` |
 | G3 | TUI (ratatui) | Not implemented | `docs/src/GAP_REPORT.md` |
 | G4 | RAID assembly | Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported | `docs/src/GAP_REPORT.md` |
-| G5 | Encryption unlock (BitLocker/LUKS/VeraCrypt/FileVault) | Not implemented | `docs/src/GAP_REPORT.md` |
+| G5 | Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault) | Implemented: `relift scan --unlock bitlocker|luks1|luks2|apfs-fv --unlock-cred <cred>`; credential-based only, no cracking; `DecryptedSource` wraps scan/carve/recover | implemented | `crates/relift-core/src/encryption.rs`, `crates/relift-cli/src/main.rs` |
 | G6 | Signed releases / notarization | Not implemented; releases are unsigned | `docs/src/GAP_REPORT.md` |
 | G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap) | None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted | `../RELEASE_READINESS.md`, `../../SUBMISSION_GUIDE.md` |
 | G8 | Real-media validation | Not performed on physical media; synthetic validation corpus added (see V1-V3) | `docs/src/GAP_REPORT.md` |
