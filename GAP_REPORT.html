@@ -1,0 +1,537 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Gap Report - Relift Documentation</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon.svg">
+        <link rel="shortcut icon" href="favicon.png">
+        <link rel="stylesheet" href="css/variables.css">
+        <link rel="stylesheet" href="css/general.css">
+        <link rel="stylesheet" href="css/chrome.css">
+        <link rel="stylesheet" href="css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="highlight.css">
+        <link rel="stylesheet" href="tomorrow-night.css">
+        <link rel="stylesheet" href="ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+    </head>
+    <body class="sidebar-visible no-js">
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "navy" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('light')
+            html.classList.add(theme);
+            var body = document.querySelector('body');
+            body.classList.remove('no-js')
+            body.classList.add('js');
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var body = document.querySelector('body');
+            var sidebar = null;
+            var sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            body.classList.remove('sidebar-visible');
+            body.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">8.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">9.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">10.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">11.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">12.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">13.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">14.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">15.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">16.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">17.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">18.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html" class="active"><strong aria-hidden="true">19.</strong> Gap Report</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
+        </nav>
+
+        <!-- Track and set sidebar scroll position -->
+        <script>
+            var sidebarScrollbox = document.querySelector('#sidebar .sidebar-scrollbox');
+            sidebarScrollbox.addEventListener('click', function(e) {
+                if (e.target.tagName === 'A') {
+                    sessionStorage.setItem('sidebar-scroll', sidebarScrollbox.scrollTop);
+                }
+            }, { passive: true });
+            var sidebarScrollTop = sessionStorage.getItem('sidebar-scroll');
+            sessionStorage.removeItem('sidebar-scroll');
+            if (sidebarScrollTop) {
+                // preserve sidebar scroll position when navigating via links within sidebar
+                sidebarScrollbox.scrollTop = sidebarScrollTop;
+            } else {
+                // scroll sidebar to current active section when navigating via "next/previous chapter" buttons
+                var activeSection = document.querySelector('#sidebar .active');
+                if (activeSection) {
+                    activeSection.scrollIntoView({ block: 'center' });
+                }
+            }
+        </script>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Relift Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="gap-report"><a class="header" href="#gap-report">Gap report</a></h1>
+<p>Documented gaps in Relift's current implementation. Each gap is honest,
+deliberate, and tracked.</p>
+<h2 id="filesystem-parsing-gaps"><a class="header" href="#filesystem-parsing-gaps">Filesystem parsing gaps</a></h2>
+<h3 id="fat121632"><a class="header" href="#fat121632">FAT12/16/32</a></h3>
+<ul>
+<li>Deleted 8.3 first character (<code>0xE5</code>) is reconstructed from the LFN checksum
+when an associated LFN entry is present. The checksum is brute-forced against
+all 256 byte values; printable matches are preferred. Recovery is noted in
+candidate confidence reasons.</li>
+<li>FAT2 (secondary FAT copy) is read as fallback chain evidence when FAT1
+clusters are zeroed or missing. Allocation bitmap treats a cluster as
+allocated when either FAT copy marks it allocated.</li>
+</ul>
+<h3 id="ntfs"><a class="header" href="#ntfs">NTFS</a></h3>
+<ul>
+<li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are followed (bounded to 64
+references per base record); unnamed <code>$DATA</code>, named <code>$DATA</code>, and resident
+data are recovered. Named alternate data streams are recovered as
+<code>file:stream</code> candidates.</li>
+<li>Named alternate data streams: recovered via <code>$ATTRIBUTE_LIST</code> following and
+direct named <code>$DATA</code> attribute parsing. Emitted as <code>file:stream</code> with the
+stream name appended to the candidate name.</li>
+<li><code>$I30</code> directory-index slack: deleted directory entries that linger in index
+block slack space are recovered via <code>$FILE_NAME</code> attributes found between
+valid entries or in unused index-block tails. Reported as candidates with
+<code>Partial</code> confidence.</li>
+<li>Compression (LZNT1) is decoded for NTFS compressed files. Compression units
+are grouped from 16-cluster runs, LZNT1-decompressed on read, and written out
+as decompressed bytes during recovery. End-to-end byte-verified test exists
+(<code>recovers_ntfs_compressed_bytes</code>).</li>
+<li>EFS: not decrypted; reported as unsupported when encountered.</li>
+<li><code>$UsnJrnl</code>: journal not replayed.</li>
+<li><code>$I30</code> directory-index slack is recovered by the dedicated scanner (see
+above).</li>
+</ul>
+<h3 id="ext234"><a class="header" href="#ext234">ext2/3/4</a></h3>
+<ul>
+<li>Inline data larger than the inode body (&gt;60 bytes): not implemented.</li>
+<li>Encryption: encrypted inodes reported as unverified, not decrypted.</li>
+<li>bigalloc: filesystem refused as unsupported.</li>
+<li>Journal replay: not performed; orphan and deleted-inode recovery only.</li>
+</ul>
+<h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
+<ul>
+<li>HFS+: catalog B-tree leaf-node parsing is implemented, including linked
+records (via the offset array) and slack-recovered orphaned records. Live and
+deleted file records are recovered with CNID-based path resolution via thread
+records. End-to-end byte-verified recovery tests exist
+(<code>recovers_hfsplus_catalog_slack_files</code>).</li>
+<li>APFS/Btrfs/XFS: parsers are implemented and wired into scan. Deterministic
+probe fixtures exist and are covered by end-to-end detection tests
+(<code>probe_identifies_apfs</code>, <code>probe_identifies_btrfs</code>, <code>probe_identifies_xfs</code>).
+Metadata-based deleted-file recovery is not implemented; output is
+experimental and identified-only.</li>
+<li>APFS/Btrfs snapshots are not enumerated as separate recovery sources.</li>
+<li>XFS inode-number reconstruction is approximate for B+tree leaf records.</li>
+</ul>
+<h2 id="carving-gaps"><a class="header" href="#carving-gaps">Carving gaps</a></h2>
+<ul>
+<li>ZIP64 is now a dedicated registered format (<code>zip64</code>) with an end-of-central-directory validator (fixes the previous gap where it shared the ZIP validator only).</li>
+<li>Every emitted carve must pass a structural validator; unvalidated carves are
+never emitted.</li>
+<li>Recursive/decompression carving is implemented: <code>relift scan --recursive-depth N</code> descends into ZIP, gzip, and tar containers up to N levels, extracting members to the session's <code>embedded/</code> directory and emitting them as carved candidates. Parallel signature scanning is implemented via <code>--jobs N</code> (default 1). Both are configurable under <code>[scan]</code> in <code>relift.toml</code> (<code>jobs</code>, <code>recursive_depth</code>, <code>embed_max_bytes</code>).</li>
+</ul>
+<h2 id="database-carving-closed"><a class="header" href="#database-carving-closed">Database carving (closed)</a></h2>
+<ul>
+<li><code>relift sqlite</code> carves deleted rows from b-tree freeblocks, the unallocated
+page gap, and freelist pages, with table/column attribution from
+<code>sqlite_schema</code>.</li>
+<li><code>--include-wal</code> verifies the WAL header and frame checksums and carves
+committed frames only; <code>--include-journal</code> verifies rollback-journal page
+checksums and carves pre-transaction page images. Companion records carry
+<code>&quot;source&quot;: &quot;wal&quot;</code> / <code>&quot;source&quot;: &quot;journal&quot;</code>.</li>
+</ul>
+<h2 id="triage-gaps"><a class="header" href="#triage-gaps">Triage gaps</a></h2>
+<ul>
+<li><code>relift strings</code> streams ASCII and UTF-16LE strings with absolute byte
+offsets and spans block boundaries without unbounded memory growth.</li>
+<li><code>relift artifacts</code> extracts 18 unique indicator kinds (email, URL, domain,
+IPv4, MAC address, phone number, US SSN, IBAN, credit card with Luhn
+validation, Bitcoin address, AWS/Google API keys, private keys, JWTs,
+cookies, USB VID:PID, base64 blobs, CVE IDs) with first-occurrence offset,
+canonicalized value, and occurrence count. Canonicalization de-duplicates the
+same indicator found in different casing or spacing. IBANs are validated with
+the mod-97 algorithm; SSNs reject reserved area/group/serial values.</li>
+<li><code>relift artifacts --histogram --top N</code> emits a bulk_extractor-style
+histogram: per-kind unique/occurrence totals plus the N most frequent values
+globally.</li>
+<li><code>relift artifacts --wordlist --out-dir DIR</code> builds a word frequency list over
+the same streamed strings (alphanumeric runs, optional lowercase folding,
+configurable min/max length and cap) and writes <code>wordlist.txt</code>.</li>
+<li><code>relift artifacts --out-dir DIR</code> additionally writes <code>artifacts.json</code>,
+<code>histogram.txt</code>, and <code>wordlist.txt</code> for the requested sections.</li>
+<li><code>relift exif</code> reads JPEG/TIFF EXIF (make, model, orientation, capture
+datetime, pixel dimensions, GPS coordinates) and attaches provenance notes to
+carved JPEGs/TIFFs during signature carving.</li>
+<li>EXIF parsing is bounds-checked with a 512-entry IFD cap and no allocation
+proportional to attacker-supplied counts.</li>
+<li>Keyword/string search across whole volumes is available via <code>relift strings</code>;
+dedicated artifact scanners (email, URL, IPv4, credit card, BTC, keys) are
+available via <code>relift artifacts</code>.</li>
+</ul>
+<h2 id="boot-sector-redundancy-gaps-closed"><a class="header" href="#boot-sector-redundancy-gaps-closed">Boot-sector redundancy gaps (closed)</a></h2>
+<ul>
+<li><code>relift fs-check</code> inspects every documented redundant boot-sector / superblock
+copy read-only and reports which are intact: FAT32 backup boot sector (sector
+6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), and NTFS
+<code>$MFTMirr</code> (from the boot sector's declared LCN). No media is ever written;
+repair planning remains out of scope (Relift recovers only to a separate
+destination).</li>
+</ul>
+<h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
+<ul>
+<li><code>relift partitions-scan --deep --session DIR</code> deep-scans each signature-found
+partition range into its own <code>{session}/lost-NN</code> sub-session, exactly like
+<code>relift scan --offset/--length</code>. With <code>--carve</code> it also carves each range.</li>
+<li><code>relift partitions --repair-plan</code> computes a read-only partition-table repair
+plan (GPT primary/backup header restoration, GPT entry array restoration,
+protective MBR repair, overlap and out-of-bounds reports) and emits SHA-256
+hashes for every proposed byte range. Nothing is written to the source; an
+external tool must apply any proposed changes. See <code>plan_partition_repair</code>
+for the core API.</li>
+</ul>
+<h2 id="timeline-gaps"><a class="header" href="#timeline-gaps">Timeline gaps</a></h2>
+<ul>
+<li><code>relift timeline</code> exports a saved session as CSV or JSONL, one row per
+timestamp per file (created, modified, accessed, deleted), sorted
+chronologically. Undated candidates are omitted unless <code>--include-undated</code>.</li>
+<li>Timeline export reads candidates from the session JSONL; it does not rescan
+the evidence.</li>
+</ul>
+<h2 id="hashnsrl-gaps"><a class="header" href="#hashnsrl-gaps">Hash/NSRL gaps</a></h2>
+<ul>
+<li><code>relift hash</code> hashes files with MD5, SHA-1, and/or SHA-256 and optionally
+marks known-good matches against an NSRL RDS export (CSV) or a plain hash
+list. NSRL matching is case-insensitive on SHA-1/MD5 columns.</li>
+<li>ddrescue mapfile import and inspection are implemented via <code>relift mapfile</code>
+(<code>--summary</code>, <code>--validate</code>, <code>--json</code>). <code>relift image --rescue</code> runs the full
+copy → trim → sweep → scrape → retry rescue state machine, imports an existing
+mapfile, and exports a ddrescue-compatible mapfile.</li>
+</ul>
+<h2 id="image-format-gaps"><a class="header" href="#image-format-gaps">Image format gaps</a></h2>
+<ul>
+<li>Raw images and native EnCase E01/S01 (multi-segment <code>.E01..E99</code>, <code>.EAA..EZZ</code>,
+<code>.FAA..ZZZ</code>) are supported directly; <code>relift scan evidence.E01</code> works without
+conversion. <code>.Ex01</code> (EWF2) and <code>.L01</code> (logical evidence) are rejected with an
+actionable message rather than scanned raw.</li>
+<li>VHD/VHDX, VMDK, QCOW/QCOW2, VDI, E01/S01, AFF4, DMG/UDIF, and Parallels
+HDD/HDS are integrated with <code>scan</code> through the virtual-disk source; Ex01
+(EWF2) and L01 must still be converted to raw before scanning.</li>
+<li>Imaging can resume from a versioned JSONL checkpoint map at durable prefix
+boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
+after interruption. Unreadable sectors are retried, still-bad ranges are
+re-read with <code>--retry-passes</code>, and a ddrescue-compatible mapfile can be
+exported. <code>relift image --rescue</code> adds the full copy → trim → sweep → scrape →
+retry state machine and imports existing ddrescue/Relift mapfiles.</li>
+</ul>
+<h2 id="platform-gaps"><a class="header" href="#platform-gaps">Platform gaps</a></h2>
+<ul>
+<li>Windows: raw physical disk enumeration requires elevation. Non-elevated
+sessions list drive letters only with an honest warning. If a raw device can
+be opened but the OS does not return a stable device identifier, scanning is
+refused because later resume/recovery cannot safely re-identify that source.</li>
+<li>Windows ARM64: no build or runtime testing yet.</li>
+<li>macOS: raw-device destination safety fails closed with imaging advice; macOS
+raw paths are untested.</li>
+<li>Linux: raw device access may require root. Destination separation resolves
+partition, stacked-device, and NVMe namespace ancestry through sysfs; virtual
+destinations whose physical backing cannot be proven are refused. Btrfs
+destinations are refused because mount metadata does not establish every
+device in a multi-device filesystem. No io_uring or <code>O_DIRECT</code> path.</li>
+<li>GUI bundles are unsigned: no Authenticode certificate, Apple Developer ID or
+notarization credentials are configured.</li>
+</ul>
+<h2 id="validation-gaps"><a class="header" href="#validation-gaps">Validation gaps</a></h2>
+<ul>
+<li>A full <code>npm audit</code> on 2026-11-28 reported no known vulnerabilities. The
+2026-11-15 audit had reported a low-severity advisory in the development-only
+transitive <code>deepmerge</code> dependency; the current lockfile tree no longer reports
+it.</li>
+<li>Recovery and imaging now walk canonical destination paths from the volume
+root with no-follow directory opens, retain directory handles, and create
+output relative to those handles. This blocks traversal through symlinked or
+replaced destination ancestors after validation. Linux and macOS finalization
+use no-replace rename; Windows uses a no-overwrite move while destination
+directory handles remain open. A local process with write access can still
+modify output data or cause denial of service, and recovery files are visible
+under their final names while being written.</li>
+<li>Windows removes failed recovery outputs relative to the open parent handle
+instead of moving them to <code>.partial</code>; Linux and macOS retain failed outputs
+under collision-safe <code>.partial</code> names when possible.</li>
+<li><strong>Synthetic validation corpus</strong>: <code>relift-testkit::validation</code> provides labeled
+synthetic fixtures modeling real-world failure modes (zeroed FAT chains,
+partial cluster overwrite, TRIM-like zeroing) with independent ground truth.
+<code>validation_corpus_precision_and_recall</code> measures precision and recall against
+these fixtures and asserts that any file marked <code>Recovered</code> has byte-exact
+output. This is a regression guard, not a real-media claim.</li>
+<li>No real NTFS/ext4 volumes available locally. All validation so far is against
+deterministic synthetic fixtures (FAT32, exFAT, NTFS, ext4) with SHA-256 byte
+comparison.</li>
+<li>Cross-platform CI builds and runs the synthetic test suite on macOS. This
+Windows development host cannot exercise macOS raw-device behavior, and no
+raw physical media has been validated on any platform.</li>
+<li>Public test images or real-volume validation still needed before claiming
+real-media recovery.</li>
+<li><code>cargo-fuzz</code> harnesses for the signature carver and filesystem probes are checked in under <code>fuzz/</code>, and CI runs bounded fuzz executions on Linux runners (nightly + clang). Local Windows execution is blocked because the clang/libFuzzer runtime DLL is not installed on this host; the harnesses compile cleanly. A sustained 24-hour fuzz campaign and crash-minimized corpus remain pending CI execution.</li>
+<li>Code coverage is measured in CI via <code>cargo-tarpaulin</code> and uploaded to Codecov.</li>
+</ul>
+<h2 id="destination-separation"><a class="header" href="#destination-separation">Destination separation</a></h2>
+<ul>
+<li>Raw-device session, report, imaging, and recovery writes are checked against
+physical-disk ancestry where implemented and fail closed when backing cannot
+be established. macOS raw-device destination mapping remains unsupported and
+therefore refuses writes.</li>
+<li>Image-file session, report, image, and recovery outputs are checked against
+the source image's storage volume. Unix compares filesystem device IDs;
+Windows compares volume serials read from open file/directory handles. Checks
+fail closed if the source or destination volume cannot be resolved. GUI
+recovery preflight uses the currently opened image identity before creating
+its destination. Reports reopen and verify the recorded image before writing.</li>
+<li>The image-file check does not determine whether different volumes share one
+physical disk, and no physical-device workflow has been validated on real
+media. Cross-platform runtime coverage for these checks remains needed.</li>
+</ul>
+<h2 id="interface-gaps"><a class="header" href="#interface-gaps">Interface gaps</a></h2>
+<ul>
+<li>No TUI. The CLI, Tauri desktop GUI, and the read-only local HTTP API
+(<code>relift serve</code>) are the supported interfaces.</li>
+<li>GUI candidate results use keyset pagination with a 100-row page and a
+250-candidate backend heap cap. Search, type/confidence filters, and all
+supported sort columns apply globally; bulk selections use compact query
+rules, streamed summaries, and IDs only for manual additions/exclusions. A
+generated 500,000-row Criterion run measured 585 ms for a global page query
+and 542 ms for a global selection summary on this Windows host. Each operation
+still scans the full JSONL session; process RSS, full GUI response time, and
+memory for large sets of manual exceptions have not been measured. See
+<a href="../TEST_RESULTS.html"><code>TEST_RESULTS.md</code></a> for the benchmark setup and limits.</li>
+<li>The GUI exposes stop/cancel but not live pause/resume for scans; checkpoint
+resume is CLI-only via <code>relift scan --resume</code>.</li>
+<li>The GUI does not export JSON/CSV/HTML reports; use <code>relift report</code> on the
+session directory, or <code>relift serve</code> to expose the session over a local
+read-only HTTP API. <code>relift serve</code> now includes an embedded single-file web UI
+at <code>GET /</code> (no network assets, no telemetry), HTTP <code>Range</code> request support on
+<code>GET /candidates/:id/content</code> and <code>GET /raw?path=</code>, <code>HEAD</code> method support,
+per-connection threading, and <code>Content-Type</code> sniffing that serves recovered
+HTML/JS as <code>text/plain</code> to prevent active-content execution in the local API
+origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session</code>,
+<code>GET /candidates[?limit=&amp;cursor=&amp;q=&amp;state=&amp;min_confidence=&amp;sort=&amp;order=]</code>,
+<code>GET /candidates/:id</code>, <code>GET /candidates/:id/content</code>, <code>GET /raw?path=</code>,
+<code>GET /preview?path=&amp;max_bytes=</code>, <code>GET /evtx?source=&amp;offset=&amp;length=</code>,
+<code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.</li>
+</ul>
+<h2 id="recently-closed-gaps"><a class="header" href="#recently-closed-gaps">Recently closed gaps</a></h2>
+<p>The following capabilities were added since the last gap report and are
+unit/fixture tested:</p>
+<ul>
+<li><strong>Windows artifact parsing</strong> (<code>relift win-artifacts</code>, <code>relift evtx</code>):
+EVTX event logs, <code>.lnk</code> shortcuts, <code>$Recycle.Bin $I</code>, <code>$UsnJrnl</code>,
+prefetch, Amcache, registry hive headers.</li>
+<li><strong>YARA scanning</strong> (<code>relift yara</code>): embedded DFIR rules tuned for recovery
+triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
+archives, browser cookies, Windows artifacts).</li>
+<li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
+thumbnails, text, PDF info, video/audio head, hex dump.</li>
+<li><strong>Browser forensics</strong> (<code>relift browser</code>): Chrome/Edge/Firefox history,
+cookies, downloads from SQLite databases, including carved/recovered ones.</li>
+<li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
+<li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
+merge sessions deduplicating by content hash; diff by path+offset.</li>
+<li><strong>NTFS LZNT1 compression</strong> (<code>crates/relift-core/src/lznt1.rs</code>): variable-width
+phrase offsets, bounded decompressor, compression-unit grouping from 16-cluster
+runs, decompressing recovery writer. Fixture-validated end-to-end recovery of
+an 8 KiB zero file stored in two 4096-byte LZNT1 chunks.</li>
+<li><strong>FAT first-character recovery + FAT2 fallback</strong>: deleted 8.3 first byte
+reconstructed from LFN checksum; secondary FAT copy used as fallback chain
+evidence; allocation bitmap ORs both FAT copies.</li>
+<li><strong>Partition repair plan</strong> (<code>plan_partition_repair</code>): read-only GPT header/entry
+restoration, protective MBR repair, overlap and out-of-bounds reports with
+SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --repair-plan</code>.</li>
+<li><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
+<code>GET /</code>, Range requests on content endpoints, <code>HEAD</code> support, per-connection
+threading, safe content types.</li>
+<li><strong>Expanded carving</strong>: 251 validator-gated formats plus custom carvers,
+foremost-style signature DB import/export, and recursive container carving.</li>
+</ul>
+<h2 id="release-gaps"><a class="header" href="#release-gaps">Release gaps</a></h2>
+<ul>
+<li>The v1.0.0 release is unsigned and not notarized. Its tag says <code>1.0.0</code>, while
+bundled application metadata and asset filenames still say <code>0.1.0</code>.</li>
+<li>The release workflow now verifies that source version files agree with each
+other and with the release tag, refuses branch-triggered release builds, and
+blocks overwriting a published release. The source-to-release version choice
+remains an owner decision. Future checksum generation waits for both SBOMs
+and covers all 14 payload assets (12 binaries and two SBOMs), then attaches
+the checksum manifest; v1.0.0 remains unchanged.</li>
+<li>Release artifact generation is now gated on format/lint, workspace tests,
+frontend checks, production build, and a full npm audit. This workflow change
+has been exercised locally at the component level but has not yet run on
+GitHub Actions.</li>
+<li>Package-manager manifests are maintained under <code>packaging/</code> for Homebrew,
+winget, Scoop, AUR (PKGBUILD and PKGBUILD-bin), Flatpak, Snap, Chocolatey,
+and Nix (default.nix and flake.nix). No package-manager submission has been
+accepted: Homebrew, Scoop, and Flathub PRs are closed unmerged; winget remains
+open but unmerged with validation and CLA blockers; AUR and Snap have not been
+submitted. See <a href="../../SUBMISSION_GUIDE.html"><code>../../SUBMISSION_GUIDE.md</code></a>.</li>
+<li>Linux ARM64 is cross-compiled for the CLI only; GUI bundles are x86_64.</li>
+</ul>
+<h2 id="deliberate-exclusions-not-bugs"><a class="header" href="#deliberate-exclusions-not-bugs">Deliberate exclusions (not bugs)</a></h2>
+<ul>
+<li>No simulated or mock results; every fixture-validated recovery is compared
+byte-for-byte with SHA-256.</li>
+<li>Legacy screenshot/video assets remain unverified under <code>docs/assets/</code> and are
+not used in the README. A separate real-app capture set using only synthetic
+data is documented at <code>docs/assets/demo/verified-2026-11-28/</code>.</li>
+<li>No telemetry; default offline.</li>
+<li>Unsupported filesystems are identified and reported, never silently claimed.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="VERIFICATION.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="VERIFICATION.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr.min.js"></script>
+        <script src="mark.min.js"></script>
+        <script src="searcher.js"></script>
+
+        <script src="clipboard.min.js"></script>
+        <script src="highlight.js"></script>
+        <script src="book.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+    </div>
+    </body>
+</html>
