@@ -94,10 +94,7 @@ pub fn scan(source: &dyn ReadOnlySource) -> Result<WinArtifactScanResult> {
             push(
                 ArtifactKind::RecycleBinI,
                 offset,
-                fields
-                    .get("size")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
+                fields.get("size").and_then(Value::as_u64).unwrap_or(0),
                 fields,
             );
         }
@@ -189,7 +186,6 @@ where
     }
     Ok(())
 }
-
 
 fn kind_label(kind: &ArtifactKind) -> String {
     match kind {
@@ -296,7 +292,9 @@ fn try_decode_item(bytes: &[u8]) -> Option<String> {
             while end < bytes.len() && bytes[end] != 0 {
                 end += 1;
             }
-            return String::from_utf8_lossy(&bytes[start..end]).to_string().into();
+            return String::from_utf8_lossy(&bytes[start..end])
+                .to_string()
+                .into();
         }
     }
     None
@@ -371,7 +369,11 @@ mod tests {
         let src = crate::source::BufferSource::new(hdr);
         let fields = parse_recycle_bin_i(&src, 0).unwrap();
         assert_eq!(fields.get("size").and_then(Value::as_u64), Some(100));
-        assert!(fields.get("original_path").and_then(Value::as_str).unwrap().contains("secret.docx"));
+        assert!(fields
+            .get("original_path")
+            .and_then(Value::as_str)
+            .unwrap()
+            .contains("secret.docx"));
     }
 
     #[test]

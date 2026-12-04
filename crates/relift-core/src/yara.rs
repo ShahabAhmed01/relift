@@ -205,8 +205,12 @@ pub fn compile_rules(extra_files: &[&Path]) -> Result<yara_x::Rules> {
         .add_source(DEFAULT_RULES)
         .map_err(|e| Error::Other(format!("default yara rules failed: {e}")))?;
     for path in extra_files {
-        let src = fs::read_to_string(path)
-            .map_err(|e| Error::Other(format!("could not read yara rule file {}: {e}", path.display())))?;
+        let src = fs::read_to_string(path).map_err(|e| {
+            Error::Other(format!(
+                "could not read yara rule file {}: {e}",
+                path.display()
+            ))
+        })?;
         compiler
             .add_source(src.as_str())
             .map_err(|e| Error::Other(format!("yara rule file {} failed: {e}", path.display())))?;
@@ -259,13 +263,11 @@ mod tests {
     #[test]
     fn default_rules_compile_and_match() {
         let rules = compile_rules(&[]).unwrap();
-        let note = b"This is a README_DECRYPT file. your files have been encrypted. decrypt_ now. .locked";
+        let note =
+            b"This is a README_DECRYPT file. your files have been encrypted. decrypt_ now. .locked";
         let res = scan_bytes(&rules, note, 10).unwrap();
         assert!(!res.matches.is_empty(), "expected ransomware note matches");
-        assert!(res
-            .matches
-            .iter()
-            .any(|m| m.rule == "ransomware_note"));
+        assert!(res.matches.iter().any(|m| m.rule == "ransomware_note"));
     }
 
     #[test]

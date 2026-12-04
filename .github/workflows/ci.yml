@@ -2,9 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +22,7 @@ jobs:
   fmt:
     name: rustfmt check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -22,67 +31,155 @@ jobs:
       - run: cargo fmt --all -- --check
 
   clippy:
-    name: clippy lints
+    name: Clippy and Rust documentation
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config build-essential
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Build Rust API documentation
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   test:
-    name: run tests
-    runs-on: ubuntu-latest
+    name: Tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux stable
+            os: ubuntu-latest
+            toolchain: stable
+          - name: Windows stable
+            os: windows-latest
+            toolchain: stable
+          - name: macOS stable
+            os: macos-latest
+            toolchain: stable
+          - name: Linux MSRV 1.90
+            os: ubuntu-latest
+            toolchain: "1.90.0"
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config build-essential
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace --all-targets
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/relift-gui/package-lock.json
+      - name: Build frontend assets required by Tauri
+        working-directory: crates/relift-gui
+        run: |
+          npm ci
+          npm run build
+      - run: cargo test --workspace --all-targets --locked
+
+  frontend:
+    name: Frontend checks and dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/relift-gui/package-lock.json
+      - name: Install exact locked dependencies
+        working-directory: crates/relift-gui
+        run: npm ci
+      - name: Type-check Svelte and TypeScript
+        working-directory: crates/relift-gui
+        run: npm run check
+      - name: Build production frontend
+        working-directory: crates/relift-gui
+        run: npm run build
+      - name: Audit JavaScript dependencies
+        working-directory: crates/relift-gui
+        run: npm audit --audit-level=low
 
   coverage:
-    name: code coverage
+    name: Code coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config build-essential
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+      - name: Build frontend assets required by Tauri
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/relift-gui/package-lock.json
+      - name: Install frontend dependencies and build
+        working-directory: crates/relift-gui
+        run: |
+          npm ci
+          npm run build
       - name: Install cargo-tarpaulin
         uses: actions-rs/cargo-install@v1
         with:
           crate: cargo-tarpaulin
       - name: Generate coverage report
-        run: cargo tarpaulin --workspace --all-targets --out Xml
+        run: cargo tarpaulin --workspace --all-targets --locked --out Xml
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
         with:
           file: ./coverage.xml
           fail_ci_if_error: false
 
-  build-release:
-    name: build release binaries
-    needs: [test]
-    runs-on: ubuntu-latest
+  build-cli:
+    name: Release CLI (${{ matrix.platform }})
+    needs: [test, clippy, frontend]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: relift
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: relift.exe
+          - platform: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            binary: relift
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --workspace -p relift-cli
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked -p relift-cli --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
-          name: relift-linux
-          path: target/release/relift
-
-  build-windows:
-    name: build windows binary
-    needs: [test]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-      - run: cargo build --release --workspace -p relift-cli --target x86_64-pc-windows-msvc
-      - uses: actions/upload-artifact@v4
-        with:
-          name: relift-windows
-          path: target/x86_64-pc-windows-msvc/release/relift.exe
+          name: relift-${{ matrix.platform }}
+          path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          if-no-files-found: error

@@ -682,21 +682,40 @@ relift win-artifacts <SOURCE> [OPTIONS]
 
 ### `relift serve`
 
-Serve a local, read-only HTTP API over a recovery session directory. Binds to
-`127.0.0.1` by default and never writes to the evidence.
+Serve a local, read-only HTTP API and embedded web UI over a recovery session
+directory. Binds to `127.0.0.1` by default and never writes to the evidence.
 
 ```
 relift serve --session <DIR> [--listen <ADDR>]
 ```
 
-Endpoints: `GET /`, `GET /session`, `GET /candidates[?limit=&cursor=]`,
-`GET /candidates/:id`, `GET /preview?path=&max_bytes=`,
+Endpoints: `GET /` (embedded web UI), `GET /api` (API index), `GET /session`,
+`GET /candidates[?limit=&cursor=&q=&state=&min_confidence=&sort=&order=]`,
+`GET /candidates/:id`, `GET /candidates/:id/content` (HTTP Range supported),
+`GET /raw?path=` (HTTP Range supported), `GET /preview?path=&max_bytes=`,
 `GET /evtx?source=&offset=&length=`, `GET /yara?source=&rule_file=&max_matches=`.
+`HEAD` is supported on all GET routes. Recovered HTML/JS is served as
+`text/plain` to prevent active-content execution in the local API origin.
 
 | Option | Description |
 |--------|-------------|
 | `--session <DIR>` | Session directory to expose (defaults to `./session`) |
 | `--listen <ADDR>` | Bind address (default: `127.0.0.1:8765`) |
+
+### `relift partitions`
+
+Read or plan-repair a partition table. Nothing is ever written to the source.
+
+```
+relift partitions <SOURCE> [--probe] [--repair-plan] [--json]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | Disk image path or raw device |
+| `--probe` | Also probe filesystem on each partition |
+| `--repair-plan` | Compute a read-only repair plan (GPT headers, entries, protective MBR, overlaps) with SHA-256 hashes per proposed byte range |
+| `--json` | Emit machine-readable JSON on stdout |
 
 ### `relift session-merge`
 

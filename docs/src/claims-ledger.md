@@ -41,6 +41,9 @@ retracted or corrected when the code or tests no longer support it.
 | R7 | NTFS `$I30` directory-index slack recovery | Deleted directory entries surviving in index block slack space are recovered via `$FILE_NAME` attributes | unit-tested | `crates/relift-core/src/fs/ntfs.rs` (tests `i30_slack_recovers_deleted_directory_entries`, `i30_slack_records_deleted_entry_without_name`, `i30_slack_recover_from_raw_bytes`) | Yes |
 | R8 | NTFS unavailable bitmap reports `unknown` | Unit test: `bitmap_unavailable_reports_unknown` | unit-tested | `crates/relift-core/src/fs/ntfs.rs` | Yes |
 | R9 | Sparse file holes and unwritten extents keep byte offsets | End-to-end test: `recovers_ext4_fixture_bytes` checks `sparse.bin` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
+| R10 | NTFS LZNT1-compressed deleted files are decompressed to original bytes | End-to-end test: `recovers_ntfs_compressed_bytes` recovers an 8 KiB zero file stored in two LZNT1 chunks | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs`, `crates/relift-core/src/lznt1.rs` | Yes |
+| R11 | FAT deleted 8.3 first character is reconstructed from LFN checksum | Unit test: `first_short_byte_is_reconstructed_from_checksum`, `deleted_lfn_and_first_character_are_recovered_together` | unit-tested | `crates/relift-core/src/fs/fat.rs` | Yes |
+| R12 | FAT chain reconstruction falls back to FAT2 when FAT1 clusters are zeroed | Unit test: `deleted_chain_is_recovered_from_the_secondary_fat` | unit-tested | `crates/relift-core/src/fs/fat.rs` | Yes |
 
 ## Carving claims
 
@@ -86,7 +89,25 @@ retracted or corrected when the code or tests no longer support it.
 | I2 | Image SHA-256 verified by re-read | Unit test: `image_roundtrip_and_manifest` | unit-tested | `crates/relift-core/src/imaging.rs` | Yes |
 | I3 | Interrupted imaging resumes from a durable prefix checkpoint | Synthetic tests cover cancellation, torn map tail, changed source bytes, partial-image tampering, source/output hard-link refusal, and manifest finalization after rename | unit-tested | `crates/relift-core/src/imaging.rs` | Yes |
 
+## Interface claims
+
+| ID | Claim | Evidence | Level | Location | Verified |
+|----|-------|----------|-------|----------|----------|
+| I4 | `relift serve` embedded web UI at `GET /` is a single-file HTML page with no network assets | `include_str!("webui.html")` served on `/`; unit tests check content types | unit-tested | `crates/relift-cli/src/main.rs`, `crates/relift-cli/src/webui.html` | Yes |
+| I5 | `relift serve` supports HTTP `Range` requests on `candidates/:id/content` and `raw?path=` | `resolve_byte_range` parses `bytes=start-end`, `bytes=start-`, `bytes=-N`; unit-tested | unit-tested | `crates/relift-cli/src/main.rs` | Yes |
+| I6 | Recovered HTML/JS is served as `text/plain` in the local API origin | `content_type_for_format("html")` returns `text/plain`; unit-tested | unit-tested | `crates/relift-cli/src/main.rs` | Yes |
+
+## Partition repair claims
+
+| ID | Claim | Evidence | Level | Location | Verified |
+|----|-------|----------|-------|----------|----------|
+| P1 | `plan_partition_repair` is read-only: never opens the source for writing | `read_only: true` always set; all reads via `ReadOnlySource` | unit-tested | `crates/relift-core/src/partitions.rs` | Yes |
+| P2 | `plan_partition_repair` proposes GPT backup header restoration from valid primary | Unit test: `plan_partition_repair_is_read_only_and_covers_gpt_backup` | unit-tested | `crates/relift-core/src/partitions.rs` | Yes |
+| P3 | `plan_partition_repair` reports overlapping MBR partitions | Unit test: `plan_partition_repair_reports_overlapping_mbr_partitions` | unit-tested | `crates/relift-core/src/partitions.rs` | Yes |
+| P4 | Every proposed repair byte range carries a SHA-256 hash | `proposed_action` computes `hash_bytes_with(HashAlgorithm::Sha256, proposed)` | unit-tested | `crates/relift-core/src/partitions.rs` | Yes |
+
 ## Not yet implemented (documented as gaps)
+
 
 | ID | Claim | Status | Location |
 |---|---|---|---|

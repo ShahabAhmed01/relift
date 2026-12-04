@@ -5,6 +5,16 @@ deliberate, and tracked.
 
 ## Filesystem parsing gaps
 
+### FAT12/16/32
+
+- Deleted 8.3 first character (`0xE5`) is reconstructed from the LFN checksum
+  when an associated LFN entry is present. The checksum is brute-forced against
+  all 256 byte values; printable matches are preferred. Recovery is noted in
+  candidate confidence reasons.
+- FAT2 (secondary FAT copy) is read as fallback chain evidence when FAT1
+  clusters are zeroed or missing. Allocation bitmap treats a cluster as
+  allocated when either FAT copy marks it allocated.
+
 ### NTFS
 - `$ATTRIBUTE_LIST`: multi-attribute records are followed (bounded to 64
   references per base record); unnamed `$DATA`, named `$DATA`, and resident
@@ -17,8 +27,11 @@ deliberate, and tracked.
   block slack space are recovered via `$FILE_NAME` attributes found between
   valid entries or in unused index-block tails. Reported as candidates with
   `Partial` confidence.
-- Compression (LZ77) and EFS: not decoded; reported as unsupported when
-  encountered.
+- Compression (LZNT1) is decoded for NTFS compressed files. Compression units
+  are grouped from 16-cluster runs, LZNT1-decompressed on read, and written out
+  as decompressed bytes during recovery. End-to-end byte-verified test exists
+  (`recovers_ntfs_compressed_bytes`).
+- EFS: not decrypted; reported as unsupported when encountered.
 - `$UsnJrnl`: journal not replayed.
 - `$I30` directory-index slack is recovered by the dedicated scanner (see
   above).
@@ -102,7 +115,12 @@ deliberate, and tracked.
 - `relift partitions-scan --deep --session DIR` deep-scans each signature-found
   partition range into its own `{session}/lost-NN` sub-session, exactly like
   `relift scan --offset/--length`. With `--carve` it also carves each range.
-  Table repair remains out of scope (no in-place writes).
+- `relift partitions --repair-plan` computes a read-only partition-table repair
+  plan (GPT primary/backup header restoration, GPT entry array restoration,
+  protective MBR repair, overlap and out-of-bounds reports) and emits SHA-256
+  hashes for every proposed byte range. Nothing is written to the source; an
+  external tool must apply any proposed changes. See `plan_partition_repair`
+  for the core API.
 
 ## Timeline gaps
 
@@ -222,7 +240,16 @@ deliberate, and tracked.
   resume is CLI-only via `relift scan --resume`.
 - The GUI does not export JSON/CSV/HTML reports; use `relift report` on the
   session directory, or `relift serve` to expose the session over a local
-  read-only HTTP API (`/session`, `/candidates`, `/preview`, `/evtx`, `/yara`).
+  read-only HTTP API. `relift serve` now includes an embedded single-file web UI
+  at `GET /` (no network assets, no telemetry), HTTP `Range` request support on
+  `GET /candidates/:id/content` and `GET /raw?path=`, `HEAD` method support,
+  per-connection threading, and `Content-Type` sniffing that serves recovered
+  HTML/JS as `text/plain` to prevent active-content execution in the local API
+  origin. Endpoints: `GET /`, `GET /api`, `GET /session`,
+  `GET /candidates[?limit=&cursor=&q=&state=&min_confidence=&sort=&order=]`,
+  `GET /candidates/:id`, `GET /candidates/:id/content`, `GET /raw?path=`,
+  `GET /preview?path=&max_bytes=`, `GET /evtx?source=&offset=&length=`,
+  `GET /yara?source=&rule_file=&max_matches=`.
 
 ## Recently closed gaps
 
@@ -242,6 +269,20 @@ unit/fixture tested:
 - **Local HTTP API** (`relift serve`): read-only JSON API over a session.
 - **Session merge & diff** (`relift session-merge`, `relift session-diff`):
   merge sessions deduplicating by content hash; diff by path+offset.
+- **NTFS LZNT1 compression** (`crates/relift-core/src/lznt1.rs`): variable-width
+  phrase offsets, bounded decompressor, compression-unit grouping from 16-cluster
+  runs, decompressing recovery writer. Fixture-validated end-to-end recovery of
+  an 8 KiB zero file stored in two 4096-byte LZNT1 chunks.
+- **FAT first-character recovery + FAT2 fallback**: deleted 8.3 first byte
+  reconstructed from LFN checksum; secondary FAT copy used as fallback chain
+  evidence; allocation bitmap ORs both FAT copies.
+- **Partition repair plan** (`plan_partition_repair`): read-only GPT header/entry
+  restoration, protective MBR repair, overlap and out-of-bounds reports with
+  SHA-256 hashes for every proposed byte range. CLI: `relift partitions
+  --repair-plan`.
+- **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
+  `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
+  threading, safe content types.
 - **Expanded carving**: 251 validator-gated formats plus custom carvers,
   foremost-style signature DB import/export, and recursive container carving.
 

@@ -281,29 +281,42 @@ struct Fat {
 }
 
 impl Fat {
-    fn read(src: &dyn ReadOnlySource, volume: &VolumeRef, boot: &FatBoot) -> Result<Self> {
+    /// Read one FAT copy. `copy` 0 is the primary allocation table, 1 is the
+    /// first backup copy (FAT2). Reading a specific copy lets the scanner use
+    /// FAT2 as evidence when FAT1 has been damaged or zeroed on delete.
+    fn read_copy(
+        src: &dyn ReadOnlySource,
+        volume: &VolumeRef,
+        boot: &FatBoot,
+        copy: u32,
+    ) -> Result<Self> {
         let fat_bytes = boot.fat_size_sectors as u64 * boot.bytes_per_sector as u64;
-        let root = volume.offset.checked_add(boot.fat_offset);
-        let Some(root) = root else {
-            return Err(Error::Corrupt("FAT offset overflow".into()));
-        };
-        let bytes = match src.read_vec(root, fat_bytes) {
-            Ok(b) => b,
-            Err(first) => {
-                if boot.num_fats >= 2 {
-                    let second = root
-                        .checked_add(fat_bytes)
-                        .ok_or_else(|| Error::Corrupt("FAT copy offset overflow".into()))?;
-                    src.read_vec(second, fat_bytes).map_err(|_| first)?
-                } else {
-                    return Err(first);
-                }
-            }
-        };
+        let relative = boot
+            .fat_offset
+            .checked_add(copy as u64 * fat_bytes)
+            .ok_or_else(|| Error::Corrupt("FAT copy offset overflow".into()))?;
+        let absolute = volume
+            .offset
+            .checked_add(relative)
+            .ok_or_else(|| Error::Corrupt("FAT offset overflow".into()))?;
+        let bytes = src.read_vec(absolute, fat_bytes)?;
         Ok(Self {
             bytes,
             kind: boot.fat_type,
         })
+    }
+
+    fn read(src: &dyn ReadOnlySource, volume: &VolumeRef, boot: &FatBoot) -> Result<Self> {
+        Self::read_copy(src, volume, boot, 0)
+    }
+
+    /// Best-effort backup FAT. A missing or unreadable FAT2 is not an error:
+    /// it only means chain reconstruction has one fewer source of evidence.
+    fn read_backup(src: &dyn ReadOnlySource, volume: &VolumeRef, boot: &FatBoot) -> Option<Self> {
+        if boot.num_fats < 2 {
+            return None;
+        }
+        Self::read_copy(src, volume, boot, 1).ok()
     }
 
     fn entry(&self, cluster: u32) -> Option<u32> {
@@ -428,6 +441,7 @@ struct DirEntry {
     deleted: bool,
     lfn_checksum_ok: bool,
     first_char_lost: bool,
+    first_char_recovered: bool,
     raw_offset: usize,
 }
 
@@ -446,6 +460,28 @@ fn lfn_checksum(short: &[u8]) -> u8 {
         sum = sum.rotate_right(1).wrapping_add(*b);
     }
     sum
+}
+
+/// Recover the first byte of a deleted 8.3 name from the LFN checksum.
+///
+/// Deleting a FAT directory entry overwrites the first byte of the short name
+/// with `0xE5`, but every associated LFN entry still stores the checksum of the
+/// original 11-byte short name. Trying all 256 candidates and matching that
+/// checksum restores the character exactly (the checksum is 8-bit, so a
+/// collision is possible; printable candidates are preferred).
+fn recover_first_short_byte(raw: &[u8; 11], checksum: u8) -> Option<u8> {
+    let mut fallback = None;
+    for candidate in 0u8..=0xFF {
+        let mut probe = *raw;
+        probe[0] = candidate;
+        if lfn_checksum(&probe) == checksum {
+            if (0x20..0x7F).contains(&candidate) {
+                return Some(candidate);
+            }
+            fallback.get_or_insert(candidate);
+        }
+    }
+    fallback
 }
 
 fn parse_short_name(raw: &[u8]) -> (String, bool) {
@@ -521,7 +557,21 @@ fn parse_dir_entries(data: &[u8], base: u64) -> Vec<DirEntry> {
             continue;
         }
         let deleted = e[0] == 0xE5;
-        let (short_name, first_char_lost) = parse_short_name(&e[0..11]);
+        let mut raw_short = [0u8; 11];
+        raw_short.copy_from_slice(&e[0..11]);
+        let (mut short_name, mut first_char_lost) = parse_short_name(&raw_short);
+        let mut first_char_recovered = false;
+        if deleted && first_char_lost {
+            if let Some(checksum) = pending_lfn_checksum {
+                if let Some(original) = recover_first_short_byte(&raw_short, checksum) {
+                    raw_short[0] = original;
+                    let (repaired, lost) = parse_short_name(&raw_short);
+                    short_name = repaired;
+                    first_char_lost = lost;
+                    first_char_recovered = !lost;
+                }
+            }
+        }
         if short_name.is_empty() || short_name == "." || short_name == ".." {
             lfn.clear();
             pending_lfn_checksum = None;
@@ -556,6 +606,7 @@ fn parse_dir_entries(data: &[u8], base: u64) -> Vec<DirEntry> {
             deleted,
             lfn_checksum_ok: checksum_ok,
             first_char_lost,
+            first_char_recovered,
             raw_offset: (base + i as u64) as usize,
         });
         lfn.clear();
@@ -570,6 +621,7 @@ struct FatScan<'a> {
     volume: &'a VolumeRef,
     boot: FatBoot,
     fat: Fat,
+    fat2: Option<Fat>,
     options: &'a FsScanOptions,
     sink: &'a mut dyn CandidateSink,
     summary: FsSummary,
@@ -577,9 +629,26 @@ struct FatScan<'a> {
 }
 
 impl<'a> FatScan<'a> {
+    /// Follow a cluster chain using FAT1, then prefer FAT2 when the primary
+    /// copy stops early. A stale FAT2 is exactly what remains after some
+    /// delete/format paths, so it can still describe the deleted chain.
+    fn chain_for(&self, start: u32, needed: u64) -> (Vec<u32>, bool, &'static str, bool) {
+        let (clusters, exact, reason) = follow_chain(&self.fat, &self.boot, start, needed);
+        let Some(backup) = &self.fat2 else {
+            return (clusters, exact, reason, false);
+        };
+        let (alt, alt_exact, alt_reason) = follow_chain(backup, &self.boot, start, needed);
+        let prefer =
+            alt.len() > clusters.len() || (alt_exact && !exact && alt.len() == clusters.len());
+        if prefer {
+            (alt, alt_exact, alt_reason, true)
+        } else {
+            (clusters, exact, reason, false)
+        }
+    }
+
     fn read_chain(&self, start: u32) -> Result<Vec<u8>> {
-        let (clusters, _exact, _reason) =
-            follow_chain(&self.fat, &self.boot, start, MAX_CHAIN_CLUSTERS);
+        let (clusters, _exact, _reason, _) = self.chain_for(start, MAX_CHAIN_CLUSTERS);
         let mut out = Vec::new();
         for c in clusters {
             let Some(rel) = self.boot.cluster_offset(c) else {
@@ -798,8 +867,12 @@ impl<'a> FatScan<'a> {
             complete = false;
             reasons.push("first cluster is outside the volume".into());
         } else {
-            let (mut clusters, chain_exact, chain_reason) =
-                follow_chain(&self.fat, &self.boot, entry.first_cluster, needed);
+            let (mut clusters, chain_exact, chain_reason, from_backup) =
+                self.chain_for(entry.first_cluster, needed);
+            if from_backup {
+                reasons.push("cluster chain recovered from the secondary FAT copy (FAT2)".into());
+                score = score.saturating_add(4);
+            }
             if (clusters.len() as u64) < needed {
                 let (contig, enough) = contiguous_chain(&self.boot, entry.first_cluster, needed);
                 if !contig.is_empty() {
@@ -875,6 +948,13 @@ impl<'a> FatScan<'a> {
                 "first character of the 8.3 name was overwritten by the delete marker".into(),
             );
         }
+        if entry.first_char_recovered {
+            reasons.push(
+                "first character of the deleted 8.3 name reconstructed from the LFN checksum"
+                    .into(),
+            );
+            score = score.saturating_add(2);
+        }
         if entry.first_char_lost && entry.lfn_checksum_ok {
             reasons.push("long filename preserves the original name".into());
         }
@@ -931,14 +1011,23 @@ pub fn allocation_bitmap(
 ) -> Result<Option<(Vec<u8>, u64)>> {
     let boot = FatBoot::parse(src, volume)?;
     let fat = Fat::read(src, volume, &boot)?;
+    let fat2 = Fat::read_backup(src, volume, &boot);
     let cluster_count = boot.cluster_count as usize;
     let mut bitmap = vec![0u8; cluster_count.div_ceil(8)];
     for cluster in 2usize..=cluster_count.saturating_add(1) {
         let bit_index = cluster - 2;
-        if let Some(entry) = fat.entry(cluster as u32) {
-            if !fat.is_free(entry) {
-                bitmap[bit_index / 8] |= 1u8 << (bit_index % 8);
-            }
+        let allocated = |table: &Fat| {
+            table
+                .entry(cluster as u32)
+                .map(|entry| !table.is_free(entry))
+                .unwrap_or(false)
+        };
+        // Treat a cluster as allocated when either FAT copy says so. The
+        // secondary table may still describe a chain that the primary copy
+        // has already released, and marking it allocated keeps the carver
+        // from overwriting that recoverable content.
+        if allocated(&fat) || fat2.as_ref().map(allocated).unwrap_or(false) {
+            bitmap[bit_index / 8] |= 1u8 << (bit_index % 8);
         }
     }
     Ok(Some((bitmap, boot.cluster_size)))
@@ -953,6 +1042,7 @@ pub fn scan(
 ) -> Result<FsSummary> {
     let boot = FatBoot::parse(src, volume)?;
     let fat = Fat::read(src, volume, &boot)?;
+    let fat2 = Fat::read_backup(src, volume, &boot);
     let mut summary = FsSummary::new(boot.fat_type.kind(), boot.volume_label.clone());
     summary.warnings.append(&mut Vec::new());
     let mut scanner = FatScan {
@@ -960,6 +1050,7 @@ pub fn scan(
         volume,
         boot,
         fat,
+        fat2,
         options,
         sink,
         summary,
@@ -990,5 +1081,112 @@ mod tests {
         short[..8].copy_from_slice(b"LONGFILE");
         short[8..].copy_from_slice(b"TXT");
         assert_eq!(lfn_checksum(&short), lfn_checksum(&short));
+    }
+
+    #[test]
+    fn first_short_byte_is_reconstructed_from_checksum() {
+        let mut short = [b' '; 11];
+        short[..8].copy_from_slice(b"PHOTO   ");
+        short[8..].copy_from_slice(b"JPG");
+        let checksum = lfn_checksum(&short);
+        let mut deleted = short;
+        deleted[0] = 0xE5;
+        assert_eq!(recover_first_short_byte(&deleted, checksum), Some(b'P'));
+    }
+
+    fn lfn_entry(order: u8, checksum: u8, text: &str) -> [u8; 32] {
+        let mut entry = [0xFFu8; 32];
+        entry[0] = order;
+        entry[11] = 0x0F;
+        entry[13] = checksum;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut index = 0usize;
+        for (start, count) in [(1usize, 5usize), (14, 6), (28, 2)] {
+            for slot in 0..count {
+                let value = units.get(index).copied().unwrap_or(0);
+                let at = start + slot * 2;
+                entry[at..at + 2].copy_from_slice(&value.to_le_bytes());
+                index += 1;
+            }
+        }
+        entry
+    }
+
+    #[test]
+    fn deleted_lfn_and_first_character_are_recovered_together() {
+        let mut short = [b' '; 11];
+        short[..8].copy_from_slice(b"PHOTO   ");
+        short[8..].copy_from_slice(b"JPG");
+        let checksum = lfn_checksum(&short);
+        let mut data = Vec::new();
+        data.extend_from_slice(&lfn_entry(1, checksum, "Photo.jpg"));
+        let mut deleted = [0u8; 32];
+        deleted[..11].copy_from_slice(&short);
+        deleted[0] = 0xE5;
+        deleted[11] = 0x20;
+        deleted[28..32].copy_from_slice(&4096u32.to_le_bytes());
+        data.extend_from_slice(&deleted);
+
+        let entries = parse_dir_entries(&data, 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Photo.jpg");
+        assert_eq!(entries[0].short_name, "PHOTO.JPG");
+        assert!(entries[0].first_char_recovered);
+        assert!(!entries[0].first_char_lost);
+    }
+
+    #[test]
+    fn deleted_chain_is_recovered_from_the_secondary_fat() {
+        use crate::fs::{scan_metadata, VecSink};
+        use crate::source::BufferSource;
+
+        let fixture = relift_testkit::fat32_image();
+        let deleted = fixture
+            .files
+            .iter()
+            .find(|f| f.deleted && f.chain_retained && f.data.len() > 1024)
+            .expect("a multi-cluster deleted fixture file");
+        let mut bytes = fixture.image().to_vec();
+        let fat1 = relift_testkit::FAT32_RESERVED_SECTORS as usize
+            * relift_testkit::FAT32_BYTES_PER_SECTOR as usize;
+        let clusters = deleted
+            .data
+            .len()
+            .div_ceil(relift_testkit::FAT32_CLUSTER_SIZE as usize) as u32;
+        for i in 0..clusters {
+            let at = fat1 + (deleted.first_cluster + i) as usize * 4;
+            bytes[at..at + 4].fill(0);
+        }
+
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        scan_metadata(&src, &volume, &options, &mut sink).unwrap();
+
+        let candidate = sink
+            .items
+            .iter()
+            .find(|c| c.name == deleted.name())
+            .unwrap_or_else(|| {
+                panic!(
+                    "deleted file not recovered; candidates: {:?}",
+                    sink.items.iter().map(|c| &c.name).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(candidate.size, deleted.data.len() as u64);
+        assert!(
+            candidate
+                .confidence
+                .reasons
+                .iter()
+                .any(|r| r.contains("secondary FAT")),
+            "FAT2 provenance should be recorded: {:?}",
+            candidate.confidence.reasons
+        );
+        assert!(
+            !candidate.data.is_none(),
+            "candidate should carry locatable content"
+        );
     }
 }

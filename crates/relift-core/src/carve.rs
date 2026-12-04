@@ -2411,6 +2411,22 @@ fn candidate_digest(src: &dyn ReadOnlySource, candidate: &Candidate) -> Result<[
             }
         }
         DataLocation::Resident { bytes } => hasher.update(bytes),
+        DataLocation::NtfsCompressed { units } => {
+            for unit in units {
+                hasher.update(unit.logical.to_le_bytes());
+                for segment in &unit.segments {
+                    match segment {
+                        crate::candidate::Segment::Data { offset, length } => {
+                            hasher.update(offset.to_le_bytes());
+                            hasher.update(length.to_le_bytes());
+                        }
+                        crate::candidate::Segment::Zero { length } => {
+                            hasher.update(length.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
         DataLocation::Extracted { path, .. } => hasher.update(path.as_bytes()),
         DataLocation::None => {}
     }

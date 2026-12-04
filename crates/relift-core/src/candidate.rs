@@ -339,6 +339,20 @@ impl Segment {
     }
 }
 
+/// One NTFS compression unit (normally 16 clusters).
+///
+/// The unit's bytes are stored as [`Segment`]s (the compressed bytes are
+/// usually shorter than the unit, so the tail is sparse), and must be
+/// LZNT1-decompressed before they can be written. `logical` is the
+/// uncompressed length the unit represents; `stored` is the number of
+/// compressed bytes physically present.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NtfsCompressedUnit {
+    pub segments: Vec<Segment>,
+    pub stored: u64,
+    pub logical: u64,
+}
+
 /// Where the bytes of a candidate live.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -352,6 +366,8 @@ pub enum DataLocation {
     Segments { segments: Vec<Segment> },
     /// Small file stored inside filesystem metadata (NTFS resident data).
     Resident { bytes: Vec<u8> },
+    /// NTFS `$DATA` compressed with LZNT1, grouped by compression unit.
+    NtfsCompressed { units: Vec<NtfsCompressedUnit> },
     /// A carved byte range.
     Raw { offset: u64, length: u64 },
     /// Bytes decompressed out of a container during recursive carving. `path`
@@ -373,6 +389,10 @@ impl DataLocation {
 
     pub fn resident(bytes: Vec<u8>) -> Self {
         Self::Resident { bytes }
+    }
+
+    pub fn ntfs_compressed(units: Vec<NtfsCompressedUnit>) -> Self {
+        Self::NtfsCompressed { units }
     }
 
     pub fn raw(offset: u64, length: u64) -> Self {
@@ -591,6 +611,9 @@ impl Candidate {
                 .iter()
                 .fold(0u64, |acc, s| acc.saturating_add(s.length())),
             DataLocation::Resident { bytes } => bytes.len() as u64,
+            DataLocation::NtfsCompressed { units } => units
+                .iter()
+                .fold(0u64, |acc, unit| acc.saturating_add(unit.logical)),
             DataLocation::Raw { length, .. } => *length,
             DataLocation::Extracted { length, .. } => *length,
             DataLocation::None => 0,

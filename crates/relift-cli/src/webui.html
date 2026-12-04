@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relift — recovery session</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0f14;
+    --panel: #121821;
+    --panel-2: #17202b;
+    --border: #253042;
+    --text: #dce5f1;
+    --muted: #8fa1b8;
+    --accent: #57c7a4;
+    --accent-2: #6ea8fe;
+    --danger: #ff7b72;
+    --warn: #e3b341;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: radial-gradient(1200px 600px at 10% -10%, #13202b 0%, var(--bg) 55%);
+    color: var(--text); font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 18px 22px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, rgba(18,24,33,.95), rgba(11,15,20,.85));
+    position: sticky; top: 0; z-index: 5; backdrop-filter: blur(8px);
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand h1 { font-size: 20px; margin: 0; letter-spacing: .4px; }
+  .brand span { color: var(--muted); font-size: 12px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border: 1px solid var(--border); border-radius: 999px; color: var(--muted);
+    font-size: 12px; white-space: nowrap;
+  }
+  .badge.ok { color: var(--accent); border-color: #245c4b; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 18px 22px 40px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+  .card .value { font-size: 18px; margin-top: 4px; overflow-wrap: anywhere; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; padding: 12px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+  .toolbar input, .toolbar select, button {
+    background: #0d131b; color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font: inherit;
+  }
+  .toolbar input[type="search"] { flex: 1 1 240px; min-width: 180px; }
+  button { cursor: pointer; }
+  button:hover { border-color: #3a4b64; }
+  button.primary { border-color: #2d6f5d; color: var(--accent); }
+  button:disabled { opacity: .45; cursor: default; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid #1b2431; vertical-align: top; }
+  th { position: sticky; top: 0; background: #101823; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: #141d28; }
+  tbody tr.selected { background: #16242c; outline: 1px solid #2b5a4c inset; }
+  .name { font-weight: 600; }
+  .path { color: var(--muted); font-size: 12px; font-family: var(--mono); overflow-wrap: anywhere; }
+  .num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+  .tag.verified { color: var(--accent); border-color: #245c4b; }
+  .tag.likely { color: var(--accent-2); border-color: #2c4a78; }
+  .tag.partial { color: var(--warn); border-color: #6a5520; }
+  .tag.unverified { color: var(--danger); border-color: #6a2f2a; }
+  .empty, .error { padding: 28px; text-align: center; color: var(--muted); }
+  .error { color: var(--danger); }
+  .pager { display: flex; gap: 12px; align-items: center; justify-content: flex-end; padding: 12px; color: var(--muted); }
+  #detail {
+    position: fixed; inset: 0 0 0 auto; width: min(620px, 100%); background: #0e141c;
+    border-left: 1px solid var(--border); box-shadow: -20px 0 60px rgba(0,0,0,.45);
+    transform: translateX(102%); transition: transform .18s ease; z-index: 20;
+    display: flex; flex-direction: column;
+  }
+  #detail.open { transform: none; }
+  .detail-head { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
+  .detail-head h2 { margin: 0; font-size: 16px; flex: 1; overflow-wrap: anywhere; }
+  .detail-body { padding: 16px; overflow: auto; }
+  dl { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 8px 12px; margin: 0 0 18px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 20px 0 8px; }
+  ul { margin: 0; padding-left: 18px; }
+  li { margin: 3px 0; overflow-wrap: anywhere; }
+  pre {
+    background: #080c11; border: 1px solid #1c2634; border-radius: 10px; padding: 12px;
+    overflow: auto; max-height: 340px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word;
+  }
+  #preview img { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); display: block; }
+  .notice { color: var(--muted); font-size: 12px; }
+  a { color: var(--accent-2); }
+  .mono { font-family: var(--mono); }
+  @media (max-width: 760px) {
+    th:nth-child(4), td:nth-child(4), th:nth-child(7), td:nth-child(7) { display: none; }
+    main { padding: 12px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><h1>Relift</h1><span>local recovery session</span></div>
+  <span class="badge ok" id="ro">read-only</span>
+  <span class="badge" id="src">loading session…</span>
+</header>
+
+<main>
+  <section class="cards" id="cards"></section>
+
+  <section class="panel">
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="Filter by name or path…" autocomplete="off">
+      <select id="state" title="Entry state">
+        <option value="">All states</option>
+        <option value="deleted">Deleted</option>
+        <option value="live">Live</option>
+        <option value="carved">Carved</option>
+      </select>
+      <select id="min" title="Minimum confidence">
+        <option value="">Any confidence</option>
+        <option value="verified">Verified</option>
+        <option value="likely">Likely</option>
+        <option value="partial">Partial</option>
+      </select>
+      <select id="sort" title="Sort order">
+        <option value="id">ID</option>
+        <option value="size">Size</option>
+        <option value="name">Name</option>
+        <option value="confidence">Confidence</option>
+      </select>
+      <select id="limit" title="Rows per page">
+        <option>50</option>
+        <option selected>100</option>
+        <option>250</option>
+        <option>500</option>
+      </select>
+      <button id="refresh">Refresh</button>
+    </div>
+    <div id="table-wrap"><div class="empty">Loading candidates…</div></div>
+    <div class="pager">
+      <span id="count">—</span>
+      <button id="prev" disabled>Previous</button>
+      <button id="next" disabled>Next</button>
+    </div>
+  </section>
+  <p class="notice">
+    This page talks only to the Relift process on this machine. It never writes to the evidence or to the session.
+    The API index is at <a href="/api">/api</a>.
+  </p>
+</main>
+
+<aside id="detail" aria-hidden="true">
+  <div class="detail-head">
+    <h2 id="d-title">Candidate</h2>
+    <button id="d-close" title="Close (Esc)">Close</button>
+  </div>
+  <div class="detail-body" id="d-body"></div>
+</aside>
+
+<script>
+"use strict";
+const $ = (sel) => document.querySelector(sel);
+const state = { cursor: 0, limit: 100, total: 0, selected: null };
+const IMAGE = new Set(["jpg","jpeg","png","gif","bmp","webp","ico","tif","tiff","avif"]);
+const TEXT = new Set(["txt","log","csv","tsv","json","xml","html","htm","md","ini","cfg","yaml","yml","rs","py","js","ts","c","h","cpp","hpp","go","java","cs","sh","ps1","sql","rtf"]);
+const esc = (v) => String(v ?? "");
+
+async function get(url, opts) {
+  const res = await fetch(url, opts);
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}: ${await res.text()}`);
+  return res;
+}
+async function getJson(url) { return (await get(url)).json(); }
+
+function card(label, value) {
+  const wrap = document.createElement("div");
+  wrap.className = "card";
+  const l = document.createElement("div"); l.className = "label"; l.textContent = label;
+  const v = document.createElement("div"); v.className = "value"; v.textContent = value ?? "—";
+  wrap.append(l, v);
+  return wrap;
+}
+
+function bytes(n) {
+  if (n === null || n === undefined) return "—";
+  const units = ["B","KiB","MiB","GiB","TiB"];
+  let v = Number(n), i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 10 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+}
+
+async function loadSession() {
+  try {
+    const s = await getJson("/session");
+    $("#src").textContent = `${s.source?.path ?? "unknown source"} · ${s.source?.size ? bytes(s.source.size) : ""}`;
+    const cards = $("#cards");
+    cards.replaceChildren(
+      card("Candidates", s.summary?.candidates ?? "—"),
+      card("Deleted", s.summary?.deleted ?? "—"),
+      card("Carved", s.summary?.carved ?? "—"),
+      card("Filesystems", (s.filesystems ?? []).map(f => f.kind ?? f).join(", ") || "—"),
+      card("Status", s.status ?? "—")
+    );
+  } catch (err) {
+    $("#src").textContent = "session unavailable";
+    $("#cards").replaceChildren(card("Error", String(err.message || err)));
+  }
+}
+
+function params() {
+  const p = new URLSearchParams({ limit: String(state.limit), cursor: String(state.cursor), brief: "1" });
+  const q = $("#q").value.trim();
+  if (q) p.set("q", q);
+  if ($("#state").value) p.set("state", $("#state").value);
+  if ($("#min").value) p.set("min_confidence", $("#min").value);
+  if ($("#sort").value) p.set("sort", $("#sort").value);
+  return p;
+}
+
+async function loadCandidates() {
+  const wrap = $("#table-wrap");
+  try {
+    const data = await getJson(`/candidates?${params()}`);
+    state.total = data.total;
+    state.cursor = data.start;
+    const box = document.createElement("div");
+    if (!data.candidates.length) {
+      box.className = "empty";
+      box.textContent = "No candidates match these filters.";
+      wrap.replaceChildren(box);
+    } else {
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const hr = document.createElement("tr");
+      for (const h of ["ID","Name","Size","Format","State","Confidence","Method"]) {
+        const th = document.createElement("th"); th.textContent = h; hr.append(th);
+      }
+      thead.append(hr); table.append(thead);
+      const tbody = document.createElement("tbody");
+      for (const c of data.candidates) {
+        const tr = document.createElement("tr");
+        tr.dataset.id = c.id;
+        if (state.selected === c.id) tr.classList.add("selected");
+        tr.addEventListener("click", () => openCandidate(c.id));
+        const id = document.createElement("td"); id.className = "num"; id.textContent = c.id;
+        const name = document.createElement("td");
+        const n = document.createElement("div"); n.className = "name"; n.textContent = c.name;
+        const p = document.createElement("div"); p.className = "path"; p.textContent = c.path || "";
+        name.append(n, p);
+        const size = document.createElement("td"); size.className = "num"; size.textContent = bytes(c.size);
+        const fmt = document.createElement("td"); fmt.textContent = c.format || "—";
+        const st = document.createElement("td"); st.textContent = c.state || "—";
+        const conf = document.createElement("td");
+        const tag = document.createElement("span"); tag.className = `tag ${esc(c.confidence)}`;
+        tag.textContent = c.confidence || "—"; conf.append(tag);
+        const method = document.createElement("td"); method.className = "mono"; method.textContent = c.method || "—";
+        tr.append(id, name, size, fmt, st, conf, method);
+        tbody.append(tr);
+      }
+      table.append(tbody);
+      wrap.replaceChildren(table);
+    }
+    $("#count").textContent = `${data.start + data.returned ? data.start + 1 : 0}–${data.start + data.returned} of ${data.total}`;
+    $("#prev").disabled = data.start <= 0;
+    $("#next").disabled = data.next_cursor === null || data.next_cursor === undefined;
+    $("#next").dataset.cursor = data.next_cursor ?? "";
+  } catch (err) {
+    const box = document.createElement("div");
+    box.className = "error";
+    box.textContent = `Could not load candidates: ${err.message || err}`;
+    wrap.replaceChildren(box);
+  }
+}
+
+async function openCandidate(id) {
+  state.selected = id;
+  document.querySelectorAll("tbody tr").forEach(tr => tr.classList.toggle("selected", Number(tr.dataset.id) === Number(id)));
+  const detail = $("#detail");
+  detail.classList.add("open");
+  detail.setAttribute("aria-hidden", "false");
+  $("#d-title").textContent = `Candidate ${id}`;
+  $("#d-body").replaceChildren(Object.assign(document.createElement("div"), { className: "empty", textContent: "Loading…" }));
+  try {
+    const c = await getJson(`/candidates/${id}`);
+    const body = $("#d-body");
+    body.replaceChildren();
+    $("#d-title").textContent = c.name || `Candidate ${id}`;
+    const dl = document.createElement("dl");
+    const add = (k, v) => {
+      if (v === null || v === undefined || v === "") return;
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = v;
+      dl.append(dt, dd);
+    };
+    add("ID", c.id);
+    add("Path", c.path ? `${c.path}/${c.name}` : c.name);
+    add("Size", bytes(c.size));
+    add("Format", c.format);
+    add("State", c.state);
+    add("Confidence", `${c.confidence?.label ?? c.confidence} (${c.confidence?.score ?? "?"})`);
+    add("Method", c.method);
+    add("Filesystem", c.filesystem);
+    add("Complete", c.complete ? "yes" : "no");
+    add("Modified", c.modified);
+    add("Created", c.created);
+    add("Deleted", c.deleted);
+    add("Record", c.record_id);
+    add("SHA-256", c.content_sha256);
+    body.append(dl);
+
+    const reasons = document.createElement("div");
+    if (c.confidence?.reasons?.length) {
+      const h = document.createElement("h3"); h.textContent = "Confidence reasons";
+      const ul = document.createElement("ul");
+      for (const r of c.confidence.reasons) { const li = document.createElement("li"); li.textContent = r; ul.append(li); }
+      reasons.append(h, ul);
+    }
+    if (c.confidence?.evidence?.length) {
+      const h = document.createElement("h3"); h.textContent = "Evidence tags";
+      const ul = document.createElement("ul");
+      for (const r of c.confidence.evidence) { const li = document.createElement("li"); li.textContent = r; ul.append(li); }
+      reasons.append(h, ul);
+    }
+    if (c.notes?.length) {
+      const h = document.createElement("h3"); h.textContent = "Notes";
+      const ul = document.createElement("ul");
+      for (const r of c.notes) { const li = document.createElement("li"); li.textContent = r; ul.append(li); }
+      reasons.append(h, ul);
+    }
+    body.append(reasons);
+
+    const h = document.createElement("h3"); h.textContent = "Content preview";
+    const preview = document.createElement("div"); preview.id = "preview";
+    preview.textContent = "Loading preview…";
+    body.append(h, preview);
+    previewCandidate(c, preview);
+  } catch (err) {
+    $("#d-body").replaceChildren(Object.assign(document.createElement("div"), { className: "error", textContent: String(err.message || err) }));
+  }
+}
+
+async function previewCandidate(c, box) {
+  const url = `/candidates/${c.id}/content`;
+  if (IMAGE.has((c.format || "").toLowerCase())) {
+    const img = document.createElement("img");
+    img.alt = c.name;
+    img.loading = "lazy";
+    img.src = url;
+    img.addEventListener("error", () => { box.replaceChildren(Object.assign(document.createElement("div"), { className: "notice", textContent: "The image could not be decoded from the remaining bytes." })); });
+    box.replaceChildren(img);
+    return;
+  }
+  try {
+    const res = await get(url, { headers: { Range: "bytes=0-131071" } });
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (!buf.length) { box.textContent = "No content bytes are available."; return; }
+    if (TEXT.has((c.format || "").toLowerCase())) {
+      const pre = document.createElement("pre");
+      pre.textContent = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+      box.replaceChildren(pre);
+      return;
+    }
+    const pre = document.createElement("pre");
+    const lines = [];
+    for (let i = 0; i < buf.length && i < 4096; i += 16) {
+      const slice = buf.subarray(i, i + 16);
+      const hex = Array.from(slice, b => b.toString(16).padStart(2, "0")).join(" ");
+      const ascii = Array.from(slice, b => (b >= 32 && b < 127) ? String.fromCharCode(b) : ".").join("");
+      lines.push(`${i.toString(16).padStart(8, "0")}  ${hex.padEnd(47)}  ${ascii}`);
+    }
+    pre.textContent = lines.join("\n");
+    box.replaceChildren(pre);
+  } catch (err) {
+    box.replaceChildren(Object.assign(document.createElement("div"), { className: "notice", textContent: `No inline preview: ${err.message || err}` }));
+  }
+}
+
+function closeDetail() {
+  $("#detail").classList.remove("open");
+  $("#detail").setAttribute("aria-hidden", "true");
+  state.selected = null;
+  document.querySelectorAll("tbody tr.selected").forEach(tr => tr.classList.remove("selected"));
+}
+
+$("#q").addEventListener("input", () => { state.cursor = 0; clearTimeout(window.__q); window.__q = setTimeout(loadCandidates, 220); });
+for (const id of ["state", "min", "sort", "limit"]) {
+  $(`#${id}`).addEventListener("change", () => {
+    state.limit = Number($("#limit").value) || 100;
+    state.cursor = 0;
+    loadCandidates();
+  });
+}
+$("#refresh").addEventListener("click", () => { state.cursor = 0; loadSession(); loadCandidates(); });
+$("#prev").addEventListener("click", () => {
+  const limit = state.limit;
+  state.cursor = Math.max(0, state.cursor - limit);
+  loadCandidates();
+});
+$("#next").addEventListener("click", () => {
+  const next = Number($("#next").dataset.cursor);
+  if (Number.isFinite(next)) { state.cursor = next; loadCandidates(); }
+});
+$("#d-close").addEventListener("click", closeDetail);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDetail(); });
+
+state.limit = Number($("#limit").value) || 100;
+loadSession();
+loadCandidates();
+</script>
+</body>
+</html>

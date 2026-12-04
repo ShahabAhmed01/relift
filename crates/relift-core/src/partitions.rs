@@ -984,6 +984,381 @@ pub fn repair_partition_table(
     Ok(table)
 }
 
+/// A proposed partition-table repair. Relift never applies these actions; it
+/// computes the bytes a user could write with an external tool and hashes them
+/// so the proposal can be reviewed, compared and audited first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairActionKind {
+    RestorePrimaryGptHeader,
+    RestoreBackupGptHeader,
+    RestorePrimaryGptEntries,
+    RestoreBackupGptEntries,
+    RepairProtectiveMbr,
+    ResolvePartitionOverlap,
+    PartitionOutsideSource,
+}
+
+impl RepairActionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RepairActionKind::RestorePrimaryGptHeader => "restore_primary_gpt_header",
+            RepairActionKind::RestoreBackupGptHeader => "restore_backup_gpt_header",
+            RepairActionKind::RestorePrimaryGptEntries => "restore_primary_gpt_entries",
+            RepairActionKind::RestoreBackupGptEntries => "restore_backup_gpt_entries",
+            RepairActionKind::RepairProtectiveMbr => "repair_protective_mbr",
+            RepairActionKind::ResolvePartitionOverlap => "resolve_partition_overlap",
+            RepairActionKind::PartitionOutsideSource => "partition_outside_source",
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RepairAction {
+    pub kind: RepairActionKind,
+    pub description: String,
+    pub target_offset: u64,
+    pub source_offset: Option<u64>,
+    pub bytes_len: u64,
+    /// SHA-256 of the exact bytes this action would write, when they can be
+    /// computed without ambiguity.
+    pub proposed_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PartitionRepairPlan {
+    pub scheme: PartitionScheme,
+    pub source_bytes: u64,
+    /// Always true: this is a reviewable plan, never an in-place repair.
+    pub read_only: bool,
+    pub actions: Vec<RepairAction>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct GptHeaderView {
+    bytes: Vec<u8>,
+    header_size: usize,
+    crc_ok: bool,
+    disk_guid: [u8; 16],
+    entries_lba: u64,
+    num_entries: u32,
+    entry_size: u32,
+    entries_crc: u32,
+}
+
+impl GptHeaderView {
+    fn entries_bytes(&self) -> u64 {
+        self.num_entries as u64 * self.entry_size as u64
+    }
+
+    fn entries_sectors(&self) -> u64 {
+        self.entries_bytes().div_ceil(SECTOR_SIZE)
+    }
+}
+
+fn read_gpt_header_view(src: &dyn ReadOnlySource, lba: u64) -> Option<GptHeaderView> {
+    let Some(offset) = lba.checked_mul(SECTOR_SIZE) else {
+        return None;
+    };
+    let bytes = src.read_vec(offset, 512).ok()?;
+    if bytes.len() < 512 || &bytes[0..8] != b"EFI PART" {
+        return None;
+    }
+    let header_size = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    if !(92..=512).contains(&header_size) {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let mut crc_input = bytes[..header_size].to_vec();
+    crc_input[16..20].fill(0);
+    let crc_ok = crc32fast::hash(&crc_input) == stored_crc;
+    let entry_size = u32::from_le_bytes(bytes[84..88].try_into().ok()?);
+    let num_entries = u32::from_le_bytes(bytes[80..84].try_into().ok()?);
+    if !(128..=4096).contains(&entry_size)
+        || !entry_size.is_multiple_of(8)
+        || num_entries > 128 * 1024
+    {
+        return None;
+    }
+    let mut disk_guid = [0u8; 16];
+    disk_guid.copy_from_slice(&bytes[56..72]);
+    Some(GptHeaderView {
+        disk_guid,
+        entries_lba: u64::from_le_bytes(bytes[72..80].try_into().ok()?),
+        num_entries,
+        entry_size,
+        entries_crc: u32::from_le_bytes(bytes[88..92].try_into().ok()?),
+        header_size,
+        crc_ok,
+        bytes,
+    })
+}
+
+fn gpt_entries_crc(src: &dyn ReadOnlySource, header: &GptHeaderView) -> Option<u32> {
+    let offset = header.entries_lba.checked_mul(SECTOR_SIZE)?;
+    let len = header.entries_bytes();
+    if len > 128 * 1024 || offset.checked_add(len)? > src.len() {
+        return None;
+    }
+    let bytes = src.read_vec(offset, len).ok()?;
+    if bytes.len() as u64 != len {
+        return None;
+    }
+    Some(crc32fast::hash(&bytes))
+}
+
+fn gpt_entries_bytes(src: &dyn ReadOnlySource, header: &GptHeaderView) -> Option<Vec<u8>> {
+    let offset = header.entries_lba.checked_mul(SECTOR_SIZE)?;
+    let len = header.entries_bytes();
+    if len > 128 * 1024 || offset.checked_add(len)? > src.len() {
+        return None;
+    }
+    let bytes = src.read_vec(offset, len).ok()?;
+    (bytes.len() as u64 == len).then_some(bytes)
+}
+
+fn restored_gpt_header(
+    donor: &GptHeaderView,
+    my_lba: u64,
+    alternate_lba: u64,
+    entries_lba: u64,
+) -> Vec<u8> {
+    let mut bytes = donor.bytes.clone();
+    bytes[24..32].copy_from_slice(&my_lba.to_le_bytes());
+    bytes[32..40].copy_from_slice(&alternate_lba.to_le_bytes());
+    bytes[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    bytes[16..20].fill(0);
+    let crc = crc32fast::hash(&bytes[..donor.header_size]);
+    bytes[16..20].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn proposed_action(
+    kind: RepairActionKind,
+    description: impl Into<String>,
+    target_offset: u64,
+    source_offset: Option<u64>,
+    proposed: Option<&[u8]>,
+) -> RepairAction {
+    RepairAction {
+        kind,
+        description: description.into(),
+        target_offset,
+        source_offset,
+        bytes_len: proposed.map(|bytes| bytes.len() as u64).unwrap_or(0),
+        proposed_sha256: proposed
+            .map(|bytes| crate::hash::hash_bytes_with(crate::hash::HashAlgorithm::Sha256, bytes)),
+    }
+}
+
+/// Build a read-only repair plan for a damaged or inconsistent partition
+/// table. The plan can propose new GPT headers, GPT entry arrays and a
+/// protective MBR, but it never opens the source for writing.
+pub fn plan_partition_repair(src: &dyn ReadOnlySource) -> Result<PartitionRepairPlan> {
+    let source_len = src.len();
+    let table = read_partition_table(src)?;
+    let mut plan = PartitionRepairPlan {
+        scheme: table.scheme,
+        source_bytes: source_len,
+        read_only: true,
+        actions: Vec::new(),
+        warnings: table.warnings.clone(),
+    };
+
+    let last_lba = source_len / SECTOR_SIZE;
+    let backup_lba = last_lba.saturating_sub(1);
+    let primary = read_gpt_header_view(src, 1);
+    let backup = (backup_lba > 1)
+        .then(|| read_gpt_header_view(src, backup_lba))
+        .flatten();
+
+    let gpt_present = primary.is_some()
+        || backup.is_some()
+        || (source_len >= 512
+            && src
+                .read_vec(0, 512)
+                .map(|mbr| mbr.len() == 512 && mbr[450] == 0xEE)
+                .unwrap_or(false));
+
+    if gpt_present {
+        plan.scheme = PartitionScheme::Gpt;
+        // Protective MBR.
+        if let Ok(mbr) = src.read_vec(0, 512) {
+            if mbr.len() == 512 {
+                if mbr[510] != 0x55 || mbr[511] != 0xAA || mbr[450] != 0xEE {
+                    let mut repaired = mbr.clone();
+                    repaired[510] = 0x55;
+                    repaired[511] = 0xAA;
+                    repaired[446..510].fill(0);
+                    repaired[450] = 0xEE;
+                    repaired[454..458].copy_from_slice(&1u32.to_le_bytes());
+                    let sectors = last_lba.saturating_sub(1).min(u32::MAX as u64) as u32;
+                    repaired[458..462].copy_from_slice(&sectors.to_le_bytes());
+                    plan.actions.push(proposed_action(
+                        RepairActionKind::RepairProtectiveMbr,
+                        "Write a standard protective MBR entry (type 0xEE) covering the GPT disk",
+                        0,
+                        None,
+                        Some(&repaired),
+                    ));
+                }
+            }
+        }
+
+        let primary_crc = primary.as_ref().and_then(|header| {
+            let actual = gpt_entries_crc(src, header)?;
+            Some(actual == header.entries_crc)
+        });
+        let backup_crc = backup.as_ref().and_then(|header| {
+            let actual = gpt_entries_crc(src, header)?;
+            Some(actual == header.entries_crc)
+        });
+
+        match (&primary, &backup) {
+            (Some(primary), None) => {
+                plan.warnings.push(
+                    "primary GPT header is present but the backup header is missing or unreadable"
+                        .into(),
+                );
+                if primary.crc_ok && primary_crc == Some(true) {
+                    let entries_sectors = primary.entries_sectors();
+                    let backup_entries_lba = backup_lba.saturating_sub(entries_sectors);
+                    let header = restored_gpt_header(primary, backup_lba, 1, backup_entries_lba);
+                    plan.actions.push(proposed_action(
+                        RepairActionKind::RestoreBackupGptHeader,
+                        "Restore the backup GPT header at the last LBA from the valid primary header",
+                        backup_lba * SECTOR_SIZE,
+                        Some(SECTOR_SIZE),
+                        Some(&header),
+                    ));
+                    if let Some(entries) = gpt_entries_bytes(src, primary) {
+                        let target = backup_entries_lba * SECTOR_SIZE;
+                        if target != primary.entries_lba * SECTOR_SIZE {
+                            plan.actions.push(proposed_action(
+                                RepairActionKind::RestoreBackupGptEntries,
+                                "Copy the primary GPT entry array to the backup entry array location",
+                                target,
+                                Some(primary.entries_lba * SECTOR_SIZE),
+                                Some(&entries),
+                            ));
+                        }
+                    }
+                }
+            }
+            (None, Some(backup)) => {
+                plan.warnings.push(
+                    "primary GPT header is missing or invalid; a backup header is available".into(),
+                );
+                if backup.crc_ok && backup_crc == Some(true) {
+                    let header = restored_gpt_header(backup, 1, backup_lba, 2);
+                    plan.actions.push(proposed_action(
+                        RepairActionKind::RestorePrimaryGptHeader,
+                        "Restore the primary GPT header at LBA 1 from the valid backup header",
+                        SECTOR_SIZE,
+                        Some(backup_lba * SECTOR_SIZE),
+                        Some(&header),
+                    ));
+                    if let Some(entries) = gpt_entries_bytes(src, backup) {
+                        plan.actions.push(proposed_action(
+                            RepairActionKind::RestorePrimaryGptEntries,
+                            "Copy the backup GPT entry array to LBA 2",
+                            2 * SECTOR_SIZE,
+                            Some(backup.entries_lba * SECTOR_SIZE),
+                            Some(&entries),
+                        ));
+                    }
+                }
+            }
+            (Some(primary), Some(backup)) => {
+                if !primary.crc_ok {
+                    plan.warnings
+                        .push("primary GPT header checksum does not match its contents".into());
+                }
+                if !backup.crc_ok {
+                    plan.warnings
+                        .push("backup GPT header checksum does not match its contents".into());
+                }
+                if primary.disk_guid != backup.disk_guid {
+                    plan.warnings.push(
+                        "primary and backup GPT headers describe different disk GUIDs".into(),
+                    );
+                }
+                match (primary_crc, backup_crc) {
+                    (Some(false), Some(true)) => {
+                        if let Some(entries) = gpt_entries_bytes(src, backup) {
+                            plan.actions.push(proposed_action(
+                                RepairActionKind::RestorePrimaryGptEntries,
+                                "Restore the primary GPT entry array from the backup copy (primary checksum is invalid)",
+                                primary.entries_lba * SECTOR_SIZE,
+                                Some(backup.entries_lba * SECTOR_SIZE),
+                                Some(&entries),
+                            ));
+                        }
+                    }
+                    (Some(true), Some(false)) => {
+                        if let Some(entries) = gpt_entries_bytes(src, primary) {
+                            plan.actions.push(proposed_action(
+                                RepairActionKind::RestoreBackupGptEntries,
+                                "Restore the backup GPT entry array from the primary copy (backup checksum is invalid)",
+                                backup.entries_lba * SECTOR_SIZE,
+                                Some(primary.entries_lba * SECTOR_SIZE),
+                                Some(&entries),
+                            ));
+                        }
+                    }
+                    (Some(false), Some(false)) => {
+                        plan.warnings.push(
+                            "both GPT entry arrays fail their recorded checksums; no automatic entry restoration is proposed"
+                                .into(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            (None, None) => {}
+        }
+
+        return Ok(plan);
+    }
+
+    // MBR/APM consistency checks. These are advisory because picking a winner
+    // between two overlapping tables would be a guess, not a repair.
+    let mut ranges: Vec<(u64, u64, usize)> = Vec::new();
+    for (index, volume) in table.volumes.iter().enumerate() {
+        let end = volume.offset.saturating_add(volume.length);
+        if volume.offset >= source_len || end > source_len {
+            plan.actions.push(proposed_action(
+                RepairActionKind::PartitionOutsideSource,
+                format!(
+                    "partition {index} ({}) extends past the end of the source",
+                    volume.type_hint
+                ),
+                volume.offset,
+                None,
+                None,
+            ));
+        }
+        for (start, other_end, other_index) in &ranges {
+            if volume.offset < *other_end && *start < end {
+                plan.actions.push(proposed_action(
+                    RepairActionKind::ResolvePartitionOverlap,
+                    format!(
+                        "partition {index} ({}) overlaps partition {other_index}; choose the correct layout after reviewing both",
+                        volume.type_hint
+                    ),
+                    volume.offset,
+                    None,
+                    None,
+                ));
+            }
+        }
+        ranges.push((volume.offset, end, index));
+    }
+
+    Ok(plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1185,5 +1560,107 @@ mod tests {
 
         let logical = parse_extended_partition(&src, &extended, disk.len() as u64).unwrap();
         assert!(logical.is_empty());
+    }
+
+    #[test]
+    fn plan_partition_repair_is_read_only_and_covers_gpt_backup() {
+        let total_sectors = 102082 + 1000;
+        let mut disk = vec![0u8; total_sectors * 512];
+
+        // Protective MBR
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        disk[450] = 0xEE;
+
+        // Primary GPT header at LBA 1
+        disk[512..520].copy_from_slice(b"EFI PART");
+        disk[524..528].copy_from_slice(&92u32.to_le_bytes());
+        disk[536..544].copy_from_slice(&1u64.to_le_bytes()); // my LBA
+        disk[544..552].copy_from_slice(&(total_sectors as u64 - 1).to_le_bytes()); // alternate
+        disk[560..568].copy_from_slice(&34u64.to_le_bytes()); // first usable
+        disk[568..576].copy_from_slice(&(total_sectors as u64 - 34).to_le_bytes()); // last usable
+        disk[584..592].copy_from_slice(&2u64.to_le_bytes()); // entries LBA
+        disk[592..596].copy_from_slice(&4u32.to_le_bytes()); // num entries
+        disk[596..600].copy_from_slice(&128u32.to_le_bytes()); // entry size
+
+        let mut entry = [0u8; 128];
+        entry[0..16]
+            .copy_from_slice(b"\x28\x73\x2A\xC1\x1F\xF8\xD2\x11\xBA\x4B\x00\xA0\xC9\x3E\xC9\x3B");
+        entry[32..40].copy_from_slice(&34u64.to_le_bytes());
+        entry[40..48].copy_from_slice(&((34 + 2048 - 1) as u64).to_le_bytes());
+        disk[2 * 512..2 * 512 + 128].copy_from_slice(&entry);
+
+        let disk_guid = [
+            0x52, 0x45, 0x4c, 0x49, 0x46, 0x54, 0x50, 0x4c, 0x41, 0x4e, 0x30, 0x30, 0x30, 0x31,
+            0x00, 0x00,
+        ];
+        disk[512 + 56..512 + 72].copy_from_slice(&disk_guid);
+
+        // Correct entries CRC over the entry array at LBA 2
+        let entries_len = 4u64 * 128;
+        let entries_bytes = disk[2 * 512..2 * 512 + entries_len as usize].to_vec();
+        let entries_crc = crc32fast::hash(&entries_bytes);
+        disk[512 + 88..512 + 92].copy_from_slice(&entries_crc.to_le_bytes());
+
+        // Correct primary header CRC
+        let mut header = disk[512..1024].to_vec();
+        header[16..20].fill(0);
+        let header_crc = crc32fast::hash(&header[..92]);
+        disk[512 + 16..512 + 20].copy_from_slice(&header_crc.to_le_bytes());
+
+        // NO backup GPT header at end of disk -> plan should propose restoring it
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&disk).unwrap();
+        file.flush().unwrap();
+
+        let src = FileSource::open(file.path()).unwrap();
+        let plan = plan_partition_repair(&src).unwrap();
+
+        assert!(plan.read_only);
+        assert_eq!(plan.scheme, PartitionScheme::Gpt);
+        assert!(plan
+            .actions
+            .iter()
+            .any(|a| matches!(a.kind, RepairActionKind::RestoreBackupGptHeader)));
+        assert!(plan
+            .actions
+            .iter()
+            .any(|a| matches!(a.kind, RepairActionKind::RestoreBackupGptEntries)));
+        assert!(plan.actions.iter().all(|a| a
+            .proposed_sha256
+            .as_ref()
+            .map(|h| h.len() == 64)
+            .unwrap_or(true)));
+    }
+
+    #[test]
+    fn plan_partition_repair_reports_overlapping_mbr_partitions() {
+        let mut file = NamedTempFile::new().unwrap();
+        // 300000 sectors * 512 = ~146 MB, enough for both partitions
+        let total_sectors = 300000u64;
+        let mut disk = vec![0u8; total_sectors as usize * 512];
+
+        disk[510] = 0x55;
+        disk[511] = 0xAA;
+        disk[446] = 0x80;
+        disk[450] = 0x07; // NTFS
+        disk[454..458].copy_from_slice(&2048u32.to_le_bytes());
+        disk[458..462].copy_from_slice(&200000u32.to_le_bytes()); // ends at 202048
+
+        disk[462] = 0x80;
+        disk[466] = 0x0C; // FAT32
+        disk[470..474].copy_from_slice(&100u32.to_le_bytes()); // starts at 100, overlaps
+        disk[474..478].copy_from_slice(&200000u32.to_le_bytes());
+
+        file.write_all(&disk).unwrap();
+        let src = FileSource::open(file.path()).unwrap();
+        let plan = plan_partition_repair(&src).unwrap();
+
+        assert!(!plan.read_only == false);
+        assert_eq!(plan.scheme, PartitionScheme::Mbr);
+        assert!(plan
+            .actions
+            .iter()
+            .any(|a| matches!(a.kind, RepairActionKind::ResolvePartitionOverlap)));
     }
 }

@@ -141,19 +141,13 @@ fn extract_history_from_sqlite(
     Ok(out)
 }
 
-fn extract_cookies_from_sqlite(
-    _buf: &[u8],
-    _base_offset: u64,
-) -> Result<Vec<CookieEntry>> {
+fn extract_cookies_from_sqlite(_buf: &[u8], _base_offset: u64) -> Result<Vec<CookieEntry>> {
     // Cookie values are often encrypted (AES-GCM via DPAPI/Chrome crypto).
     // We still surface cookie name/domain pairs where plainly visible.
     Ok(Vec::new())
 }
 
-fn extract_downloads_from_sqlite(
-    _buf: &[u8],
-    _base_offset: u64,
-) -> Result<Vec<DownloadEntry>> {
+fn extract_downloads_from_sqlite(_buf: &[u8], _base_offset: u64) -> Result<Vec<DownloadEntry>> {
     Ok(Vec::new())
 }
 

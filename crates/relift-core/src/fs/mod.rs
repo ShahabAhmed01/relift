@@ -16,6 +16,7 @@ pub mod exfat;
 pub mod ext;
 pub mod fat;
 pub mod hfs;
+pub mod identify;
 pub mod ntfs;
 pub mod xfs;
 
@@ -41,11 +42,30 @@ pub enum FsKind {
     Ext3,
     Ext4,
     HfsPlus,
+    Hfs,
     Apfs,
     Btrfs,
     Xfs,
     Refs,
     Iso9660,
+    Udf,
+    F2fs,
+    ReiserFs,
+    Jfs,
+    Ufs,
+    Minix,
+    Zfs,
+    Bcachefs,
+    Nilfs2,
+    Erofs,
+    SquashFs,
+    CramFs,
+    Jffs2,
+    RomFs,
+    Ocfs2,
+    LinuxSwap,
+    Lvm2PhysicalVolume,
+    LinuxMdRaid,
     Unknown,
 }
 
@@ -61,11 +81,30 @@ impl FsKind {
             Self::Ext3 => "ext3",
             Self::Ext4 => "ext4",
             Self::HfsPlus => "hfs+",
+            Self::Hfs => "hfs",
             Self::Apfs => "apfs",
             Self::Btrfs => "btrfs",
             Self::Xfs => "xfs",
             Self::Refs => "refs",
             Self::Iso9660 => "iso9660",
+            Self::Udf => "udf",
+            Self::F2fs => "f2fs",
+            Self::ReiserFs => "reiserfs",
+            Self::Jfs => "jfs",
+            Self::Ufs => "ufs",
+            Self::Minix => "minix",
+            Self::Zfs => "zfs",
+            Self::Bcachefs => "bcachefs",
+            Self::Nilfs2 => "nilfs2",
+            Self::Erofs => "erofs",
+            Self::SquashFs => "squashfs",
+            Self::CramFs => "cramfs",
+            Self::Jffs2 => "jffs2",
+            Self::RomFs => "romfs",
+            Self::Ocfs2 => "ocfs2",
+            Self::LinuxSwap => "linux-swap",
+            Self::Lvm2PhysicalVolume => "lvm2-pv",
+            Self::LinuxMdRaid => "linux-md-raid",
             Self::Unknown => "unknown",
         }
     }
@@ -223,43 +262,75 @@ pub fn probe(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Option<FsInfo> {
     // (1026 and 1027 respectively) were off and would miss real volumes.
     if buf.len() >= 2048 {
         if u16_be_at(&buf, 1024) == Some(0x482B) || u16_be_at(&buf, 1024) == Some(0x4858) {
-            return Some(identify(FsKind::HfsPlus, "HFS+ volume header", &buf));
+            return Some(identify_fs(FsKind::HfsPlus, "HFS+ volume header"));
+        }
+        // HFS classic: volume header ('BD') at offset 1024.
+        if u16_be_at(&buf, 1024) == Some(0x4244) {
+            return Some(identify_fs(FsKind::Hfs, "HFS volume header"));
         }
         if buf.get(0..4) == Some(b"NXSB") {
-            return Some(identify(FsKind::Apfs, "APFS container superblock", &buf));
+            return Some(identify_fs(FsKind::Apfs, "APFS container superblock"));
         }
         if buf.get(0x10040..0x10048) == Some(b"_BHRfS_M") {
-            return Some(identify(FsKind::Btrfs, "Btrfs superblock", &buf));
+            return Some(identify_fs(FsKind::Btrfs, "Btrfs superblock"));
         }
         if buf.get(0..4) == Some(b"XFSB") {
-            return Some(identify(FsKind::Xfs, "XFS superblock", &buf));
+            return Some(identify_fs(FsKind::Xfs, "XFS superblock"));
         }
         if buf.get(3..7) == Some(b"ReFS") {
-            return Some(identify(FsKind::Refs, "ReFS volume header", &buf));
+            return Some(identify_fs(FsKind::Refs, "ReFS volume header"));
+        }
+        // UDF volume recognition sequence wins over the ISO primary volume
+        // descriptor when an image is bridged (UDF+ISO9660).
+        if let Some(udf) = identify::identify(src, volume, &buf) {
+            if udf.kind == FsKind::Udf {
+                return Some(udf);
+            }
         }
         if buf.get(0x8001..0x8006) == Some(b"CD001") {
-            return Some(identify(
+            return Some(identify_fs(
                 FsKind::Iso9660,
                 "ISO 9660 primary volume descriptor",
-                &buf,
             ));
         }
     }
-    None
+
+    identify::identify(src, volume, &buf)
 }
 
-fn identify(kind: FsKind, detail: &str, _buf: &[u8]) -> FsInfo {
+/// Identify an encryption/container wrapper around a volume. Wrappers are
+/// reported separately from filesystems: a LUKS header is not a filesystem and
+/// must never be presented as one.
+pub fn probe_wrapper(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Option<identify::VolumeWrapper> {
+    if volume.length < 512 || volume.offset >= src.len() {
+        return None;
+    }
+    let buf = src.read_vec(volume.offset, volume.length.min(512)).ok()?;
+    identify::identify_wrapper(volume, &buf)
+}
+
+/// Build an identification-only [`FsInfo`] for a filesystem Relift can name but
+/// not walk for deleted files. The warning states the limitation explicitly.
+fn identify_fs(kind: FsKind, detail: &str) -> FsInfo {
     let mut details = BTreeMap::new();
     details.insert("signature".to_string(), detail.to_string());
+    let warnings = if kind.metadata_supported() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{} is identified but metadata-based deleted-file recovery is not implemented for it; deep carving remains available",
+            kind.as_str()
+        )]
+    };
     FsInfo {
         kind,
         label: None,
         cluster_size: None,
         details,
-        warnings: vec![format!(
-            "{} is identified but metadata-based deleted-file recovery is not implemented for it",
-            kind.as_str()
-        )],
+        warnings,
     }
 }
 

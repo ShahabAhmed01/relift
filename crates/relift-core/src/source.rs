@@ -56,7 +56,7 @@ pub struct SourceIdentity {
 /// used for output placement. Raw devices also require their OS device
 /// identity to match, even though current device fingerprints include that
 /// identifier.
-pub(crate) fn ensure_same_source(expected: &SourceIdentity, actual: &SourceIdentity) -> Result<()> {
+pub fn ensure_same_source(expected: &SourceIdentity, actual: &SourceIdentity) -> Result<()> {
     if expected.kind != actual.kind {
         return Err(Error::SourceMismatch(format!(
             "source kind changed from {:?} to {:?}",

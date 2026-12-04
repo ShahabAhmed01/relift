@@ -453,6 +453,7 @@ fn location_desc(data: &DataLocation) -> String {
         DataLocation::Extents { extents } => format!("extents:{}", extents.len()),
         DataLocation::Segments { segments } => format!("segments:{}", segments.len()),
         DataLocation::Resident { bytes } => format!("resident:{}", bytes.len()),
+        DataLocation::NtfsCompressed { units } => format!("ntfs-compressed:{}", units.len()),
         DataLocation::Raw { offset, length } => format!("raw:{offset:#x}+{length:#x}"),
         DataLocation::Extracted { path, length } => format!("extracted:{path}+{length:#x}"),
         DataLocation::None => "none".into(),
@@ -554,6 +555,21 @@ fn write_dfxml_fileobject(
                 "        <byte_run len=\"{length}\" fileoffset=\"0\" extracted=\"{}\"/>",
                 esc(path)
             )?;
+        }
+        DataLocation::NtfsCompressed { units } => {
+            let mut file_off = 0u64;
+            for unit in units {
+                for seg in &unit.segments {
+                    if let crate::candidate::Segment::Data { offset, length } = seg {
+                        writeln!(
+                            w,
+                            "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"{}\" compressed=\"lznt1\"/>",
+                            offset, length, file_off
+                        )?;
+                    }
+                }
+                file_off = file_off.saturating_add(unit.logical);
+            }
         }
         DataLocation::None => {}
     }

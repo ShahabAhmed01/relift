@@ -144,6 +144,71 @@ fn recovers_ntfs_fixture_bytes() {
     recover_fixture("ntfs", fixture.image(), &fixture.files);
 }
 
+/// An NTFS LZNT1-compressed deleted file must be decompressed back to its
+/// original bytes during recovery. The fixture stores 8192 zero bytes in two
+/// 4096-byte LZNT1 chunks inside one 16-cluster compression unit (one cluster
+/// of stored data + 15 clusters sparse).
+#[test]
+fn recovers_ntfs_compressed_bytes() {
+    use relift_testkit::ntfs_image;
+
+    let fixture = ntfs_image();
+    let base = case_dir("ntfs-compressed");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+    let session = base.join("session");
+    let request = ScanRequest::new(&session);
+    let mut scan_progress = |_p: ScanProgress| {};
+    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+    assert_eq!(header.status, crate::session::SessionStatus::Complete);
+
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.display_path() == "compressed.bin")
+        .unwrap_or_else(|| {
+            panic!(
+                "no compressed.bin candidate; candidates: {:?}",
+                candidates
+                    .iter()
+                    .map(|c| (c.display_path(), c.state, c.validation.clone()))
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(candidate.state, EntryState::Deleted);
+
+    let expected = fixture
+        .files
+        .iter()
+        .find(|f| f.path == "/compressed.bin")
+        .expect("compressed.bin fixture entry");
+
+    let dest = base.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let options = RecoverOptions::new(&dest);
+    let mut recovery_progress = |_p| {};
+    let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
+    assert_eq!(
+        summary.failed, 0,
+        "recovery failures: {:?}",
+        summary.results
+    );
+
+    let record = summary
+        .results
+        .iter()
+        .find(|r| r.id == candidate.id)
+        .expect("recovery record for compressed.bin");
+    assert_eq!(record.status, RecoveryStatus::Recovered);
+    let bytes = fs::read(record.output_path.as_ref().unwrap()).unwrap();
+    assert_eq!(bytes, expected.data, "compressed bytes mismatch");
+    assert_eq!(sha256_hex(&bytes), expected.sha256);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 #[test]
 fn recovers_ext4_fixture_bytes() {
     let fixture = ext4_image();

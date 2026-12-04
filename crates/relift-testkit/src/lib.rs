@@ -1097,6 +1097,27 @@ fn ntfs_nonresident_data(
     attr
 }
 
+/// Mark a non-resident `$DATA` attribute as LZNT1-compressed (flags bit 0).
+fn ntfs_compressed_data(runs: &[(u64, Option<u64>)], real_size: u64) -> Vec<u8> {
+    let mut attr = ntfs_nonresident_data(runs, real_size, real_size);
+    attr[12..14].copy_from_slice(&1u16.to_le_bytes());
+    attr
+}
+
+/// Two LZNT1 chunks that each expand to 4096 zero bytes. Used by the
+/// compressed-NTFS fixture; the whole 8192-byte unit needs only 16 bytes.
+fn ntfs_lznt1_zero_unit() -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        // Header: compressed chunk, total size 8 -> low bits = 5.
+        out.extend_from_slice(&0xb005u16.to_le_bytes());
+        // Flag 0x08: three literals then one phrase; phrase 0x0ffa is
+        // offset 1, length 4093, which fills the 4096-byte chunk.
+        out.extend_from_slice(&[0x08, 0x00, 0x00, 0x00, 0xfa, 0x0f]);
+    }
+    out
+}
+
 fn ntfs_volume_name(label: &str) -> Vec<u8> {
     let units: Vec<u16> = label.encode_utf16().collect();
     let mut value = vec![0u8; units.len() * 2];
@@ -1336,6 +1357,32 @@ pub fn ntfs_image() -> NtfsFixture {
         deleted: true,
         chain_retained: true,
         first_cluster: 0,
+    });
+
+    // Record 26: deleted NTFS LZNT1-compressed file. The compressed unit
+    // occupies one cluster (16 bytes of LZNT1 chunks plus padding) and the
+    // remaining 15 clusters of the unit are sparse. Recovery must decompress
+    // it back to the original 8192 zero bytes.
+    let compressed_original = vec![0u8; 8192];
+    b.write_clusters(400, &ntfs_lznt1_zero_unit());
+    let mut rec = ntfs_record_base(26, false, false, 2);
+    ntfs_push_attr(&mut rec, &ntfs_standard_info());
+    ntfs_push_attr(
+        &mut rec,
+        &ntfs_file_name("compressed.bin", 5, compressed_original.len() as u64, 1),
+    );
+    ntfs_push_attr(
+        &mut rec,
+        &ntfs_compressed_data(&[(1, Some(400)), (15, None)], 8192),
+    );
+    b.write_record(26, ntfs_finish_record(rec));
+    files.push(FixtureFile {
+        path: "/compressed.bin".to_string(),
+        sha256: sha256_hex(&compressed_original),
+        data: compressed_original,
+        deleted: true,
+        chain_retained: true,
+        first_cluster: 400,
     });
 
     NtfsFixture {

@@ -628,6 +628,69 @@ fn write_data(
             ctx.hasher.update(&bytes[..take]);
             *ctx.written += take as u64;
         }
+        DataLocation::NtfsCompressed { units } => {
+            for (index, unit) in units.iter().enumerate() {
+                if ctx.done() {
+                    break;
+                }
+                let logical = unit.logical as usize;
+                if logical == 0 {
+                    continue;
+                }
+                if logical > crate::lznt1::MAX_OUTPUT {
+                    return Err(Error::Corrupt(format!(
+                        "NTFS compression unit {index} is too large to decode ({logical} bytes)"
+                    )));
+                }
+                if unit.stored == 0 {
+                    write_zeros(ctx, unit.logical)?;
+                    continue;
+                }
+                if unit.stored > crate::lznt1::MAX_OUTPUT as u64 + 4098 {
+                    return Err(Error::Corrupt(format!(
+                        "NTFS compression unit {index} claims an implausible stored size ({})",
+                        unit.stored
+                    )));
+                }
+                let mut stored = Vec::with_capacity(unit.stored as usize);
+                for segment in &unit.segments {
+                    match segment {
+                        crate::candidate::Segment::Data { offset, length } => {
+                            let mut bytes = src.read_vec(*offset, *length)?;
+                            if bytes.len() as u64 != *length {
+                                return Err(Error::UnexpectedEof {
+                                    offset: *offset,
+                                    wanted: *length as usize,
+                                    got: bytes.len(),
+                                });
+                            }
+                            stored.append(&mut bytes);
+                        }
+                        crate::candidate::Segment::Zero { length } => {
+                            stored.resize(stored.len() + *length as usize, 0);
+                        }
+                    }
+                }
+                let decoded = crate::lznt1::decompress(&stored, logical).map_err(|error| {
+                    Error::Corrupt(format!(
+                        "NTFS LZNT1 decompression failed for compression unit {index}: {error}"
+                    ))
+                })?;
+                if decoded.len() < logical {
+                    return Err(Error::Corrupt(format!(
+                        "NTFS compression unit {index} decoded to {} bytes, expected {logical}",
+                        decoded.len()
+                    )));
+                }
+                let take = logical.min((ctx.size - *ctx.written) as usize);
+                ctx.out.write_all(&decoded[..take]).map_err(|e| Error::Io {
+                    offset: 0,
+                    source: e,
+                })?;
+                ctx.hasher.update(&decoded[..take]);
+                *ctx.written += take as u64;
+            }
+        }
         DataLocation::Raw { offset, length } => {
             copy_extent(src, ctx, *offset, *length)?;
         }

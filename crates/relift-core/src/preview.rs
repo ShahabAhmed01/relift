@@ -40,8 +40,10 @@ pub enum PreviewKind {
 /// Generate a preview for a file at `path`. Reads only as many bytes as needed
 /// for the requested kind, capped by `max_bytes`.
 pub fn preview_file(path: &Path, max_bytes: u64) -> Result<Preview> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|e| Error::Io { offset: 0, source: e })?;
+    let metadata = std::fs::metadata(path).map_err(|e| Error::Io {
+        offset: 0,
+        source: e,
+    })?;
     let size = metadata.len();
     let ext = path
         .extension()
@@ -50,10 +52,11 @@ pub fn preview_file(path: &Path, max_bytes: u64) -> Result<Preview> {
         .to_ascii_lowercase();
 
     let kind = match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "ico" | "qoi" | "tga" | "hdr" => {
-            PreviewKind::Image
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "ico" | "qoi" | "tga"
+        | "hdr" => PreviewKind::Image,
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "webm" | "avi" | "flv" | "wmv" => {
+            PreviewKind::Video
         }
-        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "webm" | "avi" | "flv" | "wmv" => PreviewKind::Video,
         "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "wma" | "amr" | "mid" | "opus" => {
             PreviewKind::Audio
         }
@@ -84,7 +87,10 @@ pub fn preview_file(path: &Path, max_bytes: u64) -> Result<Preview> {
 /// Image preview: decode and downscale to a bounded thumbnail, emit as PNG.
 fn preview_image(path: &Path, max_bytes: u64) -> Result<Value> {
     let img = image::ImageReader::open(path)
-        .map_err(|e| Error::Io { offset: 0, source: e })?
+        .map_err(|e| Error::Io {
+            offset: 0,
+            source: e,
+        })?
         .decode()
         .map_err(|e| Error::Other(format!("image decode failed: {e}")))?;
     let thumb = img.thumbnail(256, 256);
@@ -179,8 +185,10 @@ fn preview_hex(path: &Path, max_bytes: u64) -> Result<Value> {
 }
 
 fn read_head(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let f = std::fs::File::open(path)
-        .map_err(|e| Error::Io { offset: 0, source: e })?;
+    let f = std::fs::File::open(path).map_err(|e| Error::Io {
+        offset: 0,
+        source: e,
+    })?;
     let mut buf = Vec::with_capacity(max.min(64 * 1024) as usize);
     f.take(max).read_to_end(&mut buf)?;
     Ok(buf)
@@ -218,7 +226,9 @@ fn extract_pdf_version(head: &[u8]) -> Option<String> {
     let pos = memchr::memmem::find(head, marker)?;
     let end = pos + marker.len();
     let slice = head.get(end..end + 3)?;
-    std::str::from_utf8(slice).ok().map(|s| s.trim().to_string())
+    std::str::from_utf8(slice)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 fn count_pdf_objects(head: &[u8]) -> Option<usize> {

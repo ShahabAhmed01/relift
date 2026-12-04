@@ -10,15 +10,16 @@
 //!
 //! `$ATTRIBUTE_LIST` continuation records are followed for data and named
 //! streams, and named alternate data streams are emitted as separate
-//! candidates. NTFS compression, EFS encryption, and `$UsnJrnl` replay are not
-//! implemented; those cases are reported as unsupported instead of being
-//! emitted as if the bytes were complete.
+//! candidates. NTFS LZNT1-compressed `$DATA` is decompressed during recovery.
+//! EFS encryption and `$UsnJrnl` replay are not implemented; those cases are
+//! reported as unsupported instead of being emitted as if the bytes were
+//! complete.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::candidate::{
     format_from_name, Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState,
-    EvidenceTag, RecoveryMethod, Segment,
+    EvidenceTag, NtfsCompressedUnit, RecoveryMethod, Segment,
 };
 use crate::error::{Error, Result};
 use crate::fs::{
@@ -1367,6 +1368,59 @@ fn segments_from_data(
     (segments, complete, note)
 }
 
+fn compression_units(
+    data: &NtfsData,
+    boot: &NtfsBoot,
+    volume: &VolumeRef,
+) -> Option<Vec<NtfsCompressedUnit>> {
+    const MAX_UNITS: u64 = 1_000_000;
+    if data.real_size == 0 {
+        return Some(Vec::new());
+    }
+    let unit_clusters = crate::lznt1::NTFS_UNIT_CLUSTERS;
+    let unit_size = unit_clusters.checked_mul(boot.cluster_size)?;
+    if unit_size == 0 || data.real_size.div_ceil(unit_size) > MAX_UNITS {
+        return None;
+    }
+    let count = data.real_size.div_ceil(unit_size);
+    let mut runs = data.runs.clone();
+    runs.sort_by_key(|run| run.vcn);
+    let mut units = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let unit_start = index.checked_mul(unit_clusters)?;
+        let unit_end = unit_start.checked_add(unit_clusters)?;
+        let logical = data
+            .real_size
+            .saturating_sub(index.checked_mul(unit_size)?)
+            .min(unit_size);
+        let mut segments = Vec::new();
+        let mut stored = 0u64;
+        for run in &runs {
+            let run_start = run.vcn;
+            let run_end = run.vcn.checked_add(run.clusters)?;
+            let start = run_start.max(unit_start);
+            let end = run_end.min(unit_end);
+            if start >= end {
+                continue;
+            }
+            let Some(base_lcn) = run.lcn else {
+                continue; // sparse tail of a compressed unit
+            };
+            let lcn = base_lcn.checked_add(start - run_start)?;
+            let absolute = boot.cluster_offset(lcn)?.checked_add(volume.offset)?;
+            let length = (end - start).checked_mul(boot.cluster_size)?;
+            segments.push(Segment::data(absolute, length));
+            stored = stored.checked_add(length)?;
+        }
+        units.push(NtfsCompressedUnit {
+            segments,
+            stored,
+            logical,
+        });
+    }
+    Some(units)
+}
+
 fn data_location(
     data: &NtfsData,
     boot: &NtfsBoot,
@@ -1380,11 +1434,14 @@ fn data_location(
         );
     }
     if data.compressed {
-        return (
-            DataLocation::None,
-            false,
-            Some("NTFS-compressed $DATA is not decompressed by this build".into()),
-        );
+        return match compression_units(data, boot, volume) {
+            Some(units) if !units.is_empty() => (DataLocation::ntfs_compressed(units), true, None),
+            _ => (
+                DataLocation::None,
+                false,
+                Some("NTFS-compressed $DATA has no usable compression units".into()),
+            ),
+        };
     }
     if data.resident {
         return (
@@ -1879,18 +1936,18 @@ pub fn scan(
                         .reasons
                         .push("data is described by non-resident runs".into());
                 }
-                if d.encrypted || d.compressed {
+                if d.encrypted {
                     candidate.confidence.label = ConfidenceLabel::Unverified;
                     candidate.confidence.score = 25;
                     candidate.complete = false;
-                    if d.encrypted {
-                        candidate.confidence =
-                            candidate.confidence.with_evidence(EvidenceTag::Encrypted);
-                    }
-                    if d.compressed {
-                        candidate.confidence =
-                            candidate.confidence.with_evidence(EvidenceTag::Compressed);
-                    }
+                    candidate.confidence =
+                        candidate.confidence.with_evidence(EvidenceTag::Encrypted);
+                } else if d.compressed {
+                    candidate.confidence.reasons.push(
+                        "NTFS LZNT1 compression: content is decompressed during recovery".into(),
+                    );
+                    candidate.confidence =
+                        candidate.confidence.with_evidence(EvidenceTag::Compressed);
                 } else if d.initialized_size < d.real_size {
                     candidate.confidence.reasons.push(format!(
                         "initialized size {} is shorter than the file size {}; the tail was never written",
@@ -2016,9 +2073,12 @@ pub fn scan(
                 stream_label = ConfidenceLabel::Partial;
                 stream_score = stream_score.min(62);
             }
-            if sdata.encrypted || sdata.compressed {
+            if sdata.encrypted {
                 stream_label = ConfidenceLabel::Unverified;
                 stream_score = 25;
+            } else if sdata.compressed {
+                stream_reasons
+                    .push("NTFS LZNT1 compression: content is decompressed during recovery".into());
             }
             let mut sc = Candidate::new(
                 format!("{}:{}", primary.name, stream_name),

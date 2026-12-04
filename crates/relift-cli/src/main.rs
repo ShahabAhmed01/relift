@@ -6,16 +6,18 @@
 //! destination, and `image` writes a new file with `create_new`.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
+use relift_core::browser;
 use relift_core::candidate::ConfidenceLabel;
 use relift_core::carve::{parse_format_selection, registered_format_count, registered_formats};
 use relift_core::devices::{doctor, list_devices, CheckStatus};
@@ -30,13 +32,18 @@ use relift_core::hashdb::HashDb;
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::mapfile::load_mapfile;
 use relift_core::partitions::{read_partition_table, scan_lost_partitions};
+use relift_core::preview;
 use relift_core::raid::{RaidLevel, RaidSource};
-use relift_core::recover::{run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary};
+use relift_core::recover::{
+    confidence_rank, run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary,
+};
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::rescue::{rescue_acquire, RescueOptions};
 use relift_core::salvage::{self, SalvageOptions};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
-use relift_core::session::{load_candidates, load_header, ManualVolume, SessionHeader, SessionStatus};
+use relift_core::session::{
+    load_candidates, load_header, ManualVolume, SessionHeader, SessionStatus,
+};
 use relift_core::source::{hex, open_source, FileSource, ReadOnlySource, WindowReader};
 use relift_core::sqlite::{self, SqliteOptions};
 use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
@@ -46,8 +53,6 @@ use relift_core::triage::{
 };
 use relift_core::util::{human_bytes, human_duration, parse_size};
 use relift_core::virtual_disk::{open_forensic_image, open_virtual_disk};
-use relift_core::preview;
-use relift_core::browser;
 use relift_core::winart::{self, WinArtifactOptions};
 use relift_core::winartifacts;
 use relift_core::yara;
@@ -903,6 +908,12 @@ struct PartitionsArgs {
     /// Also probe filesystem on each partition.
     #[arg(long)]
     probe: bool,
+
+    /// Emit a read-only repair plan (GPT header/entry restoration, protective
+    /// MBR, overlap reports) instead of just listing partitions. Nothing is
+    /// written to the source; use an external tool to apply any proposed bytes.
+    #[arg(long)]
+    repair_plan: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2253,6 +2264,51 @@ fn cmd_partitions(args: PartitionsArgs, json: bool) -> anyhow::Result<u8> {
     let src = open_source(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
 
+    if args.repair_plan {
+        let plan = relift_core::partitions::plan_partition_repair(src.as_ref())?;
+        if json {
+            print_json(&plan)?;
+            return Ok(EXIT_OK);
+        }
+        println!("source: {}", args.source.display());
+        println!("bytes:  {}", human_bytes(plan.source_bytes));
+        println!("scheme: {:?}", plan.scheme);
+        println!("read-only: {} (no writes to the source)", plan.read_only);
+        if !plan.warnings.is_empty() {
+            println!();
+            println!("warnings:");
+            for w in &plan.warnings {
+                println!("  - {w}");
+            }
+        }
+        if plan.actions.is_empty() {
+            println!();
+            println!("no repair actions proposed; table appears consistent");
+        } else {
+            println!();
+            println!("proposed repair actions ({}):", plan.actions.len());
+            println!(
+                "{:<34} {:<16} {:>14} {:>14} SHA-256",
+                "ACTION", "SOURCE OFFSET", "TARGET OFFSET", "BYTES"
+            );
+            println!("{}", "-".repeat(100));
+            for a in &plan.actions {
+                let sha = a.proposed_sha256.as_deref().unwrap_or("-");
+                println!(
+                    "{:<34} {:<16} {:>14} {:>14} {}",
+                    a.kind.as_str(),
+                    a.source_offset
+                        .map_or_else(|| "-".to_string(), |o| human_bytes(o)),
+                    human_bytes(a.target_offset),
+                    human_bytes(a.bytes_len),
+                    sha
+                );
+                println!("      {}", a.description);
+            }
+        }
+        return Ok(EXIT_OK);
+    }
+
     let table = read_partition_table(src.as_ref())?;
 
     if json {
@@ -3384,6 +3440,48 @@ mod tests {
         assert!(confined_output_path(&root, &outside).is_err());
         assert!(confined_output_path(&root, Path::new("missing.bin")).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn http_range_parser_handles_common_forms() {
+        let full = resolve_byte_range(None, 1000, 64).unwrap();
+        assert_eq!((full.start, full.length), (0, 64));
+        assert!(full.is_partial());
+        assert_eq!(full.status(1000), 206);
+
+        let all = resolve_byte_range(None, 50, 64).unwrap();
+        assert_eq!((all.start, all.length), (0, 50));
+        assert!(!all.is_partial());
+        assert_eq!(all.status(50), 200);
+
+        let closed = resolve_byte_range(Some("bytes=10-19"), 1000, 1024).unwrap();
+        assert_eq!((closed.start, closed.length), (10, 10));
+        assert_eq!(closed.end(), 19);
+
+        let open = resolve_byte_range(Some("bytes=990-"), 1000, 1024).unwrap();
+        assert_eq!((open.start, open.length), (990, 10));
+
+        let suffix = resolve_byte_range(Some("bytes=-32"), 1000, 1024).unwrap();
+        assert_eq!((suffix.start, suffix.length), (968, 32));
+
+        // Clamped to the API window, but still a valid partial response.
+        let clamped = resolve_byte_range(Some("bytes=0-999999"), 100_000_000, 4096).unwrap();
+        assert_eq!((clamped.start, clamped.length), (0, 4096));
+
+        assert!(resolve_byte_range(Some("bytes=1000-"), 1000, 4096).is_err());
+        assert!(resolve_byte_range(Some("lines=1-2"), 1000, 4096).is_err());
+        assert!(resolve_byte_range(Some("bytes=9-1"), 1000, 4096).is_err());
+
+        let empty = resolve_byte_range(Some("bytes=0-0"), 0, 4096).unwrap();
+        assert_eq!((empty.start, empty.length), (0, 0));
+        assert_eq!(empty.status(0), 200);
+    }
+
+    #[test]
+    fn serve_never_labels_recovered_html_as_active_content() {
+        assert_eq!(content_type_for_format("html"), "text/plain; charset=utf-8");
+        assert_eq!(content_type_for_format("png"), "image/png");
+        assert_eq!(content_type_for_format("exe"), "application/octet-stream");
     }
 }
 
@@ -4535,18 +4633,23 @@ fn cmd_winartifacts(args: WinArtifactsArgs, json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
-/// Serve a local, read-only HTTP API over a recovery session directory.
+/// Serve a local, read-only HTTP API and web UI over a recovery session.
 ///
-/// Endpoints:
-///   GET /                     API index
+/// Routes:
+///   GET /                     Embedded web UI (no network assets, no telemetry)
+///   GET /api                  API index (JSON)
 ///   GET /session              Session header (source, filesystems, summary)
-///   GET /candidates           Paginated candidate list (?limit=, ?cursor=)
+///   GET /candidates           Paginated candidate list. Supports `q`, `state`,
+///                             `min_confidence`, `filter`, `sort`, `order`,
+///                             `limit`, `cursor` and `brief=1`.
 ///   GET /candidates/:id       Single candidate by id
-///   GET /preview?path=        Bounded read-only preview of a recovered file
-///   GET /evtx?source=&offset=&length=  EVTX records from a source
-///   GET /yara?source=&rule_file=&   YARA scan of a source
+///   GET /candidates/:id/content
+///                             Logical file bytes with HTTP Range support
+///   GET /raw?path=            Recovered file with HTTP Range support
+///   HEAD                      Same routes without a response body
 ///
-/// The server binds to 127.0.0.1 by default and never writes to the evidence.
+/// The server binds to 127.0.0.1 by default, never writes to the evidence, and
+/// reopens the recorded source read-only for content requests.
 fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
     let session_dir = match &args.session {
         Some(path) => path.clone(),
@@ -4555,23 +4658,83 @@ fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
     if !session_dir.is_dir() {
         anyhow::bail!("session directory {} does not exist", session_dir.display());
     }
-    let listener = TcpListener::bind(&args.listen)
-        .with_context(|| format!("could not bind to {}", args.listen))?;
+    let listen: std::net::SocketAddr = args
+        .listen
+        .parse()
+        .with_context(|| format!("invalid numeric listen address {}", args.listen))?;
+    if !listen.ip().is_loopback() {
+        bail!(
+            "relift serve is local-only and refuses non-loopback address {listen}; \
+             use an authenticated SSH tunnel for remote access"
+        );
+    }
+    let listener =
+        TcpListener::bind(listen).with_context(|| format!("could not bind to {listen}"))?;
     eprintln!(
-        "relift serve: read-only HTTP API on http://{} (session: {})",
-        args.listen,
+        "relift serve: web UI http://{}/  API http://{}/api  (session: {})",
+        listen,
+        listen,
         session_dir.display()
     );
+    eprintln!("read-only: no endpoint writes to the source or the session");
+    eprintln!("local-only: non-loopback listeners and cross-site browser requests are refused");
     eprintln!("press Ctrl+C to stop");
+    let session_dir = Arc::new(session_dir);
+    let active = Arc::new(AtomicUsize::new(0));
+    const MAX_CONNECTIONS: usize = 32;
     for stream in listener.incoming() {
         match stream {
             Ok(mut stream) => {
-                let session_dir = session_dir.clone();
-                if let Err(e) = handle_http_connection(&mut stream, &session_dir) {
-                    let _ = writeln!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    eprintln!("serve error: {e}");
+                if stream
+                    .peer_addr()
+                    .map(|address| !address.ip().is_loopback())
+                    .unwrap_or(true)
+                {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    continue;
                 }
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                if active
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count < MAX_CONNECTIONS).then_some(count + 1)
+                    })
+                    .is_err()
+                {
+                    let _ = respond(
+                        &mut stream,
+                        503,
+                        "text/plain; charset=utf-8",
+                        b"too many local connections; retry shortly",
+                    );
+                    continue;
+                }
+                let session_dir = Arc::clone(&session_dir);
+                let active = Arc::clone(&active);
+                // A bounded worker set allows the UI's parallel preview requests
+                // without letting a web page exhaust process threads or memory.
+                std::thread::spawn(move || {
+                    struct ConnectionGuard(Arc<AtomicUsize>);
+                    impl Drop for ConnectionGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = ConnectionGuard(active);
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+                    if let Err(e) = handle_http_connection(&mut stream, &session_dir) {
+                        let _ = respond_with(
+                            &mut stream,
+                            500,
+                            "text/plain; charset=utf-8",
+                            &[],
+                            b"internal server error",
+                            false,
+                        );
+                        eprintln!("serve error: {e}");
+                    }
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                });
             }
             Err(e) => eprintln!("serve connection error: {e}"),
         }
@@ -4579,33 +4742,251 @@ fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
-fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow::Result<()> {
-    let mut reader = BufReader::new(&mut *stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let mut parts = line.split_whitespace();
-    let method: String = parts.next().unwrap_or("GET").to_string();
-    let target: String = parts.next().unwrap_or("/").to_string();
-    // Consume the rest of the request headers.
+/// Embedded single-file UI. Keeping it in the binary means the server works
+/// offline and cannot load third-party scripts.
+const WEB_UI: &str = include_str!("webui.html");
+
+/// Read one HTTP line without allowing a peer to grow memory without bound.
+fn read_http_line(reader: &mut dyn BufRead, max: usize) -> std::io::Result<String> {
+    let mut bytes = Vec::with_capacity(256);
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |position| position + 1);
+        if bytes.len().saturating_add(take) > max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP line exceeds the configured limit",
+            ));
+        }
+        bytes.extend_from_slice(&available[..take]);
+        let done = newline.is_some();
+        reader.consume(take);
+        if done {
             break;
         }
     }
-    if method != "GET" {
-        return respond(stream, 405, "text/plain", b"method not allowed");
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP is not UTF-8"))
+}
+
+/// Only numeric loopback addresses and localhost are accepted in `Host`.
+/// Rejecting arbitrary hostnames blocks DNS-rebinding access to recovered data.
+fn is_not_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" {
+        return false;
     }
+    if let Some(port) = lower.strip_prefix("localhost:") {
+        return port.parse::<u16>().is_err();
+    }
+    if let Ok(address) = host.parse::<std::net::SocketAddr>() {
+        return !address.ip().is_loopback();
+    }
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return !address.is_loopback();
+    }
+    true
+}
+
+/// Reopen only the source recorded by this session and verify its identity.
+/// URL parameters must never turn the local UI into an arbitrary file/device
+/// reader, and a replaced image must not be combined with stale candidates.
+fn open_recorded_source(
+    session_dir: &Path,
+    requested: Option<&str>,
+) -> anyhow::Result<Box<dyn ReadOnlySource>> {
+    let header = load_header(session_dir)?;
+    let recorded = header.source.path.as_str();
+    if let Some(requested) = requested.filter(|value| !value.is_empty()) {
+        let same = requested == recorded
+            || match (
+                std::fs::canonicalize(requested),
+                std::fs::canonicalize(recorded),
+            ) {
+                (Ok(requested), Ok(recorded)) => requested == recorded,
+                _ => false,
+            };
+        if !same {
+            bail!("requested source is not the source recorded by this session");
+        }
+    }
+    let source = open_source(Path::new(recorded))
+        .with_context(|| format!("could not reopen source {recorded}"))?;
+    relift_core::source::ensure_same_source(&header.source, &source.identity())
+        .context("recorded source no longer matches this session")?;
+    Ok(source)
+}
+
+/// Resolve a raw preview path only when it is a current output recorded in the
+/// session's recovery log and still confined to the recorded destination.
+fn recorded_recovery_output(session_dir: &Path, requested: &str) -> anyhow::Result<PathBuf> {
+    let header = load_header(session_dir)?;
+    let destination = header
+        .destination
+        .ok_or_else(|| anyhow::anyhow!("session has no recorded recovery destination"))?;
+    let requested = confined_output_path(Path::new(&destination), Path::new(requested))?;
+    let log_path = session_dir.join(relift_core::session::RECOVERED_FILE);
+    let log = File::open(&log_path)
+        .with_context(|| format!("could not open recovery log {}", log_path.display()))?;
+    for line in BufReader::new(log).lines() {
+        let line = line?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(output) = value.get("output_path").and_then(|path| path.as_str()) else {
+            continue;
+        };
+        if confined_output_path(Path::new(&destination), Path::new(output))
+            .is_ok_and(|output| output == requested)
+        {
+            return Ok(requested);
+        }
+    }
+    bail!("path is not a file recorded by this session's recovery log")
+}
+
+fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow::Result<()> {
+    let mut reader = BufReader::new(&mut *stream);
+    let request_line = match read_http_line(&mut reader, 8 * 1024) {
+        Ok(line) => line,
+        Err(_) => {
+            return respond(
+                stream,
+                400,
+                "text/plain; charset=utf-8",
+                b"malformed or oversized HTTP request line",
+            )
+        }
+    };
+    if request_line.is_empty() {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let target = parts.next().unwrap_or("").to_string();
+    let version = parts.next().unwrap_or("");
+    if parts.next().is_some()
+        || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || !target.starts_with('/')
+    {
+        return respond(
+            stream,
+            400,
+            "text/plain; charset=utf-8",
+            b"unsupported HTTP request line",
+        );
+    }
+    let mut range_header: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut fetch_site: Option<String> = None;
+    let mut header_bytes = 0usize;
+    let mut headers_complete = false;
+    for _ in 0..100 {
+        let line = match read_http_line(&mut reader, 16 * 1024) {
+            Ok(line) => line,
+            Err(_) => {
+                return respond(
+                    stream,
+                    400,
+                    "text/plain; charset=utf-8",
+                    b"malformed or oversized HTTP header",
+                )
+            }
+        };
+        header_bytes = header_bytes.saturating_add(line.len());
+        if header_bytes > 64 * 1024 {
+            return respond(
+                stream,
+                431,
+                "text/plain; charset=utf-8",
+                b"HTTP headers are too large",
+            );
+        }
+        if line.is_empty() || line == "\r\n" || line == "\n" {
+            headers_complete = true;
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("range") {
+                range_header = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+                fetch_site = Some(value.to_string());
+            }
+        }
+    }
+    if !headers_complete {
+        return respond(
+            stream,
+            431,
+            "text/plain; charset=utf-8",
+            b"too many HTTP headers",
+        );
+    }
+    if host.as_deref().is_none_or(is_not_loopback_host) {
+        return respond(
+            stream,
+            403,
+            "text/plain; charset=utf-8",
+            b"Host must name a loopback interface; DNS-rebound requests are refused",
+        );
+    }
+    if fetch_site.as_deref().is_some_and(|site| {
+        !matches!(
+            site.to_ascii_lowercase().as_str(),
+            "same-origin" | "same-site" | "none"
+        )
+    }) {
+        return respond(
+            stream,
+            403,
+            "text/plain; charset=utf-8",
+            b"cross-site browser requests are refused",
+        );
+    }
+    if method != "GET" && method != "HEAD" {
+        return respond(
+            stream,
+            405,
+            "text/plain; charset=utf-8",
+            b"method not allowed",
+        );
+    }
+    let head_only = method == "HEAD";
     let (path, query) = split_query(&target);
     match path {
-        "/" => {
+        "/" | "/index.html" => respond_with(
+            stream,
+            200,
+            "text/html; charset=utf-8",
+            &[("Cache-Control", "no-store".to_string())],
+            WEB_UI.as_bytes(),
+            head_only,
+        ),
+        "/api" => {
             let body = serde_json::to_string_pretty(&serde_json::json!({
                 "name": "relift",
                 "version": VERSION,
                 "schema": SCHEMA_VERSION,
-                "endpoints": ["/session", "/candidates", "/candidates/:id", "/preview", "/evtx", "/yara"],
                 "read_only": true,
+                "ui": "/",
+                "endpoints": [
+                    "/session",
+                    "/candidates",
+                    "/candidates/:id",
+                    "/candidates/:id/content",
+                    "/raw?path=",
+                    "/preview?path=",
+                    "/evtx?source=",
+                    "/yara?source="
+                ],
             }))?;
             respond(stream, 200, "application/json", body.as_bytes())
         }
@@ -4618,37 +4999,217 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
         "/candidates" => {
             let limit: usize = query_param(query, "limit")
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(100);
-            let cursor = query_param(query, "cursor");
-            let candidates = load_candidates(session_dir)
-                .with_context(|| "could not read candidates")?;
-            let start = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0);
-            let end = (start + limit).min(candidates.len());
-            let page: Vec<_> = candidates.get(start..end).unwrap_or(&[]).to_vec();
+                .unwrap_or(100)
+                .clamp(1, 2000);
+            let cursor = query_param(query, "cursor")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let brief = query_param(query, "brief").as_deref() == Some("1");
+            let filters: Vec<String> = query_params(query, "filter");
+            let filter = match CandidateFilter::parse_all(&filters) {
+                Ok(filter) => filter,
+                Err(error) => {
+                    return respond(
+                        stream,
+                        400,
+                        "text/plain; charset=utf-8",
+                        format!("invalid filter: {error}").as_bytes(),
+                    )
+                }
+            };
+            let needle = query_param(query, "q")
+                .map(|q| q.to_lowercase())
+                .filter(|q| !q.is_empty());
+            let state_filter = query_param(query, "state");
+            let min_confidence = query_param(query, "min_confidence")
+                .map(|value| parse_confidence_label(&value))
+                .transpose();
+            let min_confidence = match min_confidence {
+                Ok(value) => value,
+                Err(error) => {
+                    return respond(
+                        stream,
+                        400,
+                        "text/plain; charset=utf-8",
+                        error.to_string().as_bytes(),
+                    )
+                }
+            };
+            let sort = query_param(query, "sort").unwrap_or_else(|| "id".into());
+            let order = query_param(query, "order").unwrap_or_else(|| "asc".into());
+            let mut candidates =
+                load_candidates(session_dir).with_context(|| "could not read candidates")?;
+            if let Some(filter) = &filter {
+                candidates.retain(|candidate| filter.matches(candidate));
+            }
+            if let Some(needle) = &needle {
+                candidates.retain(|candidate| {
+                    candidate.name.to_lowercase().contains(needle)
+                        || candidate.path.to_lowercase().contains(needle)
+                });
+            }
+            if let Some(state) = &state_filter {
+                candidates.retain(|candidate| candidate.state.as_str() == state);
+            }
+            if let Some(min) = min_confidence {
+                candidates.retain(|candidate| {
+                    confidence_rank(candidate.confidence.label) >= confidence_rank(min)
+                });
+            }
+            sort_candidates(&mut candidates, &sort, &order);
+            let total = candidates.len();
+            let end = cursor.saturating_add(limit).min(total);
+            let page: Vec<serde_json::Value> = candidates
+                .get(cursor..end)
+                .unwrap_or(&[])
+                .iter()
+                .map(|candidate| {
+                    if brief {
+                        candidate_brief(candidate)
+                    } else {
+                        serde_json::to_value(candidate).unwrap_or_default()
+                    }
+                })
+                .collect();
             let body = serde_json::to_string_pretty(&serde_json::json!({
-                "total": candidates.len(),
-                "start": start,
+                "total": total,
+                "start": cursor.min(total),
                 "returned": page.len(),
-                "next_cursor": if end < candidates.len() { Some(end.to_string()) } else { None },
+                "next_cursor": if end < total { Some(end.to_string()) } else { None::<String> },
+                "brief": brief,
                 "candidates": page,
             }))?;
             respond(stream, 200, "application/json", body.as_bytes())
         }
         path if path.starts_with("/candidates/") => {
-            let id = path["/candidates/".len()..].parse::<u64>()?;
-            let candidates = load_candidates(session_dir)
-                .with_context(|| "could not read candidates")?;
-            match candidates.iter().find(|c| c.id == id) {
-                Some(c) => {
-                    let body = serde_json::to_string_pretty(c)?;
-                    respond(stream, 200, "application/json", body.as_bytes())
+            let rest = &path["/candidates/".len()..];
+            let (id_text, want_content) = match rest.strip_suffix("/content") {
+                Some(id) => (id, true),
+                None => (rest, false),
+            };
+            let id = match id_text.parse::<u64>() {
+                Ok(id) => id,
+                Err(_) => {
+                    return respond(
+                        stream,
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"candidate id must be a number",
+                    )
                 }
-                None => respond(stream, 404, "text/plain", b"candidate not found"),
+            };
+            let candidates =
+                load_candidates(session_dir).with_context(|| "could not read candidates")?;
+            let Some(candidate) = candidates.iter().find(|c| c.id == id) else {
+                return respond(
+                    stream,
+                    404,
+                    "text/plain; charset=utf-8",
+                    b"candidate not found",
+                );
+            };
+            if !want_content {
+                let body = serde_json::to_string_pretty(candidate)?;
+                return respond(stream, 200, "application/json", body.as_bytes());
             }
+            if candidate.data.is_none() {
+                return respond(
+                    stream,
+                    404,
+                    "text/plain; charset=utf-8",
+                    b"candidate has no locatable content",
+                );
+            }
+            let range = match resolve_byte_range(
+                range_header.as_deref(),
+                candidate.size,
+                relift_core::content::MAX_RANGE_READ,
+            ) {
+                Ok(range) => range,
+                Err(error) => {
+                    return respond_with(
+                        stream,
+                        416,
+                        "text/plain; charset=utf-8",
+                        &[("Content-Range", format!("bytes */{}", candidate.size))],
+                        error.as_bytes(),
+                        head_only,
+                    )
+                }
+            };
+            let header = load_header(session_dir)?;
+            let source = open_source(Path::new(&header.source.path))
+                .with_context(|| format!("could not reopen source {}", header.source.path))?;
+            let bytes = match relift_core::content::read_candidate_range(
+                &*source,
+                session_dir,
+                candidate,
+                range.start,
+                range.length,
+            ) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return respond(
+                        stream,
+                        500,
+                        "text/plain; charset=utf-8",
+                        format!("could not read candidate content: {error}").as_bytes(),
+                    )
+                }
+            };
+            respond_range(
+                stream,
+                range,
+                content_type_for_format(&candidate.format),
+                &bytes,
+                head_only,
+            )
+        }
+        "/raw" => {
+            let path =
+                query_param(query, "path").ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
+            let file_path = Path::new(&path);
+            let metadata = match std::fs::metadata(file_path) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                _ => return respond(stream, 404, "text/plain; charset=utf-8", b"file not found"),
+            };
+            let range = match resolve_byte_range(
+                range_header.as_deref(),
+                metadata.len(),
+                256 * 1024 * 1024,
+            ) {
+                Ok(range) => range,
+                Err(error) => {
+                    return respond_with(
+                        stream,
+                        416,
+                        "text/plain; charset=utf-8",
+                        &[("Content-Range", format!("bytes */{}", metadata.len()))],
+                        error.as_bytes(),
+                        head_only,
+                    )
+                }
+            };
+            let mut file = File::open(file_path)?;
+            file.seek(SeekFrom::Start(range.start))?;
+            let content_type = content_type_for_path(file_path);
+            let headers = range_headers(&range, metadata.len());
+            write_headers(
+                stream,
+                range.status(metadata.len()),
+                content_type,
+                &headers,
+                range.length,
+            )?;
+            if !head_only {
+                let mut limited = file.take(range.length);
+                std::io::copy(&mut limited, stream)?;
+            }
+            Ok(())
         }
         "/preview" => {
-            let path = query_param(query, "path")
-                .ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
+            let path =
+                query_param(query, "path").ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
             let max_bytes: u64 = query_param(query, "max_bytes")
                 .and_then(|v| parse_size(&v))
                 .unwrap_or(1_048_576);
@@ -4658,8 +5219,8 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
             respond(stream, 200, "application/json", body.as_bytes())
         }
         "/evtx" => {
-            let source = query_param(query, "source")
-                .ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
+            let source =
+                query_param(query, "source").ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
             let offset: u64 = query_param(query, "offset")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
@@ -4668,8 +5229,8 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
                 .unwrap_or(64 * 1024 * 1024);
             let src = open_source(Path::new(&source))
                 .with_context(|| format!("could not open {}", source))?;
-            let (offset, length) = source_window(&*src, Some(&offset.to_string()), Some(&length.to_string()))?;
-            // Read the window into a buffer and scan for artifacts.
+            let (offset, length) =
+                source_window(&*src, Some(&offset.to_string()), Some(&length.to_string()))?;
             let buf = src.read_vec(offset, length)?;
             let buffer_source = relift_core::source::BufferSource::new(buf);
             let scan = winartifacts::scan(&buffer_source)?;
@@ -4686,8 +5247,8 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
             respond(stream, 200, "application/json", body.as_bytes())
         }
         "/yara" => {
-            let source = query_param(query, "source")
-                .ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
+            let source =
+                query_param(query, "source").ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
             let max_matches: usize = query_param(query, "max_matches")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10);
@@ -4698,8 +5259,259 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
             let body = serde_json::to_string_pretty(&yara::to_json(&res))?;
             respond(stream, 200, "application/json", body.as_bytes())
         }
-        _ => respond(stream, 404, "text/plain", b"not found"),
+        _ => respond(stream, 404, "text/plain; charset=utf-8", b"not found"),
     }
+}
+
+/// Compact candidate JSON for list views: no byte-run payloads.
+fn candidate_brief(candidate: &relift_core::candidate::Candidate) -> serde_json::Value {
+    serde_json::json!({
+        "id": candidate.id,
+        "name": candidate.name,
+        "path": candidate.path,
+        "size": candidate.size,
+        "format": candidate.format,
+        "category": candidate.category.as_str(),
+        "method": candidate.method.as_str(),
+        "state": candidate.state.as_str(),
+        "confidence": candidate.confidence.label.as_str(),
+        "score": candidate.confidence.score,
+        "complete": candidate.complete,
+        "filesystem": candidate.filesystem,
+        "modified": candidate.modified,
+        "entropy": candidate.entropy,
+    })
+}
+
+fn parse_confidence_label(value: &str) -> anyhow::Result<relift_core::candidate::ConfidenceLabel> {
+    match value.to_ascii_lowercase().as_str() {
+        "verified" => Ok(relift_core::candidate::ConfidenceLabel::Verified),
+        "likely" => Ok(relift_core::candidate::ConfidenceLabel::Likely),
+        "partial" => Ok(relift_core::candidate::ConfidenceLabel::Partial),
+        "unverified" => Ok(relift_core::candidate::ConfidenceLabel::Unverified),
+        other => anyhow::bail!(
+            "unknown confidence {other:?}; expected verified, likely, partial or unverified"
+        ),
+    }
+}
+
+fn sort_candidates(candidates: &mut [relift_core::candidate::Candidate], sort: &str, order: &str) {
+    let descending = order.eq_ignore_ascii_case("desc");
+    match sort {
+        "size" => candidates.sort_by_key(|c| c.size),
+        "name" => candidates.sort_by_key(|c| c.name.to_lowercase()),
+        "confidence" => candidates.sort_by_key(|c| confidence_rank(c.confidence.label)),
+        _ => candidates.sort_by_key(|c| c.id),
+    }
+    if descending {
+        candidates.reverse();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ByteRange {
+    start: u64,
+    length: u64,
+    total: u64,
+}
+
+impl ByteRange {
+    fn end(&self) -> u64 {
+        self.start.saturating_add(self.length).saturating_sub(1)
+    }
+
+    fn is_partial(&self) -> bool {
+        self.start != 0 || self.length != self.total
+    }
+
+    fn status(&self, _total: u64) -> u16 {
+        if self.is_partial() {
+            206
+        } else {
+            200
+        }
+    }
+}
+
+/// Parse a single HTTP `Range` header. Multi-range requests use the first
+/// range, which is what browsers send for media playback.
+fn resolve_byte_range(
+    header: Option<&str>,
+    total: u64,
+    max_length: u64,
+) -> std::result::Result<ByteRange, String> {
+    if total == 0 {
+        return Ok(ByteRange {
+            start: 0,
+            length: 0,
+            total,
+        });
+    }
+    let Some(header) = header else {
+        return Ok(ByteRange {
+            start: 0,
+            length: total.min(max_length),
+            total,
+        });
+    };
+    let Some(spec) = header.strip_prefix("bytes=") else {
+        return Err("only byte ranges are supported".into());
+    };
+    let first = spec.split(',').next().unwrap_or("").trim();
+    let Some((start_text, end_text)) = first.split_once('-') else {
+        return Err("malformed byte range".into());
+    };
+    let (start, length) = if start_text.is_empty() {
+        let suffix: u64 = end_text
+            .parse()
+            .map_err(|_| "malformed suffix byte range".to_string())?;
+        if suffix == 0 {
+            return Err("zero-length suffix range".into());
+        }
+        let length = suffix.min(total).min(max_length);
+        (total.saturating_sub(length), length)
+    } else {
+        let start: u64 = start_text
+            .parse()
+            .map_err(|_| "malformed range start".to_string())?;
+        if start >= total {
+            return Err(format!("range starts at {start}, beyond size {total}"));
+        }
+        let end = if end_text.is_empty() {
+            total.saturating_sub(1)
+        } else {
+            end_text
+                .parse::<u64>()
+                .map_err(|_| "malformed range end".to_string())?
+                .min(total.saturating_sub(1))
+        };
+        if end < start {
+            return Err("range end precedes start".into());
+        }
+        let length = (end - start + 1).min(max_length);
+        (start, length)
+    };
+    Ok(ByteRange {
+        start,
+        length,
+        total,
+    })
+}
+
+fn range_headers(range: &ByteRange, total: u64) -> Vec<(&'static str, String)> {
+    let mut headers = vec![("Accept-Ranges", "bytes".to_string())];
+    if range.is_partial() && total > 0 && range.length > 0 {
+        headers.push((
+            "Content-Range",
+            format!("bytes {}-{}/{total}", range.start, range.end()),
+        ));
+    }
+    headers
+}
+
+fn respond_range(
+    stream: &mut TcpStream,
+    range: ByteRange,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> anyhow::Result<()> {
+    // A caller-supplied range can be clamped to the API limit; report the
+    // actual byte count and let the client request the next window.
+    let actual = ByteRange {
+        length: body.len() as u64,
+        ..range
+    };
+    let headers = range_headers(&actual, range.total);
+    write_headers(
+        stream,
+        actual.status(range.total),
+        content_type,
+        &headers,
+        actual.length,
+    )?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
+    Ok(())
+}
+
+fn content_type_for_format(format: &str) -> &'static str {
+    match format.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
+        "avif" => "image/avif",
+        "pdf" => "application/pdf",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "oga" => "audio/ogg",
+        "flac" => "audio/flac",
+        "txt" | "log" | "csv" | "tsv" | "md" | "ini" | "cfg" | "yaml" | "yml" | "rs" | "py"
+        | "js" | "ts" | "c" | "h" | "cpp" | "hpp" | "go" | "java" | "cs" | "sh" | "ps1" | "sql" => {
+            "text/plain; charset=utf-8"
+        }
+        // Recovered HTML/JS is served as plain text: never execute untrusted
+        // content in the local API's origin.
+        "html" | "htm" => "text/plain; charset=utf-8",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        _ => "application/octet-stream",
+    }
+}
+
+fn content_type_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    content_type_for_format(&ext)
+}
+
+fn write_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    headers: &[(&str, String)],
+    content_length: u64,
+) -> anyhow::Result<()> {
+    let mut response = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {content_length}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+        status_text(status)
+    );
+    for (name, value) in headers {
+        response.push_str(name);
+        response.push_str(": ");
+        response.push_str(value);
+        response.push_str("\r\n");
+    }
+    response.push_str("\r\n");
+    stream.write_all(response.as_bytes())?;
+    Ok(())
+}
+
+fn status_text(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        416 => "Range Not Satisfiable",
+        _ => "Error",
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query_params(query, key).into_iter().next()
 }
 
 fn split_query(target: &str) -> (&str, &str) {
@@ -4709,30 +5521,36 @@ fn split_query(target: &str) -> (&str, &str) {
     }
 }
 
-fn query_param(query: &str, key: &str) -> Option<String> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
+fn query_params(query: &str, key: &str) -> Vec<String> {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter(|(k, _)| *k == key)
+        .map(|(_, v)| v.to_string())
+        .collect()
 }
 
-fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> anyhow::Result<()> {
-    let status_text = match status {
-        200 => "OK",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "Error",
-    };
-    let response = format!(
-        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(response.as_bytes())?;
-    stream.write_all(body)?;
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    respond_with(stream, status, content_type, &[], body, false)
+}
+
+fn respond_with(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    head_only: bool,
+) -> anyhow::Result<()> {
+    write_headers(stream, status, content_type, headers, body.len() as u64)?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
     Ok(())
 }
 
@@ -4781,21 +5599,47 @@ fn cmd_session_merge(args: SessionMergeArgs, _json: bool) -> anyhow::Result<u8> 
             "total": merged.len(),
         }))?;
     } else {
-        println!("merged {} candidates -> {}", merged.len(), args.out.display());
+        println!(
+            "merged {} candidates -> {}",
+            merged.len(),
+            args.out.display()
+        );
     }
     Ok(EXIT_OK)
 }
 
-fn compute_merge_summary(candidates: &[relift_core::candidate::Candidate]) -> relift_core::session::SessionSummary {
+fn compute_merge_summary(
+    candidates: &[relift_core::candidate::Candidate],
+) -> relift_core::session::SessionSummary {
     use relift_core::candidate::{ConfidenceLabel, RecoveryMethod};
     let mut summary = relift_core::session::SessionSummary::default();
     for c in candidates {
         summary.candidates += 1;
         match c.confidence.label {
-            ConfidenceLabel::Verified => *summary.by_confidence.entry("verified".to_string()).or_default() += 1,
-            ConfidenceLabel::Likely => *summary.by_confidence.entry("likely".to_string()).or_default() += 1,
-            ConfidenceLabel::Partial => *summary.by_confidence.entry("partial".to_string()).or_default() += 1,
-            ConfidenceLabel::Unverified => *summary.by_confidence.entry("unverified".to_string()).or_default() += 1,
+            ConfidenceLabel::Verified => {
+                *summary
+                    .by_confidence
+                    .entry("verified".to_string())
+                    .or_default() += 1
+            }
+            ConfidenceLabel::Likely => {
+                *summary
+                    .by_confidence
+                    .entry("likely".to_string())
+                    .or_default() += 1
+            }
+            ConfidenceLabel::Partial => {
+                *summary
+                    .by_confidence
+                    .entry("partial".to_string())
+                    .or_default() += 1
+            }
+            ConfidenceLabel::Unverified => {
+                *summary
+                    .by_confidence
+                    .entry("unverified".to_string())
+                    .or_default() += 1
+            }
         }
         if c.method == RecoveryMethod::Carved {
             *summary.by_method.entry("carved".to_string()).or_default() += 1;
@@ -4845,9 +5689,16 @@ fn cmd_session_diff(args: SessionDiffArgs, json: bool) -> anyhow::Result<u8> {
             "count_b_only": only_b.len(),
         }))?;
     } else {
-        println!("only in {} ({} candidates):", args.a.display(), only_a.len());
+        println!(
+            "only in {} ({} candidates):",
+            args.a.display(),
+            only_a.len()
+        );
         for c in &only_a {
-            println!("  id={} path={} format={} size={}", c.id, c.path, c.format, c.size);
+            println!(
+                "  id={} path={} format={} size={}",
+                c.id, c.path, c.format, c.size
+            );
         }
         println!(
             "only in {} ({} candidates):",
@@ -4855,7 +5706,10 @@ fn cmd_session_diff(args: SessionDiffArgs, json: bool) -> anyhow::Result<u8> {
             only_b.len()
         );
         for c in &only_b {
-            println!("  id={} path={} format={} size={}", c.id, c.path, c.format, c.size);
+            println!(
+                "  id={} path={} format={} size={}",
+                c.id, c.path, c.format, c.size
+            );
         }
     }
     Ok(EXIT_OK)
@@ -4873,7 +5727,10 @@ fn cmd_preview(args: PreviewArgs, json: bool) -> anyhow::Result<u8> {
         println!("kind: {:?}", preview.kind);
         println!("size_hint: {:?}", preview.size_hint);
         println!("truncated: {}", preview.truncated);
-        println!("{}", serde_json::to_string_pretty(&preview.data).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&preview.data).unwrap_or_default()
+        );
     }
     Ok(EXIT_OK)
 }
@@ -4898,9 +5755,16 @@ fn cmd_evtx(args: EvtxArgs, json: bool) -> anyhow::Result<u8> {
             "records": evtx,
         }))?;
     } else {
-        println!("EVTX records from {} at offset {:#x}:", args.source.display(), offset);
+        println!(
+            "EVTX records from {} at offset {:#x}:",
+            args.source.display(),
+            offset
+        );
         for rec in &evtx {
-            println!("{}", serde_json::to_string_pretty(&rec.fields).unwrap_or_default());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rec.fields).unwrap_or_default()
+            );
         }
         println!("total: {}", evtx.len());
     }
@@ -4917,9 +5781,17 @@ fn cmd_yara(args: YaraArgs, json: bool) -> anyhow::Result<u8> {
     if json {
         print_json(&yara::to_json(&res))?;
     } else {
-        println!("YARA scan of {}: {} bytes scanned, {} matches", args.source.display(), res.scanned_bytes, res.matches.len());
+        println!(
+            "YARA scan of {}: {} bytes scanned, {} matches",
+            args.source.display(),
+            res.scanned_bytes,
+            res.matches.len()
+        );
         for m in &res.matches {
-            println!("  rule={} offset={:#x} length={}", m.rule, m.offset, m.length);
+            println!(
+                "  rule={} offset={:#x} length={}",
+                m.rule, m.offset, m.length
+            );
         }
     }
     Ok(EXIT_OK)
@@ -4930,8 +5802,12 @@ fn cmd_yara(args: YaraArgs, json: bool) -> anyhow::Result<u8> {
 fn cmd_browser(args: BrowserArgs, json: bool) -> anyhow::Result<u8> {
     let src = open_source(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
-    let result = browser::scan(&*src, args.max_hits)
-        .with_context(|| format!("could not scan browser artifacts on {}", args.source.display()))?;
+    let result = browser::scan(&*src, args.max_hits).with_context(|| {
+        format!(
+            "could not scan browser artifacts on {}",
+            args.source.display()
+        )
+    })?;
     if json {
         print_json(&result)?;
     } else {

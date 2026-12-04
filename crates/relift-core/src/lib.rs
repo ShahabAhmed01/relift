@@ -10,8 +10,10 @@
 #![warn(missing_debug_implementations)]
 
 pub mod aff4;
+pub mod browser;
 pub mod candidate;
 pub mod carve;
+pub mod content;
 pub mod devices;
 pub mod dmg;
 pub mod entropy;
@@ -26,9 +28,11 @@ pub mod hash;
 pub mod hashdb;
 pub mod imaging;
 pub mod lvm2;
+pub mod lznt1;
 pub mod mapfile;
 pub mod parallels;
 pub mod partitions;
+pub mod preview;
 pub mod raid;
 pub mod recover;
 pub mod report;
@@ -46,8 +50,6 @@ pub mod virtual_disk;
 pub mod winart;
 pub mod winartifacts;
 pub mod yara;
-pub mod preview;
-pub mod browser;
 
 pub use candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, Extent, RecoveryMethod,
@@ -55,8 +57,8 @@ pub use candidate::{
 };
 pub use error::{Error, Result};
 pub use partitions::{
-    read_partition_table, repair_partition_table, scan_lost_partitions, PartitionScheme,
-    PartitionTable, Volume,
+    plan_partition_repair, read_partition_table, repair_partition_table, scan_lost_partitions,
+    PartitionRepairPlan, PartitionScheme, PartitionTable, RepairAction, RepairActionKind, Volume,
 };
 pub use source::{BufferSource, FileSource, ReadOnlySource, SourceIdentity, WindowReader};
 pub use virtual_disk::{

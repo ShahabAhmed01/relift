@@ -8,9 +8,9 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 
 | Filesystem | Metadata undelete | Status | Notes |
 |------------|-------------------|--------|-------|
-| FAT12/16/32 | ✓ | Fixture-validated | Directory entries, LFN, cluster chains |
+| FAT12/16/32 | ✓ | Fixture-validated | Directory entries, LFN, cluster chains, deleted first-character reconstruction from LFN checksum, FAT2 secondary-table fallback chain evidence |
 | exFAT | ✓ | Fixture-validated | Entry sets, allocation bitmap, NoFatChain |
-| NTFS | ✓ | Fixture-validated | $MFT records, resident/non-resident data, sparse runs, $ATTRIBUTE_LIST extension records, named alternate data streams, $I30 directory-index slack |
+| NTFS | ✓ | Fixture-validated | $MFT records, resident/non-resident data, sparse runs, $ATTRIBUTE_LIST extension records, named alternate data streams, $I30 directory-index slack, LZNT1 compressed-unit decompression |
 | ext2/3/4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, extent trees, sparse/unwritten runs, JBD2 journal recovery |
 | HFS+ | ✓ | Fixture-validated | Catalog B-tree leaf-node parsing; linked + slack-recovered orphaned records; CNID-based path resolution via thread records |
 | APFS | ✗ | Experimental (probe-tested) | Container/volume detection fixture exists; deleted-file metadata recovery is not implemented |
@@ -142,6 +142,9 @@ changes, so this table cannot drift silently.
 | Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
 | Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf without touching any source |
 | `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✗ | Read-only; FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS $MFTMirr |
+| Partition repair plan (`partitions --repair-plan`) | ✓ | ✗ | Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range; nothing written to source |
+| Embedded web UI (`serve` at `GET /`) | ✓ | ✗ | Single-file offline UI; no network assets; no telemetry |
+| HTTP Range requests (`candidates/:id/content`, `raw?path=`) | ✓ | ✗ | `Range: bytes=` header supported; `HEAD` on all routes |
 | Lost-partition deep scan (`partitions-scan --deep`) | ✓ | ✗ | Scans each found range into `{session}/lost-NN` sub-sessions |
 | Extended artifacts (`--histogram`/`--wordlist`/`--out-dir`) | ✓ | ✗ | 18 indicator kinds; bulk_extractor-style histograms and wordlists |
 | Recovery-chance scoring (FAT/exFAT/ext) | ✓ | ✗ | Deleted files with reallocated clusters/blocks downgraded to Partial |
