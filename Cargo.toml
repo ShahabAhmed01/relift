@@ -42,7 +42,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 smallvec = "1"
 thiserror = "2"
-toml = "0.8"
+toml = "1.2"
 # Pure-Rust YARA engine (VirusTotal). BSD-3-Clause. Only the string module is
 # enabled; PE/ELF/dotnet/vt modules are off to keep the build lean.
 yara-x = { version = "0.15", default-features = false, features = ["string-module"] }
