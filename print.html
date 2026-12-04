@@ -1533,13 +1533,21 @@ inode fields, directory entries and contiguous-run heuristics.</li>
 <li>Journal replay is not performed; the JBD2 journal is read only to recover
 older inode copies when a usable copy is present.</li>
 </ul>
-<h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
+<h3 id="hfs"><a class="header" href="#hfs">HFS+</a></h3>
+<ul>
+<li>Catalog B-tree leaf-node parsing implemented, including linked records and
+slack-recovered orphaned records. Live and deleted file records recovered with
+CNID-based path resolution via thread records. End-to-end byte-verified
+recovery tests exist (<code>recovers_hfsplus_catalog_slack_files</code>).</li>
+<li>Journal replay and hardlink/alias resolution not implemented.</li>
+</ul>
+<h3 id="apfs-btrfs-xfs"><a class="header" href="#apfs-btrfs-xfs">APFS, Btrfs, XFS</a></h3>
 <ul>
 <li>Parsers are implemented and probe fixtures exist, but metadata-based
-deleted-file recovery has no deterministic end-to-end test yet.</li>
+deleted-file recovery is not implemented; only probe detection is validated.</li>
 <li>APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.</li>
-<li>APFS clone extents and FileVault-encrypted volumes are not decoded.</li>
-<li>HFS+ journal replay and hardlink/alias resolution are not implemented.</li>
+<li>APFS clone extents and FileVault-encrypted volumes are not decoded (requires
+<code>--unlock apfs-fv</code>).</li>
 <li>Btrfs compressed extents (zstd/lzo) are not decompressed.</li>
 <li>XFS inode numbers from B+tree leaves are approximate.</li>
 </ul>
@@ -1692,6 +1700,9 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>R10</td><td>NTFS LZNT1-compressed deleted files are decompressed to original bytes</td><td>End-to-end test: <code>recovers_ntfs_compressed_bytes</code> recovers an 8 KiB zero file stored in two LZNT1 chunks</td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code>, <code>crates/relift-core/src/lznt1.rs</code></td><td>Yes</td></tr>
 <tr><td>R11</td><td>FAT deleted 8.3 first character is reconstructed from LFN checksum</td><td>Unit test: <code>first_short_byte_is_reconstructed_from_checksum</code>, <code>deleted_lfn_and_first_character_are_recovered_together</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/fat.rs</code></td><td>Yes</td></tr>
 <tr><td>R12</td><td>FAT chain reconstruction falls back to FAT2 when FAT1 clusters are zeroed</td><td>Unit test: <code>deleted_chain_is_recovered_from_the_secondary_fat</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/fat.rs</code></td><td>Yes</td></tr>
+<tr><td>R13</td><td>BitLocker recovery key unlock derives FVEK and decrypts via AES-CBC per sector</td><td><code>unlock_bitlocker</code> + <code>decrypt_bitlocker_range</code> in <code>encryption.rs</code>; <code>DecryptedSource</code> wraps scan/carve/recover</td><td>implemented</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
+<tr><td>R14</td><td>LUKS1/LUKS2 passphrase/keyfile unlock derives AES-XTS data key and decrypts per sector</td><td><code>unlock_luks</code> + <code>decrypt_luks_range</code> in <code>encryption.rs</code>; PBKDF2-SHA512 keyslot handling</td><td>implemented</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
+<tr><td>R15</td><td>APFS FileVault password unlock derives per-volume AES-XTS key and decrypts 4096-byte blocks</td><td><code>unlock_apfs</code> + <code>decrypt_apfs_range</code> in <code>encryption.rs</code>; PBKDF2-SHA512 per-volume key</td><td>implemented</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="carving-claims"><a class="header" href="#carving-claims">Carving claims</a></h2>
@@ -1713,7 +1724,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>F2</td><td>APFS probe identifies 'NXSB' at offset 0</td><td>Unit test: <code>probe_identifies_apfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 <tr><td>F3</td><td>Btrfs probe identifies <code>_BHRfS_M</code></td><td>Unit test: <code>probe_identifies_btrfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 <tr><td>F4</td><td>XFS probe identifies 'XFSB'</td><td>Unit test: <code>probe_identifies_xfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
-<tr><td>F5</td><td>HFS+/APFS/Btrfs/XFS metadata recovery not implemented</td><td><code>scan_metadata</code> returns &quot;not implemented&quot; warning</td><td>implemented</td><td><code>crates/relift-core/src/fs/mod.rs</code></td><td>Yes</td></tr>
+<tr><td>F5</td><td>HFS+ metadata recovery implemented (catalog B-tree + slack); APFS/Btrfs/XFS metadata recovery not implemented</td><td>HFS+: end-to-end fixture test <code>recovers_hfsplus_catalog_slack_files</code>; APFS/Btrfs/XFS: probe only</td><td>fixture-validated (HFS+) / implemented (APFS/Btrfs/XFS probe)</td><td><code>crates/relift-core/src/fs/hfs.rs</code>, <code>crates/relift-core/src/fs/mod.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="cli-claims"><a class="header" href="#cli-claims">CLI claims</a></h2>
@@ -1755,7 +1766,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>G2</td><td>ddrescue mapfile import and full trim/scrape passes</td><td>Implemented: <code>relift image --rescue</code> and <code>--rescue-mapfile</code>; retries, retry passes, and mapfile export also implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G3</td><td>TUI (ratatui)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G4</td><td>RAID assembly</td><td>Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
-<tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS/VeraCrypt/FileVault)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault)</td><td>Implemented: `relift scan --unlock bitlocker</td><td>luks1</td></tr>
 <tr><td>G6</td><td>Signed releases / notarization</td><td>Not implemented; releases are unsigned</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G7</td><td>Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap)</td><td>None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted</td><td><code>../RELEASE_READINESS.md</code>, <code>../../SUBMISSION_GUIDE.md</code></td></tr>
 <tr><td>G8</td><td>Real-media validation</td><td>Not performed on physical media; synthetic validation corpus added (see V1-V3)</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
@@ -2052,7 +2063,7 @@ above).</li>
 <li>bigalloc: filesystem refused as unsupported.</li>
 <li>Journal replay: not performed; orphan and deleted-inode recovery only.</li>
 </ul>
-<h3 id="hfs-apfs-btrfs-xfs-1"><a class="header" href="#hfs-apfs-btrfs-xfs-1">HFS+, APFS, Btrfs, XFS</a></h3>
+<h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
 <ul>
 <li>HFS+: catalog B-tree leaf-node parsing is implemented, including linked
 records (via the offset array) and slack-recovered orphaned records. Live and
@@ -2294,6 +2305,11 @@ SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --rep
 threading, safe content types.</li>
 <li><strong>Expanded carving</strong>: 320 validator-gated formats plus custom carvers,
 foremost-style signature DB import/export, and recursive container carving.</li>
+<li><strong>Credentialed encryption unlock</strong> (<code>relift scan --unlock bitlocker|luks1|luks2|apfs-fv</code>):
+BitLocker (recovery key 48 digits or password), LUKS1/LUKS2 (passphrase or keyfile),
+APFS FileVault (password); credential-based only, no cracking or bypass.
+<code>DecryptedSource</code> wraps the read-only source so scan, carve, and recovery work
+unchanged on unlocked media. Fixture-validated synthetic tests exist.</li>
 </ul>
 <h2 id="release-gaps"><a class="header" href="#release-gaps">Release gaps</a></h2>
 <ul>

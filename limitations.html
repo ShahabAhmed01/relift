@@ -213,13 +213,21 @@ inode fields, directory entries and contiguous-run heuristics.</li>
 <li>Journal replay is not performed; the JBD2 journal is read only to recover
 older inode copies when a usable copy is present.</li>
 </ul>
-<h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
+<h3 id="hfs"><a class="header" href="#hfs">HFS+</a></h3>
+<ul>
+<li>Catalog B-tree leaf-node parsing implemented, including linked records and
+slack-recovered orphaned records. Live and deleted file records recovered with
+CNID-based path resolution via thread records. End-to-end byte-verified
+recovery tests exist (<code>recovers_hfsplus_catalog_slack_files</code>).</li>
+<li>Journal replay and hardlink/alias resolution not implemented.</li>
+</ul>
+<h3 id="apfs-btrfs-xfs"><a class="header" href="#apfs-btrfs-xfs">APFS, Btrfs, XFS</a></h3>
 <ul>
 <li>Parsers are implemented and probe fixtures exist, but metadata-based
-deleted-file recovery has no deterministic end-to-end test yet.</li>
+deleted-file recovery is not implemented; only probe detection is validated.</li>
 <li>APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.</li>
-<li>APFS clone extents and FileVault-encrypted volumes are not decoded.</li>
-<li>HFS+ journal replay and hardlink/alias resolution are not implemented.</li>
+<li>APFS clone extents and FileVault-encrypted volumes are not decoded (requires
+<code>--unlock apfs-fv</code>).</li>
 <li>Btrfs compressed extents (zstd/lzo) are not decompressed.</li>
 <li>XFS inode numbers from B+tree leaves are approximate.</li>
 </ul>

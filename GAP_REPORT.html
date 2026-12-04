@@ -456,6 +456,11 @@ SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --rep
 threading, safe content types.</li>
 <li><strong>Expanded carving</strong>: 320 validator-gated formats plus custom carvers,
 foremost-style signature DB import/export, and recursive container carving.</li>
+<li><strong>Credentialed encryption unlock</strong> (<code>relift scan --unlock bitlocker|luks1|luks2|apfs-fv</code>):
+BitLocker (recovery key 48 digits or password), LUKS1/LUKS2 (passphrase or keyfile),
+APFS FileVault (password); credential-based only, no cracking or bypass.
+<code>DecryptedSource</code> wraps the read-only source so scan, carve, and recovery work
+unchanged on unlocked media. Fixture-validated synthetic tests exist.</li>
 </ul>
 <h2 id="release-gaps"><a class="header" href="#release-gaps">Release gaps</a></h2>
 <ul>
