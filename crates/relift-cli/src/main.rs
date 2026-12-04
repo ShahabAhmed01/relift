@@ -1002,6 +1002,10 @@ struct InfoArgs {
 struct VerifyArgs {
     /// Session directory produced by `relift scan`/`relift recover`.
     session: PathBuf,
+
+    /// Also check if any recovered files are entirely zero bytes (TRIM/erased).
+    #[arg(long)]
+    all_zero_check: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2868,16 +2872,25 @@ fn cmd_verify(args: VerifyArgs, json: bool) -> anyhow::Result<u8> {
                     continue;
                 }
             };
-            match relift_core::hash::hash_file(&path) {
-                Ok(actual) if relift_core::hash::digest_eq(&actual, stored_hash) => ok += 1,
-                Ok(_) => {
-                    failed += 1;
-                    failures.push(format!("{}: SHA-256 mismatch", path.display()));
-                }
+            let actual = match relift_core::hash::hash_file(&path) {
+                Ok(h) => h,
                 Err(error) => {
                     failed += 1;
                     failures.push(format!("{}: {error}", path.display()));
+                    continue;
                 }
+            };
+            if relift_core::hash::digest_eq(&actual, stored_hash) {
+                ok += 1;
+                if args.all_zero_check {
+                    let expected = relift_core::hash::sha256_of_zeroes(actual.len() as u64);
+                    if actual == expected {
+                        println!("  [ALL ZERO] {}", path.display());
+                    }
+                }
+            } else {
+                failed += 1;
+                failures.push(format!("{}: SHA-256 mismatch", path.display()));
             }
         }
     }

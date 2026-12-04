@@ -55,7 +55,7 @@ the safety of the evidence over the speed of the recovery.
   by default. The check proves the destination bytes match what was read back;
   it does not prove they match an unknown original file.
 - **Carving requires structural validation.** A magic-byte match alone is never
-  emitted as a candidate. The registry has 320 format identifiers, including
+  emitted as a candidate. The registry has 329 format identifiers, including
   marker-only entries; candidates are emitted only when a format validator
   accepts their structure. Registry size is not a count of equally mature
   formats.
@@ -77,7 +77,7 @@ the safety of the evidence over the speed of the recovery.
 |---|---|---|
 | Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Fixture-validated end to end with SHA-256 |
 | Filesystem detection | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | HFS+/APFS/Btrfs/XFS have probe fixtures; the rest are detection-only |
-| Signature carving | 320 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
+| Signature carving | 329 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Encrypted-volume unlock | BitLocker, LUKS1/LUKS2, APFS FileVault via `--unlock` + `--unlock-cred` | Synthetic-fixture validated; credential-based only, no cracking |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | CLI | scan, recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, session, self-update, completions, mcp | Process-level contract tests |

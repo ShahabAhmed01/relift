@@ -165,6 +165,20 @@ pub fn hash_reader<R: Read + Seek>(reader: &mut R) -> Result<String> {
     Ok(h.finish_hex())
 }
 
+/// Compute the SHA-256 hash of an all-zero byte sequence of the given length.
+/// Used by `relift verify --all-zero-check` to detect TRIM-zeroed / erased files.
+pub fn sha256_of_zeroes(len: u64) -> String {
+    let mut h = Hasher::new();
+    let chunk = vec![0u8; 1 << 20];
+    let mut remaining = len;
+    while remaining > 0 {
+        let take = remaining.min(chunk.len() as u64) as usize;
+        h.update(&chunk[..take]);
+        remaining -= take as u64;
+    }
+    h.finish_hex()
+}
+
 /// Constant-time comparison for hex digests (avoids timing leaks in the rare
 /// case a hash is compared against user-supplied evidence).
 pub fn digest_eq(a: &str, b: &str) -> bool {

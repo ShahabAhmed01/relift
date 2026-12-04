@@ -311,6 +311,15 @@ const MAX_TEXTNOTE: u64 = 16 * 1024 * 1024;
 const MAX_THUMBSDB: u64 = 1024 * 1024 * 1024;
 const MAX_PF: u64 = 1024 * 1024;
 const MAX_ESE: u64 = 16 * 1024 * 1024 * 1024;
+// ===== 2026-12-04 expansion: CAD, medical, key stores, web, columnar =====
+const MAX_DWG: u64 = 1024 * 1024 * 1024;
+const MAX_DXF: u64 = 256 * 1024 * 1024;
+const MAX_DCM: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_KDBX: u64 = 1024 * 1024 * 1024;
+const MAX_WASM: u64 = 1024 * 1024 * 1024;
+const MAX_PARQUET: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_NII: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_ZPAQ: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CarveOptions {
@@ -2791,6 +2800,73 @@ const MARKERS: &[Marker] = &[
         magic: b"\x89\x04\x00\x00",
         adjust: 4,
     },
+    // ===== 2026-12-04 expansion: CAD, medical, key stores, web, columnar =====
+    Marker {
+        format: "dwg",
+        ext: "dwg",
+        magic: b"AC10",
+        adjust: 0,
+    },
+    Marker {
+        format: "dxf",
+        ext: "dxf",
+        magic: b"  0\r\nSECTION",
+        adjust: 0,
+    },
+    Marker {
+        format: "dxf",
+        ext: "dxf",
+        magic: b"  0\nSECTION",
+        adjust: 0,
+    },
+    Marker {
+        format: "dcm",
+        ext: "dcm",
+        magic: b"DICM",
+        adjust: 128,
+    },
+    Marker {
+        format: "kdbx",
+        ext: "kdbx",
+        magic: b"\x03\xD9\xA2\x9A\x67\xFB\x4B\xB5",
+        adjust: 0,
+    },
+    Marker {
+        format: "kdb",
+        ext: "kdb",
+        magic: b"\x03\xD9\xA2\x9A\x65\xFB\x4B\xB5",
+        adjust: 0,
+    },
+    Marker {
+        format: "wasm",
+        ext: "wasm",
+        magic: b"\x00asm\x01\x00\x00\x00",
+        adjust: 0,
+    },
+    Marker {
+        format: "parquet",
+        ext: "parquet",
+        magic: b"PAR1",
+        adjust: 0,
+    },
+    Marker {
+        format: "nii",
+        ext: "nii",
+        magic: b"n+1\x00",
+        adjust: 344,
+    },
+    Marker {
+        format: "nii",
+        ext: "nii",
+        magic: b"ni1\x00",
+        adjust: 344,
+    },
+    Marker {
+        format: "zpaq",
+        ext: "zpaq",
+        magic: b"7kSt",
+        adjust: 0,
+    },
 ];
 
 /// Every registered carve format, sorted and de-duplicated.
@@ -4126,6 +4202,15 @@ fn marker_max(format: &str) -> u64 {
         "thumbsdb" => MAX_THUMBSDB,
         "pf" => MAX_PF,
         "edb" | "srum" => MAX_ESE,
+        // ===== 2026-12-04 expansion =====
+        "dwg" => MAX_DWG,
+        "dxf" => MAX_DXF,
+        "dcm" => MAX_DCM,
+        "kdbx" | "kdb" => MAX_KDBX,
+        "wasm" => MAX_WASM,
+        "parquet" => MAX_PARQUET,
+        "nii" => MAX_NII,
+        "zpaq" => MAX_ZPAQ,
         _ => 4 * 1024 * 1024 * 1024,
     }
 }
@@ -4528,6 +4613,15 @@ fn validate(
         "thumbsdb" => validate_thumbsdb(src, start, limit),
         "pf" => validate_pf(src, start, limit),
         "edb" | "srum" => validate_ese(src, start, limit),
+        // ===== 2026-12-04 expansion =====
+        "dwg" => validate_dwg(src, start, limit),
+        "dxf" => validate_dxf(src, start, limit),
+        "dcm" => validate_dcm(src, start, limit),
+        "kdbx" | "kdb" => validate_kdbx(src, start, limit),
+        "wasm" => validate_wasm(src, start, limit),
+        "parquet" => validate_parquet(src, start, limit),
+        "nii" => validate_nii(src, start, limit),
+        "zpaq" => validate_zpaq(src, start, limit),
         _ => None,
     }
 }
@@ -9276,6 +9370,267 @@ fn validate_ese(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     Some(Validated::new(4096, 90).note("ESE database header validated"))
 }
 
+// ===== 2026-12-04 expansion: CAD, medical, key stores, web, columnar =====
+
+fn validate_dwg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // AutoCAD DWG: "AC10" + two ASCII version digits (e.g. "AC1015" = R2000).
+    let h = read_bounded(src, start, 6, limit)?;
+    if &h[0..4] != b"AC10" || !h[4].is_ascii_digit() || !h[5].is_ascii_digit() {
+        return None;
+    }
+    // DWG stores no reliable total file length at a fixed offset, so the
+    // emitted length is a bounded header probe, not the whole drawing.
+    Some(
+        Validated::new(256 * 1024, 80)
+            .note("DWG AC10xx version header validated; extent is a bounded header probe"),
+    )
+}
+
+fn validate_dxf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // DXF: ASCII "  0\r\nSECTION" (or LF-only) ... terminated by "  0\r\nEOF".
+    let head = read_bounded(src, start, 12, limit)?;
+    if !head.starts_with(b"  0\r\nSECTION") && !head.starts_with(b"  0\nSECTION") {
+        return None;
+    }
+    let probe_end = (start + MAX_DXF).min(limit);
+    for term in [b"  0\r\nEOF".as_slice(), b"  0\nEOF"] {
+        if let Some(pos) = find_from(src, start + 12, probe_end, term) {
+            let end = pos + term.len() as u64;
+            if end <= limit && end - start <= MAX_DXF {
+                return Some(
+                    Validated::new(end - start, 90).note("DXF SECTION..EOF span validated"),
+                );
+            }
+        }
+    }
+    Some(
+        Validated::new(4096, 80)
+            .note("DXF SECTION header validated; EOF marker not found within probe window"),
+    )
+}
+
+fn validate_dcm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // DICOM part 10: 128-byte preamble + "DICM", then the file-meta group whose
+    // first element (0002,0000) carries the meta-group length as a UL value.
+    let magic = read_bounded(src, start + 128, 4, limit)?;
+    if magic != b"DICM" {
+        return None;
+    }
+    let tag = read_bounded(src, start + 132, 12, limit)?;
+    if &tag[0..4] != b"\x02\x00\x00\x00" || &tag[4..6] != b"UL" {
+        return None;
+    }
+    let meta_len = u32_le(&tag, 8)? as u64;
+    if meta_len > MAX_DCM {
+        return None;
+    }
+    let meta_end = start
+        .checked_add(132)?
+        .checked_add(12)?
+        .checked_add(meta_len)?;
+    if meta_end > limit {
+        return None;
+    }
+    // The dataset follows the meta group; its length is only known by parsing
+    // every element, so emit a bounded probe past the validated meta group.
+    let probe = (meta_end - start).min(1024 * 1024);
+    Some(
+        Validated::new(probe, 88)
+            .note("DICOM part-10 preamble and meta-group length validated; extent is a bounded probe"),
+    )
+}
+
+fn validate_kdbx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // KeePass key database: sig1 0x9AA2D903, then sig2 0xB54BFB67 (KDBX 3/4)
+    // or 0xB54BFB65 (legacy KDB v1), then a version u32 LE.
+    let h = read_bounded(src, start, 12, limit)?;
+    if &h[0..4] != b"\x03\xD9\xA2\x9A" {
+        return None;
+    }
+    let sig2 = u32_le(&h, 4)?;
+    if sig2 != 0xB54BFB67 && sig2 != 0xB54BFB65 {
+        return None;
+    }
+    let major = (u32_le(&h, 8)? >> 16) as u32;
+    if sig2 == 0xB54BFB67 && major != 3 && major != 4 {
+        return None;
+    }
+    // KDBX stores no total file length in the header; emit a bounded probe.
+    let probe = (limit - start).min(1024 * 1024);
+    Some(
+        Validated::new(probe, 88)
+            .note("KeePass signature and version validated; extent is a bounded header probe"),
+    )
+}
+
+fn validate_wasm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // WASM binary module: "\0asm" + version 1, then sections, each an id byte
+    // followed by a u32 LEB128 payload size. Walking every section yields the
+    // exact module length.
+    let h = read_bounded(src, start, 8, limit)?;
+    if h != b"\x00asm\x01\x00\x00\x00" {
+        return None;
+    }
+    let mut pos = start + 8;
+    let mut sections = 0u32;
+    while pos < limit {
+        if sections > 4096 || pos - start > MAX_WASM {
+            return None;
+        }
+        let id = read_bounded(src, pos, 1, limit)?[0];
+        if id > 12 {
+            return None;
+        }
+        pos += 1;
+        let mut size = 0u64;
+        let mut shift = 0u32;
+        let mut n = 0usize;
+        loop {
+            if n >= 5 {
+                return None;
+            }
+            let b = read_bounded(src, pos, 1, limit)?[0];
+            pos += 1;
+            size |= u64::from(b & 0x7F) << shift;
+            n += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        if size > MAX_WASM {
+            return None;
+        }
+        pos = pos.checked_add(size)?;
+        if pos > limit {
+            return None;
+        }
+        sections += 1;
+    }
+    if sections == 0 {
+        return None;
+    }
+    Some(Validated::new(pos - start, 96).note("WASM sections walked to exact module end"))
+}
+
+fn validate_parquet(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // Parquet: "PAR1" magic at the start and end of the file; a u32 LE metadata
+    // length sits immediately before the trailing "PAR1".
+    let head = read_bounded(src, start, 4, limit)?;
+    if head != b"PAR1" {
+        return None;
+    }
+    let probe_end = (start + MAX_PARQUET).min(limit);
+    let mut last: Option<u64> = None;
+    let mut from = start + 8;
+    let mut scans = 0u32;
+    while from + 4 <= probe_end && scans < 4096 {
+        scans += 1;
+        match find_from(src, from, probe_end, b"PAR1") {
+            Some(pos) => {
+                last = Some(pos);
+                from = pos + 1;
+            }
+            None => break,
+        }
+    }
+    let trailer = last?;
+    if trailer < start + 8 {
+        return None;
+    }
+    let meta_len = u32_le(&read_bounded(src, trailer - 4, 4, limit)?, 0)? as u64;
+    let meta_start = trailer.checked_sub(4)?.checked_sub(meta_len)?;
+    if meta_start < start + 4 {
+        return None;
+    }
+    let end = trailer + 4;
+    if end - start > MAX_PARQUET {
+        return None;
+    }
+    Some(
+        Validated::new(end - start, 92)
+            .note("Parquet header magic and footer metadata length validated"),
+    )
+}
+
+fn validate_nii(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // NIfTI-1: int32 sizeof_hdr = 348 at offset 0 and the magic "n+1\0" (single
+    // file) or "ni1\0" (header/.img pair) at offset 344.
+    let h = read_bounded(src, start, 348, limit)?;
+    if u32_le(&h, 0)? != 348 {
+        return None;
+    }
+    let magic = &h[344..348];
+    if magic != b"n+1\x00" && magic != b"ni1\x00" {
+        return None;
+    }
+    if magic == b"ni1\x00" {
+        // Header-only file; the voxel data lives in a companion .img.
+        return Some(Validated::new(348, 90).note("NIfTI-1 header (ni1) validated; data is in a companion .img"));
+    }
+    // Single-file NIfTI: data starts at vox_offset (f32 at 108) and spans
+    // prod(dim[1..dim[0]]) * datatype bytes. Compute it exactly when sane.
+    let dim0 = u16_le(&h, 40)? as usize;
+    let bitpix: Option<u64> = match u16_le(&h, 70)? {
+        2 => Some(8),
+        4 | 512 => Some(16),
+        8 | 16 | 768 => Some(32),
+        64 | 1024 => Some(64),
+        128 => Some(128),
+        256 => Some(8),
+        _ => None,
+    };
+    let vox_offset = f32::from_le_bytes([h[108], h[109], h[110], h[111]]);
+    if let (Some(bitpix), true) = (bitpix, (1..=7).contains(&dim0)) {
+        let mut voxels = 1u64;
+        let mut sane = true;
+        for i in 1..dim0 {
+            let d = u16_le(&h, 40 + 2 * i)? as u64;
+            if d == 0 || d > 65536 {
+                sane = false;
+                break;
+            }
+            voxels = match voxels.checked_mul(d) {
+                Some(v) => v,
+                None => {
+                    sane = false;
+                    break;
+                }
+            };
+        }
+        let data_len = voxels.saturating_mul(bitpix / 8);
+        let vox_off = if vox_offset.is_finite() && vox_offset >= 352.0 {
+            vox_offset as u64
+        } else {
+            352
+        };
+        if sane && data_len > 0 && data_len <= MAX_NII {
+            let end = start.checked_add(vox_off)?.checked_add(data_len)?;
+            if end <= limit {
+                return Some(
+                    Validated::new(end - start, 94)
+                        .note("NIfTI-1 header and voxel extent computed from dim/datatype"),
+                );
+            }
+        }
+    }
+    let probe = (limit - start).min(1024 * 1024);
+    Some(Validated::new(probe, 84).note("NIfTI-1 header validated; voxel extent not computable, bounded probe"))
+}
+
+fn validate_zpaq(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    // ZPAQ archive: "7kSt" magic + a 1-byte level/method selector. ZPAQ has no
+    // footer, so emit a bounded header probe.
+    let h = read_bounded(src, start, 6, limit)?;
+    if &h[0..4] != b"7kSt" || h[4] > 9 {
+        return None;
+    }
+    let probe = (limit - start).min(1024 * 1024);
+    Some(
+        Validated::new(probe, 80).note("ZPAQ 7kSt header validated; extent is a bounded header probe"),
+    )
+}
+
 // ===== 2026-12 expansion: archive / package / container validators =====
 
 fn validate_lzma(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -10068,7 +10423,7 @@ mod tests {
         formats.dedup();
         assert_eq!(
             formats.len(),
-            320,
+            329,
             "registered carve formats changed; update docs/src/formats.md, docs/src/support-matrix.md, README.md, and llms*.txt: {formats:?}"
         );
     }

@@ -58,20 +58,23 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 ## Carved format support
 
 Every emitted carve must pass a structural validator. The registry contains
-320 format identifiers, including marker-only entries that cannot emit
+329 format identifiers, including marker-only entries that cannot emit
 candidates yet. This count is not the number of equally mature, fixture-tested,
 or end-to-end-validated formats.
 
 | Category | Formats |
 |----------|---------|
-| Images | JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF, TGA, PCX, PBM, PGM, PPM, ICO, ICNS, CUR, EMF, WMF, PSD, XCF, CDR, AI, EPS, PS, EXR, HDR, ORF, RW2, X3F, CRW, CR3, RAF, MRW, DDS |
-| Documents | PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, PUB, WPD, WPS, XLR, RTF, TEX, LYX, FB2, PAGES, NUMBERS, KEY |
-| Archives and containers | ZIP, ZIP64, 7z, RAR4, RAR5, gzip, bzip2, xz, zstd, TAR, ISO 9660, CAB, ACE, ARJ, LZH, LZO, PAR2, RPM, XAR, DEB, BKF, ARC, ZOO, WIM, APK |
+| Images | JPEG, PNG, GIF, BMP, TIFF, WebP, HEIC, AVIF, TGA, PCX, PBM, PGM, PPM, ICO, ICNS, CUR, EMF, WMF, PSD, XCF, CDR, AI, EPS, PS, EXR, HDR, ORF, RW2, X3F, CRW, CR3, RAF, MRW, DDS, NIfTI (NII) |
+| Documents | PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, PUB, WPD, WPS, XLR, RTF, TEX, LYX, FB2, PAGES, NUMBERS, KEY, DWG, DXF |
+| Medical | DICOM (DCM) |
+| Key stores | KeePass (KDBX, KDB) |
+| Archives and containers | ZIP, ZIP64, 7z, RAR4, RAR5, gzip, bzip2, xz, zstd, TAR, ISO 9660, CAB, ACE, ARJ, LZH, LZO, PAR2, RPM, XAR, DEB, BKF, ARC, ZOO, WIM, APK, ZPAQ |
+| Columnar / data | Parquet |
 | Video | MP4/ISO-BMFF, MKV, MPEG-TS, FLV, SWF, MXF, DPX, VOB, ASF, AVI |
 | Audio | MP3, WAV/RIFF, Ogg, FLAC, AMR, AAC, M4A, WMA, AIFF, AU, MID, IT, XM, S3M, MOD, APE, VOC, SPX, WV, TTA |
 | Databases | SQLite, MDB, ACCDB |
 | System | PST/OST, LNK, EVTX, DBX, MSG, MBX, EML, NSF |
-| Executables | PE (EXE/DLL/SYS), ELF, Mach-O, Java Class, DEX, COM |
+| Executables | PE (EXE/DLL/SYS), ELF, Mach-O, Java Class, DEX, COM, WebAssembly (WASM) |
 | Fonts | TTF, OTF, WOFF, WOFF2, PFB |
 | Disk / forensic | E01 (EnCase), GHO, DAR |
 | Apple | Plist (binary and XML), AppleSingle |
