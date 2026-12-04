@@ -45,7 +45,7 @@ thiserror = "2"
 toml = "1.2"
 # Pure-Rust YARA engine (VirusTotal). BSD-3-Clause. Only the string module is
 # enabled; PE/ELF/dotnet/vt modules are off to keep the build lean.
-yara-x = { version = "0.15", default-features = false, features = ["string-module"] }
+yara-x = { version = "1.25", default-features = false, features = ["string-module"] }
 # Compact base64 encoding for preview data URIs. MIT.
 base64 = "0.23"
 
