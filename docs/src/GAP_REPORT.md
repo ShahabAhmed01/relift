@@ -284,6 +284,14 @@ unit/fixture tested:
 - **Local HTTP API** (`relift serve`): read-only JSON API over a session.
 - **Session merge & diff** (`relift session-merge`, `relift session-diff`):
   merge sessions deduplicating by content hash; diff by path+offset.
+- **APFS deleted-file metadata recovery** (`crates/relift-core/src/fs/apfs.rs`):
+  container superblock (NXSB) parsing, volume superblock (APSB) discovery by
+  magic scan, Fletcher-64-checked scan of every container block for old
+  file-system tree leaf nodes, and deleted inode/directory-record recovery
+  from old nodes. Extent physical addresses may have been reused, so recovery
+  is partial-by-design (reported as Partial confidence). Paths are inode-number
+  based; encrypted volumes (FileVault) are skipped. 10 unit tests; no
+  real-volume validation yet.
 - **XFS deleted-file metadata recovery** (`crates/relift-core/src/fs/xfs.rs`):
   superblock parsing, allocation-group inode scanning, deleted-inode
   (nlink=0) detection, freed-inode-with-extents detection (older-kernel
