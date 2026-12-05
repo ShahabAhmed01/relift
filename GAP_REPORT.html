@@ -414,7 +414,17 @@ still scans the full JSONL session; process RSS, full GUI response time, and
 memory for large sets of manual exceptions have not been measured. See
 <a href="../TEST_RESULTS.html"><code>TEST_RESULTS.md</code></a> for the benchmark setup and limits.</li>
 <li>The GUI exposes stop/cancel but not live pause/resume for scans; checkpoint
-resume is CLI-only via <code>relift scan --resume</code>.</li>
+resume is CLI-only via <code>relift scan --resume</code>. Cancel releases the operation
+slot only when the worker returns, so a second scan cannot start mid-cancel.</li>
+<li>The GUI previews candidate content read-only straight from the source
+extents (<code>candidate_preview_cmd</code>, 1 MiB default request, 16 MiB hard cap,
+strict image-decoder limits); the CLI <code>relift preview</code> and <code>serve</code>
+<code>/preview</code> endpoint only preview files already on disk.</li>
+<li>The GUI always runs a dry-run recovery plan before writing and refuses raw
+physical devices unless the user explicitly confirmed them
+(<code>allow_raw_device</code>); the session folder is validated against the source
+volume before a scan starts, so the temp-dir default fails fast and clearly
+when it shares the image's volume.</li>
 <li>The GUI does not export JSON/CSV/HTML reports; use <code>relift report</code> on the
 session directory, or <code>relift serve</code> to expose the session over a local
 read-only HTTP API. <code>relift serve</code> now includes an embedded single-file web UI
@@ -446,6 +456,28 @@ Chrome/Firefox history, cookie, and download recovery is not implemented.</li>
 <li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
 <li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
 merge sessions deduplicating by content hash; diff by path+offset.</li>
+<li><strong>APFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/apfs.rs</code>):
+container superblock (NXSB) parsing, volume superblock (APSB) discovery by
+magic scan, Fletcher-64-checked scan of every container block for old
+file-system tree leaf nodes, and deleted inode/directory-record recovery
+from old nodes. Extent physical addresses may have been reused, so recovery
+is partial-by-design (reported as Partial confidence). Paths are inode-number
+based; encrypted volumes (FileVault) are skipped. 10 unit tests; no
+real-volume validation yet.</li>
+<li><strong>XFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/xfs.rs</code>):
+superblock parsing, allocation-group inode scanning, deleted-inode
+(nlink=0) detection, freed-inode-with-extents detection (older-kernel
+xfs_undelete behavior), and extent-list extent decoding. Candidates are
+reported with Verified/Partial confidence; directory-entry name recovery
+and orphan inode listing are not yet implemented, so paths are inode-number
+based. 6 unit tests; no real-volume validation yet.</li>
+<li><strong>Optional external-engine orchestration</strong> (<code>crates/relift-core/src/engines.rs</code>,
+<code>relift engines</code> CLI command): run PhotoRec, TSK <code>tsk_recover</code>, or GNU ddrescue
+on the same read-only source after validating destination separation. Engines
+are optional (missing binaries are <code>Unsupported</code>, never silently skipped) and
+preserve Relift's read-only/destination-safety guarantees. No engine binary is
+installed on the development host, so end-to-end engine runs are not yet
+validated; unit tests cover command-line syntax and destination validation.</li>
 <li><strong>NTFS LZNT1 compression</strong> (<code>crates/relift-core/src/lznt1.rs</code>): variable-width
 phrase offsets, bounded decompressor, compression-unit grouping from 16-cluster
 runs, decompressing recovery writer. Fixture-validated end-to-end recovery of

@@ -176,9 +176,9 @@
 <h2 id="current-local-audit-run-2026-12-05"><a class="header" href="#current-local-audit-run-2026-12-05">Current local audit run (2026-12-05)</a></h2>
 <p>On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
 passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, <code>cargo doc --workspace --no-deps --locked</code>, and
-<code>cargo test --workspace --all-targets --locked</code> with <strong>399 tests</strong> (325 core
+<code>cargo test --workspace --all-targets --locked</code> with <strong>427 tests</strong> (347 core
 tests including end-to-end fixtures, 25 CLI unit, 17 CLI contract, 3 MCP stdio,
-6 GUI, 6 testkit, and 17 benchmark). The core suite finished in 30.45 s.
+12 GUI, 6 testkit, and 17 benchmark). The core suite finished in ~18 s.
 Regression coverage added in this cycle includes the corrected Btrfs on-disk
 layout and checked arithmetic, carver all-zero-marker removal (UFS/E57 now use
 real signatures), an MPEG-TS dense-noise precheck, a zero-filled image carve
@@ -186,10 +186,29 @@ regression, benchmark scoring classes (partial/unusable/metadata-only), moved
 image paths, raw-device identity mismatches, refusal to create image, report, or
 recovery outputs on the source volume, single-pass shared-signature carving
 (DOCX vs ZIP, WAVE/WebP/AVI, HEIC vs MP4), carve-format selection, mid-file
-recovery cancellation, and the GUI cancel-slot guard. These checks use synthetic
-fixtures and do not measure real-media recovery accuracy. This is a local run;
-the current tree has not been pushed, so it does not yet have a new GitHub
-Actions run.</p>
+recovery cancellation, XFS deleted-file metadata recovery
+(superblock parse, AG inode scan, deleted/freed inode detection, extent-list
+decoding, freed-inode-with-extents partial recovery — 6 unit tests, no
+real-volume validation yet), APFS deleted-file metadata recovery (container
+superblock parse, volume superblock scan, Fletcher-64-checked old tree-node
+scanning, deleted inode/directory-record recovery from old nodes — 10 unit
+tests, no real-volume validation yet), a GUI raw-device confirmation gate
+(<code>allow_raw_device</code> is required for scanning, previewing, or recovering from
+a physical disk), a GUI session-directory preflight that rejects a session on
+the evidence volume before scanning starts, GUI dry-run recovery plans
+(<code>dry_run</code> plus <code>bytes_planned</code> in the summary DTO), bounded in-GUI candidate
+content preview that reads source extents directly (16 MiB hard cap, strict
+image-decoder dimension/allocation limits, truncated images shown as hex
+instead of being decoded), and an optional external-engine orchestration layer
+(<code>crates/relift-core/src/engines.rs</code> plus a <code>relift engines</code> CLI command) that
+runs PhotoRec, TSK <code>tsk_recover</code>, or GNU ddrescue on the same read-only source
+after validating destination separation; engines are optional and absent binaries
+are reported as unsupported, never silently skipped. Engine interoperability is
+exercised only by unit tests (command-line syntax and destination validation);
+no engine binary is installed on this host, so no end-to-end engine run has been
+validated. These checks use synthetic fixtures and do not measure real-media
+recovery accuracy. This is a local run; the current tree has not been pushed, so
+it does not yet have a new GitHub Actions run.</p>
 <p>The core crate also cross-compiles for <code>x86_64-unknown-linux-gnu</code>; a whole-
 workspace Linux cross-check requires the Tauri <code>libdbus</code> sysroot, which is not
 available on this Windows host.</p>
