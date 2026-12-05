@@ -493,6 +493,13 @@ record scanning for files and directories, extent block pointer mapping.
 Read-only by design (no deletions), but useful for extracting files from
 unmountable optical media. Paths fall back to extent locations. 7 unit tests;
 no real-volume validation yet.</li>
+<li><strong>UDF metadata recovery</strong> (<code>crates/relift-core/src/fs/udf.rs</code>):
+Volume Recognition Sequence parsing (&quot;BEA01&quot;/&quot;NSR02&quot;/&quot;NSR03&quot;), Volume
+Descriptor Pointer and File Set Descriptor resolution, directory descriptor
+scanning for files and directories, extent block pointer mapping. Read-only
+by design (no deletions), but useful for extracting files from optical media.
+Paths fall back to extent locations. 5 unit tests; no real-volume validation
+yet.</li>
 <li><strong>ZFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/zfs.rs</code>):
 uberblock parsing (magic 0xBABEAC00 at label offsets), dnode scanning for
 deleted/freed dnodes with remaining block pointers, and ZAP leaf directory
