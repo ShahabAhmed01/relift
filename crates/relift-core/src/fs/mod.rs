@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub mod apfs;
+pub mod apfs_decmpfs;
 pub mod btrfs;
 pub mod exfat;
 pub mod ext;

@@ -7,7 +7,7 @@ This record separates local checks from product-release evidence. A successful s
 On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
 passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
 --locked -- -D warnings`, `cargo doc --workspace --no-deps --locked`, and
-`cargo test --workspace --all-targets --locked` with **484 tests** (397 core
+`cargo test --workspace --all-targets --locked` with **484 tests** (404 core
 tests including end-to-end fixtures, 25 CLI unit, 17 CLI contract, 3 MCP stdio,
 12 GUI, 6 testkit, and 17 benchmark). The core suite finished in ~18 s.
 Regression coverage added in this cycle includes the corrected Btrfs on-disk

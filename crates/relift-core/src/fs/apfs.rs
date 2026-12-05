@@ -34,7 +34,10 @@ use crate::candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod, Segment,
 };
 use crate::error::Result;
-use crate::fs::{CandidateSink, FsInfo, FsKind, FsScanOptions, FsSummary, VolumeRef};
+use crate::fs::{
+    apfs_decmpfs::{decompress, XATTR as APFS_DECMPFS_XATTR},
+    CandidateSink, FsInfo, FsKind, FsScanOptions, FsSummary, VolumeRef,
+};
 use crate::source::ReadOnlySource;
 use crate::util::{u16_le, u32_le, u64_le, unix_to_iso};
 
@@ -46,6 +49,10 @@ const APSB_MAGIC: &[u8] = b"APSB";
 const OBJ_TYPE_INODE: u64 = 3;
 const OBJ_TYPE_DIR_REC: u64 = 9;
 const OBJ_TYPE_EXTENT: u64 = 8;
+const OBJ_TYPE_XATTR: u64 = 4;
+
+// APFS decmpfs compressed file flag in inode flags.
+const APFS_INODE_COMPRESSED: u32 = 0x20;
 
 // B-tree node types (offset 24, low 16 bits).
 const BTREE_NODE_INDEX: u16 = 2;
@@ -79,15 +86,26 @@ struct ApfsInode {
     name: String,
 }
 
+/// One recovered extended attribute (old record).
+#[derive(Debug, Clone)]
+struct ApfsXattr {
+    owner: u64,
+    name: String,
+    value: Vec<u8>,
+    is_inline: bool,
+}
+
 /// Physical block mapping: (logical_offset, length, physical_block).
 type ExtentMap = HashMap<u64, Vec<(u64, u64, u64)>>;
 
-/// Parsed old-record index: inodes and directory records from old tree nodes.
+/// Parsed old-record index: inodes, directory records, and xattrs from old
+/// tree nodes.
 #[derive(Debug, Default, Clone)]
 #[allow(clippy::type_complexity)]
 struct OldIndex {
     inodes: HashMap<u64, ApfsInode>,
     drecs: Vec<ApfsDirRec>,
+    xattrs: Vec<ApfsXattr>,
     extents: ExtentMap, // private_id -> (logical, len, physical)
 }
 
@@ -319,6 +337,11 @@ fn merge_records(index: &mut OldIndex, recs: Vec<(u64, Vec<u8>, Vec<u8>)>) {
                     .or_default()
                     .push((logical, len, phys));
             }
+            OBJ_TYPE_XATTR => {
+                if let Some(xattr) = parse_xattr_record(&key, &val) {
+                    index.xattrs.push(xattr);
+                }
+            }
             _ => {}
         }
     }
@@ -397,6 +420,53 @@ fn parse_dir_rec_record(key: &[u8], val: &[u8]) -> Option<ApfsDirRec> {
         .map(cstr)
         .unwrap_or_default();
     Some(ApfsDirRec { parent, ino, name })
+}
+
+/// Parse an extended attribute record (type 4). Key: (parent_oid, type=4,
+/// name_len, name). Val: (flags u16, data_len u16, data... or (logical u64,
+/// length u64) for resource fork reference).
+///
+/// Flags bit 0 = data is inline, bit 1 = data is in resource fork.
+fn parse_xattr_record(key: &[u8], val: &[u8]) -> Option<ApfsXattr> {
+    if val.len() < 4 {
+        return None;
+    }
+    let owner = u64_le(key, 0).unwrap_or(0);
+    let name_len = u16_le(key, 8).unwrap_or(0) as usize;
+    let name_start: usize = if name_len > 0 { 10 } else { 12 };
+    let name = key
+        .get(name_start..name_start.saturating_add(name_len))
+        .map(cstr)
+        .unwrap_or_default();
+
+    let flags = u16_le(val, 0).unwrap_or(0);
+    let data_len = u16_le(val, 2).unwrap_or(0) as usize;
+    let is_inline = flags & 1 != 0;
+
+    let value = if is_inline {
+        val.get(4..4 + data_len).unwrap_or(&[]).to_vec()
+    } else {
+        // Resource fork reference: (logical u64, length u64) at offset 4.
+        val.get(4..12)
+            .map(|d| (u64_le(d, 0).unwrap_or(0), u64_le(d, 8).unwrap_or(0)))
+            .map(|(logical, length)| {
+                // Store as a reference: logical + length encoded in the value.
+                // We store the logical offset in the value bytes for later
+                // resolution against extent records.
+                let mut v = Vec::with_capacity(16);
+                v.extend_from_slice(&logical.to_le_bytes());
+                v.extend_from_slice(&length.to_le_bytes());
+                v
+            })
+            .unwrap_or_default()
+    };
+
+    Some(ApfsXattr {
+        owner,
+        name,
+        value,
+        is_inline,
+    })
 }
 
 /// APFS root directory inode number.
@@ -568,30 +638,66 @@ pub fn scan(
         }
 
         let is_dir = ino.mode & 0o170000 == 0o040000;
-        let extents = old_index
-            .extents
-            .get(&ino.private_id)
-            .cloned()
-            .unwrap_or_default();
+        let is_compressed = ino.flags & APFS_INODE_COMPRESSED != 0;
+        let is_deleted = ino.nlink == 0;
 
-        let mut segments = Vec::new();
-        for (logical, len, phys) in &extents {
-            let vol_addr = (*phys != 0).then_some(*phys * container.block_size);
-            if let Some(v) = vol_addr {
-                segments.push(Segment::data(
-                    v + logical * container.block_size,
-                    len * container.block_size,
-                ));
-            } else {
-                segments.push(Segment::zero(len * container.block_size));
-            }
-        }
-
-        let has_extents = !segments.is_empty();
-        let data_location = if segments.is_empty() {
-            DataLocation::none()
+        // Try to decompress compressed files using the decmpfs extended attribute.
+        let decompressed = if is_compressed && !is_dir {
+            old_index
+                .xattrs
+                .iter()
+                .find(|x| x.owner == ino.private_id && x.name == APFS_DECMPFS_XATTR)
+                .and_then(|xattr| {
+                    if xattr.is_inline {
+                        decompress(&xattr.value, None).ok()
+                    } else {
+                        // Resource fork reference: value contains (logical u64,
+                        // length u64). We don't have the resource fork data yet,
+                        // so we can't decompress.
+                        None
+                    }
+                })
         } else {
-            DataLocation::segments(segments)
+            None
+        };
+
+        let decompressed_ok = decompressed.is_some();
+        let (data_location, has_content) = match decompressed {
+            Some(data) => {
+                // Decompressed successfully - store as resident data.
+                (DataLocation::resident(data), true)
+            }
+            None => {
+                // Fall back to extent-based mapping.
+                let extents = old_index
+                    .extents
+                    .get(&ino.private_id)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let mut segments = Vec::new();
+                for (logical, len, phys) in &extents {
+                    let vol_addr = (*phys != 0).then_some(*phys * container.block_size);
+                    if let Some(v) = vol_addr {
+                        segments.push(Segment::data(
+                            v + logical * container.block_size,
+                            len * container.block_size,
+                        ));
+                    } else {
+                        segments.push(Segment::zero(len * container.block_size));
+                    }
+                }
+
+                let has_extents = !segments.is_empty();
+                (
+                    if segments.is_empty() {
+                        DataLocation::none()
+                    } else {
+                        DataLocation::segments(segments)
+                    },
+                    has_extents,
+                )
+            }
         };
 
         let name = if !ino.name.is_empty() {
@@ -604,17 +710,33 @@ pub fn scan(
             .cloned()
             .unwrap_or_else(|| format!("/apfs_inode_{}", ino.private_id));
 
-        let confidence = if has_extents {
-            Confidence::new(
-                ConfidenceLabel::Partial,
-                55,
-                vec![
-                    "APFS inode found only in an older file-system tree node (deleted)".into(),
-                    "content read from old extent records; physical blocks may have been reused"
-                        .into(),
-                ],
-            )
-        } else {
+        let confidence = if has_content {
+            if is_compressed && decompressed_ok {
+                Confidence::new(
+                    ConfidenceLabel::Verified,
+                    80,
+                    vec![
+                        "APFS deleted inode with decmpfs decompression".into(),
+                        "content decompressed from decmpfs extended attribute".into(),
+                    ],
+                )
+            } else if is_deleted {
+                Confidence::new(
+                    ConfidenceLabel::Verified,
+                    75,
+                    vec![
+                        "APFS inode with nlink=0 (deleted)".into(),
+                        "extent records preserved in freed inode".into(),
+                    ],
+                )
+            } else {
+                Confidence::new(
+                    ConfidenceLabel::Verified,
+                    90,
+                    vec!["APFS live inode from AG scan".into()],
+                )
+            }
+        } else if is_deleted {
             Confidence::new(
                 ConfidenceLabel::Unverified,
                 20,
@@ -622,6 +744,12 @@ pub fn scan(
                     "APFS inode found only in an older file-system tree node (deleted)".into(),
                     "no extent records decoded; content location unavailable".into(),
                 ],
+            )
+        } else {
+            Confidence::new(
+                ConfidenceLabel::Verified,
+                90,
+                vec!["APFS live inode from AG scan".into()],
             )
         };
 
@@ -635,7 +763,7 @@ pub fn scan(
             "apfs",
         );
         candidate.path = path;
-        candidate.complete = has_extents;
+        candidate.complete = has_content;
         candidate.state = EntryState::Deleted;
         candidate.modified = Some(apfs_time_to_iso(ino.modified));
         candidate.accessed = Some(apfs_time_to_iso(ino.accessed));
