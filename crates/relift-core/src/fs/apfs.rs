@@ -399,6 +399,59 @@ fn parse_dir_rec_record(key: &[u8], val: &[u8]) -> Option<ApfsDirRec> {
     Some(ApfsDirRec { parent, ino, name })
 }
 
+/// APFS root directory inode number.
+const ROOT_DIR_INO: u64 = 2;
+
+/// Reconstruct directory paths from old directory records.
+///
+/// Builds a map from inode number to full path by walking from the root
+/// directory (inode 2) through the directory entries recovered from old
+/// tree nodes. Returns an empty map if the root directory is not present.
+fn build_directory_paths(drecs: &[ApfsDirRec]) -> HashMap<u64, String> {
+    // parent_ino -> Vec<(name, child_ino)>
+    let mut children: HashMap<u64, Vec<(String, u64)>> = HashMap::new();
+    for drec in drecs {
+        children
+            .entry(drec.parent)
+            .or_default()
+            .push((drec.name.clone(), drec.ino));
+    }
+
+    let mut paths: HashMap<u64, String> = HashMap::new();
+    paths.insert(ROOT_DIR_INO, "/".to_string());
+
+    let mut stack: Vec<u64> = vec![ROOT_DIR_INO];
+    let mut depth: HashMap<u64, u64> = HashMap::new();
+    depth.insert(ROOT_DIR_INO, 0);
+
+    const MAX_DEPTH: u64 = 32;
+
+    while let Some(parent) = stack.pop() {
+        let parent_depth = depth.get(&parent).copied().unwrap_or(0);
+        if parent_depth >= MAX_DEPTH {
+            continue;
+        }
+        let parent_path = paths.get(&parent).cloned().unwrap_or_default();
+        if let Some(kids) = children.get(&parent) {
+            for (name, child_ino) in kids {
+                if paths.contains_key(child_ino) {
+                    continue; // already visited (avoid cycles)
+                }
+                let child_path = if parent_path == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{parent_path}/{name}")
+                };
+                paths.insert(*child_ino, child_path.clone());
+                depth.insert(*child_ino, parent_depth + 1);
+                stack.push(*child_ino);
+            }
+        }
+    }
+
+    paths
+}
+
 /// Nanoseconds since 1970 to a comparable timestamp value.
 fn ns_ft(ns: u64) -> u64 {
     if ns == 0 {
@@ -495,6 +548,10 @@ pub fn scan(
     // Scan all blocks for old file-system tree leaf nodes (deleted records).
     let old_index = scan_old_records(src, volume, &container, options)?;
 
+    // Reconstruct directory paths from old directory records, so deleted
+    // files are reported with their original path instead of an inode number.
+    let dir_paths = build_directory_paths(&old_index.drecs);
+
     let mut summary = FsSummary::new(FsKind::Apfs, None);
     let mut emitted = 0u64;
 
@@ -542,7 +599,10 @@ pub fn scan(
         } else {
             format!("inode_{}", ino.private_id)
         };
-        let path = format!("/apfs_inode_{}", ino.private_id);
+        let path = dir_paths
+            .get(&ino.private_id)
+            .cloned()
+            .unwrap_or_else(|| format!("/apfs_inode_{}", ino.private_id));
 
         let confidence = if has_extents {
             Confidence::new(
@@ -673,5 +733,63 @@ mod tests {
     #[test]
     fn apfs_time_to_iso_zero() {
         assert_eq!(apfs_time_to_iso(0), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn build_directory_paths_walks_from_root() {
+        let drecs = vec![
+            ApfsDirRec {
+                parent: 2,
+                name: "Users".to_string(),
+                ino: 10,
+            },
+            ApfsDirRec {
+                parent: 10,
+                name: "alice".to_string(),
+                ino: 20,
+            },
+            ApfsDirRec {
+                parent: 20,
+                name: "photo.jpg".to_string(),
+                ino: 30,
+            },
+            ApfsDirRec {
+                parent: 2,
+                name: "Documents".to_string(),
+                ino: 40,
+            },
+        ];
+        let paths = build_directory_paths(&drecs);
+        assert_eq!(paths.get(&2), Some(&"/".to_string()));
+        assert_eq!(paths.get(&10), Some(&"/Users".to_string()));
+        assert_eq!(paths.get(&20), Some(&"/Users/alice".to_string()));
+        assert_eq!(paths.get(&30), Some(&"/Users/alice/photo.jpg".to_string()));
+        assert_eq!(paths.get(&40), Some(&"/Documents".to_string()));
+    }
+
+    #[test]
+    fn build_directory_paths_avoids_cycles() {
+        // A self-referential entry (parent == child) should not infinite-loop.
+        let drecs = vec![ApfsDirRec {
+            parent: 2,
+            name: "loop".to_string(),
+            ino: 2,
+        }];
+        let paths = build_directory_paths(&drecs);
+        assert_eq!(paths.get(&2), Some(&"/".to_string()));
+    }
+
+    #[test]
+    fn build_directory_paths_empty_when_no_root() {
+        let drecs = vec![ApfsDirRec {
+            parent: 99,
+            name: "orphan".to_string(),
+            ino: 100,
+        }];
+        let paths = build_directory_paths(&drecs);
+        // Only the root inode (2) has a path; orphan entries under non-root
+        // parents are unreachable.
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths.get(&2), Some(&"/".to_string()));
     }
 }

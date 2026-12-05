@@ -288,10 +288,12 @@ unit/fixture tested:
   container superblock (NXSB) parsing, volume superblock (APSB) discovery by
   magic scan, Fletcher-64-checked scan of every container block for old
   file-system tree leaf nodes, and deleted inode/directory-record recovery
-  from old nodes. Extent physical addresses may have been reused, so recovery
-  is partial-by-design (reported as Partial confidence). Paths are inode-number
-  based; encrypted volumes (FileVault) are skipped. 10 unit tests; no
-  real-volume validation yet.
+  from old nodes. Directory-tree paths are reconstructed by walking from the
+  root directory (inode 2) through old directory records, so deleted files are
+  reported with their original paths. Extent physical addresses may have been
+  reused, so recovery is partial-by-design (reported as Partial confidence).
+  Encrypted volumes (FileVault) are skipped. 13 unit tests; no real-volume
+  validation yet.
 - **XFS deleted-file metadata recovery** (`crates/relift-core/src/fs/xfs.rs`):
   superblock parsing, allocation-group inode scanning, deleted-inode
   (nlink=0) detection, freed-inode-with-extents detection (older-kernel
