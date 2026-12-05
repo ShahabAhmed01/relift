@@ -19,6 +19,7 @@ pub mod fat;
 pub mod hfs;
 pub mod identify;
 pub mod ntfs;
+pub mod refs;
 pub mod xfs;
 pub mod zfs;
 
@@ -127,6 +128,7 @@ impl FsKind {
                 | Self::Apfs
                 | Self::Zfs
                 | Self::F2fs
+                | Self::Refs
         )
     }
 
@@ -368,6 +370,7 @@ pub fn scan_metadata(
         FsKind::Xfs => xfs::scan(src, volume, options, sink),
         FsKind::Zfs => zfs::scan(src, volume, options, sink),
         FsKind::F2fs => f2fs::scan(src, volume, options, sink),
+        FsKind::Refs => refs::scan(src, volume, options, sink),
         k if k.is_fat() => fat::scan(src, volume, options, sink),
         k if k.is_ext() => ext::scan(src, volume, options, sink),
         other => Ok(FsSummary {
