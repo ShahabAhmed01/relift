@@ -3,6 +3,8 @@
 use relift_core::{
     candidate::ConfidenceLabel,
     devices::list_devices,
+    fs::VolumeRef,
+    fscheck::check_volume,
     imaging::{create_image, ImageOptions},
     recover::{run_recovery, RecoverOptions},
     safety::validate_destination,
@@ -72,6 +74,36 @@ pub struct ImageOptionsDto {
     pub source: String,
     pub dest: String,
     pub verify: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct FsckCopyDto {
+    pub offset: u64,
+    pub label: String,
+    pub intact: bool,
+    pub failure: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct FsCheckDto {
+    pub kind: String,
+    pub volume_offset: u64,
+    pub volume_length: u64,
+    pub copies: Vec<FsckCopyDto>,
+    pub verdict: String,
+    pub any_intact: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FsCheckRequestDto {
+    pub source: String,
+    #[serde(default)]
+    pub offset: Option<String>,
+    #[serde(default)]
+    pub length: Option<String>,
+    #[serde(default)]
+    pub volume: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -724,6 +756,37 @@ pub async fn create_image_cmd(
         "resumed": result.resumed,
         "elapsed_seconds": result.elapsed_seconds,
     }))
+}
+
+#[tauri::command]
+pub async fn fs_check_cmd(
+    options: FsCheckRequestDto,
+) -> Result<FsCheckDto, String> {
+    let src = open_source(&options.source)
+        .map_err(|e| format!("could not open source: {}", e))?;
+
+    let volume = VolumeRef::new(
+        options.offset.as_deref().and_then(|o| o.parse::<u64>().ok()).unwrap_or(0),
+        options.length.as_deref().and_then(|o| o.parse::<u64>().ok()).unwrap_or(0),
+    );
+
+    let report = check_volume(src.as_ref(), &volume)
+        .map_err(|e| format!("fs-check failed: {e}"))?;
+
+    Ok(FsCheckDto {
+        kind: report.kind,
+        volume_offset: report.volume_offset,
+        volume_length: report.volume_length,
+        copies: report.copies.into_iter().map(|c| FsckCopyDto {
+            offset: c.offset,
+            label: c.label,
+            intact: c.intact,
+            failure: c.failure,
+            summary: c.summary,
+        }).collect(),
+        verdict: report.verdict,
+        any_intact: report.any_intact,
+    })
 }
 
 #[tauri::command]
