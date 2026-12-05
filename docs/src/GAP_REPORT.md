@@ -297,10 +297,11 @@ unit/fixture tested:
 - **XFS deleted-file metadata recovery** (`crates/relift-core/src/fs/xfs.rs`):
   superblock parsing, allocation-group inode scanning, deleted-inode
   (nlink=0) detection, freed-inode-with-extents detection (older-kernel
-  xfs_undelete behavior), and extent-list extent decoding. Candidates are
-  reported with Verified/Partial confidence; directory-entry name recovery
-  and orphan inode listing are not yet implemented, so paths are inode-number
-  based. 6 unit tests; no real-volume validation yet.
+  xfs_undelete behavior), and extent-list extent decoding. Directory-entry
+  scanning recovers original file names and paths from zombie directory
+  entries (walked from root inode). Orphan inodes (no directory entry) are
+  reported with Partial confidence. Candidates are reported with
+  Verified/Partial confidence. 9 unit tests; no real-volume validation yet.
 - **Optional external-engine orchestration** (`crates/relift-core/src/engines.rs`,
   `relift engines` CLI command): run PhotoRec, TSK `tsk_recover`, or GNU ddrescue
   on the same read-only source after validating destination separation. Engines

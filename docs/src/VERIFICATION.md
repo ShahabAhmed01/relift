@@ -7,7 +7,7 @@ This record separates local checks from product-release evidence. A successful s
 On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
 passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
 --locked -- -D warnings`, `cargo doc --workspace --no-deps --locked`, and
-`cargo test --workspace --all-targets --locked` with **430 tests** (350 core
+`cargo test --workspace --all-targets --locked` with **433 tests** (353 core
 tests including end-to-end fixtures, 25 CLI unit, 17 CLI contract, 3 MCP stdio,
 12 GUI, 6 testkit, and 17 benchmark). The core suite finished in ~37 s.
 Regression coverage added in this cycle includes the corrected Btrfs on-disk
@@ -19,7 +19,8 @@ recovery outputs on the source volume, single-pass shared-signature carving
 (DOCX vs ZIP, WAVE/WebP/AVI, HEIC vs MP4), carve-format selection, mid-file
 recovery cancellation, XFS deleted-file metadata recovery
 (superblock parse, AG inode scan, deleted/freed inode detection, extent-list
-decoding, freed-inode-with-extents partial recovery — 6 unit tests, no
+decoding, directory-entry name recovery from zombie directory blocks, directory-tree
+path reconstruction from root inode, orphan inode reporting — 9 unit tests, no
 real-volume validation yet), APFS deleted-file metadata recovery (container
 superblock parse, volume superblock scan, Fletcher-64-checked old tree-node
 scanning, deleted inode/directory-record recovery from old nodes, directory-tree

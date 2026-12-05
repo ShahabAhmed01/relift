@@ -269,6 +269,8 @@ struct XfsContext {
     dir_entries: HashMap<u64, Vec<XfsDirEntry>>,
     /// Inodes we have decoded, keyed by inode number.
     inodes: HashMap<u64, XfsInodeCore>,
+    /// Raw inode buffers for extent mapping during orphan recovery.
+    inode_buffers: HashMap<u64, Vec<u8>>,
 }
 
 /// AG header offsets within an AG (in 512-byte blocks).
@@ -286,6 +288,7 @@ impl XfsContext {
             sb,
             dir_entries: HashMap::new(),
             inodes: HashMap::new(),
+            inode_buffers: HashMap::new(),
         }
     }
 
@@ -421,10 +424,7 @@ pub fn scan(
                     return Ok(ctx.finish_summary());
                 }
                 ctx.inodes.insert(ino_number, ino.clone());
-
-                if ino.is_deleted() || options.include_live {
-                    emit_inode_candidate(&buf, &mut ctx, ino_number, ino, sink, options)?;
-                }
+                ctx.inode_buffers.insert(ino_number, buf.to_vec());
             }
 
             // Also scan this block for directory entries (deleted and live).
@@ -435,17 +435,100 @@ pub fn scan(
         }
     }
 
+    // Reconstruct directory paths from root inode through recovered entries.
+    let dir_paths = build_directory_paths(sb.rootino, &ctx.dir_entries);
+
+    // Emit inode candidates with resolved directory paths.
+    for (ino, inode) in &ctx.inodes {
+        if options.is_cancelled() {
+            return Ok(ctx.finish_summary());
+        }
+        let buf = ctx.inode_buffers.get(ino).cloned().unwrap_or_default();
+        let (segments, complete) = map_xfs_extents(&buf, inode)?;
+
+        let extents_missing = segments.is_empty() && inode.size != 0;
+        let data_location = if segments.is_empty() {
+            DataLocation::none()
+        } else {
+            DataLocation::segments(segments)
+        };
+
+        let name = dir_paths
+            .get(ino)
+            .cloned()
+            .unwrap_or_else(|| format!("inode_{}", ino));
+        let path = dir_paths
+            .get(ino)
+            .cloned()
+            .unwrap_or_else(|| format!("/{}", ino));
+
+        let confidence = if extents_missing {
+            if inode.is_freed_with_extents() {
+                Confidence::new(
+                    ConfidenceLabel::Partial,
+                    45,
+                    vec![
+                        "XFS freed inode with remaining extent records (older-kernel behavior)"
+                            .into(),
+                        "file size was zeroed; content runs to end of last mapped block".into(),
+                    ],
+                )
+            } else {
+                Confidence::new(
+                    ConfidenceLabel::Unverified,
+                    20,
+                    vec![
+                        "XFS inode decoded".into(),
+                        "no file extents were decoded; content location is unavailable".into(),
+                    ],
+                )
+            }
+        } else if inode.is_deleted() {
+            Confidence::new(
+                ConfidenceLabel::Verified,
+                75,
+                vec![
+                    "XFS inode with nlink=0 (deleted)".into(),
+                    "extent records preserved in freed inode".into(),
+                ],
+            )
+        } else {
+            Confidence::new(
+                ConfidenceLabel::Verified,
+                90,
+                vec!["XFS live inode from AG scan".into()],
+            )
+        };
+
+        let mut candidate = Candidate::new(
+            name.clone(),
+            inode.size,
+            "file",
+            data_location,
+            RecoveryMethod::Metadata,
+            confidence,
+            "xfs",
+        );
+        candidate.path = path;
+        candidate.complete = complete && !extents_missing;
+        candidate.state = if inode.is_deleted() {
+            EntryState::Deleted
+        } else {
+            EntryState::Live
+        };
+        candidate.modified = Some(xfs_time_to_iso(inode.mtime));
+        candidate.accessed = Some(xfs_time_to_iso(inode.atime));
+        candidate.created = None;
+        candidate.mode = Some(inode.mode);
+        candidate.record_id = Some(format!("xfs_inode_{}", ino));
+        candidate.filesystem = "xfs".to_string();
+
+        sink.emit(candidate)?;
+    }
+
     // After collecting directory entries, emit candidates for any deleted
     // inodes we found names for but haven't emitted yet (orphan recovery).
-    emit_orphan_inodes(
-        src,
-        volume,
-        &mut ctx,
-        volume.offset,
-        blocksize,
-        sink,
-        options,
-    )?;
+    emit_orphan_inodes(&mut ctx, sink, options)?;
 
     Ok(ctx.finish_summary())
 }
@@ -468,101 +551,6 @@ impl XfsContext {
         summary.emitted = self.inodes.len() as u64;
         summary
     }
-}
-
-fn emit_inode_candidate(
-    ino_buf: &[u8],
-    ctx: &mut XfsContext,
-    ino: u64,
-    inode: XfsInodeCore,
-    sink: &mut dyn CandidateSink,
-    _options: &FsScanOptions,
-) -> Result<()> {
-    let name = format!("inode_{}", ino);
-    let path = format!("/{}", ino);
-
-    // Map extents from the inode.
-    let (segments, complete) = map_xfs_extents(ino_buf, &inode)?;
-
-    let extents_missing = segments.is_empty() && inode.size != 0;
-    let data_location = if segments.is_empty() {
-        DataLocation::none()
-    } else {
-        DataLocation::segments(segments)
-    };
-
-    let confidence = if extents_missing {
-        if inode.is_freed_with_extents() {
-            Confidence::new(
-                ConfidenceLabel::Partial,
-                45,
-                vec![
-                    "XFS freed inode with remaining extent records (older-kernel behavior)".into(),
-                    "file size was zeroed; content runs to end of last mapped block".into(),
-                ],
-            )
-        } else {
-            Confidence::new(
-                ConfidenceLabel::Unverified,
-                20,
-                vec![
-                    "XFS inode decoded".into(),
-                    "no file extents were decoded; content location is unavailable".into(),
-                ],
-            )
-        }
-    } else if inode.is_deleted() {
-        Confidence::new(
-            ConfidenceLabel::Verified,
-            75,
-            vec![
-                "XFS inode with nlink=0 (deleted)".into(),
-                "extent records preserved in freed inode".into(),
-            ],
-        )
-    } else {
-        Confidence::new(
-            ConfidenceLabel::Verified,
-            90,
-            vec!["XFS live inode from AG scan".into()],
-        )
-    };
-
-    let mut candidate = Candidate::new(
-        name.clone(),
-        inode.size,
-        "file",
-        data_location,
-        RecoveryMethod::Metadata,
-        confidence,
-        "xfs",
-    );
-    candidate.path = path;
-    candidate.complete = complete && !extents_missing;
-    candidate.state = if inode.is_deleted() {
-        EntryState::Deleted
-    } else {
-        EntryState::Live
-    };
-    candidate.modified = Some(xfs_time_to_iso(inode.mtime));
-    candidate.accessed = Some(xfs_time_to_iso(inode.atime));
-    candidate.created = None;
-    candidate.mode = Some(inode.mode);
-    candidate.record_id = Some(format!("xfs_inode_{}", ino));
-    candidate.filesystem = "xfs".to_string();
-
-    // Attach recovered directory name/path if we have one.
-    if let Some(entries) = ctx.dir_entries.get(&ino) {
-        // Find a non-deleted entry pointing to this inode for the path.
-        if let Some(entry) = entries.iter().find(|e| !e.deleted && e.ino == ino) {
-            candidate.name = entry.name.clone();
-        } else if let Some(entry) = entries.iter().find(|e| e.deleted && e.ino == ino) {
-            candidate.name = entry.name.clone();
-        }
-    }
-
-    sink.emit(candidate)?;
-    Ok(())
 }
 
 /// Map file extents from an inode's extent list (format 1).
@@ -608,42 +596,228 @@ fn map_xfs_extents(ino_buf: &[u8], inode: &XfsInodeCore) -> Result<(Vec<Segment>
 
 /// Scan a directory block for directory entries (live and deleted).
 ///
-/// XFS directory data blocks start with a header, then variable-length
-/// entries. A deleted entry has the high 4 bytes of its inode number zeroed
-/// but keeps the low 4 bytes, name length, name, and file type.
+/// XFS directory data blocks (v2 format) contain variable-length entries:
+/// 8-byte big-endian inode, 1-byte name length, name bytes, 1-byte file type,
+/// padded to an 8-byte boundary. A deleted entry has the high 4 bytes of its
+/// inode zeroed but keeps the low 4 bytes, name length, name, and file type.
+///
+/// Returns the directory's own inode (from the "." entry) if found, used for
+/// path reconstruction.
 #[allow(clippy::too_many_arguments)]
 fn scan_directory_block(
     _src: &dyn ReadOnlySource,
     _volume: &VolumeRef,
-    _ctx: &mut XfsContext,
-    _buf: &[u8],
+    ctx: &mut XfsContext,
+    buf: &[u8],
     _block_off: u64,
     _blocksize: u64,
     _options: &FsScanOptions,
     _sink: &mut dyn CandidateSink,
-) -> Result<()> {
-    // Directory entry parsing requires the inode buffer with extent records
-    // and directory data blocks; this is a structural scan that identifies
-    // candidate locations. The full directory-walk implementation decodes
-    // entries from the directory inode's data blocks.
-    let _ = ();
-    Ok(())
+) -> Result<Option<u64>> {
+    let mut own_ino: Option<u64> = None;
+    let mut parent_ino: Option<u64> = None;
+    let mut entries: Vec<XfsDirEntry> = Vec::new();
+
+    let mut off = 0usize;
+    while off + 10 <= buf.len() {
+        let Some(ino) = u64_be(buf, off) else {
+            off = off.saturating_add(8);
+            continue;
+        };
+        let namelen = (u8_at(buf, off + 8).unwrap_or(0) & 0x3F) as usize;
+
+        // Validate: namelen must be reasonable, entry must fit in buffer.
+        if namelen == 0 || namelen > 255 || off + 10 + namelen > buf.len() {
+            off = off.saturating_add(8);
+            continue;
+        }
+
+        let name_bytes = &buf[off + 9..off + 9 + namelen];
+        if !name_bytes
+            .iter()
+            .all(|b| *b == 0 || (0x20..=0x7E).contains(b))
+        {
+            off = off.saturating_add(8);
+            continue;
+        }
+
+        let file_type = u8_at(buf, off + 9 + namelen).unwrap_or(0);
+        if file_type > XFS_DIR3_FT_SYMLINK {
+            off = off.saturating_add(8);
+            continue;
+        }
+
+        // A deleted XFS directory entry has the inode number zeroed out.
+        // Small live inode numbers (e.g. 10) also have zero high bytes, so
+        // only treat all-zero inodes as deleted.
+        let deleted = ino == 0;
+        let actual_ino = ino;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+
+        // Track "." and ".." entries for parent identification.
+        if name == "." {
+            own_ino = Some(actual_ino);
+        } else if name == ".." {
+            parent_ino = Some(actual_ino);
+        }
+
+        entries.push(XfsDirEntry {
+            ino: actual_ino,
+            name,
+            file_type,
+            deleted,
+        });
+
+        // Entry size: 8 + 1 + namelen + 1, padded to 8.
+        let entry_size = (10 + namelen + 7) & !7;
+        off = off.saturating_add(entry_size);
+    }
+
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    // Determine the parent inode for this block: prefer the "." entry (the
+    // directory's own inode), fall back to scanning context heuristics.
+    let parent = own_ino.unwrap_or(parent_ino.unwrap_or(0));
+
+    // Store entries keyed by parent inode for path reconstruction.
+    // Parent 0 means the directory's own inode couldn't be identified from
+    // a "." entry; entries are still stored for orphan detection.
+    ctx.dir_entries.entry(parent).or_default().extend(entries);
+
+    Ok(own_ino)
+}
+
+/// Reconstruct directory paths from old directory records.
+///
+/// Builds a map from inode number to full path by walking from the root
+/// directory (inode from superblock) through directory entries recovered from
+/// directory blocks. Returns an empty map if the root directory is not present.
+fn build_directory_paths(
+    root_ino: u64,
+    dir_entries: &HashMap<u64, Vec<XfsDirEntry>>,
+) -> HashMap<u64, String> {
+    let mut paths: HashMap<u64, String> = HashMap::new();
+    paths.insert(root_ino, "/".to_string());
+
+    let mut stack: Vec<u64> = vec![root_ino];
+    let mut depth: HashMap<u64, u64> = HashMap::new();
+    depth.insert(root_ino, 0);
+
+    const MAX_DEPTH: u64 = 32;
+
+    while let Some(parent) = stack.pop() {
+        let parent_depth = depth.get(&parent).copied().unwrap_or(0);
+        if parent_depth >= MAX_DEPTH {
+            continue;
+        }
+        let parent_path = paths.get(&parent).cloned().unwrap_or_default();
+        if let Some(kids) = dir_entries.get(&parent) {
+            for entry in kids {
+                if paths.contains_key(&entry.ino) {
+                    continue; // already visited (avoid cycles)
+                }
+                let child_path = if parent_path == "/" {
+                    format!("/{}", entry.name)
+                } else {
+                    format!("{parent_path}/{}", entry.name)
+                };
+                paths.insert(entry.ino, child_path.clone());
+                depth.insert(entry.ino, parent_depth + 1);
+                stack.push(entry.ino);
+            }
+        }
+    }
+
+    paths
 }
 
 /// Emit candidates for orphaned inodes (inodes with no directory entry pointing
 /// to them). XFS lists these under $OrphanFiles (inode 64).
 fn emit_orphan_inodes(
-    _src: &dyn ReadOnlySource,
-    _volume: &VolumeRef,
-    _ctx: &mut XfsContext,
-    _volume_offset: u64,
-    _blocksize: u64,
-    _sink: &mut dyn CandidateSink,
-    _options: &FsScanOptions,
+    ctx: &mut XfsContext,
+    sink: &mut dyn CandidateSink,
+    options: &FsScanOptions,
 ) -> Result<()> {
-    // Orphan recovery requires directory-entry decoding to determine which
-    // inodes are unreferenced. This is a structural placeholder.
-    let _ = ();
+    // Orphan recovery: inodes that were decoded from the AG scan but have no
+    // directory entry pointing to them are reported as orphaned deleted files.
+    let referenced: std::collections::HashSet<u64> =
+        ctx.dir_entries.values().flatten().map(|e| e.ino).collect();
+
+    for (ino, inode) in &ctx.inodes {
+        if options.is_cancelled() {
+            return Ok(());
+        }
+        if referenced.contains(ino) {
+            continue;
+        }
+        if !inode.is_deleted() {
+            continue;
+        }
+
+        let name = format!("inode_{}", ino);
+        let path = format!("/xfs_orphan_{}", ino);
+
+        let (segments, complete) = match ctx.inode_buffers.get(ino) {
+            Some(buf) => map_xfs_extents(buf, inode)?,
+            None => (Vec::<Segment>::new(), false),
+        };
+
+        let extents_missing = segments.is_empty() && inode.size != 0;
+        let data_location = if segments.is_empty() {
+            DataLocation::none()
+        } else {
+            DataLocation::segments(segments)
+        };
+
+        let confidence = if extents_missing {
+            Confidence::new(
+                ConfidenceLabel::Unverified,
+                20,
+                vec![
+                    "XFS orphan inode (no directory entry)".into(),
+                    "no file extents were decoded; content location unavailable".into(),
+                ],
+            )
+        } else if inode.is_deleted() {
+            Confidence::new(
+                ConfidenceLabel::Verified,
+                70,
+                vec![
+                    "XFS orphan inode with nlink=0 (deleted)".into(),
+                    "extent records preserved in freed inode".into(),
+                ],
+            )
+        } else {
+            Confidence::new(
+                ConfidenceLabel::Verified,
+                85,
+                vec!["XFS live orphan inode from AG scan".into()],
+            )
+        };
+
+        let mut candidate = Candidate::new(
+            name,
+            inode.size,
+            "file",
+            data_location,
+            RecoveryMethod::Metadata,
+            confidence,
+            "xfs",
+        );
+        candidate.path = path;
+        candidate.complete = complete && !extents_missing;
+        candidate.state = EntryState::Deleted;
+        candidate.modified = Some(xfs_time_to_iso(inode.mtime));
+        candidate.accessed = Some(xfs_time_to_iso(inode.atime));
+        candidate.created = None;
+        candidate.mode = Some(inode.mode);
+        candidate.record_id = Some(format!("xfs_orphan_inode_{}", ino));
+        candidate.filesystem = "xfs".to_string();
+
+        sink.emit(candidate)?;
+    }
     Ok(())
 }
 
@@ -729,5 +903,163 @@ mod tests {
         let ino = XfsInodeCore::parse(&buf, 0).unwrap();
         assert!(ino.is_deleted());
         assert!(!ino.is_freed_with_extents());
+    }
+
+    #[test]
+    fn xfs_directory_entry_parse_deleted() {
+        // Build a directory block with one live and one deleted entry.
+        // Entry format: 8-byte inode (BE), 1-byte namelen, name, 1-byte filetype, pad to 8.
+        let mut buf = [0u8; 64];
+        // Live entry: inode=10, name="file.txt", type=1 (regular file)
+        buf[0..8].copy_from_slice(&10u64.to_be_bytes());
+        buf[8] = 8; // namelen
+        buf[9..17].copy_from_slice(b"file.txt");
+        buf[17] = 1; // file type = regular file
+                     // Entry size = 10 + 8 = 18, padded to 24
+
+        // Deleted entry: entire inode zeroed, name="deleted.jpg"
+        // buf[24..32] already zeros from buffer initialization
+        buf[32] = 11; // namelen
+        buf[33..44].copy_from_slice(b"deleted.jpg");
+        buf[44] = 1; // file type = regular file
+                     // Entry size = 10 + 11 = 21, padded to 24
+
+        let mut ctx = XfsContext::new(
+            XfsSuperblock {
+                magic: *b"XFSB",
+                blocksize: 4096,
+                dblocks: 0,
+                rblocks: 0,
+                rextents: 0,
+                uuid: [0; 16],
+                logstart: 0,
+                rootino: 64,
+                rbmino: 0,
+                rsumino: 0,
+                rextsize: 0,
+                agblocks: 0,
+                agcount: 0,
+                rbmblocks: 0,
+                logblocks: 0,
+                version: 0,
+                sectsize: 512,
+                inodesize: 256,
+                inopblock: 0,
+                fsbtoblock: 0,
+                features: [0, 0, 0],
+                crc: 0,
+                warnings: vec![],
+            },
+            0,
+        );
+
+        let result = scan_directory_block(
+            &crate::source::BufferSource::new(buf.to_vec()),
+            &VolumeRef::new(0, buf.len() as u64),
+            &mut ctx,
+            &buf,
+            0,
+            buf.len() as u64,
+            &FsScanOptions::default(),
+            &mut crate::fs::VecSink::default(),
+        )
+        .unwrap();
+
+        assert!(result.is_none()); // no "." entry, so no own_ino
+
+        let entries = ctx.dir_entries.get(&0).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].ino, 10);
+        assert_eq!(entries[0].name, "file.txt");
+        assert!(!entries[0].deleted);
+        assert_eq!(entries[1].ino, 0);
+        assert_eq!(entries[1].name, "deleted.jpg");
+        assert!(entries[1].deleted);
+    }
+
+    #[test]
+    fn xfs_build_directory_paths_from_root() {
+        let mut dir_entries = HashMap::new();
+        dir_entries.insert(
+            2,
+            vec![
+                XfsDirEntry {
+                    ino: 10,
+                    name: "Users".to_string(),
+                    file_type: 2,
+                    deleted: false,
+                },
+                XfsDirEntry {
+                    ino: 20,
+                    name: "Documents".to_string(),
+                    file_type: 2,
+                    deleted: false,
+                },
+            ],
+        );
+        dir_entries.insert(
+            10,
+            vec![
+                XfsDirEntry {
+                    ino: 30,
+                    name: "alice".to_string(),
+                    file_type: 2,
+                    deleted: false,
+                },
+                XfsDirEntry {
+                    ino: 40,
+                    name: "bob".to_string(),
+                    file_type: 2,
+                    deleted: false,
+                },
+            ],
+        );
+        dir_entries.insert(
+            30,
+            vec![XfsDirEntry {
+                ino: 50,
+                name: "photo.jpg".to_string(),
+                file_type: 1,
+                deleted: false,
+            }],
+        );
+
+        let paths = build_directory_paths(2, &dir_entries);
+        assert_eq!(paths.get(&2), Some(&"/".to_string()));
+        assert_eq!(paths.get(&10), Some(&"/Users".to_string()));
+        assert_eq!(paths.get(&20), Some(&"/Documents".to_string()));
+        assert_eq!(paths.get(&30), Some(&"/Users/alice".to_string()));
+        assert_eq!(paths.get(&40), Some(&"/Users/bob".to_string()));
+        assert_eq!(paths.get(&50), Some(&"/Users/alice/photo.jpg".to_string()));
+    }
+
+    #[test]
+    fn xfs_build_directory_paths_skips_cycles() {
+        let mut dir_entries = HashMap::new();
+        // Cycle: 2 -> 10 -> 2
+        dir_entries.insert(
+            2,
+            vec![XfsDirEntry {
+                ino: 10,
+                name: "cycle".to_string(),
+                file_type: 2,
+                deleted: false,
+            }],
+        );
+        dir_entries.insert(
+            10,
+            vec![XfsDirEntry {
+                ino: 2,
+                name: "back".to_string(),
+                file_type: 2,
+                deleted: false,
+            }],
+        );
+
+        let paths = build_directory_paths(2, &dir_entries);
+        assert_eq!(paths.get(&2), Some(&"/".to_string()));
+        assert_eq!(paths.get(&10), Some(&"/cycle".to_string()));
+        // Should not infinite-loop; "back" entry to 2 is skipped since 2 already has a path
+        assert_eq!(paths.len(), 2);
     }
 }
