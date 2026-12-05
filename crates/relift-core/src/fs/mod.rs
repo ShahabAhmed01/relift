@@ -14,6 +14,7 @@ pub mod apfs;
 pub mod btrfs;
 pub mod exfat;
 pub mod ext;
+pub mod f2fs;
 pub mod fat;
 pub mod hfs;
 pub mod identify;
@@ -125,6 +126,7 @@ impl FsKind {
                 | Self::Xfs
                 | Self::Apfs
                 | Self::Zfs
+                | Self::F2fs
         )
     }
 
@@ -365,6 +367,7 @@ pub fn scan_metadata(
         FsKind::Btrfs => btrfs::scan(src, volume, options, sink),
         FsKind::Xfs => xfs::scan(src, volume, options, sink),
         FsKind::Zfs => zfs::scan(src, volume, options, sink),
+        FsKind::F2fs => f2fs::scan(src, volume, options, sink),
         k if k.is_fat() => fat::scan(src, volume, options, sink),
         k if k.is_ext() => ext::scan(src, volume, options, sink),
         other => Ok(FsSummary {
