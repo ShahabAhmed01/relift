@@ -8,17 +8,14 @@ Relift is a Rust command-line and Tauri desktop application for scanning raw dis
 |---|---|
 | relift-core | Scanning, filesystem metadata parsing, signature carving, imaging, recovery, reports and destination safety |
 | relift-cli | CLI commands and machine-readable output |
-| relift-testkit | Deterministic synthetic FAT32, exFAT, NTFS and ext4 fixtures |
+| relift-testkit | Deterministic synthetic FAT32, exFAT, NTFS, ext4, HFS+, APFS, Btrfs, and XFS fixtures |
 | relift-gui | SvelteKit frontend |
 | relift-gui/src-tauri | Tauri commands and desktop packaging |
 | relift-bench | Criterion benchmark harness |
 
 ## Supported scope
 
-The current support and verification boundaries are maintained in docs/support-matrix.md and docs/VERIFICATION.md. FAT, exFAT, NTFS and ext2/3/4 have synthetic fixture coverage. HFS+, APFS, Btrfs and XFS parsers are experimental. Signature carving emits only candidates accepted by registered validators. ZIP64
-is not separately emitted (it shares the `PK\x03\x04` local-header magic with ZIP
-and is validated by the existing ZIP validator). The registry includes
-marker-only entries; validator coverage and maturity vary by format.
+The current support and verification boundaries are maintained in docs/support-matrix.md and docs/VERIFICATION.md. FAT, exFAT, NTFS, and ext2/3/4 have synthetic fixture coverage, as does HFS+ catalog-slack recovery. Btrfs has synthetic tree-layout parser fixtures but no extent/chunk mapping; APFS and XFS are probe-only. Signature carving emits only candidates accepted by registered validators. ZIP64 has a dedicated validator that requires ZIP64-specific structures, so an ordinary ZIP is left to the ZIP validator. The registry includes marker-only entries; validator coverage and maturity vary by format.
 
 Only raw images, E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI images
 are supported directly. Imaging can resume from durable prefix checkpoints with
@@ -32,7 +29,7 @@ and resume remain CLI-only.
 
 ## Verification
 
-The Rust workspace test suite passes; the full workspace suite, Svelte and TypeScript checks, frontend production build, and Windows x64 Tauri MSI/NSIS bundle build passed on 2026-11-28. The installers were built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 329 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
+The Rust workspace test suite passes (399 tests on 2026-12-05); the full workspace suite, Svelte and TypeScript checks, frontend production build, and Windows x64 Tauri MSI/NSIS bundle build passed on 2026-12-05. The installers were built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 329 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
 
 All recovery accuracy evidence is synthetic. No physical drive or representative real-media corpus has been validated. Open release gates are listed in docs/GAP_REPORT.md.
 

@@ -4,7 +4,7 @@ Thanks for considering a contribution. Keep implementation, tests, support claim
 
 ## Development setup
 
-Install Rust 1.90 or newer. On Windows, use the MSVC toolchain. Run the Rust checks from the repository root:
+Install Rust 1.95 or newer. On Windows, use the MSVC toolchain. Run the Rust checks from the repository root:
 
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings

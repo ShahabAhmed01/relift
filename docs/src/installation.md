@@ -2,7 +2,7 @@
 
 ## From Source (Rust)
 
-Requires Rust 1.90 or newer. On Windows, the MSVC toolchain is recommended:
+Requires Rust 1.95 or newer. On Windows, the MSVC toolchain is recommended:
 
 ```sh
 rustup default stable-x86_64-pc-windows-msvc

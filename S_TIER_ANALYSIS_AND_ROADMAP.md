@@ -1,4 +1,9 @@
-# Relift S-Tier Domination Analysis & Execution Roadmap
+# Historical S-Tier Analysis & Execution Roadmap (superseded)
+
+> **Historical aspirational draft.** “Top 1%” and competitor-dominance language
+> was never supported by a shared benchmark and is not a current project claim.
+> Capability counts and encryption status are stale. Use `docs/src/support-matrix.md`,
+> `docs/src/VERIFICATION.md`, and `docs/VALIDATION/README.md` for current evidence.
 
 **Date:** 2026-12-04  
 **Scope:** Complete repository audit, competitive gap analysis, and phased implementation plan to make Relift the definitive free/open-source data recovery tool.

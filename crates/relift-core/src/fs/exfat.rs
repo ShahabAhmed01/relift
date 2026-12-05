@@ -729,6 +729,9 @@ impl<'a> ExfatScan<'a> {
         let mut score: u8 = if set.deleted { 82 } else { 95 };
         let mut complete = true;
         let mut data = DataLocation::None;
+        // `data_length` describes allocation; `valid_data_length` is the
+        // logical file length. Never append the stale allocation tail.
+        let logical_length = set.valid_data_length.min(set.data_length);
 
         if !set.name_complete {
             label = ConfidenceLabel::Partial;
@@ -830,7 +833,7 @@ impl<'a> ExfatScan<'a> {
         let format = format_from_name(&set.name);
         let mut candidate = Candidate::new(
             set.name.clone(),
-            set.data_length,
+            logical_length,
             format,
             data,
             RecoveryMethod::ExfatDirectory,
@@ -867,11 +870,11 @@ pub fn probe(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Option<FsInfo> {
     Some(boot.info())
 }
 
-fn read_volume_label(
+fn read_root_directory(
     src: &dyn ReadOnlySource,
     volume: &VolumeRef,
     boot: &ExfatBoot,
-) -> Result<Option<String>> {
+) -> Result<Vec<u8>> {
     let mut fat = FatTable::new(src, volume, boot)?;
     let mut visited = HashSet::new();
     let mut cur = boot.root_cluster;
@@ -896,14 +899,20 @@ fn read_volume_label(
         let Some(next) = fat.entry(cur) else {
             break;
         };
-        if FatTable::is_eoc(next) || next == 0 || FatTable::is_bad(next) {
-            break;
-        }
-        if next == cur {
+        if FatTable::is_eoc(next) || next == 0 || FatTable::is_bad(next) || next == cur {
             break;
         }
         cur = next;
     }
+    Ok(data)
+}
+
+fn read_volume_label(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+    boot: &ExfatBoot,
+) -> Result<Option<String>> {
+    let data = read_root_directory(src, volume, boot)?;
     let mut at = 0usize;
     while at + 32 <= data.len() {
         if data[at] == 0 {
@@ -934,20 +943,80 @@ fn read_volume_label(
 pub fn allocation_bitmap(
     src: &dyn ReadOnlySource,
     volume: &VolumeRef,
-) -> Result<Option<(Vec<u8>, u64)>> {
+) -> Result<Option<(Vec<u8>, u64, u64)>> {
     let boot = ExfatBoot::parse(src, volume)?;
-    let mut fat = FatTable::new(src, volume, &boot)?;
-    let cluster_count = boot.cluster_count as usize;
-    let mut bitmap = vec![0u8; cluster_count.div_ceil(8)];
-    for cluster in 2usize..=cluster_count.saturating_add(1) {
-        let bit_index = cluster - 2;
-        if let Some(entry) = fat.entry(cluster as u32) {
-            if !FatTable::is_eoc(entry) && !FatTable::is_bad(entry) && entry != 0 {
-                bitmap[bit_index / 8] |= 1u8 << (bit_index % 8);
-            }
+    let root = read_root_directory(src, volume, &boot)?;
+    let mut bitmap_entry = None;
+    for entry in root.chunks_exact(32) {
+        if entry[0] == 0 {
+            break;
+        }
+        // An active allocation-bitmap entry (0x81) stores its first cluster
+        // and byte length. FAT entries alone cannot describe NoFatChain files.
+        if entry[0] == (ENTRY_BITMAP | 0x80) {
+            bitmap_entry = Some((
+                u32_le(entry, 20).unwrap_or(0),
+                u64_le(entry, 24).unwrap_or(0),
+            ));
+            break;
         }
     }
-    Ok(Some((bitmap, boot.cluster_size)))
+    let Some((first_cluster, bitmap_len)) = bitmap_entry else {
+        return Ok(None);
+    };
+    let required_len = (boot.cluster_count as usize).div_ceil(8) as u64;
+    if bitmap_len != required_len {
+        return Err(Error::Corrupt(format!(
+            "exFAT allocation bitmap has {bitmap_len} bytes; expected {required_len}"
+        )));
+    }
+    if bitmap_len > crate::source::MAX_BUFFERED_READ {
+        return Err(Error::unsupported(
+            "exFAT allocation bitmap exceeds the buffered-read limit",
+        ));
+    }
+
+    let mut fat = FatTable::new(src, volume, &boot)?;
+    let mut bitmap = Vec::with_capacity(bitmap_len as usize);
+    let mut visited = HashSet::new();
+    let mut cluster = first_cluster;
+    while (bitmap.len() as u64) < bitmap_len {
+        if !visited.insert(cluster) {
+            return Err(Error::Corrupt(
+                "exFAT allocation-bitmap chain cycles".into(),
+            ));
+        }
+        let rel = boot.cluster_offset(cluster).ok_or_else(|| {
+            Error::Corrupt("exFAT allocation-bitmap cluster is out of range".into())
+        })?;
+        let abs = volume
+            .offset
+            .checked_add(rel)
+            .ok_or_else(|| Error::Corrupt("exFAT allocation-bitmap offset overflow".into()))?;
+        let bytes = src.read_vec(abs, boot.cluster_size)?;
+        let take = (bitmap_len - bitmap.len() as u64).min(bytes.len() as u64) as usize;
+        bitmap.extend_from_slice(&bytes[..take]);
+        if bitmap.len() as u64 == bitmap_len {
+            break;
+        }
+        let Some(next) = fat.entry(cluster) else {
+            return Err(Error::Corrupt(
+                "exFAT allocation-bitmap chain is truncated".into(),
+            ));
+        };
+        if FatTable::is_eoc(next) || next == 0 || FatTable::is_bad(next) {
+            return Err(Error::Corrupt(
+                "exFAT allocation-bitmap chain is truncated".into(),
+            ));
+        }
+        cluster = next;
+    }
+
+    let block_offset = volume
+        .offset
+        .checked_add(boot.heap_offset)
+        .ok_or_else(|| Error::Corrupt("exFAT data-heap offset overflow".into()))?;
+    Ok(Some((bitmap, boot.cluster_size, block_offset)))
 }
 
 /// Recovery entry point.
@@ -1004,5 +1073,44 @@ mod tests {
         first[2] = 0xAA;
         first[3] = 0xBB;
         assert_eq!(set_checksum(&[&first, &stream]), reference);
+    }
+
+    #[test]
+    fn valid_data_length_truncates_stale_allocation_tail() {
+        let fixture = relift_testkit::exfat_image();
+        let volume = VolumeRef::new(0, fixture.image().len() as u64);
+        let scan_deleted = |bytes: Vec<u8>| {
+            let source = crate::source::BufferSource::new(bytes);
+            let mut sink = crate::fs::VecSink::default();
+            scan(&source, &volume, &FsScanOptions::default(), &mut sink).unwrap();
+            sink.items
+                .into_iter()
+                .find(|candidate| {
+                    candidate.state == EntryState::Deleted
+                        && !matches!(&candidate.data, DataLocation::None)
+                })
+                .expect("deleted exFAT candidate with data")
+        };
+
+        let original = scan_deleted(fixture.image().to_vec());
+        let record_offset = original
+            .record_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("exfat-entry@"))
+            .and_then(|offset| offset.parse::<usize>().ok())
+            .expect("entry offset");
+        let valid_length = original.size / 2;
+        let mut patched = fixture.image().to_vec();
+        // The stream extension immediately follows the primary file entry;
+        // ValidDataLength is its first u64 at offset 8.
+        patched[record_offset + 32 + 8..record_offset + 32 + 16]
+            .copy_from_slice(&valid_length.to_le_bytes());
+        let truncated = scan_deleted(patched);
+        assert_eq!(truncated.size, valid_length);
+        assert!(truncated
+            .confidence
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("trailing bytes may be stale")));
     }
 }

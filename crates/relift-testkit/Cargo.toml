@@ -10,3 +10,6 @@ description = "Deterministic filesystem image builders and fixture helpers for R
 
 [dependencies]
 sha2.workspace = true
+
+[lints]
+workspace = true

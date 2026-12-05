@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""Operating-system-created filesystem recovery lab.
+
+Linux/root only. Creates disposable regular-file images, populates and deletes
+through real filesystem drivers, then scores recovered output by SHA-256.
+Never accepts an existing device/image as input and never runs against physical
+media. Loop mounts require the explicit --allow-loop-mounts acknowledgement.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import random
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+import zlib
+import zipfile
+
+IMAGE_BYTES = 96 * 1024 * 1024
+FILESYSTEMS = ("ext4", "fat32", "exfat", "ntfs")
+SCENARIOS = ("simple-delete", "quick-format", "fragmented")
+TOOLS = ("relift-quick", "relift-deep", "photorec", "tsk")
+
+
+def digest(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def run(command: list[str], *, timeout: int = 300, cwd: Path | None = None,
+        accepted: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+    env = dict(os.environ, LC_ALL="C")
+    result = subprocess.run(
+        command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=timeout, check=False,
+    )
+    if result.returncode not in accepted:
+        raise RuntimeError(
+            f"command failed ({result.returncode}): {' '.join(command)}\n"
+            + result.stderr.decode("utf-8", "replace")[-8192:]
+        )
+    return result
+
+
+def png_bytes(width: int, height: int, seed: int) -> bytes:
+    rng = random.Random(seed)
+    raw = b"".join(b"\0" + rng.randbytes(width * 3) for _ in range(height))
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (struct.pack(">I", len(payload)) + kind + payload
+                + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, level=0)) + chunk(b"IEND", b""))
+
+
+def pdf_bytes(title: str) -> bytes:
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Contents 4 0 R >>",
+        (lambda stream: f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream")(
+            f"BT /F1 12 Tf 20 80 Td ({title}) Tj ET\n".encode()
+        ),
+        b"<< /Title (" + title.encode() + b") >>",
+    ]
+    data = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(data))
+        data.extend(f"{index} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(data)
+    data.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode())
+    for offset in offsets[1:]:
+        data.extend(f"{offset:010d} 00000 n \n".encode())
+    data.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return bytes(data)
+
+
+def wav_bytes() -> bytes:
+    samples = bytes((index * 37) & 0xFF for index in range(8192))
+    return (b"RIFF" + struct.pack("<I", 36 + len(samples)) + b"WAVEfmt "
+            + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8)
+            + b"data" + struct.pack("<I", len(samples)) + samples)
+
+
+def make_corpus(root: Path, fragmented: bool, seed: int) -> list[dict]:
+    rng = random.Random(seed)
+    originals = root / "originals"
+    originals.mkdir(parents=True)
+    records: list[dict] = []
+
+    def put(relative: str, data: bytes, deleted: bool = True, fragmented_file: bool = False) -> None:
+        target = originals / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        records.append({
+            "path": relative, "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data), "deleted": deleted, "fragmented": fragmented_file,
+        })
+
+    put("documents/readme.txt", b"Relift deterministic recovery lab\n" * 32)
+    put("documents/report.pdf", pdf_bytes("Relift recovery lab"))
+    put("media/pixel.png", png_bytes(24, 24, seed + 1))
+    put("media/tone.wav", wav_bytes())
+    put("media/tiny.jpg", base64.b64decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAHfwJ//9k="
+    ))
+    put("data/values.csv", b"id,name,value\n1,alpha,42\n2,beta,84\n" * 16)
+    put("data/random.bin", rng.randbytes(128 * 1024))
+    (originals / "archives").mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(originals / "archives/package.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in ["content.txt", "nested/item.bin"]:
+            info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            archive.writestr(info, name.encode() * 128)
+    put("archives/package.zip", (originals / "archives/package.zip").read_bytes())
+    with zipfile.ZipFile(originals / "archives/document.docx", "w", zipfile.ZIP_DEFLATED) as archive:
+        info = zipfile.ZipInfo("[Content_Types].xml", (1980, 1, 1, 0, 0, 0))
+        archive.writestr(info, '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>')
+        archive.writestr("word/document.xml", '<?xml version="1.0"?><document>Relift</document>')
+    put("archives/document.docx", (originals / "archives/document.docx").read_bytes())
+    database = originals / "data/browser.sqlite"
+    connection = sqlite3.connect(database)
+    connection.execute("CREATE TABLE history(url TEXT, title TEXT, visits INTEGER)")
+    connection.executemany("INSERT INTO history VALUES (?, ?, ?)", [
+        (f"https://example.test/{index}", f"Page {index}", index) for index in range(16)
+    ])
+    connection.commit()
+    connection.close()
+    put("data/browser.sqlite", database.read_bytes())
+    put("live/keep.txt", b"known live file; not part of deleted-file recall\n", deleted=False)
+
+    if fragmented:
+        large = png_bytes(1536, 1536, seed + 99)
+        put("media/fragmented.png", large, fragmented_file=True)
+        put("live/filler.bin", rng.randbytes(3 * 1024 * 1024), deleted=False)
+    return records
+
+
+def populate_mount(mount: Path, records: list[dict], originals: Path, fragmented: bool) -> None:
+    for record in records:
+        relative = record["path"]
+        if fragmented and relative == "media/fragmented.png":
+            data = (originals / relative).read_bytes()
+            target = mount / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            split = len(data) // 2
+            with target.open("wb") as stream:
+                stream.write(data[:split])
+                stream.flush()
+                os.fsync(stream.fileno())
+            filler = mount / "live/filler.bin"
+            filler.parent.mkdir(parents=True, exist_ok=True)
+            filler.write_bytes((originals / "live/filler.bin").read_bytes())
+            with target.open("ab") as stream:
+                stream.write(data[split:])
+                stream.flush()
+                os.fsync(stream.fileno())
+        else:
+            target = mount / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((originals / relative).read_bytes())
+    run(["sync"])
+
+
+def delete_corpus(mount: Path, records: list[dict]) -> None:
+    for record in records:
+        if record["deleted"]:
+            (mount / record["path"]).unlink()
+    for directory in sorted((path for path in mount.rglob("*") if path.is_dir()),
+                            key=lambda path: len(path.parts), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+    run(["sync"])
+
+
+class LoopLab:
+    def __init__(self, work: Path):
+        self.work = work
+        self.mount_dir = work / "mnt"
+        self.output = work / "output"
+        self.mounted: list[tuple[Path, str | None]] = []
+        self.tmpfs = False
+
+    def __enter__(self):
+        self.mount_dir.mkdir()
+        self.output.mkdir()
+        run(["mount", "-t", "tmpfs", "-o", "size=768m", "tmpfs", str(self.output)])
+        self.tmpfs = True
+        return self
+
+    def mount_image(self, image: Path) -> Path:
+        loop = run(["losetup", "--find", "--show", str(image)]).stdout.decode().strip()
+        if not loop.startswith("/dev/loop"):
+            raise RuntimeError(f"unexpected loop device: {loop}")
+        try:
+            run(["mount", loop, str(self.mount_dir)])
+        except Exception:
+            run(["losetup", "-d", loop])
+            raise
+        self.mounted.append((self.mount_dir, loop))
+        return self.mount_dir
+
+    def unmount_image(self) -> None:
+        if not self.mounted:
+            return
+        mountpoint, loop = self.mounted.pop()
+        try:
+            run(["umount", str(mountpoint)])
+        finally:
+            if loop:
+                run(["losetup", "-d", loop])
+
+    def close(self) -> None:
+        errors = []
+        while self.mounted:
+            try:
+                self.unmount_image()
+            except Exception as error:
+                errors.append(str(error))
+                self.mounted.pop()
+        if self.tmpfs:
+            try:
+                run(["umount", str(self.output)])
+            except Exception as error:
+                errors.append(str(error))
+            self.tmpfs = False
+        if errors:
+            raise RuntimeError("cleanup failed: " + " | ".join(errors))
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.close()
+
+
+def mkfs(filesystem: str, image: Path) -> None:
+    commands = {
+        "ext4": ["mkfs.ext4", "-q", "-F", "-b", "1024", "-I", "256", str(image)],
+        "fat32": ["mkfs.fat", "-F", "32", "-S", "512", "-s", "4", str(image)],
+        "exfat": ["mkfs.exfat", "-c", "4", str(image)],
+        "ntfs": ["mkfs.ntfs", "-F", "-c", "4096", str(image)],
+    }
+    run(commands[filesystem], timeout=600)
+
+
+def extent_count(path: Path) -> int:
+    output = run(["filefrag", "-v", str(path)]).stdout.decode("utf-8", "replace")
+    return sum(1 for line in output.splitlines() if line.lstrip().startswith(tuple(f"{i}:" for i in range(10))))
+
+
+def prepare_case(lab: LoopLab, filesystem: str, scenario: str, seed: int,
+                 originals_root: Path) -> tuple[Path, list[dict], str]:
+    image = lab.work / f"{filesystem}-{scenario}.img"
+    with image.open("xb") as stream:
+        stream.truncate(IMAGE_BYTES)
+    mkfs(filesystem, image)
+    records = make_corpus(originals_root, scenario == "fragmented", seed)
+    lab.mount_image(image)
+    try:
+        populate_mount(lab.mount_dir, records, originals_root, scenario == "fragmented")
+        if scenario == "fragmented":
+            count = extent_count(lab.mount_dir / "media/fragmented.png")
+            if count < 2:
+                raise RuntimeError(
+                    f"fragmentation setup produced {count} extent(s), not a fragmented test; refusing to score it as fragmented"
+                )
+            for record in records:
+                if record["path"] == "media/fragmented.png":
+                    record["verified_extents"] = count
+        if scenario == "simple-delete" or scenario == "fragmented":
+            delete_corpus(lab.mount_dir, records)
+    finally:
+        lab.unmount_image()
+    if scenario == "quick-format":
+        # Use the real formatter a second time. Whether old structures remain is
+        # an outcome to measure, not something the harness assumes.
+        mkfs(filesystem, image)
+        for record in records:
+            record["deleted"] = True
+    return image, records, digest(image)
+
+
+def output_files(root: Path) -> list[dict]:
+    if not root.exists():
+        return []
+    files = []
+    total = 0
+    for path in root.rglob("*"):
+        if not path.is_file() or path.is_symlink():
+            continue
+        total += 1
+        if total > 100_000:
+            raise RuntimeError("output exceeds 100,000-file scoring cap")
+        size = path.stat().st_size
+        if size > 256 * 1024 * 1024:
+            raise RuntimeError(f"output exceeds per-file scoring cap: {path}")
+        files.append({
+            "path": path.relative_to(root).as_posix(), "sha256": digest(path), "size": size,
+        })
+    return files
+
+
+def score_recovery(records: list[dict], outputs: list[dict]) -> dict:
+    expected = [record for record in records if record["deleted"]]
+    unused = list(range(len(outputs)))
+    exact = []
+    missing = []
+    path_preserved = 0
+    for record in expected:
+        match = next((index for index in unused if outputs[index]["sha256"] == record["sha256"]), None)
+        if match is None:
+            missing.append(record["path"])
+            continue
+        unused.remove(match)
+        output = outputs[match]
+        preserved = output["path"].lstrip("/") == record["path"].lstrip("/")
+        path_preserved += int(preserved)
+        exact.append({
+            "original": record["path"], "output": output["path"],
+            "sha256": record["sha256"], "path_preserved": preserved,
+        })
+    known_hashes = {record["sha256"] for record in records}
+    deleted_hashes = {record["sha256"] for record in expected}
+    duplicate = known_live = unexpected = 0
+    for index in unused:
+        output_hash = outputs[index]["sha256"]
+        if output_hash in deleted_hashes:
+            duplicate += 1
+        elif output_hash in known_hashes:
+            known_live += 1
+        else:
+            unexpected += 1
+    denominator = len(exact) + duplicate + unexpected
+    return {
+        "deleted_ground_truth": len(expected),
+        "byte_exact": len(exact),
+        "missing": missing,
+        "byte_exact_recall": len(exact) / len(expected) if expected else None,
+        "path_preserved": path_preserved,
+        "duplicate_outputs": duplicate,
+        "known_live_outputs": known_live,
+        "unexpected_outputs": unexpected,
+        "ground_truth_output_precision": len(exact) / denominator if denominator else None,
+        "matches": exact,
+        "note": "Unexpected outputs are not automatically false positives; partial outputs never count as byte-exact.",
+    }
+
+
+def tool_version(command: str) -> str:
+    try:
+        result = subprocess.run([command, "--version"], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=15, check=False)
+        return result.stdout.decode("utf-8", "replace")[:4096].strip()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"unavailable: {error}"
+
+
+def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Path) -> dict:
+    root.mkdir(parents=True)
+    started = time.monotonic()
+    commands: list[list[str]] = []
+    stdout = stderr = ""
+    success = True
+    error = None
+    output_root = root / "recovered"
+    try:
+        if tool.startswith("relift-"):
+            session = root / "session"
+            mode = "quick" if tool == "relift-quick" else "deep"
+            commands = [
+                [str(relift), "scan", str(image), "--session", str(session), "--mode", mode, "--json"],
+                [str(relift), "recover", str(session), "--dest", str(output_root), "--dry-run", "--json"],
+                [str(relift), "recover", str(session), "--dest", str(output_root), "--json"],
+            ]
+            for index, command in enumerate(commands):
+                result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        timeout=600, check=False)
+                stdout += result.stdout.decode("utf-8", "replace")[-32_768:]
+                stderr += result.stderr.decode("utf-8", "replace")[-32_768:]
+                accepted = (0, 5) if index == 2 else (0,)
+                if result.returncode not in accepted:
+                    raise RuntimeError(f"Relift exited {result.returncode}: {stderr[-4096:]}")
+        elif tool == "photorec":
+            output_root.mkdir()
+            commands = [[
+                "photorec", "/log", "/d", str(output_root), "/cmd", str(image),
+                "options,paranoid,keep_corrupted_file_no", "fileopt,everything,enable", "search",
+            ]]
+            result = run(commands[0], timeout=900, cwd=root)
+            stdout, stderr = result.stdout.decode("utf-8", "replace"), result.stderr.decode("utf-8", "replace")
+        elif tool == "tsk":
+            output_root.mkdir()
+            commands = [["tsk_recover", str(image), str(output_root)]]
+            result = run(commands[0], timeout=600, cwd=root)
+            stdout, stderr = result.stdout.decode("utf-8", "replace"), result.stderr.decode("utf-8", "replace")
+        else:
+            raise ValueError(tool)
+        score = score_recovery(records, output_files(output_root))
+    except Exception as caught:
+        success = False
+        error = str(caught)
+        score = score_recovery(records, [])
+    return {
+        "tool": tool, "success": success, "error": error,
+        "duration_seconds": time.monotonic() - started,
+        "commands": [[part.replace(str(image), "$IMAGE").replace(str(root), "$WORK").replace(str(relift), "$RELIFT") for part in command] for command in commands],
+        "stdout_tail": stdout[-16_384:], "stderr_tail": stderr[-16_384:], **score,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--relift", type=Path, default=Path("target/release/relift"))
+    parser.add_argument("--filesystems", default=",".join(FILESYSTEMS))
+    parser.add_argument("--scenarios", default=",".join(SCENARIOS))
+    parser.add_argument("--tools", default=",".join(TOOLS))
+    parser.add_argument("--work-dir", type=Path)
+    parser.add_argument("--report", type=Path, default=Path("realfs-report.json"))
+    parser.add_argument("--keep", action="store_true", help="keep generated images and recovered output")
+    parser.add_argument("--allow-loop-mounts", action="store_true", required=True)
+    args = parser.parse_args(argv)
+    if platform.system() != "Linux" or os.geteuid() != 0:
+        parser.error("this lab requires Linux root for disposable loop/tmpfs mounts")
+    relift = args.relift.resolve()
+    if not relift.is_file():
+        parser.error(f"Relift binary not found: {relift}")
+    filesystems = args.filesystems.split(",")
+    scenarios = args.scenarios.split(",")
+    tools = args.tools.split(",")
+    if not set(filesystems) <= set(FILESYSTEMS) or not set(scenarios) <= set(SCENARIOS) or not set(tools) <= set(TOOLS):
+        parser.error("unknown filesystem, scenario, or tool")
+    required = ["mount", "umount", "losetup", "filefrag", "mkfs.ext4", "mkfs.fat", "mkfs.exfat", "mkfs.ntfs"]
+    if "photorec" in tools:
+        required.append("photorec")
+    if "tsk" in tools:
+        required.append("tsk_recover")
+    missing = [command for command in required if shutil.which(command) is None]
+    if missing:
+        parser.error("missing required commands: " + ", ".join(missing))
+    if args.work_dir and args.work_dir.exists():
+        parser.error("--work-dir must not already exist")
+    work = args.work_dir or Path(tempfile.mkdtemp(prefix="relift-realfs-"))
+    work.mkdir(parents=True, exist_ok=args.work_dir is None)
+    report_path = args.report.resolve()
+    cases = []
+    exit_code = 0
+    try:
+        with LoopLab(work) as lab:
+            for fs_index, filesystem in enumerate(filesystems):
+                for sc_index, scenario in enumerate(scenarios):
+                    case_name = f"{filesystem}-{scenario}"
+                    originals = work / "originals" / case_name
+                    try:
+                        image, records, image_hash = prepare_case(
+                            lab, filesystem, scenario, 10_000 + fs_index * 100 + sc_index, originals,
+                        )
+                    except Exception as error:
+                        cases.append({"case": case_name, "preparation_error": str(error), "tools": []})
+                        exit_code = 1
+                        continue
+                    case_results = []
+                    for tool in tools:
+                        result = run_tool(tool, relift, image, records, lab.output / case_name / tool)
+                        case_results.append(result)
+                        if not result["success"]:
+                            exit_code = 1
+                    if digest(image) != image_hash:
+                        raise RuntimeError(f"source image changed while testing {case_name}")
+                    cases.append({
+                        "case": case_name, "filesystem": filesystem, "scenario": scenario,
+                        "image_sha256": image_hash, "image_size": IMAGE_BYTES,
+                        "ground_truth": records, "tools": case_results,
+                    })
+                    print(case_name + ": " + "; ".join(
+                        f"{r['tool']}={r['byte_exact']}/{r['deleted_ground_truth']}" for r in case_results
+                    ), flush=True)
+        report = {
+            "schema": "relift-realfs-v1", "generated_at": datetime.now(timezone.utc).isoformat(),
+            "host": {"os": platform.platform(), "python": platform.python_version(), "machine": platform.machine()},
+            "tool_versions": {"relift": tool_version(str(relift))}
+                | {name: tool_version(name) for name in ("photorec", "tsk_recover") if name in tools or (name == "tsk_recover" and "tsk" in tools)},
+            "cases": cases,
+            "limitations": [
+                "Small disposable loopback images; no physical media tested.",
+                "One deterministic run per selected case, not a statistical recovery-rate estimate.",
+                "Exact SHA-256 recovery, path preservation, duplicates, live files, and unexpected outputs are reported separately.",
+                "No superiority claim is supported without repeating this protocol across tools, versions, and corpora.",
+            ],
+        }
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"Report: {report_path}")
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

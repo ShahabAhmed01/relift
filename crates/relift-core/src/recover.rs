@@ -17,6 +17,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::candidate::{Candidate, ConfidenceLabel, DataLocation};
+use crate::content::open_extracted_file;
 use crate::error::{Error, Result};
 use crate::filter::CandidateFilter;
 use crate::hash::{hash_reader, Hasher};
@@ -50,10 +51,6 @@ pub struct RecoverOptions {
     /// written, and leave both the session and destination untouched.
     pub dry_run: bool,
     pub cancelled: Arc<AtomicBool>,
-    /// Skip destination safety check.
-    /// DANGEROUS: Only use for testing/benchmarking on synthetic images.
-    /// Never use with real evidence.
-    pub skip_destination_safety_check: bool,
 }
 
 impl RecoverOptions {
@@ -68,7 +65,6 @@ impl RecoverOptions {
             filter: None,
             dry_run: false,
             cancelled: Arc::new(AtomicBool::new(false)),
-            skip_destination_safety_check: false,
         }
     }
 
@@ -158,18 +154,11 @@ pub fn run_recovery(
     // A non-dry-run recovery also updates the session header and recovery log.
     // Check that existing session storage remains separate from the currently
     // opened evidence source before the first such write.
-    if !options.dry_run && !options.skip_destination_safety_check {
+    if !options.dry_run {
         validate_destination(&current_source, session_dir)?;
     }
     let dest = if options.dry_run {
         validate_destination_path(&current_source, &options.dest)?
-    } else if options.skip_destination_safety_check {
-        // For benchmarking: allow destination on same volume as source
-        let absolute = std::fs::canonicalize(&options.dest).unwrap_or_else(|_| options.dest.clone());
-        if !absolute.exists() {
-            std::fs::create_dir_all(&absolute)?;
-        }
-        absolute
     } else {
         ensure_destination_directory(&current_source, &options.dest)?
     };
@@ -572,35 +561,6 @@ impl CopyCtx<'_> {
     }
 }
 
-/// Validate a session-relative extracted-member path.
-///
-/// Recursive carving writes members under `embedded/`; a session file is
-/// untrusted input, so anything that could escape the session directory is
-/// rejected instead of joined.
-fn safe_extracted_path(path: &str) -> Result<PathBuf> {
-    let candidate = Path::new(path);
-    if candidate.is_absolute() {
-        return Err(Error::invalid(format!(
-            "extracted member path {path:?} must be relative"
-        )));
-    }
-    let mut out = PathBuf::new();
-    for component in candidate.components() {
-        match component {
-            std::path::Component::Normal(part) => out.push(part),
-            _ => {
-                return Err(Error::invalid(format!(
-                    "extracted member path {path:?} contains a traversal component"
-                )))
-            }
-        }
-    }
-    if out.as_os_str().is_empty() {
-        return Err(Error::invalid("extracted member path is empty"));
-    }
-    Ok(out)
-}
-
 fn write_data(
     src: &dyn ReadOnlySource,
     session_dir: &Path,
@@ -707,14 +667,7 @@ fn write_data(
             copy_extent(src, ctx, *offset, *length)?;
         }
         DataLocation::Extracted { path, length } => {
-            let safe = safe_extracted_path(path)?;
-            let full = session_dir.join(safe);
-            let mut file = File::open(&full).map_err(|e| {
-                Error::Other(format!(
-                    "extracted container member {} is missing or unreadable: {e}",
-                    full.display()
-                ))
-            })?;
+            let (mut file, _) = open_extracted_file(session_dir, path)?;
             let want = (*length).min(ctx.size);
             let mut buf = vec![0u8; COPY_CHUNK];
             let mut left = want;
@@ -928,6 +881,7 @@ mod tests {
             path: format!("test-volume://{}", image.to_string_lossy()),
             device_id: None,
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: 11,
             fingerprint: "b".repeat(64),
         };
@@ -1154,6 +1108,7 @@ mod tests {
             path: r"\\.\PhysicalDrive1".into(),
             device_id: Some("disk:1:part:0:type:7".into()),
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: 11,
             fingerprint: "same-sampled-content".into(),
         };
@@ -1164,6 +1119,7 @@ mod tests {
             path: r"\\.\PhysicalDrive2".into(),
             device_id: Some("disk:2:part:0:type:7".into()),
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: 11,
             fingerprint: "same-sampled-content".into(),
         });
@@ -1260,5 +1216,51 @@ mod tests {
         assert_eq!(summary.attempted, 1);
         assert_eq!(summary.bytes_planned, 11);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_refuses_an_extracted_member_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("session");
+        let dest = temp.path().join("out");
+        let secret = temp.path().join("secret.bin");
+        fs::create_dir_all(session.join("embedded")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(&secret, b"secret").unwrap();
+        symlink(&secret, session.join("embedded/member.bin")).unwrap();
+        let dest = fs::canonicalize(&dest).unwrap();
+        let destination_root = DestinationDirectory::open(&dest).unwrap();
+        let src = crate::source::BufferSource::new(Vec::new());
+        let mut extracted = Candidate::new(
+            "extracted.bin",
+            6,
+            "bin",
+            DataLocation::Extracted {
+                path: "embedded/member.bin".into(),
+                length: 6,
+            },
+            RecoveryMethod::Carved,
+            Confidence::verified(90, "symlink regression"),
+            "test",
+        );
+        extracted.complete = true;
+
+        let record = recover_one(
+            &src,
+            &session,
+            &dest,
+            &destination_root,
+            &extracted,
+            false,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        assert_eq!(record.status, RecoveryStatus::Failed);
+        assert_eq!(fs::read(&secret).unwrap(), b"secret");
+        assert!(!dest.join("extracted.bin").exists());
     }
 }

@@ -5,15 +5,15 @@
 //! (uncompressed) and deflate-compressed data segments. Read-only.
 //!
 //! Format reference:
-//!   https://github.com/joemetcalf/aff4/wiki/AFF4v2
-//!   https://github.com/joemetcalf/aff4/wiki/AFF4v1-Specification
+//!   <https://github.com/joemetcalf/aff4/wiki/AFF4v2>
+//!   <https://github.com/joemetcalf/aff4/wiki/AFF4v1-Specification>
 
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::source::{FileSource, ReadOnlySource, SourceIdentity, SourceKind};
+use crate::source::{derive_virtual_fingerprint, FileSource, ReadOnlySource, SourceIdentity};
 use crate::virtual_disk::{VirtualDiskFormat, VirtualDiskInfo, VirtualDiskReader};
 
 /// ZIP local file header signature: `PK\x03\x04`.
@@ -410,6 +410,7 @@ fn resolve_segment_entries(
 pub struct Aff4Reader {
     container: Aff4Container,
     info: VirtualDiskInfo,
+    fingerprint: String,
 }
 
 impl Aff4Reader {
@@ -440,7 +441,13 @@ impl Aff4Reader {
             is_encrypted: false,
         };
 
-        Ok(Self { container, info })
+        let mut reader = Self {
+            container,
+            info,
+            fingerprint: String::new(),
+        };
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "aff4")?;
+        Ok(reader)
     }
 
     /// Read raw bytes from segment entry `entry_name`, returning at most `len`
@@ -528,14 +535,10 @@ impl ReadOnlySource for Aff4Reader {
     }
 
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: "aff4".to_string(),
-            device_id: None,
-            storage_id: Some(format!("aff4:{}", self.container.metadata.stream_size)),
-            size: self.len(),
-            fingerprint: String::new(),
-        }
+        let mut identity = self.container.zip.file.identity();
+        identity.size = self.len();
+        identity.fingerprint = self.fingerprint.clone();
+        identity
     }
 }
 

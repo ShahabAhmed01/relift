@@ -14,6 +14,10 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions as CapabilityOpenOptions};
+
 use crate::candidate::{Candidate, DataLocation, NtfsCompressedUnit, Segment};
 use crate::error::{Error, Result};
 use crate::source::ReadOnlySource;
@@ -78,14 +82,7 @@ pub fn read_candidate_range(
         DataLocation::Segments { segments } => read_segments(src, segments, offset, want),
         DataLocation::NtfsCompressed { units } => read_compressed(src, units, offset, want),
         DataLocation::Extracted { path, length } => {
-            let safe = safe_session_relative(path)?;
-            let full = session_dir.join(safe);
-            let mut file = File::open(&full).map_err(|error| {
-                Error::Other(format!(
-                    "extracted member {} is missing or unreadable: {error}",
-                    full.display()
-                ))
-            })?;
+            let (mut file, full) = open_extracted_file(session_dir, path)?;
             let file_len = file
                 .metadata()
                 .map_err(|error| Error::Io {
@@ -229,19 +226,117 @@ fn decode_unit(src: &dyn ReadOnlySource, unit: &NtfsCompressedUnit) -> Result<Ve
     Ok(decoded)
 }
 
+const MAX_EXTRACTED_PATH_BYTES: usize = 4096;
+const MAX_EXTRACTED_PATH_DEPTH: usize = 64;
+
+/// Open an extracted member without following either its final symlink or any
+/// symlink in an intermediate component. Every path is validated and bounded
+/// before capability-relative traversal begins.
+pub(crate) fn open_extracted_file(session_dir: &Path, path: &str) -> Result<(File, PathBuf)> {
+    let safe = safe_session_relative(path)?;
+    let full = session_dir.join(&safe);
+    let mut dir = Dir::open_ambient_dir(session_dir, ambient_authority()).map_err(|error| {
+        Error::Other(format!(
+            "extracted member {} is missing or unreadable: {error}",
+            full.display()
+        ))
+    })?;
+    let mut components = safe.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(Error::Corrupt(format!(
+                "validated extracted member path {} contains a non-normal component",
+                full.display()
+            )));
+        };
+        if components.peek().is_some() {
+            dir = dir.open_dir_nofollow(name).map_err(|error| {
+                Error::Other(format!(
+                    "extracted member {} is missing or unreadable without following symlinks: {error}",
+                    full.display()
+                ))
+            })?;
+            continue;
+        }
+
+        match dir.symlink_metadata(name) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(Error::Other(format!(
+                    "extracted member {} is not a regular file; refusing to open it",
+                    full.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::Other(format!(
+                    "could not inspect extracted member {}: {error}",
+                    full.display()
+                )))
+            }
+        }
+        let mut options = CapabilityOpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No).nonblock(true);
+        let file = dir
+            .open_with(name, &options)
+            .map_err(|error| {
+                Error::Other(format!(
+                    "extracted member {} is missing or unreadable without following symlinks: {error}",
+                    full.display()
+                ))
+            })?
+            .into_std();
+        if !file
+            .metadata()
+            .map_err(|error| Error::Io {
+                offset: 0,
+                source: error,
+            })?
+            .is_file()
+        {
+            return Err(Error::Other(format!(
+                "extracted member {} is not a regular file; refusing to use it",
+                full.display()
+            )));
+        }
+        return Ok((file, full));
+    }
+    Err(Error::Corrupt(
+        "validated extracted member path is empty".into(),
+    ))
+}
+
 /// Validate a session-relative extracted-member path. A session file is
-/// untrusted input, so absolute paths and traversal components are rejected.
-fn safe_session_relative(path: &str) -> Result<PathBuf> {
+/// untrusted input, so absolute paths, traversal components, Windows prefixes,
+/// and unreasonably deep or large paths are rejected.
+pub(crate) fn safe_session_relative(path: &str) -> Result<PathBuf> {
+    if path.len() > MAX_EXTRACTED_PATH_BYTES {
+        return Err(Error::invalid(format!(
+            "extracted member path exceeds {MAX_EXTRACTED_PATH_BYTES} bytes"
+        )));
+    }
+    let bytes = path.as_bytes();
+    let windows_prefixed = path.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
     let candidate = Path::new(path);
-    if candidate.is_absolute() {
+    if candidate.is_absolute() || windows_prefixed {
         return Err(Error::invalid(format!(
             "extracted member path {path:?} must be relative"
         )));
     }
     let mut out = PathBuf::new();
+    let mut depth = 0usize;
     for component in candidate.components() {
         match component {
-            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::Normal(part) => {
+                depth += 1;
+                if depth > MAX_EXTRACTED_PATH_DEPTH {
+                    return Err(Error::invalid(format!(
+                        "extracted member path exceeds {MAX_EXTRACTED_PATH_DEPTH} components"
+                    )));
+                }
+                out.push(part);
+            }
             _ => {
                 return Err(Error::invalid(format!(
                     "extracted member path {path:?} contains a traversal component"
@@ -354,9 +449,84 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_regular_extracted_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("session");
+        std::fs::create_dir_all(session.join("embedded")).unwrap();
+        std::fs::write(session.join("embedded/member.bin"), b"012345").unwrap();
+        let src = BufferSource::new(Vec::new());
+        let extracted = candidate(
+            6,
+            DataLocation::Extracted {
+                path: "embedded/member.bin".into(),
+                length: 6,
+            },
+        );
+
+        assert_eq!(
+            read_candidate_range(&src, &session, &extracted, 2, 3).unwrap(),
+            b"234"
+        );
+    }
+
+    #[test]
     fn extracted_paths_cannot_escape_the_session() {
         assert!(safe_session_relative("../secret").is_err());
         assert!(safe_session_relative("C:\\secret").is_err());
         assert!(safe_session_relative("embedded/member.bin").is_ok());
+
+        let too_deep = (0..=MAX_EXTRACTED_PATH_DEPTH)
+            .map(|index| format!("d{index}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        assert!(safe_session_relative(&too_deep).is_err());
+        assert!(safe_session_relative(&"a".repeat(MAX_EXTRACTED_PATH_BYTES + 1)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_reads_reject_final_and_intermediate_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("session");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("member.bin"), b"secret").unwrap();
+        symlink(&outside, session.join("embedded")).unwrap();
+        let src = BufferSource::new(Vec::new());
+        let extracted = candidate(
+            6,
+            DataLocation::Extracted {
+                path: "embedded/member.bin".into(),
+                length: 6,
+            },
+        );
+
+        let parent_error = read_candidate_range(&src, &session, &extracted, 0, 6).unwrap_err();
+        assert!(
+            parent_error
+                .to_string()
+                .contains("without following symlinks"),
+            "{parent_error}"
+        );
+
+        std::fs::remove_file(session.join("embedded")).unwrap();
+        std::fs::create_dir(session.join("embedded")).unwrap();
+        symlink(
+            outside.join("member.bin"),
+            session.join("embedded/member.bin"),
+        )
+        .unwrap();
+        let final_error = read_candidate_range(&src, &session, &extracted, 0, 6).unwrap_err();
+        assert!(
+            final_error.to_string().contains("not a regular file"),
+            "{final_error}"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("member.bin")).unwrap(),
+            b"secret"
+        );
     }
 }

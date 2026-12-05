@@ -1,34 +1,29 @@
-//! Corpus Builder: Creates labeled disk images with known ground truth
+//! Deterministic synthetic recovery fixtures with explicit ground truth.
 //!
-//! Generates synthetic disk images for FAT32, exFAT, NTFS, ext4, HFS+, APFS
-//! with controlled deletion scenarios and independent ground truth.
+//! These images are byte-built regression fixtures, not media produced by an
+//! operating-system filesystem driver. Unsupported scenarios are rejected
+//! instead of being represented by an unchanged image with a different label.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use anyhow::{bail, Context, Result};
+use jiff::Timestamp;
 use relift_testkit::{
-    exfat_image, ntfs_image, ext4_image, hfsplus_full_image, apfs_image,
-    Fat32Builder, FixtureFile, sha256_hex,
-    validation::{ValidationFixture, GroundTruthFile as VGroundTruthFile, all_validation_fixtures},
+    exfat_image, ext4_image, hfsplus_full_image, ntfs_image, sha256_hex, Fat32Builder, FixtureFile,
+    FAT32_CLUSTER_SIZE, FAT32_DATA_START,
 };
 
-/// Deletion scenario to model
+/// Deletion or damage scenario modeled by a synthetic image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DeletionScenario {
-    /// Simple file deletion (metadata intact, chains may be zeroed)
     SimpleDelete,
-    /// Directory deletion with nested files
     DirectoryDelete,
-    /// Quick format (FAT/MFT zeroed, data intact)
+    /// Reserved for a real formatter in the operating-system recovery lab.
     QuickFormat,
-    /// Partial overwrite (some clusters reallocated to new files)
     PartialOverwrite,
-    /// TRIM/UNMAP zeroing (SSD-style)
     TrimZeroed,
-    /// Fragmented files (multi-extent)
     FragmentedFiles,
 }
 
@@ -45,7 +40,6 @@ impl DeletionScenario {
     }
 }
 
-/// Filesystem type for corpus generation
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FilesystemType {
     Fat32,
@@ -78,79 +72,73 @@ impl FilesystemType {
             Self::Apfs => "apfs",
         }
     }
+
+    /// Whether the byte-built corpus models this exact combination.
+    pub fn supports_scenario(self, scenario: DeletionScenario) -> bool {
+        match self {
+            Self::Fat32 => !matches!(scenario, DeletionScenario::QuickFormat),
+            Self::ExFat | Self::Ntfs | Self::Ext4 | Self::HfsPlus => {
+                scenario == DeletionScenario::SimpleDelete
+            }
+            // APFS is identification-only and therefore has no recovery ground
+            // truth in this corpus.
+            Self::Apfs => false,
+        }
+    }
 }
 
-/// Ground truth file with expected recovery outcome
+/// Original file evidence used to score recovered output.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GroundTruthFile {
-    /// Original filesystem path
     pub path: String,
-    /// Original file content (for SHA-256 verification)
+    /// Original bytes are kept in memory during a full run. On disk they live
+    /// in `content_path`, avoiding duplicated base64/JSON arrays in the index.
+    #[serde(skip)]
     pub expected_bytes: Vec<u8>,
-    /// SHA-256 of expected_bytes
     pub expected_sha256: String,
-    /// Expected recovery state
+    /// Corpus-relative path to the original bytes.
+    pub content_path: PathBuf,
     pub recovery_state: RecoveryState,
-    /// Deletion scenario that created this file
     pub scenario: DeletionScenario,
-    /// Filesystem type
     pub filesystem: FilesystemType,
-    /// File size in bytes
+    /// Logical size of the original, complete file.
     pub size: u64,
-    /// Whether file was fragmented (multi-extent)
+    /// True only when the generator deliberately created multiple runs.
     pub fragmented: bool,
-    /// Number of extents/clusters
+    /// Number of deliberately generated runs; zero means not recorded.
     pub extent_count: u32,
-    /// Known overwritten byte ranges (offset, length)
+    /// Original logical byte ranges `(offset, length)` damaged by the model.
     pub overwritten_ranges: Vec<(u64, u64)>,
-    /// Original timestamps
-    pub created: Option<DateTime<Utc>>,
-    pub modified: Option<DateTime<Utc>>,
-    pub accessed: Option<DateTime<Utc>>,
-    pub deleted: Option<DateTime<Utc>>,
+    pub created: Option<Timestamp>,
+    pub modified: Option<Timestamp>,
+    pub accessed: Option<Timestamp>,
+    pub deleted: Option<Timestamp>,
 }
 
-/// Expected recovery state for a ground truth file
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RecoveryState {
-    /// Fully recoverable byte-exact
     Exact,
-    /// Partially recoverable (some data lost/overwritten)
     Partial,
-    /// Only metadata recoverable (name, path, timestamps)
     MetadataOnly,
-    /// Not recoverable (overwritten, TRIMmed, zeroed)
     Unrecoverable,
-    /// Recovery state unknown/uncertain
     Unknown,
 }
 
-/// A corpus disk image with ground truth
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CorpusImage {
-    /// Unique image identifier
     pub id: String,
-    /// Filesystem type
     pub filesystem: FilesystemType,
-    /// Deletion scenario
     pub scenario: DeletionScenario,
-    /// Path to the disk image file
     pub image_path: PathBuf,
-    /// Size of the image in bytes
     pub image_size: u64,
-    /// SHA-256 of the entire image
     pub image_sha256: String,
-    /// Ground truth files
     pub ground_truth: Vec<GroundTruthFile>,
-    /// Creation timestamp
-    pub created_at: DateTime<Utc>,
-    /// Relift version used to create
+    /// Fixed for reproducible metadata; it is not a claim about test time.
+    pub created_at: Timestamp,
     pub relift_version: String,
-    /// Generator parameters (for reproducibility)
     pub generator_params: HashMap<String, String>,
 }
 
-/// Corpus builder for generating test images
 pub struct CorpusBuilder {
     output_dir: PathBuf,
     relift_version: String,
@@ -160,36 +148,112 @@ impl CorpusBuilder {
     pub fn new(output_dir: impl AsRef<Path>) -> Result<Self> {
         let output_dir = output_dir.as_ref().to_path_buf();
         fs::create_dir_all(&output_dir).context("create corpus output directory")?;
-
         Ok(Self {
             output_dir,
             relift_version: env!("CARGO_PKG_VERSION").to_string(),
         })
     }
 
-    /// Generate a single corpus image
     pub fn generate_image(
         &self,
         filesystem: FilesystemType,
         scenario: DeletionScenario,
         seed: u64,
     ) -> Result<CorpusImage> {
-        let id = format!("{}-{}-{}", filesystem.name(), scenario_name(scenario), seed);
-        let image_path = self.output_dir.join(format!("{}.img", id));
+        if !filesystem.supports_scenario(scenario) {
+            bail!(
+                "{} / {} is not modeled by the synthetic corpus; use the operating-system recovery lab or add a real fixture",
+                filesystem.name(),
+                scenario_name(scenario)
+            );
+        }
 
-        // Use relift-testkit fixtures as base and extend with our scenarios
-        let (image_bytes, ground_truth) = match filesystem {
-            FilesystemType::Fat32 => self.generate_fat32(scenario, seed)?,
-            FilesystemType::ExFat => self.generate_exfat(scenario, seed)?,
-            FilesystemType::Ntfs => self.generate_ntfs(scenario, seed)?,
-            FilesystemType::Ext4 => self.generate_ext4(scenario, seed)?,
-            FilesystemType::HfsPlus => self.generate_hfsplus(scenario, seed)?,
-            FilesystemType::Apfs => self.generate_apfs(scenario, seed)?,
+        let id = format!("{}-{}-{}", filesystem.name(), scenario_name(scenario), seed);
+        let image_path = self.output_dir.join(format!("{id}.img"));
+        let (image_bytes, mut ground_truth) = match filesystem {
+            FilesystemType::Fat32 => generate_fat32(scenario, seed)?,
+            FilesystemType::ExFat => {
+                let fixture = exfat_image();
+                generate_reseeded_baseline(
+                    filesystem,
+                    scenario,
+                    seed,
+                    fixture.image().to_vec(),
+                    &fixture.files,
+                )?
+            }
+            FilesystemType::Ntfs => {
+                let fixture = ntfs_image();
+                let (image, mut ground_truth) = generate_reseeded_baseline(
+                    filesystem,
+                    scenario,
+                    seed,
+                    fixture.image().to_vec(),
+                    &fixture.files,
+                )?;
+                for metadata in &fixture.metadata_only {
+                    ground_truth.push(GroundTruthFile {
+                        path: metadata.path.clone(),
+                        expected_bytes: Vec::new(),
+                        expected_sha256: String::new(),
+                        content_path: PathBuf::new(),
+                        recovery_state: RecoveryState::MetadataOnly,
+                        scenario,
+                        filesystem,
+                        size: metadata.declared_size,
+                        fragmented: false,
+                        extent_count: 0,
+                        overwritten_ranges: Vec::new(),
+                        created: None,
+                        modified: None,
+                        accessed: None,
+                        deleted: None,
+                    });
+                }
+                (image, ground_truth)
+            }
+            FilesystemType::Ext4 => {
+                let fixture = ext4_image();
+                generate_reseeded_baseline(
+                    filesystem,
+                    scenario,
+                    seed,
+                    fixture.image().to_vec(),
+                    &fixture.files,
+                )?
+            }
+            FilesystemType::HfsPlus => {
+                let fixture = hfsplus_full_image();
+                generate_reseeded_baseline(
+                    filesystem,
+                    scenario,
+                    seed,
+                    fixture.image().to_vec(),
+                    &fixture.files,
+                )?
+            }
+            FilesystemType::Apfs => unreachable!("APFS combinations are rejected above"),
         };
 
         fs::write(&image_path, &image_bytes).context("write disk image")?;
         let image_sha256 = sha256_hex(&image_bytes);
         let image_size = image_bytes.len() as u64;
+
+        for (index, file) in ground_truth.iter_mut().enumerate() {
+            if file.recovery_state == RecoveryState::MetadataOnly {
+                continue;
+            }
+            let relative = PathBuf::from("originals")
+                .join(&id)
+                .join(format!("{index}.bin"));
+            let absolute = self.output_dir.join(&relative);
+            if let Some(parent) = absolute.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&absolute, &file.expected_bytes)
+                .with_context(|| format!("write ground truth {}", absolute.display()))?;
+            file.content_path = relative;
+        }
 
         let corpus_image = CorpusImage {
             id: id.clone(),
@@ -199,230 +263,244 @@ impl CorpusBuilder {
             image_size,
             image_sha256,
             ground_truth,
-            created_at: Utc::now(),
+            created_at: Timestamp::from_second(0).expect("Unix epoch is valid"),
             relift_version: self.relift_version.clone(),
-            generator_params: {
-                let mut m = HashMap::new();
-                m.insert("seed".to_string(), seed.to_string());
-                m.insert("filesystem".to_string(), filesystem.name().to_string());
-                m.insert("scenario".to_string(), scenario_name(scenario).to_string());
-                m
-            },
+            generator_params: HashMap::from([
+                ("seed".into(), seed.to_string()),
+                ("filesystem".into(), filesystem.name().into()),
+                ("scenario".into(), scenario_name(scenario).into()),
+                (
+                    "evidence_level".into(),
+                    "deterministic byte-built synthetic fixture; no OS filesystem driver".into(),
+                ),
+            ]),
         };
 
-        // Write metadata sidecar
-        let meta_path = self.output_dir.join(format!("{}.json", id));
-        let json = serde_json::to_string_pretty(&corpus_image)?;
-        fs::write(&meta_path, json)?;
-
+        let meta_path = self.output_dir.join(format!("{id}.json"));
+        fs::write(meta_path, serde_json::to_string_pretty(&corpus_image)?)?;
         Ok(corpus_image)
     }
 
-    /// Generate full corpus matrix (all FS × all scenarios)
     pub fn generate_full_corpus(&self, seeds_per_combo: usize) -> Result<Vec<CorpusImage>> {
         let mut images = Vec::new();
-
-        for fs in FilesystemType::all() {
+        for filesystem in FilesystemType::all() {
             for scenario in DeletionScenario::all() {
                 for seed in 0..seeds_per_combo {
-                    let seed_val = (fs as u64) * 1000 + (scenario as u64) * 100 + seed as u64;
-                    match self.generate_image(fs, scenario, seed_val) {
-                        Ok(img) => {
-                            println!("Generated: {}", img.id);
-                            images.push(img);
-                        }
-                        Err(e) => {
-                            eprintln!("Failed to generate {}-{}-{}: {}", fs.name(), scenario_name(scenario), seed, e);
-                        }
+                    let seed_value =
+                        (filesystem as u64) * 1000 + (scenario as u64) * 100 + seed as u64;
+                    if !filesystem.supports_scenario(scenario) {
+                        continue;
                     }
+                    let image = self
+                        .generate_image(filesystem, scenario, seed_value)
+                        .with_context(|| {
+                            format!(
+                                "generate supported case {} / {} / seed {}",
+                                filesystem.name(),
+                                scenario_name(scenario),
+                                seed
+                            )
+                        })?;
+                    images.push(image);
                 }
             }
         }
-
-        // Write corpus index
-        let index_path = self.output_dir.join("corpus_index.json");
-        let index_json = serde_json::to_string_pretty(&images)?;
-        fs::write(&index_path, index_json)?;
-
-        println!("Corpus index written to: {}", index_path.display());
+        fs::write(
+            self.output_dir.join("corpus_index.json"),
+            serde_json::to_string_pretty(&images)?,
+        )?;
         Ok(images)
-    }
-
-    // Filesystem-specific generators using relift-testkit fixtures as base
-
-    fn generate_fat32(&self, scenario: DeletionScenario, seed: u64) -> Result<(Vec<u8>, Vec<GroundTruthFile>)> {
-        let mut builder = Fat32Builder::new();
-        let mut ground_truth = Vec::new();
-
-        match scenario {
-            DeletionScenario::SimpleDelete => {
-                // Add deleted files with chains retained (fully recoverable)
-                let data1 = generate_test_data(seed, 1024 * 10); // 10KB
-                builder.add_file("/deleted_1.bin", data1.clone(), true, true);
-                ground_truth.push(gt_file("/deleted_1.bin", data1, RecoveryState::Exact, scenario, FilesystemType::Fat32));
-
-                let data2 = generate_test_data(seed + 1, 512 * 5); // 5 clusters
-                builder.add_file("/deleted_2.txt", data2.clone(), true, true);
-                ground_truth.push(gt_file("/deleted_2.txt", data2, RecoveryState::Exact, scenario, FilesystemType::Fat32));
-
-                // Add a live file
-                builder.add_file("/live_survivor.log", b"live data".to_vec(), false, true);
-            }
-            DeletionScenario::DirectoryDelete => {
-                // Create nested directory structure
-                for i in 0..5 {
-                    let data = generate_test_data(seed + i, 1024 * (i + 1) as usize);
-                    builder.add_file(&format!("/docs/file_{}.txt", i), data.clone(), true, true);
-                    ground_truth.push(gt_file(&format!("/docs/file_{}.txt", i), data, RecoveryState::Exact, scenario, FilesystemType::Fat32));
-                }
-            }
-            DeletionScenario::QuickFormat => {
-                // FAT chains zeroed - only first cluster recoverable
-                let data = generate_test_data(seed, 1024 * 20);
-                builder.add_file("/quickfmt_deleted.bin", data.clone(), true, false); // chain_retained = false
-                ground_truth.push(gt_file(
-                    "/quickfmt_deleted.bin",
-                    data[..512].to_vec(), // Only first cluster
-                    RecoveryState::Partial,
-                    scenario,
-                    FilesystemType::Fat32,
-                ));
-            }
-            DeletionScenario::PartialOverwrite => {
-                // Deleted file with chain retained, but some clusters reallocated
-                let data = generate_test_data(seed, 1024 * 8);
-                builder.add_file("/partial_overwrite.bin", data.clone(), true, true);
-
-                // Reallocate middle clusters to a new live file
-                let reused = b"REUSED DATA".to_vec();
-                builder.add_file("/new_live_on_reused.bin", reused, false, true);
-
-                ground_truth.push(gt_file(
-                    "/partial_overwrite.bin",
-                    data,
-                    RecoveryState::Partial,
-                    scenario,
-                    FilesystemType::Fat32,
-                ));
-            }
-            DeletionScenario::TrimZeroed => {
-                // Deleted file, then data zeroed (simulating TRIM)
-                let data = generate_test_data(seed, 1024 * 4);
-                builder.add_file("/trimmed.bin", data.clone(), true, true);
-
-                // In a real TRIM scenario, the clusters would be zeroed
-                // For our synthetic image, we mark as unrecoverable
-                ground_truth.push(gt_file(
-                    "/trimmed.bin",
-                    data,
-                    RecoveryState::Unrecoverable,
-                    scenario,
-                    FilesystemType::Fat32,
-                ));
-            }
-            DeletionScenario::FragmentedFiles => {
-                // FAT32 doesn't naturally support fragmentation in our fixture
-                // but we can create a file that spans many clusters
-                let data = generate_test_data(seed, 1024 * 50); // 50 clusters
-                builder.add_file("/fragmented.bin", data.clone(), true, true);
-                ground_truth.push(gt_file(
-                    "/fragmented.bin",
-                    data,
-                    RecoveryState::Exact, // In FAT32 with chain retained, fully recoverable
-                    scenario,
-                    FilesystemType::Fat32,
-                ));
-            }
-        }
-
-        let fixture = builder.finalize();
-        Ok((fixture.bytes, ground_truth))
-    }
-
-    fn generate_exfat(&self, scenario: DeletionScenario, seed: u64) -> Result<(Vec<u8>, Vec<GroundTruthFile>)> {
-        // Use exfat_image fixture from testkit as base
-        let fixture = exfat_image();
-        let mut ground_truth = Vec::new();
-
-        for file in &fixture.files {
-            if file.deleted {
-                let state = match scenario {
-                    DeletionScenario::QuickFormat => RecoveryState::Partial,
-                    DeletionScenario::TrimZeroed => RecoveryState::Unrecoverable,
-                    _ => RecoveryState::Exact,
-                };
-                ground_truth.push(gt_file_from_fixture(file, state, scenario, FilesystemType::ExFat));
-            }
-        }
-
-        Ok((fixture.image().to_vec(), ground_truth))
-    }
-
-    fn generate_ntfs(&self, scenario: DeletionScenario, seed: u64) -> Result<(Vec<u8>, Vec<GroundTruthFile>)> {
-        let fixture = ntfs_image();
-        let mut ground_truth = Vec::new();
-
-        for file in &fixture.files {
-            if file.deleted {
-                let state = match scenario {
-                    DeletionScenario::QuickFormat => RecoveryState::Partial,
-                    DeletionScenario::TrimZeroed => RecoveryState::Unrecoverable,
-                    _ => RecoveryState::Exact,
-                };
-                ground_truth.push(gt_file_from_fixture(file, state, scenario, FilesystemType::Ntfs));
-            }
-        }
-
-        Ok((fixture.image().to_vec(), ground_truth))
-    }
-
-    fn generate_ext4(&self, scenario: DeletionScenario, seed: u64) -> Result<(Vec<u8>, Vec<GroundTruthFile>)> {
-        let fixture = ext4_image();
-        let mut ground_truth = Vec::new();
-
-        for file in &fixture.files {
-            if file.deleted {
-                let state = match scenario {
-                    DeletionScenario::QuickFormat => RecoveryState::Partial,
-                    DeletionScenario::TrimZeroed => RecoveryState::Unrecoverable,
-                    _ => RecoveryState::Exact,
-                };
-                ground_truth.push(gt_file_from_fixture(file, state, scenario, FilesystemType::Ext4));
-            }
-        }
-
-        Ok((fixture.image().to_vec(), ground_truth))
-    }
-
-    fn generate_hfsplus(&self, scenario: DeletionScenario, seed: u64) -> Result<(Vec<u8>, Vec<GroundTruthFile>)> {
-        let fixture = hfsplus_full_image();
-        let mut ground_truth = Vec::new();
-
-        for file in &fixture.files {
-            if file.deleted {
-                let state = match scenario {
-                    DeletionScenario::QuickFormat => RecoveryState::Partial,
-                    DeletionScenario::TrimZeroed => RecoveryState::Unrecoverable,
-                    _ => RecoveryState::Exact,
-                };
-                ground_truth.push(gt_file_from_fixture(file, state, scenario, FilesystemType::HfsPlus));
-            }
-        }
-
-        Ok((fixture.image().to_vec(), ground_truth))
-    }
-
-    fn generate_apfs(&self, scenario: DeletionScenario, seed: u64) -> Result<(Vec<u8>, Vec<GroundTruthFile>)> {
-        // APFS doesn't have metadata recovery yet, but we can create probe fixtures
-        let fixture = apfs_image();
-        let ground_truth = Vec::new(); // No deleted files in probe fixture
-
-        Ok((fixture.image().to_vec(), ground_truth))
     }
 }
 
-fn scenario_name(s: DeletionScenario) -> &'static str {
-    match s {
+/// Physical damage applied to a fixture: logical offset, fill byte, and the
+/// original logical ranges it destroys.
+type Damage = Option<(usize, u8, Vec<(u64, u64)>)>;
+
+fn generate_fat32(
+    scenario: DeletionScenario,
+    seed: u64,
+) -> Result<(Vec<u8>, Vec<GroundTruthFile>)> {
+    let mut builder = Fat32Builder::new();
+    let mut ground_truth = Vec::new();
+    let mut damage: Damage = None;
+
+    match scenario {
+        DeletionScenario::SimpleDelete => {
+            for (index, (name, length)) in
+                [("/deleted_1.bin", 10 * 1024), ("/deleted_2.txt", 5 * 512)]
+                    .into_iter()
+                    .enumerate()
+            {
+                let data = generate_test_data(seed + index as u64, length);
+                builder.add_file(name, data.clone(), true, true);
+                ground_truth.push(gt_file(
+                    name,
+                    data,
+                    RecoveryState::Exact,
+                    scenario,
+                    FilesystemType::Fat32,
+                ));
+            }
+            builder.add_file("/live_survivor.log", b"live data".to_vec(), false, true);
+        }
+        DeletionScenario::DirectoryDelete => {
+            for index in 0..5usize {
+                let path = format!("/docs/file_{index}.txt");
+                let data = generate_test_data(seed + index as u64, 1024 * (index + 1));
+                builder.add_file(&path, data.clone(), true, true);
+                ground_truth.push(gt_file(
+                    &path,
+                    data,
+                    RecoveryState::Exact,
+                    scenario,
+                    FilesystemType::Fat32,
+                ));
+            }
+        }
+        DeletionScenario::PartialOverwrite => {
+            let data = generate_test_data(seed, 8 * FAT32_CLUSTER_SIZE as usize);
+            builder.add_file("/partial_overwrite.bin", data.clone(), true, true);
+            ground_truth.push(gt_file(
+                "/partial_overwrite.bin",
+                data,
+                RecoveryState::Partial,
+                scenario,
+                FilesystemType::Fat32,
+            ));
+            damage = Some((
+                FAT32_CLUSTER_SIZE as usize,
+                0xA5,
+                vec![(FAT32_CLUSTER_SIZE as u64, FAT32_CLUSTER_SIZE as u64)],
+            ));
+        }
+        DeletionScenario::TrimZeroed => {
+            let data = generate_test_data(seed, 4 * FAT32_CLUSTER_SIZE as usize);
+            builder.add_file("/trimmed.bin", data.clone(), true, true);
+            let overwritten = vec![(0, data.len() as u64)];
+            ground_truth.push(gt_file(
+                "/trimmed.bin",
+                data,
+                RecoveryState::Unrecoverable,
+                scenario,
+                FilesystemType::Fat32,
+            ));
+            damage = Some((0, 0, overwritten));
+        }
+        DeletionScenario::FragmentedFiles => {
+            let data = generate_test_data(seed, 8 * FAT32_CLUSTER_SIZE as usize);
+            builder.add_fragmented_file("/fragmented.bin", data.clone(), true, 3, 2);
+            let mut file = gt_file(
+                "/fragmented.bin",
+                data,
+                RecoveryState::Exact,
+                scenario,
+                FilesystemType::Fat32,
+            );
+            file.fragmented = true;
+            file.extent_count = 2;
+            ground_truth.push(file);
+        }
+        DeletionScenario::QuickFormat => {
+            bail!("quick format is not modeled by the byte-built corpus")
+        }
+    }
+
+    let fixture = builder.finalize();
+    let mut image = fixture.bytes;
+    if let Some((logical_offset, fill, _)) = &damage {
+        let file = fixture
+            .files
+            .iter()
+            .find(|file| file.deleted)
+            .context("damage fixture has no deleted file")?;
+        let first = FAT32_DATA_START as usize
+            + (file.first_cluster as usize - 2) * FAT32_CLUSTER_SIZE as usize;
+        let start = first + *logical_offset;
+        let length = if scenario == DeletionScenario::TrimZeroed {
+            file.data.len().div_ceil(FAT32_CLUSTER_SIZE as usize) * FAT32_CLUSTER_SIZE as usize
+        } else {
+            FAT32_CLUSTER_SIZE as usize
+        };
+        image[start..start + length].fill(*fill);
+        debug_assert!(!image.windows(file.data.len()).any(|w| w == file.data));
+    }
+
+    if let Some((_, _, ranges)) = damage {
+        if let Some(file) = ground_truth.first_mut() {
+            file.overwritten_ranges = ranges;
+        }
+    }
+    Ok((image, ground_truth))
+}
+
+fn generate_reseeded_baseline(
+    filesystem: FilesystemType,
+    scenario: DeletionScenario,
+    seed: u64,
+    mut image: Vec<u8>,
+    files: &[FixtureFile],
+) -> Result<(Vec<u8>, Vec<GroundTruthFile>)> {
+    if scenario != DeletionScenario::SimpleDelete {
+        bail!("only simple deletion is modeled for {}", filesystem.name());
+    }
+    let mut ground_truth = Vec::new();
+    for (index, original) in files.iter().filter(|file| file.deleted).enumerate() {
+        let replacement = generate_test_data(seed + index as u64, original.data.len());
+        // Payloads stored in multiple extents or with logical holes are not
+        // contiguous in the image, so a byte-for-byte reseed is impossible
+        // without rewriting filesystem metadata. Keep the fixture's original
+        // payload and ground truth intact instead of corrupting the image.
+        let data = match replace_unique_bytes(&mut image, &original.data, &replacement) {
+            Ok(true) => replacement,
+            Ok(false) => original.data.clone(),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("reseed {} in {} fixture", original.path, filesystem.name())
+                })
+            }
+        };
+        ground_truth.push(gt_file(
+            &original.path,
+            data,
+            RecoveryState::Exact,
+            scenario,
+            filesystem,
+        ));
+    }
+    Ok((image, ground_truth))
+}
+
+/// Replace `original` with `replacement` when the payload is stored as one
+/// contiguous, unique run. Returns `Ok(false)` when the payload is split
+/// across extents, contains a logical hole, or is otherwise not uniquely
+/// contiguous; callers must then keep the original ground truth.
+fn replace_unique_bytes(image: &mut [u8], original: &[u8], replacement: &[u8]) -> Result<bool> {
+    if original.is_empty() {
+        if replacement.is_empty() {
+            return Ok(true);
+        }
+        bail!("cannot replace an empty fixture payload with non-empty data");
+    }
+    if original.len() != replacement.len() {
+        bail!("replacement length differs from fixture payload");
+    }
+    let Some(start) = image.windows(original.len()).position(|w| w == original) else {
+        return Ok(false);
+    };
+    if image
+        .windows(original.len())
+        .skip(start + 1)
+        .any(|w| w == original)
+    {
+        return Ok(false);
+    }
+    image[start..start + original.len()].copy_from_slice(replacement);
+    Ok(true)
+}
+
+pub fn scenario_name(scenario: DeletionScenario) -> &'static str {
+    match scenario {
         DeletionScenario::SimpleDelete => "simple",
         DeletionScenario::DirectoryDelete => "dir",
         DeletionScenario::QuickFormat => "quickfmt",
@@ -437,57 +515,201 @@ fn gt_file(
     data: Vec<u8>,
     state: RecoveryState,
     scenario: DeletionScenario,
-    fs: FilesystemType,
+    filesystem: FilesystemType,
 ) -> GroundTruthFile {
     GroundTruthFile {
         path: path.to_string(),
         expected_sha256: sha256_hex(&data),
-        expected_bytes: data.clone(),
+        expected_bytes: data,
+        content_path: PathBuf::new(),
         recovery_state: state,
         scenario,
-        filesystem: fs,
-        size: data.len() as u64,
+        filesystem,
+        size: 0,
         fragmented: false,
-        extent_count: 1,
+        extent_count: 0,
         overwritten_ranges: Vec::new(),
         created: None,
         modified: None,
         accessed: None,
         deleted: None,
     }
+    .with_computed_size()
 }
 
-fn gt_file_from_fixture(
-    file: &FixtureFile,
-    state: RecoveryState,
-    scenario: DeletionScenario,
-    fs: FilesystemType,
-) -> GroundTruthFile {
-    GroundTruthFile {
-        path: file.path.clone(),
-        expected_sha256: file.sha256.clone(),
-        expected_bytes: file.data.clone(),
-        recovery_state: state,
-        scenario,
-        filesystem: fs,
-        size: file.data.len() as u64,
-        fragmented: false,
-        extent_count: 1,
-        overwritten_ranges: Vec::new(),
-        created: None,
-        modified: None,
-        accessed: None,
-        deleted: None,
+trait ComputedSize {
+    fn with_computed_size(self) -> Self;
+}
+
+impl ComputedSize for GroundTruthFile {
+    fn with_computed_size(mut self) -> Self {
+        self.size = self.expected_bytes.len() as u64;
+        self
     }
 }
 
 fn generate_test_data(seed: u64, len: usize) -> Vec<u8> {
-    // Deterministic pseudo-random data based on seed
     let mut data = Vec::with_capacity(len);
     let mut state = seed;
-    for i in 0..len {
-        state = state.wrapping_mul(1103515245).wrapping_add(12345);
-        data.push(((state >> 16) & 0xFF) as u8);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        data.push((state >> 32) as u8);
     }
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_fixture_really_zeroes_the_original_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = CorpusBuilder::new(dir.path())
+            .unwrap()
+            .generate_image(FilesystemType::Fat32, DeletionScenario::TrimZeroed, 4)
+            .unwrap();
+        let image = fs::read(&corpus.image_path).unwrap();
+        let expected = &corpus.ground_truth[0].expected_bytes;
+        assert!(!image.windows(expected.len()).any(|w| w == expected));
+        assert_eq!(
+            corpus.ground_truth[0].recovery_state,
+            RecoveryState::Unrecoverable
+        );
+        assert_eq!(corpus.ground_truth[0].overwritten_ranges, vec![(0, 2048)]);
+    }
+
+    #[test]
+    fn ntfs_metadata_only_record_is_in_ground_truth() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = CorpusBuilder::new(dir.path())
+            .unwrap()
+            .generate_image(FilesystemType::Ntfs, DeletionScenario::SimpleDelete, 11)
+            .unwrap();
+        let file = corpus
+            .ground_truth
+            .iter()
+            .find(|file| file.path == "/no-content.bin")
+            .expect("metadata-only fixture ground truth");
+        assert_eq!(file.recovery_state, RecoveryState::MetadataOnly);
+        assert_eq!(file.size, 4096);
+        assert!(file.expected_sha256.is_empty());
+        assert!(file.expected_bytes.is_empty());
+    }
+
+    #[test]
+    fn overwrite_ground_truth_retains_the_original_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let corpus = CorpusBuilder::new(dir.path())
+            .unwrap()
+            .generate_image(FilesystemType::Fat32, DeletionScenario::PartialOverwrite, 8)
+            .unwrap();
+        let file = &corpus.ground_truth[0];
+        assert_eq!(file.expected_sha256, sha256_hex(&file.expected_bytes));
+        assert_eq!(file.overwritten_ranges, vec![(512, 512)]);
+        let image = fs::read(&corpus.image_path).unwrap();
+        assert!(!image
+            .windows(file.expected_bytes.len())
+            .any(|w| w == file.expected_bytes));
+    }
+
+    #[test]
+    fn unsupported_combinations_fail_instead_of_relabeling_a_fixture() {
+        let dir = tempfile::tempdir().unwrap();
+        let builder = CorpusBuilder::new(dir.path()).unwrap();
+        for filesystem in FilesystemType::all() {
+            assert!(builder
+                .generate_image(filesystem, DeletionScenario::QuickFormat, 0)
+                .is_err());
+        }
+        assert!(builder
+            .generate_image(FilesystemType::Ntfs, DeletionScenario::TrimZeroed, 0)
+            .is_err());
+    }
+
+    #[test]
+    fn non_contiguous_payloads_keep_their_fixture_ground_truth() {
+        let dir = tempfile::tempdir().unwrap();
+        let builder = CorpusBuilder::new(dir.path()).unwrap();
+
+        let ntfs_fixture = ntfs_image();
+        let ntfs = builder
+            .generate_image(FilesystemType::Ntfs, DeletionScenario::SimpleDelete, 7)
+            .unwrap();
+        let sparse = ntfs_fixture
+            .files
+            .iter()
+            .find(|file| file.path == "/sparse.bin")
+            .unwrap();
+        let sparse_gt = ntfs
+            .ground_truth
+            .iter()
+            .find(|file| file.path == "/sparse.bin")
+            .unwrap();
+        assert_eq!(sparse_gt.expected_sha256, sparse.sha256);
+        assert_eq!(sparse_gt.expected_bytes, sparse.data);
+        assert_eq!(sparse_gt.size, 1536);
+
+        let photo = ntfs_fixture
+            .files
+            .iter()
+            .find(|file| file.path == "/docs/photo.jpg")
+            .unwrap();
+        let photo_gt = ntfs
+            .ground_truth
+            .iter()
+            .find(|file| file.path == "/docs/photo.jpg")
+            .unwrap();
+        assert_eq!(photo_gt.expected_bytes.len(), photo.data.len());
+        assert_ne!(
+            photo_gt.expected_sha256, photo.sha256,
+            "a contiguous payload should be reseeded for seed variation"
+        );
+
+        let ext4_fixture = ext4_image();
+        let ext4 = builder
+            .generate_image(FilesystemType::Ext4, DeletionScenario::SimpleDelete, 9)
+            .unwrap();
+        for path in ["/holiday photo 2024.jpg", "/sparse.bin", "/unwritten.bin"] {
+            let fixture = ext4_fixture
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap();
+            let gt = ext4
+                .ground_truth
+                .iter()
+                .find(|file| file.path == path)
+                .unwrap();
+            assert_eq!(gt.expected_sha256, fixture.sha256, "{path}");
+            assert_eq!(gt.expected_bytes, fixture.data, "{path}");
+        }
+        assert_eq!(
+            ext4.ground_truth.len(),
+            ext4_fixture
+                .files
+                .iter()
+                .filter(|file| file.deleted)
+                .count()
+        );
+    }
+
+    #[test]
+    fn same_seed_produces_the_same_image_bytes() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let a = CorpusBuilder::new(first.path())
+            .unwrap()
+            .generate_image(FilesystemType::Fat32, DeletionScenario::FragmentedFiles, 42)
+            .unwrap();
+        let b = CorpusBuilder::new(second.path())
+            .unwrap()
+            .generate_image(FilesystemType::Fat32, DeletionScenario::FragmentedFiles, 42)
+            .unwrap();
+        assert_eq!(a.image_sha256, b.image_sha256);
+        assert!(a.ground_truth[0].fragmented);
+        assert_eq!(a.ground_truth[0].extent_count, 2);
+    }
 }

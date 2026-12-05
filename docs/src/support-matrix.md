@@ -14,7 +14,7 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 | ext2/3/4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, extent trees, sparse/unwritten runs, JBD2 journal recovery |
 | HFS+ | ✓ | Fixture-validated | Catalog B-tree leaf-node parsing; linked + slack-recovered orphaned records; CNID-based path resolution via thread records |
 | APFS | ✗ | Experimental (probe-tested) | Container/volume detection fixture exists; deleted-file metadata recovery is not implemented |
-| Btrfs | ✗ | Experimental (probe-tested) | Detected by probe; deleted-file metadata recovery is not implemented |
+| Btrfs | Partial | Experimental (parser-tested) | 101-byte tree headers, 25-byte items, 33-byte key pointers, inode items, and directory items have deterministic synthetic tree fixtures; inode and directory metadata can be listed. Extent/chunk mapping is not implemented, so non-empty file content is not recovered |
 | XFS | ✗ | Experimental (probe-tested) | Detected by probe; deleted-file metadata recovery is not implemented |
 | ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | ✗ | Identified only | Detected by `probe()`; metadata recovery not implemented |
 | LVM2 | ✓ | Fixture-validated | PV label parsing, text-format metadata parsing, LV segment mapping, read-only virtual LV assembly (`relift lvm detect|assemble|scan`) |
@@ -26,6 +26,9 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 - **Experimental (probe-tested)** — parser exists and is wired into scan; probe
   detection has a deterministic fixture, but metadata-based deleted-file
   recovery has not been validated against a fixture or real volume.
+- **Experimental (parser-tested)** — deterministic synthetic on-disk layout
+  fixtures exercise parser structure, but content mapping and real-volume
+  behavior are not validated.
 - **Identified only** — detected and reported; no metadata recovery.
 
 ## Platform support
@@ -103,23 +106,16 @@ never proof.
 The `registered_format_count_is_stable` unit test fails when the marker set
 changes, so this table cannot drift silently.
 
-## Encrypted-volume unlock
+## Encrypted media
 
-Relift supports credential-based decryption (no key cracking) for encrypted
-volumes. Scan an encrypted image or raw device with `--unlock` plus a
-credential:
+Relift detects BitLocker and LUKS1/LUKS2 signatures. Credential-based unlock and
+decryption are **not implemented** for BitLocker, LUKS, or APFS FileVault. The
+previous experimental derivation did not validate the formats' key metadata and
+has been disabled rather than allowed to accept arbitrary credentials.
 
-| Scheme | CLI | Credential | Notes |
-|---|---|---|---|
-| BitLocker | `--unlock bitlocker` | `--unlock-cred` recovery key (48 digits) or password | Reads FVE metadata, derives FVEK, decrypts sectors with AES-CBC |
-| LUKS1 | `--unlock luks1` | `--unlock-cred` passphrase or `--unlock-cred-file` keyfile | PBKDF2-SHA512 keyslot, AES-XTS per-sector tweak |
-| LUKS2 | `--unlock luks2` | `--unlock-cred` passphrase or `--unlock-cred-file` keyfile | PBKDF2-SHA512 keyslot, AES-XTS per-sector tweak |
-| APFS FileVault | `--unlock apfs-fv` | `--unlock-cred` password | PBKDF2-SHA512 per-volume key, AES-XTS per-block tweak |
-
-Wrong credentials are rejected before any source data is read. The source is
-never modified; decryption happens through a transparent read-only wrapper
-(`DecryptedSource`) so scan, carve, and recovery work unchanged on unlocked
-media.
+Unlock or convert a **separate copy** with a validated external tool, then scan
+the resulting plaintext image. Relift does not crack passwords or bypass
+encryption, and it never modifies the encrypted source.
 
 ## Feature matrix
 

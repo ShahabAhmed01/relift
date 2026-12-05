@@ -1008,7 +1008,7 @@ impl ClusterCheck for DirEntry {
 pub fn allocation_bitmap(
     src: &dyn ReadOnlySource,
     volume: &VolumeRef,
-) -> Result<Option<(Vec<u8>, u64)>> {
+) -> Result<Option<(Vec<u8>, u64, u64)>> {
     let boot = FatBoot::parse(src, volume)?;
     let fat = Fat::read(src, volume, &boot)?;
     let fat2 = Fat::read_backup(src, volume, &boot);
@@ -1030,7 +1030,11 @@ pub fn allocation_bitmap(
             bitmap[bit_index / 8] |= 1u8 << (bit_index % 8);
         }
     }
-    Ok(Some((bitmap, boot.cluster_size)))
+    let block_offset = volume
+        .offset
+        .checked_add(boot.data_offset)
+        .ok_or_else(|| Error::Corrupt("FAT data-heap offset overflow".into()))?;
+    Ok(Some((bitmap, boot.cluster_size, block_offset)))
 }
 
 /// Recovery entry point.

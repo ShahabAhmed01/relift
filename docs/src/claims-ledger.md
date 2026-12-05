@@ -44,21 +44,21 @@ retracted or corrected when the code or tests no longer support it.
 | R10 | NTFS LZNT1-compressed deleted files are decompressed to original bytes | End-to-end test: `recovers_ntfs_compressed_bytes` recovers an 8 KiB zero file stored in two LZNT1 chunks | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs`, `crates/relift-core/src/lznt1.rs` | Yes |
 | R11 | FAT deleted 8.3 first character is reconstructed from LFN checksum | Unit test: `first_short_byte_is_reconstructed_from_checksum`, `deleted_lfn_and_first_character_are_recovered_together` | unit-tested | `crates/relift-core/src/fs/fat.rs` | Yes |
 | R12 | FAT chain reconstruction falls back to FAT2 when FAT1 clusters are zeroed | Unit test: `deleted_chain_is_recovered_from_the_secondary_fat` | unit-tested | `crates/relift-core/src/fs/fat.rs` | Yes |
-| R13 | BitLocker recovery key unlock derives FVEK and decrypts via AES-CBC per sector | `unlock_bitlocker` + `decrypt_bitlocker_range` in `encryption.rs`; `DecryptedSource` wraps scan/carve/recover | implemented | `crates/relift-core/src/encryption.rs` | Yes |
-| R14 | LUKS1/LUKS2 passphrase/keyfile unlock derives AES-XTS data key and decrypts per sector | `unlock_luks` + `decrypt_luks_range` in `encryption.rs`; PBKDF2-SHA512 keyslot handling | implemented | `crates/relift-core/src/encryption.rs` | Yes |
-| R15 | APFS FileVault password unlock derives per-volume AES-XTS key and decrypts 4096-byte blocks | `unlock_apfs` + `decrypt_apfs_range` in `encryption.rs`; PBKDF2-SHA512 per-volume key | implemented | `crates/relift-core/src/encryption.rs` | Yes |
+| R13 | BitLocker signature detection uses `-FVE-FS-` at offset 3 | Detection unit test; credential unlock is not implemented | unit-tested | `crates/relift-core/src/encryption.rs` | Yes |
+| R14 | LUKS1/LUKS2 signature detection reads a big-endian version | Detection unit test; keyslot/master-key unlock is not implemented | unit-tested | `crates/relift-core/src/encryption.rs` | Yes |
+| R15 | Encrypted-volume public unlock fails closed as unsupported | `public_unlock_fails_closed`; no OS-produced encrypted-media interoperability has been validated | unit-tested | `crates/relift-core/src/encryption.rs` | Yes |
 
 ## Carving claims
 
 | ID | Claim | Evidence | Level | Location | Verified |
 |---|---|---|---|---|---|
-| C1 | 320 unique format identifiers are registered; some entries are marker-only and cannot emit candidates | `registered_format_count_is_stable` asserts the registry count; the dispatch path emits only when a validator returns a result | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
+| C1 | 329 unique format identifiers are registered; some entries are marker-only and cannot emit candidates | `registered_format_count_is_stable` asserts the registry count; the dispatch path emits only when a validator returns a result | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 | C2 | Fixed noise patterns produce no candidates in the tested fixtures | Unit tests: `random_bytes_rejects_new_carvers`, `random_mz_is_rejected`; this is not a general false-positive rate | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
-| C3 | MPEG-TS requires >=4 consecutive valid 188-byte packets | Unit test: `mpegts_rejects_random_sync_bytes` | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
+| C3 | MPEG-TS requires >=8 consecutive valid 188-byte packets with at least two PIDs; dense isolated sync bytes fail a cheap precheck | Unit tests: `mpegts_rejects_random_sync_bytes`, `mpegts_dense_sync_noise_fails_precheck` | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 | C4 | Valid MPEG-TS is still carved | Unit test: `valid_mpegts_is_carved` | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 | C5 | Chunk overlap >= max signature length - 1 | Unit test: `overlap_covers_longest_signature` | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 | C6 | Signatures spanning chunk boundaries are found | Unit test: `signatures_at_chunk_boundaries_are_found` | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
-| C7 | ZIP64 is not separately emitted | Code comment: shares `PK\x03\x04` magic with ZIP validator | implemented | `crates/relift-core/src/carve.rs` | Yes |
+| C7 | ZIP64 has a dedicated validator and is not masked by the ZIP validator | Unit test: `zip64_validator_accepts_zip64_and_rejects_regular_zip` | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 | C8 | Unvalidated carves are never emitted | `validate()` returns `Option`; only `Some` candidates are emitted | implemented | `crates/relift-core/src/carve.rs` | Yes |
 | C9 | CR3, RAF, MRW and DDS require format-specific structure before emission | Validator tests include accepted synthetic samples and malformed headers/bounds | unit-tested | `crates/relift-core/src/carve.rs` | Yes |
 
@@ -70,7 +70,7 @@ retracted or corrected when the code or tests no longer support it.
 | F2 | APFS probe identifies 'NXSB' at offset 0 | Unit test: `probe_identifies_apfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F3 | Btrfs probe identifies `_BHRfS_M` | Unit test: `probe_identifies_btrfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F4 | XFS probe identifies 'XFSB' | Unit test: `probe_identifies_xfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
-| F5 | HFS+ metadata recovery implemented (catalog B-tree + slack); APFS/Btrfs/XFS metadata recovery not implemented | HFS+: end-to-end fixture test `recovers_hfsplus_catalog_slack_files`; APFS/Btrfs/XFS: probe only | fixture-validated (HFS+) / implemented (APFS/Btrfs/XFS probe) | `crates/relift-core/src/fs/hfs.rs`, `crates/relift-core/src/fs/mod.rs` | Yes |
+| F5 | HFS+ metadata recovery implemented (catalog B-tree + slack); Btrfs has tree-layout parser fixtures but no extent/chunk mapping; APFS/XFS metadata recovery not implemented | HFS+: end-to-end fixture test `recovers_hfsplus_catalog_slack_files`; Btrfs: `parses_leaf_item_and_directory_layout` and `follows_internal_key_pointer_stride`; APFS/XFS: probe only | fixture-validated (HFS+) / parser-tested (Btrfs) / probe-tested (APFS, XFS) | `crates/relift-core/src/fs/hfs.rs`, `crates/relift-core/src/fs/btrfs.rs`, `crates/relift-core/src/fs/mod.rs` | Yes |
 
 ## CLI claims
 
@@ -118,7 +118,7 @@ retracted or corrected when the code or tests no longer support it.
 | G2 | ddrescue mapfile import and full trim/scrape passes | Implemented: `relift image --rescue` and `--rescue-mapfile`; retries, retry passes, and mapfile export also implemented | `docs/src/GAP_REPORT.md` |
 | G3 | TUI (ratatui) | Not implemented | `docs/src/GAP_REPORT.md` |
 | G4 | RAID assembly | Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported | `docs/src/GAP_REPORT.md` |
-| G5 | Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault) | Implemented: `relift scan --unlock bitlocker|luks1|luks2|apfs-fv --unlock-cred <cred>`; credential-based only, no cracking; `DecryptedSource` wraps scan/carve/recover | implemented | `crates/relift-core/src/encryption.rs`, `crates/relift-cli/src/main.rs` |
+| G5 | Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault) | Not implemented; public unlock fails closed as unsupported. Detection-only signatures are tested; OS-produced known-answer media is required before enabling unlock | `crates/relift-core/src/encryption.rs`, `docs/src/support-matrix.md` |
 | G6 | Signed releases / notarization | Not implemented; releases are unsigned | `docs/src/GAP_REPORT.md` |
 | G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap) | None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted | `../RELEASE_READINESS.md`, `../../SUBMISSION_GUIDE.md` |
 | G8 | Real-media validation | Not performed on physical media; synthetic validation corpus added (see V1-V3) | `docs/src/GAP_REPORT.md` |
@@ -135,7 +135,7 @@ retracted or corrected when the code or tests no longer support it.
 
 If any of the following change, the corresponding documentation must be updated at the same time:
 
-- The number of registered carve identifiers (320): `registered_format_count_is_stable` test, `docs/src/formats.md`, `docs/src/support-matrix.md`, README, `llms.txt`, `llms-full.txt`.
+- The number of registered carve identifiers (329): `registered_format_count_is_stable` test, `docs/src/formats.md`, `docs/src/support-matrix.md`, README, `llms.txt`, `llms-full.txt`.
 - The test count: README badge and text, `docs/TEST_RESULTS.md`, `docs/src/VERIFICATION.md`.
 - Filesystem support levels: `docs/src/support-matrix.md`, `docs/src/limitations.md`, README.
 - Exit codes: `docs/src/CLI.md`, README, `crates/relift-cli/src/main.rs`.

@@ -451,6 +451,7 @@ impl ReadOnlySource for RaidSource {
             path: format!("raid://{}", self.member_paths.join(",")),
             device_id: Some(format!("md/{:?}", self.geometry.set_uuid)),
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: self.len(),
             fingerprint: format!("raid-{:x}", self.geometry.events),
         }

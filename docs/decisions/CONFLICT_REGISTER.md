@@ -9,7 +9,7 @@ current safety instructions take precedence over aspirational alternatives.
 | Topic | Selected decision | Deferred or rejected alternatives | Evidence / revisit condition |
 |---|---|---|---|
 | Product name | Relift; binary `relift` | Vestige, Unlost, Phoenix, Exhume, ApexRecover and other names from prompt variants | Existing repository identity and GitHub URL; revisit only if the owner requests a rename |
-| Core implementation | Rust workspace; minimum Rust 1.90 | Parallel C/C++ recovery engines | `Cargo.toml`, shared `relift-core` API |
+| Core implementation | Rust workspace; minimum Rust 1.95 | Parallel C/C++ recovery engines | `Cargo.toml`, shared `relift-core` API |
 | Windows toolchain | MSVC target for release artifacts | GNU-only distribution | `.github/workflows/release.yml` builds `x86_64-pc-windows-msvc`; CI compiles workspace on Windows |
 | Desktop UI | Tauri 2 + Svelte 5 | Electron, Slint, other frontend stacks | `crates/relift-gui`; built by the release workflow |
 | CLI | Native `relift-cli` using `relift-core` | Shell wrapper around another recovery tool | `crates/relift-cli`; CLI contract tests |
@@ -26,7 +26,7 @@ current safety instructions take precedence over aspirational alternatives.
 | Capability | Selected status | Evidence and limitation |
 |---|---|---|
 | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Implemented and deterministic-fixture tested | Fixture/end-to-end evidence; no real-volume accuracy corpus |
-| HFS+, APFS, Btrfs, XFS | Detection fixtures exist; deleted-file recovery is experimental or unimplemented | Probe tests establish identification only, not deleted-file recovery |
+| HFS+, APFS, Btrfs, XFS | HFS+ fixture-validated; Btrfs tree-layout parser-tested; APFS/XFS probe-only | HFS+: end-to-end catalog-slack recovery test. Btrfs: synthetic headers/items/inodes/directories, no extent/chunk mapping. APFS/XFS: identification only |
 | Other filesystems | Detection only or unsupported | See `docs/src/support-matrix.md` and `docs/src/GAP_REPORT.md` |
 | Carving | Emit only formats with structural validators | Validated formats and unimplemented formats are listed in `docs/src/support-matrix.md` |
 | Container images | Scanning accepts raw images, raw devices, E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, and VDI | AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS remain unsupported; convert them to raw before scanning |

@@ -32,7 +32,7 @@ const versions = [
   ["GUI package-lock.json root package", lock.packages?.[""]?.version],
 ];
 
-const citationVersions = [...read("CITATION.cff").matchAll(/^version:\s*["']?([^"'\s#]+)["']?\s*$/gm)]
+const citationVersions = [...read("CITATION.cff").matchAll(/^\s*version:\s*["']?([^"'\s#]+)["']?\s*$/gm)]
   .map((match) => match[1]);
 if (citationVersions.length === 0) errors.push("CITATION.cff: missing version fields");
 for (let index = 0; index < citationVersions.length; index += 1) {

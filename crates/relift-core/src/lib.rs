@@ -56,15 +56,15 @@ pub use candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, Extent, RecoveryMethod,
     Segment,
 };
+pub use encryption::{
+    unlock as unlock_volume, Credentials, DecryptedSource, EncryptionKind, UnlockedVolume,
+};
 pub use error::{Error, Result};
 pub use partitions::{
     plan_partition_repair, read_partition_table, repair_partition_table, scan_lost_partitions,
     PartitionRepairPlan, PartitionScheme, PartitionTable, RepairAction, RepairActionKind, Volume,
 };
 pub use source::{BufferSource, FileSource, ReadOnlySource, SourceIdentity, WindowReader};
-pub use encryption::{
-    Credentials, DecryptedSource, EncryptionKind, UnlockedVolume, unlock as unlock_volume,
-};
 pub use virtual_disk::{
     open_forensic_image, open_virtual_disk, open_virtual_disk_chain, VirtualDiskFormat,
     VirtualDiskInfo, VirtualDiskReader,

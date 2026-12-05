@@ -1,15 +1,10 @@
-//! Browser artifact extraction.
+//! Best-effort browser URL-string extraction.
 //!
-//! Recovers web-activity evidence (browsing history, cookies, downloads) from
-//! Chrome/Edge/Brave/Firefox profile databases that exist on the source or
-//! have been carved/recovered as files. Works on both live filesystems and
-//! carved SQLite blobs, so deleted browsing history can be resurrected from
-//! unallocated pages.
-//!
-//! The SQLite readers here are purpose-built and bounded: they validate the
-//! SQLite header, then scan page content for URL/cookie/download strings with
-//! absolute byte offsets. No full SQL engine is required and nothing is ever
-//! written to the source.
+//! This is not a schema-aware Chrome/Firefox history, cookie, or download
+//! parser. It finds HTTP/HTTPS strings in SQLite-looking byte ranges and records
+//! absolute offsets. Cookie and download result fields remain empty until real
+//! schema-aware extractors are implemented and validated. Nothing is written to
+//! the source.
 
 use serde::{Deserialize, Serialize};
 
@@ -70,30 +65,26 @@ pub struct BrowserScanResult {
 /// image cannot stall the tool.
 pub fn scan(source: &dyn ReadOnlySource, max_hits: usize) -> Result<BrowserScanResult> {
     let mut history = Vec::new();
-    let mut cookies = Vec::new();
-    let mut downloads = Vec::new();
+    let cookies = Vec::new();
+    let downloads = Vec::new();
     let mut offset = 0u64;
     let len = source.len();
     let window = 4 * 1024 * 1024;
-    while offset < len {
+    while offset < len && history.len() < max_hits {
         let remaining = len - offset;
         let take = remaining.min(window + 32);
         let buf = source.read_vec(offset, take)?;
         let mut start = 0usize;
         while let Some(found) = memchr::memmem::find(&buf[start..], b"SQLite format 3\0") {
             let abs = offset + start as u64 + found as u64;
-            let _window_len = take.saturating_sub(found as u64);
             let page_buf = &buf[found..];
-            if let Ok(h) = extract_history_from_sqlite(page_buf, abs, "History") {
-                history.extend(h.into_iter().take(max_hits));
-            }
-            if let Ok(c) = extract_cookies_from_sqlite(page_buf, abs) {
-                cookies.extend(c.into_iter().take(max_hits));
-            }
-            if let Ok(d) = extract_downloads_from_sqlite(page_buf, abs) {
-                downloads.extend(d.into_iter().take(max_hits));
+            if let Ok(found_history) = extract_history_from_sqlite(page_buf, abs, "SQLite") {
+                history.extend(found_history.into_iter().take(max_hits - history.len()));
             }
             start += found + 1;
+            if history.len() >= max_hits {
+                break;
+            }
         }
         if take == remaining {
             break;
@@ -103,7 +94,7 @@ pub fn scan(source: &dyn ReadOnlySource, max_hits: usize) -> Result<BrowserScanR
     let total = history.len() + cookies.len() + downloads.len();
     Ok(BrowserScanResult {
         source: "<source>".to_string(),
-        browser: "mixed".to_string(),
+        browser: "unknown-sqlite".to_string(),
         history,
         cookies,
         downloads,
@@ -121,9 +112,9 @@ fn extract_history_from_sqlite(
 ) -> Result<Vec<HistoryEntry>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while let Some(found) = memchr::memmem::find(&buf[pos..], b"https://") {
+    while let Some(found) = find_http_url(&buf[pos..]) {
         let abs = pos + found;
-        let end = find_url_end(&buf[abs..]);
+        let end = find_url_end(&buf[abs..]).min(8192);
         let url = String::from_utf8_lossy(&buf[abs..abs + end]).to_string();
         out.push(HistoryEntry {
             url,
@@ -141,14 +132,14 @@ fn extract_history_from_sqlite(
     Ok(out)
 }
 
-fn extract_cookies_from_sqlite(_buf: &[u8], _base_offset: u64) -> Result<Vec<CookieEntry>> {
-    // Cookie values are often encrypted (AES-GCM via DPAPI/Chrome crypto).
-    // We still surface cookie name/domain pairs where plainly visible.
-    Ok(Vec::new())
-}
-
-fn extract_downloads_from_sqlite(_buf: &[u8], _base_offset: u64) -> Result<Vec<DownloadEntry>> {
-    Ok(Vec::new())
+fn find_http_url(buf: &[u8]) -> Option<usize> {
+    let https = memchr::memmem::find(buf, b"https://");
+    let http = memchr::memmem::find(buf, b"http://");
+    match (http, https) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(found), None) | (None, Some(found)) => Some(found),
+        (None, None) => None,
+    }
 }
 
 fn find_url_end(buf: &[u8]) -> usize {
@@ -179,5 +170,17 @@ mod tests {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].url, "https://example.com/secret");
         assert_eq!(res[0].offset, 0x1000 + 100);
+    }
+
+    #[test]
+    fn plain_http_is_found_and_scan_cap_is_global() {
+        let mut buf = b"SQLite format 3\0http://example.test/a https://example.test/b".to_vec();
+        buf.resize(4096, 0);
+        let source = crate::source::BufferSource::new(buf);
+        let result = scan(&source, 1).unwrap();
+        assert_eq!(result.history.len(), 1);
+        assert_eq!(result.history[0].url, "http://example.test/a");
+        assert!(result.cookies.is_empty());
+        assert!(result.downloads.is_empty());
     }
 }

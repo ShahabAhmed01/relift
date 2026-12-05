@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::error::{Error, Result};
-use crate::source::{FileSource, ReadOnlySource, SourceIdentity, SourceKind};
+use crate::source::{derive_virtual_fingerprint, FileSource, ReadOnlySource, SourceIdentity};
 
 /// Supported virtual disk formats
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -90,6 +90,17 @@ pub trait VirtualDiskReader: ReadOnlySource {
     fn format(&self) -> VirtualDiskFormat;
 }
 
+fn inherited_virtual_identity(
+    file: &FileSource,
+    virtual_size: u64,
+    fingerprint: &str,
+) -> SourceIdentity {
+    let mut identity = file.identity();
+    identity.size = virtual_size;
+    identity.fingerprint = fingerprint.to_string();
+    identity
+}
+
 /// Adapter that exposes a virtual disk reader through the generic source trait
 /// without relying on trait upcasting.
 pub struct VirtualDiskSource {
@@ -128,10 +139,6 @@ impl ReadOnlySource for VirtualDiskSource {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         self.inner.read_at(offset, buf)
-    }
-
-    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.inner.read_vec(offset, len)
     }
 
     fn identity(&self) -> SourceIdentity {
@@ -350,6 +357,7 @@ fn crc32c_valid(data: &[u8]) -> bool {
 struct VhdReader {
     file: FileSource,
     info: VirtualDiskInfo,
+    fingerprint: String,
     disk_type: u32,
     block_size: u64,
     /// Sector bitmap size for dynamic disks, rounded up to a 512-byte sector.
@@ -489,14 +497,17 @@ impl VhdReader {
             0
         };
 
-        Ok(Self {
+        let mut reader = Self {
             file,
             info,
+            fingerprint: String::new(),
             disk_type,
             block_size,
             bitmap_size,
             bat,
-        })
+        };
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "vhd")?;
+        Ok(reader)
     }
 
     fn parse_footer(data: &[u8]) -> Result<VhdFooter> {
@@ -599,22 +610,8 @@ impl ReadOnlySource for VhdReader {
         Ok(done)
     }
 
-    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
-        let n = self.read_at(offset, &mut buf)?;
-        buf.truncate(n);
-        Ok(buf)
-    }
-
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: self.file.identity().path.clone(),
-            size: self.info.virtual_size,
-            fingerprint: format!("vhd:{}", self.info.uuid.as_deref().unwrap_or("unknown")),
-            device_id: None,
-            storage_id: self.file.identity().storage_id,
-        }
+        inherited_virtual_identity(&self.file, self.info.virtual_size, &self.fingerprint)
     }
 
     fn description(&self) -> crate::source::SourceDescription {
@@ -683,6 +680,7 @@ const VHDX_PARENT_LOCATOR_GUID: [u8; 16] = [
 struct VhdxReader {
     file: FileSource,
     info: VirtualDiskInfo,
+    fingerprint: String,
     block_size: u64,
     chunk_ratio: u64,
     _block_count: u64,
@@ -879,9 +877,10 @@ impl VhdxReader {
             is_encrypted: false,
         };
 
-        Ok(Self {
+        let mut reader = Self {
             file,
             info,
+            fingerprint: String::new(),
             block_size,
             chunk_ratio,
             _block_count: block_count,
@@ -890,7 +889,9 @@ impl VhdxReader {
             physical_sector_size,
             has_parent: metadata.has_parent,
             warnings,
-        })
+        };
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "vhdx")?;
+        Ok(reader)
     }
 
     fn read_current_header(file: &FileSource) -> Result<(VhdxHeader, Vec<String>)> {
@@ -1212,22 +1213,8 @@ impl ReadOnlySource for VhdxReader {
         Ok(done)
     }
 
-    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
-        let n = self.read_at(offset, &mut buf)?;
-        buf.truncate(n);
-        Ok(buf)
-    }
-
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: self.file.identity().path.clone(),
-            size: self.info.virtual_size,
-            fingerprint: format!("vhdx:{}", self.info.uuid.as_deref().unwrap_or("unknown")),
-            device_id: None,
-            storage_id: self.file.identity().storage_id,
-        }
+        inherited_virtual_identity(&self.file, self.info.virtual_size, &self.fingerprint)
     }
 
     fn description(&self) -> crate::source::SourceDescription {
@@ -1268,6 +1255,7 @@ impl VirtualDiskReader for VhdxReader {
 struct VmdkReader {
     file: FileSource,
     info: VirtualDiskInfo,
+    fingerprint: String,
     descriptor: VmdkDescriptor,
     extent_files: Vec<FileSource>,
     grain_size: u64,
@@ -1346,6 +1334,7 @@ impl VmdkReader {
         let mut reader = Self {
             file,
             info: VirtualDiskInfo::default(),
+            fingerprint: String::new(),
             descriptor: descriptor.clone(),
             extent_files,
             grain_size: 0,
@@ -1372,6 +1361,7 @@ impl VmdkReader {
         } else {
             Some(PathBuf::from(&descriptor.parent_filename))
         };
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "vmdk")?;
 
         Ok(reader)
     }
@@ -1409,6 +1399,7 @@ impl VmdkReader {
         let mut reader = Self {
             file,
             info: VirtualDiskInfo::default(),
+            fingerprint: String::new(),
             descriptor: descriptor.clone(),
             extent_files: Vec::new(),
             grain_size,
@@ -1427,6 +1418,7 @@ impl VmdkReader {
         reader.info.block_size = grain_size * descriptor.sector_size as u64;
         reader.info.description = "VMDK (monolithic sparse)".into();
         reader.info.is_sparse = true;
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "vmdk")?;
 
         Ok(reader)
     }
@@ -1574,31 +1566,30 @@ impl ReadOnlySource for VmdkReader {
             return Ok(0);
         }
 
+        let wanted = buf.len().min((self.info.virtual_size - offset) as usize);
+
         // For non-sparse (flat) VMDK, just read from extent files
         if !self.is_sparse {
-            return self.read_flat(offset, buf);
+            return self.read_flat(offset, &mut buf[..wanted]);
         }
 
         // Sparse VMDK - use grain tables
-        self.read_sparse(offset, buf)
-    }
-
-    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
-        let n = self.read_at(offset, &mut buf)?;
-        buf.truncate(n);
-        Ok(buf)
+        self.read_sparse(offset, &mut buf[..wanted])
     }
 
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: self.file.identity().path.clone(),
-            size: self.info.virtual_size,
-            fingerprint: format!("vmdk:{}", self.descriptor.cid),
-            device_id: None,
-            storage_id: None,
+        let mut identity =
+            inherited_virtual_identity(&self.file, self.info.virtual_size, &self.fingerprint);
+        // Multi-extent VMDKs are backed by several files that may live on
+        // different volumes; each extent contributes its storage ID.
+        for extent in &self.extent_files {
+            if let Some(id) = extent.identity().storage_id {
+                if !identity.backing_storage_ids.contains(&id) {
+                    identity.backing_storage_ids.push(id);
+                }
+            }
         }
+        identity
     }
 
     fn description(&self) -> crate::source::SourceDescription {
@@ -1606,10 +1597,20 @@ impl ReadOnlySource for VmdkReader {
             identity: self.identity(),
             sector_size: self.descriptor.sector_size,
             read_only: true,
-            warnings: vec![format!(
-                "VMDK virtual disk: {} bytes virtual",
-                self.info.virtual_size
-            )],
+            warnings: {
+                let mut warnings = vec![format!(
+                    "VMDK virtual disk: {} bytes virtual",
+                    self.info.virtual_size
+                )];
+                if let Some(parent) = &self.info.parent {
+                    warnings.push(format!(
+                        "VMDK is a differencing disk whose parent {parent:?} is not opened; \
+                         blocks that live only in the parent are read as zeros. Flatten the \
+                         chain with qemu-img or VMware tools before scanning."
+                    ));
+                }
+                warnings
+            },
         }
     }
 }
@@ -1721,6 +1722,7 @@ const QCOW_OFLAG_ZERO: u64 = 1;
 struct QcowReader {
     file: FileSource,
     info: VirtualDiskInfo,
+    fingerprint: String,
     cluster_bits: u8,
     cluster_size: u64,
     l1: Vec<u64>,
@@ -1908,9 +1910,10 @@ impl QcowReader {
             is_encrypted: false,
         };
 
-        Ok(Self {
+        let mut reader = Self {
             file,
             info,
+            fingerprint: String::new(),
             cluster_bits,
             cluster_size,
             l1,
@@ -1918,7 +1921,9 @@ impl QcowReader {
             compressed_cache: Mutex::new(None),
             backing,
             warnings,
-        })
+        };
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "qcow2")?;
+        Ok(reader)
     }
 
     fn l2_table(&self, offset: u64) -> Result<Vec<u64>> {
@@ -2069,22 +2074,20 @@ impl ReadOnlySource for QcowReader {
         Ok(done)
     }
 
-    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
-        let n = self.read_at(offset, &mut buf)?;
-        buf.truncate(n);
-        Ok(buf)
-    }
-
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: self.file.identity().path.clone(),
-            size: self.info.virtual_size,
-            fingerprint: format!("qcow2:{}:{}", self.info.virtual_size, self.cluster_size),
-            device_id: None,
-            storage_id: self.file.identity().storage_id,
+        let mut identity =
+            inherited_virtual_identity(&self.file, self.info.virtual_size, &self.fingerprint);
+        // The backing image is a separate file that may live on another
+        // volume; it contributes its storage ID so output placement refuses
+        // to overlap it.
+        if let Some(backing) = &self.backing {
+            if let Some(id) = backing.identity().storage_id {
+                if !identity.backing_storage_ids.contains(&id) {
+                    identity.backing_storage_ids.push(id);
+                }
+            }
         }
+        identity
     }
 
     fn description(&self) -> crate::source::SourceDescription {
@@ -2120,6 +2123,7 @@ impl VirtualDiskReader for QcowReader {
 struct VdiReader {
     file: FileSource,
     info: VirtualDiskInfo,
+    fingerprint: String,
     header: VdiHeader,
     block_map: Vec<u32>,
 }
@@ -2254,9 +2258,10 @@ impl VdiReader {
             is_encrypted: false,
         };
 
-        Ok(Self {
+        let mut reader = Self {
             file,
             info,
+            fingerprint: String::new(),
             header: VdiHeader {
                 block_size,
                 data_offset,
@@ -2264,7 +2269,9 @@ impl VdiReader {
                 warnings,
             },
             block_map,
-        })
+        };
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "vdi")?;
+        Ok(reader)
     }
 }
 
@@ -2310,22 +2317,8 @@ impl ReadOnlySource for VdiReader {
         Ok(done)
     }
 
-    fn read_vec(&self, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
-        let n = self.read_at(offset, &mut buf)?;
-        buf.truncate(n);
-        Ok(buf)
-    }
-
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: self.file.identity().path.clone(),
-            size: self.info.virtual_size,
-            fingerprint: format!("vdi:{}", self.info.uuid.as_deref().unwrap_or("unknown")),
-            device_id: None,
-            storage_id: self.file.identity().storage_id,
-        }
+        inherited_virtual_identity(&self.file, self.info.virtual_size, &self.fingerprint)
     }
 
     fn description(&self) -> crate::source::SourceDescription {

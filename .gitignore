@@ -10,6 +10,8 @@ Thumbs.db
 /fixtures/generated/
 *.relift-session
 *.log
+__pycache__/
+*.pyc
 
 # Tauri / frontend
 node_modules/
@@ -18,6 +20,16 @@ build/
 crates/relift-gui/src-tauri/gen/
 crates/relift-gui/src-tauri/target/
 crates/relift-gui/src-tauri/WixTools/
+
+# Generated recovery-lab images, originals, logs, and reports.
+# Small manifests/scorecards may be committed selectively after independent review.
+/corpus/
+/bench_results/
+/benchmark_results/
+/benchmark_full/
+/docs/VALIDATION/corpus/
+/docs/VALIDATION/logs/
+/docs/VALIDATION/scorecards/
 
 # Scratch artifacts
 mingw.7z

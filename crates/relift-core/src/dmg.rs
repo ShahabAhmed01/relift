@@ -9,13 +9,13 @@
 //! actionable message. Read-only.
 //!
 //! Format reference:
-//!   https://github.com/libyal/libvmdk/documentation/Universal%20Disk%20Image%20Format%20(UDIF).asciidoc
+//!   <https://github.com/libyal/libvmdk/documentation/Universal%20Disk%20Image%20Format%20(UDIF).asciidoc>
 
 use std::io::Read;
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::source::{FileSource, ReadOnlySource, SourceIdentity, SourceKind};
+use crate::source::{derive_virtual_fingerprint, FileSource, ReadOnlySource, SourceIdentity};
 use crate::virtual_disk::{VirtualDiskFormat, VirtualDiskInfo, VirtualDiskReader};
 
 /// UDIF magic: `koly` (0x6b6f6c79).
@@ -215,6 +215,7 @@ impl UdifContainer {
 pub struct DmgReader {
     container: UdifContainer,
     info: VirtualDiskInfo,
+    fingerprint: String,
 }
 
 impl DmgReader {
@@ -267,7 +268,13 @@ impl DmgReader {
             is_encrypted: false,
         };
 
-        Ok(Self { container, info })
+        let mut reader = Self {
+            container,
+            info,
+            fingerprint: String::new(),
+        };
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "dmg")?;
+        Ok(reader)
     }
 
     fn read_udro(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -329,14 +336,10 @@ impl ReadOnlySource for DmgReader {
     }
 
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: "dmg".to_string(),
-            device_id: None,
-            storage_id: Some(format!("dmg:{}", self.container.header.data_fork_length)),
-            size: self.len(),
-            fingerprint: String::new(),
-        }
+        let mut identity = self.container.file.identity();
+        identity.size = self.len();
+        identity.fingerprint = self.fingerprint.clone();
+        identity
     }
 }
 

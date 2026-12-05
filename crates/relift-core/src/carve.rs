@@ -6,15 +6,16 @@
 //! verifies a checksum or end marker. Only then is a candidate emitted, with the
 //! validator's notes attached.
 //!
-//! ZIP64 is not separately handled: it shares the `PK\x03\x04` local-header
-//! magic with ZIP and is validated by the existing ZIP validator. MOV is
-//! classified as MP4/ISO-BMFF and WebM as MKV. Signatures shared by several
-//! formats (`PK\x03\x04`, `RIFF`, `ftyp`, the OLE compound magic) are matched
-//! once with a single Aho-Corasick pass; every matching format is validated at
-//! that offset and the candidate with the strongest evidence (score, then
-//! signature length) wins, so e.g. a DOCX is not misreported as a generic ZIP.
-//! The registry includes marker-only entries; candidates are emitted only when
-//! an available format validator accepts their structure.
+//! ZIP64 shares the `PK\x03\x04` local-header magic with ZIP and has a
+//! dedicated validator that accepts an archive only when it confirms
+//! ZIP64-specific structures; an ordinary ZIP is left to the ZIP validator.
+//! MOV is classified as MP4/ISO-BMFF and WebM as MKV. Signatures shared by
+//! several formats (`PK\x03\x04`, `RIFF`, `ftyp`, the OLE compound magic) are
+//! matched once with a single Aho-Corasick pass; every matching format is
+//! validated at that offset and the candidate with the strongest evidence
+//! (score, then signature length) wins, so e.g. a DOCX is not misreported as a
+//! generic ZIP. The registry includes marker-only entries; candidates are
+//! emitted only when an available format validator accepts their structure.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
@@ -445,7 +446,7 @@ pub fn parse_format_selection(names: &[String]) -> Result<Option<Vec<String>>> {
 
 /// One entry parsed from a foremost-style signature database (.conf).
 /// Format (whitespace-separated, `#` starts a comment):
-///   name case_sensitive max_size header_hex [footer_hex]
+///   name case_sensitive max_size header_hex \[footer_hex\]
 ///   name case_sensitive max_size header_hex footer_hex secondary_offset secondary_hex
 ///
 /// `case_sensitive` is `y` or `n` (foremost uses it to gate header matching;
@@ -882,7 +883,7 @@ const MARKERS: &[Marker] = &[
         format: "tar",
         ext: "tar",
         magic: b"ustar",
-        adjust: 257,
+        adjust: -257,
     },
     Marker {
         format: "bzip2",
@@ -2142,8 +2143,17 @@ const MARKERS: &[Marker] = &[
     Marker {
         format: "ufs",
         ext: "ufs",
-        magic: b"\x00\x00\x00\x00",
-        adjust: 0,
+        // UFS1/UFS2 superblock magic lives at offset 0x55C; `adjust` moves the
+        // candidate start back to the superblock. A zero-filled marker would
+        // match every zero byte and make the scan quadratic.
+        magic: b"\x54\x19\x01\x00",
+        adjust: -0x55C,
+    },
+    Marker {
+        format: "ufs",
+        ext: "ufs",
+        magic: b"\x19\x01\x54\x19",
+        adjust: -0x55C,
     },
     Marker {
         format: "hfsplus",
@@ -2292,7 +2302,7 @@ const MARKERS: &[Marker] = &[
     Marker {
         format: "e57",
         ext: "e57",
-        magic: b"\x00\x00\x00\x00",
+        magic: b"ASTM-E57",
         adjust: 0,
     },
     Marker {
@@ -2598,19 +2608,19 @@ const MARKERS: &[Marker] = &[
         format: "mobi",
         ext: "mobi",
         magic: b"BOOKMOBI",
-        adjust: 60,
+        adjust: -60,
     },
     Marker {
         format: "azw",
         ext: "azw",
         magic: b"BOOKMOBI",
-        adjust: 60,
+        adjust: -60,
     },
     Marker {
         format: "azw3",
         ext: "azw3",
         magic: b"BOOKMOBI",
-        adjust: 60,
+        adjust: -60,
     },
     Marker {
         format: "chm",
@@ -2823,7 +2833,7 @@ const MARKERS: &[Marker] = &[
         format: "dcm",
         ext: "dcm",
         magic: b"DICM",
-        adjust: 128,
+        adjust: -128,
     },
     Marker {
         format: "kdbx",
@@ -2853,13 +2863,13 @@ const MARKERS: &[Marker] = &[
         format: "nii",
         ext: "nii",
         magic: b"n+1\x00",
-        adjust: 344,
+        adjust: -344,
     },
     Marker {
         format: "nii",
         ext: "nii",
         magic: b"ni1\x00",
-        adjust: 344,
+        adjust: -344,
     },
     Marker {
         format: "zpaq",
@@ -2871,7 +2881,7 @@ const MARKERS: &[Marker] = &[
 
 /// Every registered carve format, sorted and de-duplicated.
 ///
-/// This is the public, machine-readable view of [`MARKERS`]. It is used by the
+/// This is the public, machine-readable view of the private `MARKERS` table. It is used by the
 /// MCP server and by documentation checks. A registered format is not a
 /// guarantee: a candidate is only emitted when the matching validator accepts
 /// the structure it finds.
@@ -2925,6 +2935,8 @@ struct Validated {
     length: u64,
     score: u8,
     notes: Vec<String>,
+    /// Whether the validator established the complete logical file extent.
+    complete: bool,
 }
 
 impl Validated {
@@ -2933,7 +2945,13 @@ impl Validated {
             length,
             score,
             notes: Vec::new(),
+            complete: true,
         }
+    }
+
+    fn partial(mut self) -> Self {
+        self.complete = false;
+        self
     }
 
     fn note(mut self, note: impl Into<String>) -> Self {
@@ -3522,6 +3540,38 @@ pub fn scan_volume(
 
 /// Scan one contiguous range, validating candidates against `validate_end`.
 #[allow(clippy::too_many_arguments)]
+fn range_is_unallocated(
+    allocation: &[u8],
+    start: u64,
+    length: u64,
+    block_offset: u64,
+    block_size: u64,
+) -> bool {
+    if length == 0 {
+        return true;
+    }
+    let block_size = block_size.max(1);
+    let Some(relative_start) = start.checked_sub(block_offset) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(length - 1) else {
+        return false;
+    };
+    let Some(relative_end) = end.checked_sub(block_offset) else {
+        return false;
+    };
+    let first = relative_start / block_size;
+    let last = relative_end / block_size;
+    for index in first..=last {
+        let byte = index / 8;
+        let bit = index % 8;
+        if (byte as usize) < allocation.len() && (allocation[byte as usize] >> bit) & 1 == 1 {
+            return false;
+        }
+    }
+    true
+}
+
 fn scan_volume_range(
     src: &dyn ReadOnlySource,
     options: &CarveOptions,
@@ -3676,17 +3726,36 @@ fn scan_volume_range(
                 continue;
             };
             let marker = &MARKERS[mi];
+            if let Some(alloc) = &options.allocation_map {
+                if !range_is_unallocated(
+                    alloc,
+                    abs_start,
+                    validated.length,
+                    options.block_offset,
+                    options.block_size,
+                ) {
+                    continue;
+                }
+            }
             if !seen_starts.insert(abs_start) {
                 continue;
             }
             summary.validated += 1;
             let name = format!("carved_{:012x}.{}", abs_start, marker.ext);
-            let mut reasons = vec![
-                "byte signature matched".to_string(),
-                "container structure and bounds validated".to_string(),
-            ];
+            let complete = validated.complete;
+            let mut reasons = vec!["byte signature matched".to_string()];
+            reasons.push(if complete {
+                "container structure, complete extent, and bounds validated".into()
+            } else {
+                "structure validated, but the complete logical extent was not established".into()
+            });
             reasons.extend(validated.notes.iter().cloned());
-            let confidence = Confidence::new(ConfidenceLabel::Verified, validated.score, reasons);
+            let label = if complete {
+                ConfidenceLabel::Verified
+            } else {
+                ConfidenceLabel::Partial
+            };
+            let confidence = Confidence::new(label, validated.score, reasons);
             let mut c = Candidate::new(
                 name,
                 validated.length,
@@ -3697,7 +3766,7 @@ fn scan_volume_range(
                 "carved",
             );
             c.state = EntryState::Carved;
-            c.complete = true;
+            c.complete = complete;
             c.volume_offset = volume_offset;
             c.record_id = Some(format!("carve@{abs_start:#x}"));
             c.validation = vec![format!(
@@ -3797,18 +3866,15 @@ fn scan_volume_range(
                         break;
                     }
                     // Adjust for magic_offset.
-                    let file_start = if carver.magic_offset > 0 {
-                        abs_start
-                            .checked_sub(carver.magic_offset)
-                            .unwrap_or(abs_start)
-                    } else {
-                        abs_start
+                    let Some(file_start) = abs_start.checked_sub(carver.magic_offset) else {
+                        search_pos = abs_start.checked_add(1).unwrap_or(end);
+                        continue;
                     };
                     if file_start < start {
                         search_pos = abs_start.checked_add(1).unwrap_or(end);
                         continue;
                     }
-                    if let Some(validated) = validate_custom_carver(src, abs_start, end, carver) {
+                    if let Some(validated) = validate_custom_carver(src, file_start, end, carver) {
                         let file_len = validated.length;
                         if file_start
                             .checked_add(file_len)
@@ -3816,6 +3882,18 @@ fn scan_volume_range(
                             .unwrap_or(false)
                             && file_len >= options.min_size
                         {
+                            if let Some(alloc) = &options.allocation_map {
+                                if !range_is_unallocated(
+                                    alloc,
+                                    file_start,
+                                    file_len,
+                                    options.block_offset,
+                                    options.block_size,
+                                ) {
+                                    search_pos = abs_start.checked_add(1).unwrap_or(end);
+                                    continue;
+                                }
+                            }
                             if summary.emitted as usize >= options.max_candidates {
                                 summary.truncated = true;
                                 summary.note("candidate limit reached during custom carving");
@@ -4576,10 +4654,34 @@ fn validate(
         "iff" => validate_iff(src, start, limit),
         "sgi" => validate_sgi(src, start, limit),
         "epub" => validate_zip_brand(src, start, limit, &[b"application/epub+zip"], MAX_EPUB),
-        "odt" => validate_zip_brand(src, start, limit, &[b"vnd.oasis.opendocument.text"], MAX_ODF),
-        "ods" => validate_zip_brand(src, start, limit, &[b"vnd.oasis.opendocument.spreadsheet"], MAX_ODF),
-        "odp" => validate_zip_brand(src, start, limit, &[b"vnd.oasis.opendocument.presentation"], MAX_ODF),
-        "odg" => validate_zip_brand(src, start, limit, &[b"vnd.oasis.opendocument.graphics"], MAX_ODF),
+        "odt" => validate_zip_brand(
+            src,
+            start,
+            limit,
+            &[b"vnd.oasis.opendocument.text"],
+            MAX_ODF,
+        ),
+        "ods" => validate_zip_brand(
+            src,
+            start,
+            limit,
+            &[b"vnd.oasis.opendocument.spreadsheet"],
+            MAX_ODF,
+        ),
+        "odp" => validate_zip_brand(
+            src,
+            start,
+            limit,
+            &[b"vnd.oasis.opendocument.presentation"],
+            MAX_ODF,
+        ),
+        "odg" => validate_zip_brand(
+            src,
+            start,
+            limit,
+            &[b"vnd.oasis.opendocument.graphics"],
+            MAX_ODF,
+        ),
         "docm" => validate_zip_macro(src, start, limit, b"word/"),
         "xlsm" => validate_zip_macro(src, start, limit, b"xl/"),
         "pptm" => validate_zip_macro(src, start, limit, b"ppt/"),
@@ -6356,10 +6458,10 @@ fn validate_webp(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
 }
 
 fn validate_tar(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    if start < 257 {
+    if read_bounded(src, start.checked_add(257)?, 5, limit)? != b"ustar" {
         return None;
     }
-    let mut pos = start - 257;
+    let mut pos = start;
     let mut headers = 0u32;
     while pos + 512 <= limit {
         if pos - start > MAX_TAR {
@@ -6385,7 +6487,7 @@ fn validate_tar(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     if headers > 0 && pos <= limit {
         Some(
-            Validated::new(pos - (start - 257), 90)
+            Validated::new(pos - start, 90)
                 .note(format!("TAR: {} file headers validated", headers)),
         )
     } else {
@@ -6569,6 +6671,34 @@ const MPEGTS_MAX_GAPS: u32 = 2;
 
 fn validate_mpegts(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     const PACKET: u64 = 188;
+    // Cheap precheck before the extent walk. The one-byte 0x47 marker occurs
+    // roughly every 256 bytes in arbitrary data; walking and re-syncing for each
+    // isolated hit would rescan most of the volume and make carving quadratic.
+    // A real transport stream starts with a run of consecutive valid packets,
+    // so require the same minimum packet count the full validator uses.
+    let precheck_len = PACKET * u64::from(MPEGTS_MIN_PACKETS);
+    let precheck = read_bounded(src, start, precheck_len, limit)?;
+    let mut precheck_pids: smallvec::SmallVec<[u16; 8]> = smallvec::SmallVec::new();
+    for index in 0..MPEGTS_MIN_PACKETS as usize {
+        let offset = index * PACKET as usize;
+        let packet = precheck.get(offset..offset + 4)?;
+        if packet[0] != 0x47 {
+            return None;
+        }
+        let tei = (packet[1] & 0x80) != 0;
+        let pid = ((packet[1] as u16 & 0x1F) << 8) | packet[2] as u16;
+        let afc = (packet[3] >> 4) & 0x03;
+        if tei || afc == 0 {
+            return None;
+        }
+        if !precheck_pids.contains(&pid) {
+            precheck_pids.push(pid);
+        }
+    }
+    if precheck_pids.len() < MPEGTS_MIN_DISTINCT_PIDS {
+        return None;
+    }
+
     let mut pos = start;
     let mut packets = 0u32;
     let mut first_pid: Option<u16> = None;
@@ -7196,11 +7326,23 @@ fn validate_bkf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 }
 
 fn validate_arc(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 1, limit)?;
-    if h[0] != 0x1a {
+    let h = read_bounded(src, start, 29, limit)?;
+    if h[0] != 0x1a || !(1..=9).contains(&h[1]) {
         return None;
     }
-    Some(Validated::new(512, 80).note("ARC: archive signature validated"))
+    let name = &h[2..15];
+    if !name.iter().any(|byte| *byte != 0)
+        || !name
+            .iter()
+            .all(|byte| *byte == 0 || (0x20..=0x7e).contains(byte))
+    {
+        return None;
+    }
+    Some(
+        Validated::new(512, 70)
+            .partial()
+            .note("ARC header fields validated; complete archive extent is unknown"),
+    )
 }
 
 fn validate_zoo(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -7233,11 +7375,28 @@ fn validate_tga(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 }
 
 fn validate_pcx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 1, limit)?;
-    if h[0] != 0x0A {
+    let h = read_bounded(src, start, 128, limit)?;
+    let x_min = u16_le(&h, 4)?;
+    let y_min = u16_le(&h, 6)?;
+    let x_max = u16_le(&h, 8)?;
+    let y_max = u16_le(&h, 10)?;
+    let bytes_per_line = u16_le(&h, 66)?;
+    if h[0] != 0x0A
+        || h[1] > 5
+        || h[2] > 1
+        || !matches!(h[3], 1 | 2 | 4 | 8)
+        || x_max < x_min
+        || y_max < y_min
+        || !(1..=4).contains(&h[65])
+        || bytes_per_line == 0
+    {
         return None;
     }
-    Some(Validated::new(512, 84).note("PCX: ZSoft header validated"))
+    Some(
+        Validated::new(512, 72)
+            .partial()
+            .note("PCX 128-byte header validated; complete RLE extent is unknown"),
+    )
 }
 
 fn validate_pbm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -8634,11 +8793,14 @@ fn validate_befs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
 }
 
 fn validate_ufs(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 4, limit)?;
-    if &h[0..4] == b"\x00\x00\x00\x00" {
-        return None; // zero block, not enough info
+    // UFS1 and UFS2 store a 32-bit magic at superblock offset 0x55C. Accept
+    // either little-endian value so the two marker variants converge here.
+    let magic = read_bounded(src, start.checked_add(0x55C)?, 4, limit)?;
+    let value = u32_le(&magic, 0)?;
+    if value != 0x0001_1954 && value != 0x1954_0119 {
+        return None;
     }
-    Some(Validated::new(256, 70).note("UFS superblock placeholder validated"))
+    Some(Validated::new(8192, 84).note("UFS superblock magic at 0x55C validated"))
 }
 
 fn validate_hfsplus_img(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -8714,7 +8876,7 @@ fn validate_sf2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 fn validate_mov(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     // QuickTime ISO-BMFF: ftyp box, then box walk
     let h = read_bounded(src, start, 8, limit)?;
-    if &h[0..4] != b"ftyp" || h.len() < 8 {
+    if &h[4..8] != b"ftyp" || h.len() < 8 {
         return None;
     }
     let len = u32_be(&h, 0)? as u64;
@@ -8744,7 +8906,7 @@ fn validate_ftyp_brand(
     brand: &[u8],
 ) -> Option<Validated> {
     let h = read_bounded(src, start, 8, limit)?;
-    if &h[0..4] != b"ftyp" || h.len() < 8 {
+    if &h[4..8] != b"ftyp" || h.len() < 8 {
         return None;
     }
     let len = u32_be(&h, 0)? as u64;
@@ -8873,17 +9035,30 @@ fn validate_las(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 }
 
 fn validate_e57(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    // E57 has no reliable fixed magic; require a non-trivial header structure.
-    let h = read_bounded(src, start, 32, limit)?;
-    if h.iter().all(|b| *b == 0) {
+    // E57 header: "ASTM-E57", major/minor version, file length, XML offset and
+    // length, page size. The signature carries the evidence; the numeric fields
+    // bound the carved extent.
+    let h = read_bounded(src, start, 48, limit)?;
+    if &h[0..8] != b"ASTM-E57" {
         return None;
     }
-    // E57 files typically start with a version string or size field.
-    let size = u32_le(&h, 0)?;
-    if size < 32 || size > 64 * 1024 * 1024 {
+    let major = u32_le(&h, 8)?;
+    let file_len = u64_le(&h, 16)?;
+    let xml_offset = u64_le(&h, 24)?;
+    let page_size = u64_le(&h, 40)?;
+    if major == 0 || major > 16 || file_len < 48 || xml_offset >= file_len {
         return None;
     }
-    Some(Validated::new(size as u64, 70).note("E57 size field validated"))
+    if !matches!(page_size, 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536) {
+        return None;
+    }
+    let available = limit.saturating_sub(start);
+    let length = file_len.min(available);
+    let mut validated = Validated::new(length, 90).note("E57 header and bounds validated");
+    if file_len > available {
+        validated = validated.partial();
+    }
+    Some(validated)
 }
 
 fn validate_blend(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -8999,26 +9174,25 @@ fn validate_dff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 fn validate_webm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     // WebM is Matroska with a constrained brand. Reuse EBML validation but
     // require an EBML header and a Segment element.
-    validate_mkv(src, start, limit)
-        .and_then(|v| {
-            if v.score >= 88 {
-                Some(Validated::new(v.length, 90).note("WebM: Matroska with EBML header validated"))
-            } else {
-                None
-            }
-        })
+    validate_mkv(src, start, limit).and_then(|v| {
+        if v.score >= 88 {
+            Some(Validated::new(v.length, 90).note("WebM: Matroska with EBML header validated"))
+        } else {
+            None
+        }
+    })
 }
 
 fn validate_mka(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     // Matroska Audio: same EBML structure as MKV.
-    validate_mkv(src, start, limit).map(|v| {
-        Validated::new(v.length, 90).note("MKA: Matroska audio validated")
-    })
+    validate_mkv(src, start, limit)
+        .map(|v| Validated::new(v.length, 90).note("MKA: Matroska audio validated"))
 }
 
 fn validate_ogv(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     // Ogg Theora video: OggS pages with a Theora identification header.
-    validate_ogg(src, start, limit).map(|v| Validated::new(v.length, 90).note("OGV: Ogg video validated"))
+    validate_ogg(src, start, limit)
+        .map(|v| Validated::new(v.length, 90).note("OGV: Ogg video validated"))
 }
 
 fn validate_opus(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -9035,7 +9209,10 @@ fn validate_opus(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     if !has_opus_head {
         return None;
     }
-    Some(Validated::new((start + 4096).min(limit) - start, 90).note("Opus: Ogg OpusHead header validated"))
+    Some(
+        Validated::new((start + 4096).min(limit) - start, 90)
+            .note("Opus: Ogg OpusHead header validated"),
+    )
 }
 
 fn validate_mpeg_ps(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -9137,8 +9314,10 @@ fn validate_iso_brand(
                             };
                             let end = ftyp_start.checked_add(size)?;
                             if end <= limit {
-                                return Some(Validated::new(end - ftyp_start, 92)
-                                    .note(format!("ISO-BMFF brand {:?} validated", std::str::from_utf8(brand).unwrap_or("?"))));
+                                return Some(Validated::new(end - ftyp_start, 92).note(format!(
+                                    "ISO-BMFF brand {:?} validated",
+                                    std::str::from_utf8(brand).unwrap_or("?")
+                                )));
                             }
                         }
                     }
@@ -9168,7 +9347,10 @@ fn validate_heif(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
                         };
                         let end = (pos - 4).checked_add(size)?;
                         if end <= limit {
-                            return Some(Validated::new(end - (pos - 4), 92).note("HEIF: ISO-BMFF with HEIF brand validated"));
+                            return Some(
+                                Validated::new(end - (pos - 4), 92)
+                                    .note("HEIF: ISO-BMFF with HEIF brand validated"),
+                            );
                         }
                     }
                 }
@@ -9280,9 +9462,9 @@ fn validate_zip_brand(
         return None;
     }
     let probe_end = brand_probe_end(start, validated.length.min(cap));
-    let found = needles.iter().any(|needle| {
-        find_from(src, start, probe_end, *needle).is_some()
-    });
+    let found = needles
+        .iter()
+        .any(|needle| find_from(src, start, probe_end, *needle).is_some());
     if found {
         Some(Validated::new(validated.length, 94).note("ZIP container with known brand validated"))
     } else {
@@ -9301,9 +9483,8 @@ fn validate_zip_macro(
     let validated = validate_zip(src, start, limit)?;
     let probe_end = brand_probe_end(start, validated.length);
     let has_dir = find_from(src, start, probe_end, content_dir).is_some();
-    let has_macro_types =
-        find_from(src, start, probe_end, b"macrosEnabled").is_some()
-            || find_from(src, start, probe_end, b"macroEnabled").is_some();
+    let has_macro_types = find_from(src, start, probe_end, b"macrosEnabled").is_some()
+        || find_from(src, start, probe_end, b"macroEnabled").is_some();
     if has_dir && has_macro_types {
         Some(Validated::new(validated.length, 94).note("Macro-enabled OOXML validated"))
     } else {
@@ -9331,7 +9512,11 @@ fn validate_mobi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     if h != b"BOOKMOBI" {
         return None;
     }
-    Some(Validated::new(16384, 90).note("MOBI book header validated"))
+    Some(
+        Validated::new(16384, 80)
+            .partial()
+            .note("MOBI book header validated; complete book extent is unknown"),
+    )
 }
 
 fn validate_chm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -9382,6 +9567,7 @@ fn validate_dwg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     // emitted length is a bounded header probe, not the whole drawing.
     Some(
         Validated::new(256 * 1024, 80)
+            .partial()
             .note("DWG AC10xx version header validated; extent is a bounded header probe"),
     )
 }
@@ -9405,6 +9591,7 @@ fn validate_dxf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     Some(
         Validated::new(4096, 80)
+            .partial()
             .note("DXF SECTION header validated; EOF marker not found within probe window"),
     )
 }
@@ -9435,8 +9622,9 @@ fn validate_dcm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     // every element, so emit a bounded probe past the validated meta group.
     let probe = (meta_end - start).min(1024 * 1024);
     Some(
-        Validated::new(probe, 88)
-            .note("DICOM part-10 preamble and meta-group length validated; extent is a bounded probe"),
+        Validated::new(probe, 88).partial().note(
+            "DICOM part-10 preamble and meta-group length validated; extent is a bounded probe",
+        ),
     )
 }
 
@@ -9459,6 +9647,7 @@ fn validate_kdbx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     let probe = (limit - start).min(1024 * 1024);
     Some(
         Validated::new(probe, 88)
+            .partial()
             .note("KeePass signature and version validated; extent is a bounded header probe"),
     )
 }
@@ -9566,7 +9755,11 @@ fn validate_nii(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     if magic == b"ni1\x00" {
         // Header-only file; the voxel data lives in a companion .img.
-        return Some(Validated::new(348, 90).note("NIfTI-1 header (ni1) validated; data is in a companion .img"));
+        return Some(
+            Validated::new(348, 90)
+                .partial()
+                .note("NIfTI-1 header (ni1) validated; data is in a companion .img"),
+        );
     }
     // Single-file NIfTI: data starts at vox_offset (f32 at 108) and spans
     // prod(dim[1..dim[0]]) * datatype bytes. Compute it exactly when sane.
@@ -9615,7 +9808,11 @@ fn validate_nii(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         }
     }
     let probe = (limit - start).min(1024 * 1024);
-    Some(Validated::new(probe, 84).note("NIfTI-1 header validated; voxel extent not computable, bounded probe"))
+    Some(
+        Validated::new(probe, 84)
+            .partial()
+            .note("NIfTI-1 header validated; voxel extent not computable, bounded probe"),
+    )
 }
 
 fn validate_zpaq(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -9627,7 +9824,9 @@ fn validate_zpaq(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     }
     let probe = (limit - start).min(1024 * 1024);
     Some(
-        Validated::new(probe, 80).note("ZPAQ 7kSt header validated; extent is a bounded header probe"),
+        Validated::new(probe, 80)
+            .partial()
+            .note("ZPAQ 7kSt header validated; extent is a bounded header probe"),
     )
 }
 
@@ -9827,7 +10026,7 @@ fn default_magic_offset() -> u64 {
 }
 
 /// Compiled custom carver, ready for validation at scan time.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CustomCarver {
     pub name: String,
     pub ext: String,
@@ -9838,7 +10037,7 @@ pub struct CustomCarver {
     pub secondary: Option<CompiledSecondaryCheck>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum CompiledLengthStrategy {
     Fixed {
         size: u64,
@@ -9856,7 +10055,7 @@ pub enum CompiledLengthStrategy {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CompiledSecondaryCheck {
     offset: u64,
     bytes: Vec<u8>,
@@ -9913,13 +10112,20 @@ impl CustomCarverConfig {
                 }
             }
         };
-        let secondary = self.secondary.map(|s| {
-            let bytes = parse_hex(&s.bytes).unwrap_or_default();
-            CompiledSecondaryCheck {
-                offset: s.offset,
-                bytes,
-            }
-        });
+        let secondary = self
+            .secondary
+            .map(|s| {
+                let bytes = parse_hex(&s.bytes)
+                    .ok_or_else(|| format!("invalid secondary hex: {}", s.bytes))?;
+                if bytes.is_empty() {
+                    return Err("secondary check must not be empty".to_string());
+                }
+                Ok(CompiledSecondaryCheck {
+                    offset: s.offset,
+                    bytes,
+                })
+            })
+            .transpose()?;
         Ok(CustomCarver {
             name: self.name,
             ext,
@@ -10048,7 +10254,7 @@ fn validate_custom_carver(
         }
         CompiledLengthStrategy::Footer { marker, trailing } => {
             // Search for the footer marker after the magic.
-            let search_from = start.checked_add(carver.magic.len() as u64)?;
+            let search_from = magic_start.checked_add(carver.magic.len() as u64)?;
             let mut found = None;
             let mut pos = search_from;
             let max_search = limit.saturating_sub(search_from).min(carver.max_size);
@@ -10063,7 +10269,10 @@ fn validate_custom_carver(
                     found = Some(pos.checked_add(i as u64)?);
                     break;
                 }
-                pos += want as u64;
+                // Re-read the suffix so a footer spanning two 4 KiB reads is
+                // not lost at the boundary.
+                let overlap = (marker.len() as u64).saturating_sub(1).min(want - 1);
+                pos += want - overlap;
                 if pos - search_from > max_search {
                     break;
                 }
@@ -10337,6 +10546,91 @@ mod tests {
             "no TS candidates from noise"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dense field of isolated `0x47` bytes must fail the cheap transport
+    /// precheck instead of triggering a full-volume re-sync walk for every hit.
+    #[test]
+    fn mpegts_dense_sync_noise_fails_precheck() {
+        let mut data = vec![0u8; 2 * 1024 * 1024];
+        for byte in data.iter_mut().step_by(257) {
+            *byte = 0x47;
+        }
+        let src = crate::source::BufferSource::new(data);
+        assert!(
+            validate_mpegts(&src, 0, src.len()).is_none(),
+            "isolated sync bytes must not validate as a transport stream"
+        );
+    }
+
+    /// A zero-filled image must not produce any signature hits. All-zero markers
+    /// used to match every byte and made a 35 MiB scan take minutes in debug.
+    #[test]
+    fn zero_filled_image_produces_no_signature_hits() {
+        let data = vec![0u8; 1024 * 1024];
+        let src = crate::source::BufferSource::new(data);
+        let volume = VolumeRef::new(0, src.len());
+        let mut sink = VecSink::default();
+        let mut progress = |_a: u64, _b: u64| {};
+        let summary = scan_volume(
+            &src,
+            &volume,
+            &CarveOptions {
+                min_size: 512,
+                jobs: 1,
+                ..Default::default()
+            },
+            &mut sink,
+            &mut progress,
+        )
+        .unwrap();
+        assert_eq!(
+            summary.signature_hits, 0,
+            "zero bytes must not hit a marker"
+        );
+        assert_eq!(summary.emitted, 0);
+        assert!(sink.items.is_empty());
+    }
+
+    #[test]
+    fn ufs_magic_is_validated_at_superblock_offset() {
+        let mut data = vec![0u8; 0x10000];
+        data[0x55C..0x560].copy_from_slice(&0x0001_1954u32.to_le_bytes());
+        let src = crate::source::BufferSource::new(data);
+        let validated = validate_ufs(&src, 0, src.len()).expect("UFS1 magic should validate");
+        assert_eq!(validated.length, 8192);
+
+        let mut data = vec![0u8; 0x10000];
+        data[0x55C..0x560].copy_from_slice(&0x1954_0119u32.to_le_bytes());
+        let src = crate::source::BufferSource::new(data);
+        assert!(
+            validate_ufs(&src, 0, src.len()).is_some(),
+            "UFS2 magic should validate"
+        );
+
+        let src = crate::source::BufferSource::new(vec![0u8; 0x10000]);
+        assert!(validate_ufs(&src, 0, src.len()).is_none());
+    }
+
+    #[test]
+    fn e57_header_is_validated_and_malformed_headers_rejected() {
+        let mut data = vec![0u8; 64];
+        data[0..8].copy_from_slice(b"ASTM-E57");
+        data[8..12].copy_from_slice(&1u32.to_le_bytes());
+        data[12..16].copy_from_slice(&0u32.to_le_bytes());
+        data[16..24].copy_from_slice(&64u64.to_le_bytes());
+        data[24..32].copy_from_slice(&48u64.to_le_bytes());
+        data[40..48].copy_from_slice(&4096u64.to_le_bytes());
+        let src = crate::source::BufferSource::new(data);
+        let validated = validate_e57(&src, 0, src.len()).expect("E57 header should validate");
+        assert_eq!(validated.length, 64);
+
+        let mut bad = vec![0u8; 64];
+        bad[0..8].copy_from_slice(b"ASTM-E57");
+        bad[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bad[16..24].copy_from_slice(&16u64.to_le_bytes()); // file length < header
+        let src = crate::source::BufferSource::new(bad);
+        assert!(validate_e57(&src, 0, src.len()).is_none());
     }
 
     #[test]
@@ -11179,17 +11473,128 @@ mod tests {
         );
 
         // But regular ZIP validator should accept it.
-        let vz = validate_zip(&reg_src, 0, reg_src.len());
-        eprintln!(
-            "DEBUG regular zip len={}, validate_zip result={:?}",
-            reg_src.len(),
-            vz.is_some()
-        );
         assert!(
             validate_zip(&reg_src, 0, reg_src.len()).is_some(),
             "regular ZIP should be validated by ZIP validator"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unallocated_check_covers_every_candidate_block() {
+        let allocation = [0b0000_0110u8];
+        assert!(range_is_unallocated(&allocation, 0, 512, 0, 512));
+        assert!(!range_is_unallocated(&allocation, 0, 1024, 0, 512));
+        assert!(!range_is_unallocated(&allocation, 512, 512, 0, 512));
+        assert!(range_is_unallocated(&allocation, 2048, 512, 0, 512));
+        assert!(!range_is_unallocated(&allocation, 0, 512, 512, 512));
+    }
+
+    #[test]
+    fn embedded_magic_validators_use_the_real_file_start() {
+        let source = |bytes: Vec<u8>| crate::source::BufferSource::new(bytes);
+
+        let mut mobi = vec![0u8; 16 * 1024];
+        mobi[60..68].copy_from_slice(b"BOOKMOBI");
+        let src = source(mobi);
+        let validated = validate_mobi(&src, 0, src.len()).expect("MOBI at file start");
+        assert!(!validated.complete);
+        assert!(validate_mobi(&src, 60, src.len()).is_none());
+
+        let mut dicom = vec![0u8; 512];
+        dicom[128..132].copy_from_slice(b"DICM");
+        dicom[132..144].copy_from_slice(b"\x02\x00\x00\x00UL\x04\x00\x00\x00\x00\x00");
+        let src = source(dicom);
+        assert!(validate_dcm(&src, 0, src.len()).is_some());
+        assert!(validate_dcm(&src, 128, src.len()).is_none());
+
+        let mut nifti = vec![0u8; 512];
+        nifti[0..4].copy_from_slice(&348u32.to_le_bytes());
+        nifti[344..348].copy_from_slice(b"n+1\0");
+        let src = source(nifti);
+        assert!(validate_nii(&src, 0, src.len()).is_some());
+        assert!(validate_nii(&src, 344, src.len()).is_none());
+    }
+
+    #[test]
+    fn tar_and_iso_bmff_start_layouts_are_validated() {
+        let mut tar = vec![0u8; 1024];
+        tar[0] = b'A';
+        tar[124..136].copy_from_slice(b"00000000000\0");
+        tar[257..262].copy_from_slice(b"ustar");
+        let src = crate::source::BufferSource::new(tar);
+        assert_eq!(validate_tar(&src, 0, src.len()).unwrap().length, 512);
+
+        let mut mov = Vec::new();
+        mov.extend_from_slice(&16u32.to_be_bytes());
+        mov.extend_from_slice(b"ftypqt  \0\0\0\0");
+        let src = crate::source::BufferSource::new(mov);
+        assert_eq!(validate_mov(&src, 0, src.len()).unwrap().length, 16);
+    }
+
+    #[test]
+    fn weak_headers_require_structure_and_are_not_complete() {
+        let mut arc = vec![0u8; 512];
+        arc[0] = 0x1A;
+        let src = crate::source::BufferSource::new(arc.clone());
+        assert!(validate_arc(&src, 0, src.len()).is_none());
+        arc[1] = 1;
+        arc[2] = b'A';
+        let src = crate::source::BufferSource::new(arc);
+        assert!(!validate_arc(&src, 0, src.len()).unwrap().complete);
+
+        let mut pcx = vec![0u8; 512];
+        pcx[0] = 0x0A;
+        pcx[1] = 5;
+        pcx[2] = 1;
+        pcx[3] = 8;
+        pcx[8..10].copy_from_slice(&1u16.to_le_bytes());
+        pcx[10..12].copy_from_slice(&1u16.to_le_bytes());
+        pcx[65] = 1;
+        pcx[66..68].copy_from_slice(&1u16.to_le_bytes());
+        let src = crate::source::BufferSource::new(pcx);
+        assert!(!validate_pcx(&src, 0, src.len()).unwrap().complete);
+    }
+
+    #[test]
+    fn custom_carver_offsets_and_split_footer_are_correct() {
+        let carver = CustomCarver {
+            name: "test".into(),
+            ext: "tst".into(),
+            magic: b"MAGIC".to_vec(),
+            magic_offset: 10,
+            max_size: 8192,
+            length: CompiledLengthStrategy::Footer {
+                marker: b"END!".to_vec(),
+                trailing: 2,
+            },
+            secondary: None,
+        };
+        let mut bytes = vec![0u8; 8192];
+        bytes[10..15].copy_from_slice(b"MAGIC");
+        bytes[4094..4098].copy_from_slice(b"END!");
+        let src = crate::source::BufferSource::new(bytes);
+        let validated = validate_custom_carver(&src, 0, src.len(), &carver)
+            .expect("magic at offset ten and footer across a 4 KiB boundary");
+        assert_eq!(validated.length, 4100);
+        assert!(validate_custom_carver(&src, 10, src.len(), &carver).is_none());
+    }
+
+    #[test]
+    fn invalid_secondary_hex_is_rejected_at_compile_time() {
+        let config = CustomCarverConfig {
+            name: "test".into(),
+            ext: "tst".into(),
+            magic: "4d 41 47 49 43".into(),
+            magic_offset: 0,
+            max_size: 1024,
+            length: LengthStrategy::Fixed { size: 64 },
+            secondary: Some(SecondaryCheck {
+                offset: 0,
+                bytes: "not hex".into(),
+            }),
+        };
+        assert!(config.compile().is_err());
     }
 }

@@ -13,7 +13,7 @@ class Relift < Formula
   end
 
   test do
-    assert_match "relift 0.1.0", shell_output("#{bin}/relift --version")
+    assert_match "relift 1.0.0", shell_output("#{bin}/relift --version")
     assert_match "devices", shell_output("#{bin}/relift --help")
   end
 end

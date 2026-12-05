@@ -15,7 +15,7 @@ would discard existing work.
 
 - Keep the product name **Relift** and binary name `relift`.
 - Keep the existing **GPL-3.0-or-later** license.
-- Use the shared Rust workspace, with **Rust 1.90** as the minimum declared
+- Use the shared Rust workspace, with **Rust 1.95** as the minimum declared
   version.
 - Keep `relift-core` as the shared engine and `relift-cli` as the full
   scriptable interface.

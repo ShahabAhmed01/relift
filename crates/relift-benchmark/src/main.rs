@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
-use relift_benchmark::{CorpusBuilder, BenchmarkRunner, AccuracyReport, CorpusImage, ToolResult, FilesystemType, DeletionScenario, ReliftTool, PhotoRecTool, TSKTool, DdrescueTool};
+use relift_benchmark::{
+    AccuracyReport, BenchmarkRunner, CorpusBuilder, CorpusImage, DeletionScenario, FilesystemType,
+    ToolResult,
+};
 
 #[derive(Parser)]
 #[command(
@@ -211,28 +214,46 @@ fn generate_corpus(args: GenerateArgs) -> Result<()> {
 
     let builder = CorpusBuilder::new(&args.output)?;
 
-    let filesystems = args.filesystems.map(|v| v.into_iter().map(Into::into).collect())
+    let filesystems = args
+        .filesystems
+        .map(|v| v.into_iter().map(Into::into).collect())
         .unwrap_or_else(FilesystemType::all);
-    let scenarios = args.scenarios.map(|v| v.into_iter().map(Into::into).collect())
+    let scenarios = args
+        .scenarios
+        .map(|v| v.into_iter().map(Into::into).collect())
         .unwrap_or_else(DeletionScenario::all);
 
-    println!("Generating corpus: {} filesystems × {} scenarios × {} seeds",
-        filesystems.len(), scenarios.len(), args.seeds);
+    println!(
+        "Generating corpus: {} filesystems × {} scenarios × {} seeds",
+        filesystems.len(),
+        scenarios.len(),
+        args.seeds
+    );
 
     let mut all_images = Vec::new();
     for fs in filesystems {
         for sc in &scenarios {
             for seed in 0..args.seeds {
                 let seed_val = (fs as u64) * 1000 + (*sc as u64) * 100 + seed as u64;
-                match builder.generate_image(fs, *sc, seed_val) {
-                    Ok(img) => {
-                        println!("  ✓ {}", img.id);
-                        all_images.push(img);
-                    }
-                    Err(e) => {
-                        eprintln!("  ✗ {}-{}-{}: {}", fs.name(), scenario_name(*sc), seed, e);
-                    }
+                if !fs.supports_scenario(*sc) {
+                    println!(
+                        "  SKIP {}-{}-{}: not modeled",
+                        fs.name(),
+                        scenario_name(*sc),
+                        seed
+                    );
+                    continue;
                 }
+                let img = builder.generate_image(fs, *sc, seed_val).with_context(|| {
+                    format!(
+                        "generate supported case {}-{}-{}",
+                        fs.name(),
+                        scenario_name(*sc),
+                        seed
+                    )
+                })?;
+                println!("  ✓ {}", img.id);
+                all_images.push(img);
             }
         }
     }
@@ -250,14 +271,15 @@ fn generate_corpus(args: GenerateArgs) -> Result<()> {
 fn run_benchmark(args: RunArgs) -> Result<()> {
     // Load corpus index
     let index_path = args.corpus.join("corpus_index.json");
-    let index_json = std::fs::read_to_string(&index_path)
-        .context("read corpus index")?;
-    let corpus_images: Vec<CorpusImage> = serde_json::from_str(&index_json)
-        .context("parse corpus index")?;
+    let index_json = std::fs::read_to_string(&index_path).context("read corpus index")?;
+    let mut corpus_images: Vec<CorpusImage> =
+        serde_json::from_str(&index_json).context("parse corpus index")?;
+    resolve_corpus_paths(&args.corpus, &mut corpus_images);
 
     // Filter images if specified
     let corpus_images: Vec<_> = if let Some(image_ids) = args.images {
-        corpus_images.into_iter()
+        corpus_images
+            .into_iter()
             .filter(|img| image_ids.contains(&img.id))
             .collect()
     } else {
@@ -267,12 +289,7 @@ fn run_benchmark(args: RunArgs) -> Result<()> {
     println!("Running benchmark on {} images", corpus_images.len());
 
     // Setup runner
-    let runner = BenchmarkRunner::new(
-        args.relift,
-        args.photorec,
-        args.tsk,
-        &args.output,
-    )?;
+    let runner = BenchmarkRunner::new(args.relift, args.photorec, args.tsk, &args.output)?;
 
     let mut all_results = Vec::new();
 
@@ -281,9 +298,17 @@ fn run_benchmark(args: RunArgs) -> Result<()> {
         let results = runner.run_all_tools(corpus)?;
 
         for r in &results {
-            println!("  {}: {} candidates, {} exact, {} partial, {} FP, {} missed ({}ms)",
-                r.tool_name, r.candidates_found, r.exact_matches, r.partial_matches,
-                r.false_positives, r.missed_files, r.duration_ms);
+            println!(
+                "  {}: {} candidates, {} exact, {} partial, {} unusable, {} FP, {} missed ({}ms)",
+                r.tool_name,
+                r.candidates_found,
+                r.exact_matches,
+                r.partial_matches,
+                r.unusable_matches,
+                r.false_positives,
+                r.missed_files,
+                r.duration_ms
+            );
         }
         all_results.extend(results);
     }
@@ -295,15 +320,25 @@ fn run_benchmark(args: RunArgs) -> Result<()> {
     println!("\nRaw results written to: {}", results_path.display());
 
     // Generate report
-    let report = AccuracyReport::generate(&all_results, &corpus_images, env!("CARGO_PKG_VERSION").to_string());
+    let report = AccuracyReport::generate(
+        &all_results,
+        &corpus_images,
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
 
-    std::fs::create_dir_all(&args.output.join("reports"))?;
+    std::fs::create_dir_all(args.output.join("reports"))?;
     report.write_json(&args.output.join("reports/accuracy_report.json"))?;
     report.write_text(&args.output.join("reports/accuracy_report.txt"))?;
     report.write_csv(&args.output.join("reports/accuracy_summary.csv"))?;
-    relift_benchmark::report::write_html_report(&report, &args.output.join("reports/accuracy_report.html"))?;
+    relift_benchmark::report::write_html_report(
+        &report,
+        &args.output.join("reports/accuracy_report.html"),
+    )?;
 
-    println!("Reports written to: {}", args.output.join("reports").display());
+    println!(
+        "Reports written to: {}",
+        args.output.join("reports").display()
+    );
 
     Ok(())
 }
@@ -311,19 +346,22 @@ fn run_benchmark(args: RunArgs) -> Result<()> {
 fn generate_report(args: ReportArgs) -> Result<()> {
     // Load results
     let results_path = args.results.join("tool_results.json");
-    let results_json = std::fs::read_to_string(&results_path)
-        .context("read tool results")?;
-    let tool_results: Vec<ToolResult> = serde_json::from_str(&results_json)
-        .context("parse tool results")?;
+    let results_json = std::fs::read_to_string(&results_path).context("read tool results")?;
+    let tool_results: Vec<ToolResult> =
+        serde_json::from_str(&results_json).context("parse tool results")?;
 
     // Load corpus
     let index_path = args.corpus.join("corpus_index.json");
-    let index_json = std::fs::read_to_string(&index_path)
-        .context("read corpus index")?;
-    let corpus_images: Vec<CorpusImage> = serde_json::from_str(&index_json)
-        .context("parse corpus index")?;
+    let index_json = std::fs::read_to_string(&index_path).context("read corpus index")?;
+    let mut corpus_images: Vec<CorpusImage> =
+        serde_json::from_str(&index_json).context("parse corpus index")?;
+    resolve_corpus_paths(&args.corpus, &mut corpus_images);
 
-    let report = AccuracyReport::generate(&tool_results, &corpus_images, env!("CARGO_PKG_VERSION").to_string());
+    let report = AccuracyReport::generate(
+        &tool_results,
+        &corpus_images,
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
 
     std::fs::create_dir_all(&args.output)?;
 
@@ -331,17 +369,40 @@ fn generate_report(args: ReportArgs) -> Result<()> {
         ReportFormat::Json => report.write_json(&args.output.join("accuracy_report.json"))?,
         ReportFormat::Text => report.write_text(&args.output.join("accuracy_report.txt"))?,
         ReportFormat::Csv => report.write_csv(&args.output.join("accuracy_summary.csv"))?,
-        ReportFormat::Html => relift_benchmark::report::write_html_report(&report, &args.output.join("accuracy_report.html"))?,
+        ReportFormat::Html => relift_benchmark::report::write_html_report(
+            &report,
+            &args.output.join("accuracy_report.html"),
+        )?,
         ReportFormat::All => {
             report.write_json(&args.output.join("accuracy_report.json"))?;
             report.write_text(&args.output.join("accuracy_report.txt"))?;
             report.write_csv(&args.output.join("accuracy_summary.csv"))?;
-            relift_benchmark::report::write_html_report(&report, &args.output.join("accuracy_report.html"))?;
+            relift_benchmark::report::write_html_report(
+                &report,
+                &args.output.join("accuracy_report.html"),
+            )?;
         }
     }
 
     println!("Reports written to: {}", args.output.display());
     Ok(())
+}
+
+fn resolve_corpus_paths(corpus_dir: &std::path::Path, images: &mut [CorpusImage]) {
+    for image in images {
+        if image.image_path.is_absolute() {
+            continue;
+        }
+        let portable = image
+            .image_path
+            .file_name()
+            .map(|name| corpus_dir.join(name));
+        if let Some(portable) = portable {
+            if portable.exists() || !image.image_path.exists() {
+                image.image_path = portable;
+            }
+        }
+    }
 }
 
 fn run_full_pipeline(args: FullArgs) -> Result<()> {
@@ -354,27 +415,32 @@ fn run_full_pipeline(args: FullArgs) -> Result<()> {
         for sc in DeletionScenario::all() {
             for seed in 0..args.seeds {
                 let seed_val = (fs as u64) * 1000 + (sc as u64) * 100 + seed as u64;
-                match builder.generate_image(fs, sc, seed_val) {
-                    Ok(img) => {
-                        println!("  ✓ {}", img.id);
-                        all_images.push(img);
-                    }
-                    Err(e) => {
-                        eprintln!("  ✗ {}-{}-{}: {}", fs.name(), scenario_name(sc), seed, e);
-                    }
+                if !fs.supports_scenario(sc) {
+                    println!(
+                        "  SKIP {}-{}-{}: not modeled",
+                        fs.name(),
+                        scenario_name(sc),
+                        seed
+                    );
+                    continue;
                 }
+                let img = builder.generate_image(fs, sc, seed_val).with_context(|| {
+                    format!(
+                        "generate supported case {}-{}-{}",
+                        fs.name(),
+                        scenario_name(sc),
+                        seed
+                    )
+                })?;
+                println!("  ✓ {}", img.id);
+                all_images.push(img);
             }
         }
     }
 
     println!("\n=== Phase 2: Run Benchmark ===");
     let results_dir = args.output.join("results");
-    let runner = BenchmarkRunner::new(
-        args.relift,
-        args.photorec,
-        args.tsk,
-        &results_dir,
-    )?;
+    let runner = BenchmarkRunner::new(args.relift, args.photorec, args.tsk, &results_dir)?;
 
     let mut all_results = Vec::new();
     for corpus in &all_images {
@@ -382,9 +448,17 @@ fn run_full_pipeline(args: FullArgs) -> Result<()> {
         let results = runner.run_all_tools(corpus)?;
 
         for r in &results {
-            println!("  {}: {} candidates, {} exact, {} partial, {} FP, {} missed ({}ms)",
-                r.tool_name, r.candidates_found, r.exact_matches, r.partial_matches,
-                r.false_positives, r.missed_files, r.duration_ms);
+            println!(
+                "  {}: {} candidates, {} exact, {} partial, {} unusable, {} FP, {} missed ({}ms)",
+                r.tool_name,
+                r.candidates_found,
+                r.exact_matches,
+                r.partial_matches,
+                r.unusable_matches,
+                r.false_positives,
+                r.missed_files,
+                r.duration_ms
+            );
         }
         all_results.extend(results);
     }
@@ -398,11 +472,18 @@ fn run_full_pipeline(args: FullArgs) -> Result<()> {
     let reports_dir = args.output.join("reports");
     std::fs::create_dir_all(&reports_dir)?;
 
-    let report = AccuracyReport::generate(&all_results, &all_images, env!("CARGO_PKG_VERSION").to_string());
+    let report = AccuracyReport::generate(
+        &all_results,
+        &all_images,
+        env!("CARGO_PKG_VERSION").to_string(),
+    );
     report.write_json(&reports_dir.join("accuracy_report.json"))?;
     report.write_text(&reports_dir.join("accuracy_report.txt"))?;
     report.write_csv(&reports_dir.join("accuracy_summary.csv"))?;
-    relift_benchmark::report::write_html_report(&report, &reports_dir.join("accuracy_report.html"))?;
+    relift_benchmark::report::write_html_report(
+        &report,
+        &reports_dir.join("accuracy_report.html"),
+    )?;
 
     println!("\n=== Complete ===");
     println!("Corpus: {}", corpus_dir.display());

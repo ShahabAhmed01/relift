@@ -1,0 +1,73 @@
+name: Recovery lab
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/validation/**"
+      - "crates/relift-core/**"
+      - "crates/relift-cli/**"
+      - ".github/workflows/recovery-lab.yml"
+  pull_request:
+    paths:
+      - "scripts/validation/**"
+      - "crates/relift-core/**"
+      - "crates/relift-cli/**"
+      - ".github/workflows/recovery-lab.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recovery-lab-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  helper-tests:
+    name: Corpus and scoring tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Run root-free lab tests
+        run: python -m unittest scripts/validation/test_realfs_bakeoff.py
+      - name: Check Python syntax
+        run: python -m py_compile scripts/validation/realfs_bakeoff.py scripts/validation/test_realfs_bakeoff.py
+
+  os-filesystem-bakeoff:
+    name: OS-created filesystem images
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    needs: helper-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install filesystem and reference tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs dosfstools exfatprogs ntfs-3g testdisk sleuthkit python3
+      - name: Build the production CLI
+        run: cargo build --release --locked -p relift-cli
+      - name: Run disposable loopback recovery lab
+        run: |
+          sudo --preserve-env=PATH,HOME,CARGO_HOME,RUSTUP_HOME \
+            python3 scripts/validation/realfs_bakeoff.py \
+            --relift "$GITHUB_WORKSPACE/target/release/relift" \
+            --work-dir "$RUNNER_TEMP/relift-realfs-work" \
+            --report "$RUNNER_TEMP/realfs-report.json" \
+            --allow-loop-mounts
+      - name: Upload raw evidence report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: realfs-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/realfs-report.json
+          if-no-files-found: error
+          retention-days: 30

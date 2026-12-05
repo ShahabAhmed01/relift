@@ -107,23 +107,8 @@ for (const f of ["support-matrix.md", "VERIFICATION.md", "GAP_REPORT.md", "limit
   }
 }
 
-// If there are multiple distinct test counts across docs, that's drift.
-const distinctTestCounts = Object.keys(docTestCounts).map(Number);
-if (distinctTestCounts.length > 1) {
-  problems.push(
-    `inconsistent test counts across documentation: ${JSON.stringify(docTestCounts)}`,
-  );
-}
-
-// TEST_RESULTS.md is the most granular; use its total as the expected count if present.
-const resultsText = files["TEST_RESULTS.md"];
-const totalMatch = resultsText.match(/Total:\s*(\d+)\s+tests?/);
-if (totalMatch) {
-  const expected = Number(totalMatch[1]);
-  for (const [name, text] of Object.entries(files)) {
-    checkTestCount(name, currentClaims(name, text), expected);
-  }
-}
+// Test totals are intentionally not a cross-document gate. They belong in
+// dated verification reports and change whenever regression coverage grows.
 
 if (problems.length > 0) {
   console.error(`Documentation consistency problems: ${problems.length}`);
@@ -131,9 +116,6 @@ if (problems.length > 0) {
   process.exit(1);
 }
 
-const testSummary = distinctTestCounts.length === 0
-  ? "no test counts found"
-  : `${distinctTestCounts[0]} tests (${distinctTestCounts.length === 1 ? "consistent" : "INCONSISTENT"})`;
 console.log(
-  `Documentation consistency OK: ${testSummary}, ${actualFormatCount} carve formats across ${Object.keys(files).length + 4} files.`,
+  `Documentation consistency OK: ${actualFormatCount} carve formats checked across ${Object.keys(files).length + 4} files; test totals are reported separately as dated evidence.`,
 );

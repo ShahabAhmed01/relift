@@ -15,8 +15,8 @@ Relift scans disk images and raw devices without writing to them, records what i
 [![CI](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/badge/release-v1.0.0%20stable-blue)](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
-[![MSRV](https://img.shields.io/badge/rust-1.90%2B-blue)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-240%20passing-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
+[![MSRV](https://img.shields.io/badge/rust-1.95%2B-blue)](Cargo.toml)
+[![Tests](https://img.shields.io/badge/tests-workspace%20suite-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
 
 <p align="center">
   <img src="docs/assets/demo/verified-2026-11-28/walkthrough.gif" alt="Real Relift desktop app scan, results, and recovery safety screens using a synthetic FAT32 image" width="960" />
@@ -77,9 +77,9 @@ the safety of the evidence over the speed of the recovery.
 |---|---|---|
 | Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Fixture-validated end to end with SHA-256 |
 | Filesystem metadata recovery (experimental) | HFS+ | Fixture-validated end to end with SHA-256 (catalog B-tree slack recovery) |
-| Filesystem detection | APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | APFS/Btrfs/XFS have probe fixtures; metadata recovery not implemented; others detection-only |
+| Filesystem detection | APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | Btrfs has probe and synthetic tree-parser fixtures (metadata-only; no extent/chunk mapping); APFS/XFS have probe fixtures and no metadata recovery; others detection-only |
 | Signature carving | 329 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
-| Encrypted-volume unlock | BitLocker, LUKS1/LUKS2, APFS FileVault via `--unlock` + `--unlock-cred` | Implemented; credential-based only (recovery key, password, or keyfile), no cracking or bypass; synthetic-fixture validated |
+| Encrypted-media detection | BitLocker and LUKS1/LUKS2 signature detection | Detection only; credential unlock/decryption is not implemented. Unlock or convert a separate copy with a validated external tool |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | CLI | scan, recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, session, self-update, completions, mcp | Process-level contract tests |
 | Boot-sector redundancy (`fs-check`) | FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS `$MFTMirr`; read-only, nothing written to media | Fixture-tested |
@@ -92,11 +92,11 @@ the safety of the evidence over the speed of the recovery.
 | Windows artifact parsing | EVTX event logs, `.lnk` shortcuts, `$Recycle.Bin $I`, `$UsnJrnl`, prefetch, Amcache, registry hive headers | Unit-tested |
 | YARA scanning | Embedded DFIR rules (ransomware, keys, miners, exfiltration, cookies, Windows artifacts, BTC wallets) on files/sources | Unit-tested |
 | File preview engine | Bounded image thumbnails, text, PDF info, video/audio head, hex dump — read-only | Unit-tested |
-| Browser forensics | Chrome/Edge/Firefox history, cookies, downloads from SQLite databases (incl. carved) | Unit-tested |
+| Browser URL triage | Best-effort HTTP/HTTPS string extraction from SQLite-looking data with absolute offsets; cookies/downloads are not schema-parsed | Unit-tested heuristic; no browser-schema recovery claim |
 | Local HTTP API | `relift serve` — read-only JSON API over a session (session, candidates, preview, EVTX, YARA) | Unit-tested |
 | Session merge & diff | Merge sessions (dedup by content hash) and diff two sessions by path+offset | Unit-tested |
 
-HFS+ has fixture-validated metadata recovery via catalog B-tree leaf-node parsing and slack-recovered orphaned records. APFS, Btrfs, and XFS parsers are implemented and wired into scanning, but metadata-based deleted-file recovery on those filesystems is not implemented; only probe detection has deterministic fixtures. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
+HFS+ has fixture-validated metadata recovery via catalog B-tree leaf-node parsing and slack-recovered orphaned records. Btrfs has a synthetic on-disk-layout parser fixture for tree headers, items, inodes, and directory entries, but it does not map file extents or the chunk tree, so non-empty deleted-file content is not recoverable. APFS and XFS have probe fixtures; deleted-file metadata recovery is not implemented. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
 
 ## Install
 
@@ -119,7 +119,7 @@ All assets are unsigned and not notarized. Checksums detect byte mismatches; the
 
 ### From source
 
-Requires Rust 1.90 or newer. On Windows the MSVC toolchain is recommended:
+Requires Rust 1.95 or newer. On Windows the MSVC toolchain is recommended:
 
 ```sh
 rustup default stable-x86_64-pc-windows-msvc
@@ -239,7 +239,7 @@ product features.
 
 ## Evidence and limitations
 
-- **Validation boundary:** FAT32, exFAT, NTFS, ext4, and HFS+ recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. APFS/Btrfs/XFS detection is proven on probe fixtures; metadata recovery not implemented. No physical media has been validated.
+- **Validation boundary:** FAT32, exFAT, NTFS, ext4, and HFS+ recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. APFS/XFS detection is proven on probe fixtures and Btrfs on probe plus synthetic tree-parser fixtures (inode/directory metadata only; no extent or chunk mapping, so non-empty content is not recovered). No physical media has been validated.
 - **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 containers are not implemented; convert them to raw. All other major container formats (VHD/VHDX/VMDK/QCOW/VDI/AFF4/DMG/Parallels) are supported via `relift scan`.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.
@@ -291,7 +291,7 @@ cargo test --workspace --all-targets
 cargo doc --workspace --no-deps
 ```
 
-The 2026-12-01 Windows workspace run passed 165 tests across core, CLI, GUI, testkit, and end-to-end targets. CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.90 MSRV. These tests use deterministic synthetic fixtures; they do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
+CI runs the suite on Linux, macOS, and Windows with stable Rust and the 1.95 MSRV. Current local results and exact per-target counts are recorded in the [verification record](docs/src/VERIFICATION.md) and dated [test results](docs/TEST_RESULTS.md); historical counts are not reused as current claims. These tests use deterministic synthetic fixtures and do not establish recovery accuracy on real volumes. A local generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; these results do not measure full GUI response time or memory use.
 
 ## Security
 

@@ -8,14 +8,13 @@ the canonical command recipes, safety rules, and machine-readable interfaces.
 Relift recovers deleted files from disk images and raw devices (HDD, SSD, USB,
 SD). It uses:
 
-- **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext4
-  inodes, APFS B-trees) for original names/paths/timestamps
-- **Signature carving** (320 registered format identifiers; some are markers
+- **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext
+  inodes, HFS+ catalog records) for original names/paths/timestamps
+- **Signature carving** (329 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
-- **Encrypted-volume unlock** (`relift scan --unlock bitlocker|luks1|luks2|apfs-fv
-  --unlock-cred <cred>`): credential-based decryption for BitLocker, LUKS1/LUKS2,
-  and APFS FileVault volumes. No key cracking or bypass; wrong credentials are
-  rejected before any data is read.
+- **Encrypted-media detection** for BitLocker and LUKS1/LUKS2. Credential-based
+  unlock/decryption is not implemented; unlock or convert a separate copy with
+  a validated external tool before scanning.
 - **Boot-sector redundancy check** (`relift fs-check`): read-only inspection of
   the primary boot/superblock and every documented redundant copy (FAT32 backup
   boot sector + FSInfo, exFAT backup boot region, NTFS $MFTMirr), reporting
@@ -307,7 +306,8 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 
 - **SSD TRIM:** Deleted data on TRIM-enabled SSDs is usually unrecoverable.
 - **Full format/overwrite:** Zeroed sectors cannot be recovered.
-- **Encryption:** BitLocker/LUKS/FileVault require credentials; no cracking.
+- **Encryption:** BitLocker/LUKS/FileVault unlock is not implemented; use a
+  validated external tool on a separate copy. No cracking or bypass.
 - **Physical damage:** Clicking/beeping drives — stop, image first, consider
   professional service.
 - **Fragmented files:** May be partial; confidence score reflects this.

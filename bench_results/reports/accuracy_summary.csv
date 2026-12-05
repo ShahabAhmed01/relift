@@ -1,2 +1,0 @@
-Tool,Precision,Recall,F1,TP,FP,FN,Images,AvgDurationMs
-relift,0.9564,0.9965,0.9760,284,12,0,72,202

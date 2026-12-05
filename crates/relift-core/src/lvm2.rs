@@ -631,6 +631,7 @@ impl ReadOnlySource for LvSource {
             path: format!("lvm://{}/{}", self.vg_name, self.lv.name),
             device_id: None,
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: self.lv.size,
             fingerprint: String::new(),
         }

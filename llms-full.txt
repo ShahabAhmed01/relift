@@ -1,6 +1,6 @@
 # Relift technical reference
 
-Relift is a GPL-3.0-or-later Rust workspace with a CLI and a Tauri desktop frontend. It scans raw images, raw device paths, and supported container images (E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, VDI) using read-only source access. Recovery output must pass destination-separation checks.
+Relift is a GPL-3.0-or-later Rust workspace with a CLI and a Tauri desktop frontend. It scans raw images, raw device paths, and supported container images (E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, VDI, AFF4, DMG/UDIF, Parallels HDD/HDS) using read-only source access. Ex01/L01 are not implemented. Recovery output must pass destination-separation checks.
 
 ## Interfaces
 
@@ -12,7 +12,7 @@ Sessions use a JSON header and JSONL records. A completed session can be reused.
 
 ## Evidence boundaries
 
-FAT, exFAT, NTFS, and ext2/3/4 have deterministic synthetic fixture coverage with byte-exact SHA-256 recovery checks. HFS+, APFS, Btrfs, and XFS have deterministic probe fixtures, but metadata-based deleted-file recovery on those filesystems is experimental and not end-to-end validated. Carving registers 329 format identifiers, including marker-only entries; only formats with structural validators can emit candidates, and their maturity varies. See docs/src/formats.md. No real physical drive or representative real-media corpus has been validated.
+FAT, exFAT, NTFS, ext2/3/4, and HFS+ catalog-slack recovery have deterministic synthetic fixture coverage with byte-exact SHA-256 recovery checks. APFS, Btrfs, and XFS have deterministic probe fixtures. Btrfs additionally has synthetic tree-layout parser tests for headers, items, inodes, and directory entries, but no extent or chunk mapping, so non-empty deleted-file content is not recoverable. Carving registers 329 format identifiers, including marker-only entries; only formats with structural validators can emit candidates, and their maturity varies. BitLocker and LUKS1/LUKS2 detection is implemented; credential unlock is not. See docs/src/formats.md. No real physical drive or representative real-media corpus has been validated.
 
 ## Operational safety
 
@@ -20,7 +20,7 @@ Never write to the source device. Verify source and destination are different ph
 
 ## Build
 
-Requires Rust 1.90 or newer. GUI development requires Node.js 22.17 or newer.
+Requires Rust 1.95 or newer. GUI development requires Node.js 22.17 or newer.
 
     cargo build --release --workspace
     cargo test --workspace --all-targets

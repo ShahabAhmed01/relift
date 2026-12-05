@@ -8,10 +8,12 @@ accurate, safer in practice, or more complete than another product.
 
 ## What has evidence in this repository
 
-- FAT12/16/32, exFAT, NTFS, and ext2/3/4 have synthetic fixture tests.
-- HFS+, APFS, Btrfs, and XFS have synthetic probe-detection fixtures, but no
-  fixture evidence for deleted-file recovery; those recovery paths remain
-  experimental or unimplemented.
+- FAT12/16/32, exFAT, NTFS, ext2/3/4, and HFS+ catalog-slack recovery have
+  synthetic fixture tests.
+- APFS and XFS have synthetic probe-detection fixtures, but no fixture evidence
+  for deleted-file recovery. Btrfs has probe and synthetic tree-layout parser
+  fixtures but no extent/chunk mapping, so non-empty content recovery is not
+  implemented.
 - Carved candidates are emitted only after a format-specific validator accepts
   them; that does not establish recovery accuracy on real-world data.
 - Raw-device session and recovery destinations are checked against physical

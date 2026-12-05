@@ -75,12 +75,24 @@ fn image_destination_is_separate(source: &SourceIdentity, destination: &Path) ->
         return Ok(());
     }
 
-    let source_volume = source.storage_id.as_deref().ok_or_else(|| {
-        Error::UnsafeDestination(format!(
+    // Every backing file of the source contributes its volume: multi-segment
+    // images (EWF sets, backing chains) can span several volumes and output
+    // must be rejected on any of them.
+    let mut source_volumes: Vec<&str> = Vec::new();
+    if let Some(id) = source.storage_id.as_deref() {
+        source_volumes.push(id);
+    }
+    for id in &source.backing_storage_ids {
+        if !source_volumes.contains(&id.as_str()) {
+            source_volumes.push(id);
+        }
+    }
+    if source_volumes.is_empty() {
+        return Err(Error::UnsafeDestination(format!(
             "the opened image source {} has no supported storage-volume identifier; refusing to write",
             source.path
-        ))
-    })?;
+        )));
+    }
     let destination_volume = crate::source::storage_id_from_path(destination).ok_or_else(|| {
         Error::UnsafeDestination(format!(
             "the storage volume for destination {} cannot be identified; refusing to write",
@@ -89,7 +101,7 @@ fn image_destination_is_separate(source: &SourceIdentity, destination: &Path) ->
     })?;
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (source_volume, destination_volume);
+        let _ = (&source_volumes, &destination_volume);
         return Err(Error::UnsafeDestination(format!(
             "image source and destination volume separation is not implemented on this platform ({} -> {})",
             source.path,
@@ -97,7 +109,10 @@ fn image_destination_is_separate(source: &SourceIdentity, destination: &Path) ->
         )));
     }
 
-    if source_volume == destination_volume {
+    if source_volumes
+        .iter()
+        .any(|volume| *volume == destination_volume)
+    {
         return Err(Error::UnsafeDestination(format!(
             "destination {} is on the same storage volume as evidence image {}; choose a destination on a different volume",
             destination.display(),
@@ -193,6 +208,223 @@ pub fn ensure_destination_directory(source: &SourceIdentity, dest: &Path) -> Res
 
     let created_path = safe_parent.join(name);
     validate_destination(source, &created_path)
+}
+
+/// A file opened for auxiliary (non-recovery) output — reports, HTML entropy
+/// pages, timelines — after the full destination preflight. The parent
+/// directory was proven separate from the evidence source, the requested path
+/// was rejected if it names the source file itself (including symlink and
+/// hard-link aliases), and the final entry was created without following
+/// symlinks and without replacing anything that already existed.
+pub struct AuxiliaryFile {
+    /// Canonical path of the created file.
+    pub path: PathBuf,
+    /// Open, writable handle to the new (empty) file.
+    pub file: File,
+}
+
+/// A validated auxiliary output directory with an anchored handle, so report
+/// files created inside it cannot be redirected through a changed symlink.
+pub struct AuxiliaryDirectory {
+    path: PathBuf,
+    inner: DestinationDirectory,
+}
+
+impl std::fmt::Debug for AuxiliaryFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuxiliaryFile")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AuxiliaryDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuxiliaryDirectory")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl AuxiliaryDirectory {
+    /// Canonical path of the validated output directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Create one new file below the validated directory. An existing entry is
+    /// never replaced and a symlink is never followed.
+    pub fn create_new_file(&self, relative: &Path) -> Result<AuxiliaryFile> {
+        let mut created = self.inner.create_new_file(relative)?;
+        let file = created.file.take().ok_or_else(|| {
+            Error::Other("new auxiliary file did not contain an open handle".into())
+        })?;
+        Ok(AuxiliaryFile {
+            path: created.path,
+            file,
+        })
+    }
+}
+
+/// Create one auxiliary output file at `path` with evidence-safety checks.
+///
+/// Unlike recovery output this creates at most the file itself (plus missing
+/// parent directories), never overwrites an existing entry, and refuses any
+/// path that resolves to the evidence source file. Missing parents are created
+/// only after their nearest existing ancestor was proven separate from the
+/// source.
+pub fn create_auxiliary_file(source: &SourceIdentity, path: &Path) -> Result<AuxiliaryFile> {
+    let absolute = absolute_path(path)?;
+    reject_source_alias(source, &absolute)?;
+    let parent = absolute.parent().ok_or_else(|| {
+        Error::UnsafeDestination(format!(
+            "output {} has no parent directory",
+            absolute.display()
+        ))
+    })?;
+    let canonical_parent = ensure_destination_directory(source, parent)?;
+    let name = absolute.file_name().ok_or_else(|| {
+        Error::UnsafeDestination(format!(
+            "output {} does not name a file",
+            absolute.display()
+        ))
+    })?;
+    let candidate = canonical_parent.join(name);
+    // Re-check after parent resolution: a symlinked parent must not turn the
+    // output path into an alias of the source file.
+    reject_source_alias(source, &candidate)?;
+    let dir = AuxiliaryDirectory {
+        path: canonical_parent.clone(),
+        inner: DestinationDirectory::open(&canonical_parent)?,
+    };
+    dir.create_new_file(Path::new(name)).map_err(|error| match error {
+        Error::Io { source: io_error, .. }
+            if io_error.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            Error::UnsafeDestination(format!(
+                "output {} already exists; refusing to overwrite it — remove it first or choose a new path",
+                candidate.display()
+            ))
+        }
+        other => other,
+    })
+}
+
+/// Validate an auxiliary output directory (creating missing components only
+/// after proving the nearest existing ancestor separate from the source) and
+/// return an anchored handle for creating report files inside it.
+pub fn open_auxiliary_directory(source: &SourceIdentity, dir: &Path) -> Result<AuxiliaryDirectory> {
+    let canonical = ensure_destination_directory(source, dir)?;
+    Ok(AuxiliaryDirectory {
+        path: canonical.clone(),
+        inner: DestinationDirectory::open(&canonical)?,
+    })
+}
+
+/// Refuse an output path that names the evidence source itself, directly or
+/// through a symlink/hard-link alias.
+fn reject_source_alias(source: &SourceIdentity, out: &Path) -> Result<()> {
+    let source_path = Path::new(&source.path);
+    // Canonical comparison catches symlinks when both paths exist.
+    if let (Ok(out_canon), Ok(source_canon)) =
+        (fs::canonicalize(out), fs::canonicalize(source_path))
+    {
+        if out_canon == source_canon {
+            return Err(source_alias_error(source, out));
+        }
+    }
+    // File-identity comparison catches hard links, which canonicalization
+    // does not reveal.
+    if same_file(out, source_path) {
+        return Err(source_alias_error(source, out));
+    }
+    // The output may not exist yet; compare its nearest existing ancestor plus
+    // the file name so a symlinked parent cannot alias the source either.
+    if fs::metadata(out).is_err() {
+        if let (Some(parent), Some(name)) = (out.parent(), out.file_name()) {
+            if let (Ok(parent_canon), Ok(source_canon)) =
+                (fs::canonicalize(parent), fs::canonicalize(source_path))
+            {
+                if parent_canon.join(name) == source_canon {
+                    return Err(source_alias_error(source, out));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn source_alias_error(source: &SourceIdentity, out: &Path) -> Error {
+    Error::UnsafeDestination(format!(
+        "output {} is the evidence source {} itself (or a link to it); refusing to write",
+        out.display(),
+        source.path
+    ))
+}
+
+/// True when both paths name the same file, following symlinks. Hard links
+/// count as the same file on platforms that can report file identity.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    fn file_identity(path: &Path) -> Option<(u32, u64)> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated; zero desired access requests
+        // metadata only and can never write to the file.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is a valid query handle and `info` is a correctly
+        // sized, aligned buffer for this call.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        // SAFETY: `handle` was returned by CreateFileW above.
+        unsafe {
+            CloseHandle(handle);
+        }
+        (ok != 0).then(|| {
+            (
+                info.dwVolumeSerialNumber,
+                ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+            )
+        })
+    }
+
+    match (file_identity(a), file_identity(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf> {
@@ -399,7 +631,7 @@ impl DestinationDirectory {
 /// Walk a canonical absolute path from its filesystem root, opening each
 /// component without following symlinks/reparse points. This anchors even the
 /// destination's ancestors, instead of following them in one ambient open.
-fn open_canonical_directory(path: &Path) -> Result<(Dir, Vec<Dir>)> {
+pub(crate) fn open_canonical_directory(path: &Path) -> Result<(Dir, Vec<Dir>)> {
     #[cfg(unix)]
     let (mut current, components, mut ancestors) = {
         let root =
@@ -1220,6 +1452,7 @@ pub fn sanitize_filename(name: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     #[test]
     fn traversal_and_specials_are_removed() {
@@ -1596,6 +1829,7 @@ mod tests {
             path: image.to_string_lossy().to_string(),
             device_id: None,
             storage_id: crate::source::storage_id_from_file(&File::open(&image).unwrap()),
+            backing_storage_ids: Vec::new(),
             size: 1,
             fingerprint: "f".repeat(64),
         };
@@ -1627,6 +1861,7 @@ mod tests {
             path: image.to_string_lossy().to_string(),
             device_id: None,
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: 1,
             fingerprint: "f".repeat(64),
         };
@@ -1638,5 +1873,187 @@ mod tests {
             .to_string()
             .contains("no supported storage-volume identifier"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn temp_base(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("relift-aux-{tag}-{}-{serial}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn real_image_identity(path: &Path) -> SourceIdentity {
+        SourceIdentity {
+            kind: SourceKind::Image,
+            path: path.to_string_lossy().to_string(),
+            device_id: None,
+            storage_id: crate::source::storage_id_from_path(path),
+            backing_storage_ids: Vec::new(),
+            size: fs::metadata(path).unwrap().len(),
+            fingerprint: "f".repeat(64),
+        }
+    }
+
+    /// Model a separately mounted evidence volume (test builds only).
+    fn separate_volume_identity() -> SourceIdentity {
+        SourceIdentity {
+            kind: SourceKind::Image,
+            path: "test-volume://aux-evidence.img".into(),
+            device_id: None,
+            storage_id: None,
+            backing_storage_ids: Vec::new(),
+            size: 1,
+            fingerprint: "f".repeat(64),
+        }
+    }
+
+    #[test]
+    fn auxiliary_output_rejects_the_source_path_itself() {
+        let base = temp_base("source-path");
+        let image = base.join("evidence.img");
+        fs::write(&image, b"evidence bytes").unwrap();
+        let identity = real_image_identity(&image);
+
+        let error = create_auxiliary_file(&identity, &image).unwrap_err();
+
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(error.to_string().contains("evidence source"));
+        assert_eq!(fs::read(&image).unwrap(), b"evidence bytes");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auxiliary_output_rejects_symlink_and_hardlink_aliases_of_the_source() {
+        let base = temp_base("aliases");
+        let image = base.join("evidence.img");
+        fs::write(&image, b"evidence bytes").unwrap();
+        let identity = real_image_identity(&image);
+        let link = base.join("link-to-evidence.img");
+        let hard = base.join("hardlink-to-evidence.img");
+        std::os::unix::fs::symlink(&image, &link).unwrap();
+        fs::hard_link(&image, &hard).unwrap();
+
+        for out in [&link, &hard] {
+            let error = create_auxiliary_file(&identity, out).unwrap_err();
+            assert!(matches!(error, Error::UnsafeDestination(_)));
+            assert!(error.to_string().contains("evidence source"));
+        }
+        assert_eq!(fs::read(&image).unwrap(), b"evidence bytes");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auxiliary_output_rejects_a_symlinked_parent_aliasing_the_source() {
+        let base = temp_base("symlink-parent");
+        let image = base.join("evidence.img");
+        fs::write(&image, b"evidence bytes").unwrap();
+        let identity = real_image_identity(&image);
+        let other = base.join("elsewhere");
+        fs::create_dir_all(&other).unwrap();
+        let link_dir = other.join("linkdir");
+        std::os::unix::fs::symlink(&base, &link_dir).unwrap();
+
+        // The output does not exist yet, but its resolved parent plus name is
+        // exactly the source file.
+        let out = link_dir.join("evidence.img");
+        let error = create_auxiliary_file(&identity, &out).unwrap_err();
+
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(error.to_string().contains("evidence source"));
+        assert_eq!(fs::read(&image).unwrap(), b"evidence bytes");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn image_destination_rejects_any_backing_volume_of_a_multi_file_source() {
+        let base = temp_base("backing-volumes");
+        let seg1 = base.join("set.E01");
+        let seg2 = base.join("set.E02");
+        fs::write(&seg1, b"seg1").unwrap();
+        fs::write(&seg2, b"seg2").unwrap();
+        let seg1_volume = crate::source::storage_id_from_path(&seg1).unwrap();
+        let out = base.join("out");
+        fs::create_dir_all(&out).unwrap();
+
+        // Primary volume differs from the destination, but a backing file
+        // (the second segment) is on the destination volume: still rejected.
+        let identity = SourceIdentity {
+            kind: SourceKind::Image,
+            path: seg1.to_string_lossy().to_string(),
+            device_id: None,
+            storage_id: Some("some-other-volume".into()),
+            backing_storage_ids: vec![seg1_volume.clone()],
+            size: 8,
+            fingerprint: "f".repeat(64),
+        };
+        let error = validate_destination(&identity, &out).unwrap_err();
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(error.to_string().contains("same storage volume"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auxiliary_output_rejects_the_image_source_volume() {
+        let base = temp_base("same-volume");
+        let image = base.join("evidence.img");
+        fs::write(&image, b"evidence bytes").unwrap();
+        let identity = real_image_identity(&image);
+        let out = base.join("report.html");
+
+        let error = create_auxiliary_file(&identity, &out).unwrap_err();
+
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(error.to_string().contains("same storage volume"));
+        assert!(!out.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auxiliary_output_creates_a_new_file_and_never_overwrites() {
+        let base = temp_base("no-clobber");
+        let identity = separate_volume_identity();
+        let out = base.join("report.html");
+
+        let mut first = create_auxiliary_file(&identity, &out).unwrap();
+        first.file.write_all(b"report").unwrap();
+        drop(first);
+        assert_eq!(fs::read(&out).unwrap(), b"report");
+
+        let error = create_auxiliary_file(&identity, &out).unwrap_err();
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert!(error.to_string().contains("already exists"));
+        // The existing file was not truncated or replaced.
+        assert_eq!(fs::read(&out).unwrap(), b"report");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auxiliary_directory_creates_files_below_a_validated_root() {
+        let base = temp_base("aux-dir");
+        let identity = separate_volume_identity();
+        let root = base.join("reports");
+
+        let dir = open_auxiliary_directory(&identity, &root).unwrap();
+        assert!(dir.path().ends_with("reports"));
+        let mut artifacts = dir.create_new_file(Path::new("artifacts.json")).unwrap();
+        artifacts.file.write_all(b"{}").unwrap();
+        let mut nested = dir
+            .create_new_file(&Path::new("sub").join("wordlist.txt"))
+            .unwrap();
+        nested.file.write_all(b"words").unwrap();
+
+        assert!(dir.path().join("artifacts.json").exists());
+        assert!(dir.path().join("sub").join("wordlist.txt").exists());
+        let error = dir
+            .create_new_file(Path::new("artifacts.json"))
+            .unwrap_err();
+        assert!(error.to_string().contains("already exists") || matches!(error, Error::Io { .. }));
+        let _ = fs::remove_dir_all(&base);
     }
 }

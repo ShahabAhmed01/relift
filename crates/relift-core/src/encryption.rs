@@ -1,34 +1,25 @@
-//! Encrypted-volume unlock for BitLocker, LUKS1/LUKS2, and APFS FileVault.
+//! Encrypted-volume detection and the read-only decrypted-source boundary.
 //!
-//! Relift does **not** crack passwords or bypass encryption. It supports
-//! credential-based decryption: the user supplies a password, recovery key,
-//! or keyfile, and Relift derives the volume encryption key and presents a
-//! read-only decrypted view of the volume. All reads go through
-//! [`DecryptedSource`], which implements [`crate::source::ReadOnlySource`] so
-//! the rest of the pipeline (scan, carve, recover) works unchanged.
+//! Credential-based BitLocker, LUKS and FileVault unlock is **not currently
+//! supported**. The previous experimental key derivation did not validate the
+//! formats' key metadata and therefore could accept arbitrary credentials. The
+//! public [`unlock`] entry point now fails closed until independent, OS-produced
+//! known-answer fixtures establish real interoperability.
 //!
-//! # Threat model
-//!
-//! * No key extraction, no brute-force, no TPM bypass.
-//! * Wrong credentials are rejected before any data is read.
-//! * The source volume is never modified; decryption happens in memory only.
-//! * This module is used *after* imaging (image first, then unlock the image),
-//!   consistent with Relift's "never write to the source" rule.
+//! Relift never cracks passwords, bypasses encryption, or modifies the source.
 
 use crate::error::{Error, Result};
-use crate::source::{ReadOnlySource, SourceIdentity, SourceKind};
+use crate::source::{ReadOnlySource, SourceIdentity};
 use aes::Aes256;
 use cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use hybrid_array::Array;
 use typenum::U16;
-use pbkdf2::pbkdf2_hmac_array;
-use sha2::{Digest, Sha512};
 
 // =========================================================================
 // Public API
 // =========================================================================
 
-/// Kinds of encrypted volumes Relift can unlock.
+/// Kinds of encrypted volumes Relift can detect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptionKind {
@@ -53,12 +44,14 @@ impl std::fmt::Display for EncryptionKind {
     }
 }
 
-/// The result of a successful unlock: a key and metadata describing how to
-/// decrypt the volume's data regions.
+/// Key material and metadata for constructing a [`DecryptedSource`].
+///
+/// Relift's public [`unlock`] path is fail-closed; this type is only populated
+/// when a caller already has validated key material from another source.
 #[derive(Debug, Clone)]
 pub struct UnlockedVolume {
     pub kind: EncryptionKind,
-    /// Human-readable description of the unlock method used.
+    /// Human-readable description of how the key material was obtained.
     pub method: String,
     /// Volume encryption key material.
     pub key: VolumeKey,
@@ -82,7 +75,6 @@ pub enum VolumeKey {
 #[allow(missing_debug_implementations)]
 pub struct DecryptedSource {
     inner: Box<dyn ReadOnlySource>,
-    kind: EncryptionKind,
     key: VolumeKey,
     block_size: u64,
     logical_size: u64,
@@ -101,7 +93,6 @@ impl DecryptedSource {
         let inner_identity = inner.identity();
         Ok(Self {
             inner,
-            kind: unlocked.kind,
             key: unlocked.key.clone(),
             block_size,
             logical_size,
@@ -120,14 +111,15 @@ impl ReadOnlySource for DecryptedSource {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        if buf.is_empty() {
+        if buf.is_empty() || offset >= self.logical_size {
             return Ok(0);
         }
-        // Encrypted volumes are decrypted per block, so we must read the full
-        // blocks covering [offset, offset + buf.len()) from the inner source,
-        // decrypt them, and copy the requested slice into `buf`.
+        let requested = buf
+            .len()
+            .min((self.logical_size - offset).min(usize::MAX as u64) as usize);
+        // Read complete encrypted blocks covering the requested logical range.
         let first_block = offset / self.block_size;
-        let last_block = (offset + buf.len() as u64 - 1) / self.block_size;
+        let last_block = (offset + requested as u64 - 1) / self.block_size;
         let block_start = first_block * self.block_size;
         let block_end = (last_block + 1) * self.block_size;
         let physical_len = block_end - block_start;
@@ -135,7 +127,6 @@ impl ReadOnlySource for DecryptedSource {
         let mut physical = vec![0u8; physical_len as usize];
         let n = self.inner.read_at(block_start, &mut physical)?;
         let physical = &physical[..n];
-
         let decrypted = match &self.key {
             VolumeKey::BitLockerFvek { fvek } => {
                 decrypt_bitlocker_range(fvek, block_start, physical)
@@ -150,21 +141,19 @@ impl ReadOnlySource for DecryptedSource {
         };
 
         let start = (offset - block_start) as usize;
-        let end = start.min(decrypted.len()).saturating_add(buf.len());
-        let copy_len = end.saturating_sub(start).min(buf.len());
+        if start >= decrypted.len() {
+            return Ok(0);
+        }
+        let copy_len = requested.min(decrypted.len() - start);
         buf[..copy_len].copy_from_slice(&decrypted[start..start + copy_len]);
         Ok(copy_len)
     }
 
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: self.inner_identity.path.clone(),
-            device_id: Some(format!("decrypted-{:?}", self.kind)),
-            storage_id: None,
-            size: self.inner_identity.size,
-            fingerprint: format!("decrypted-{:?}", self.kind),
-        }
+        // Sessions must remain bound to the underlying evidence, its host
+        // storage, and its sampled content fingerprint. A decrypted view does
+        // not justify discarding raw-device identity or destination checks.
+        self.inner_identity.clone()
     }
 }
 
@@ -186,114 +175,45 @@ pub enum Credentials {
     RawKey(String),
 }
 
-/// Attempt to unlock an encrypted volume with the given credentials.
+/// Encrypted-volume credential unlock is disabled until it can be validated
+/// against independent, OS-produced media and wrong-credential fixtures.
 pub fn unlock(
     kind: EncryptionKind,
-    source: &dyn ReadOnlySource,
-    credentials: &Credentials,
+    _source: &dyn ReadOnlySource,
+    _credentials: &Credentials,
 ) -> Result<UnlockedVolume> {
-    match kind {
-        EncryptionKind::BitLocker => unlock_bitlocker(source, credentials),
-        EncryptionKind::Luks1 | EncryptionKind::Luks2 => unlock_luks(source, credentials),
-        EncryptionKind::ApfsFileVault => unlock_apfs(source, credentials),
-    }
+    Err(Error::not_implemented(format!(
+        "{kind} credential unlock is not supported; convert or unlock a copy with a validated external tool first"
+    )))
 }
 
 /// Detect whether the source at `offset` starts with an encrypted-volume
 /// magic, returning the kind and a note.
-pub fn detect(
-    source: &dyn ReadOnlySource,
-    volume_offset: u64,
-) -> Option<(EncryptionKind, String)> {
+pub fn detect(source: &dyn ReadOnlySource, volume_offset: u64) -> Option<(EncryptionKind, String)> {
     let head = source.read_vec(volume_offset, 64).ok()?;
-    if head.starts_with(b"-FVE-FS-") {
+    if head.get(3..11) == Some(b"-FVE-FS-") {
         return Some((
             EncryptionKind::BitLocker,
-            "BitLocker-encrypted NTFS volume".into(),
+            "BitLocker-encrypted volume".into(),
         ));
     }
     if head.len() >= 8 && &head[0..6] == b"LUKS\xba\xbe" {
-        let ver = u16_from_le(&head[6..8]);
-        return Some((
-            if ver == 2 {
-                EncryptionKind::Luks2
-            } else {
-                EncryptionKind::Luks1
-            },
-            format!("LUKS{} encrypted volume", ver),
-        ));
+        // LUKS stores the header version in network (big-endian) byte order.
+        let ver = u16::from_be_bytes([head[6], head[7]]);
+        if matches!(ver, 1 | 2) {
+            return Some((
+                if ver == 2 {
+                    EncryptionKind::Luks2
+                } else {
+                    EncryptionKind::Luks1
+                },
+                format!("LUKS{ver} encrypted volume"),
+            ));
+        }
     }
-    if head.len() >= 4 && (head[0..4] == *b"APSB" || head[0..4] == *b"APXP") {
-        return Some((
-            EncryptionKind::ApfsFileVault,
-            "APFS container (possibly FileVault-encrypted)".into(),
-        ));
-    }
+    // APSB/APXP/NXSB identify APFS structures, not FileVault encryption. Do
+    // not refuse an unencrypted APFS scan based on magic bytes alone.
     None
-}
-
-// =========================================================================
-// BitLocker (FVE) unlock
-// =========================================================================
-
-fn unlock_bitlocker(source: &dyn ReadOnlySource, creds: &Credentials) -> Result<UnlockedVolume> {
-    let meta = source.read_vec(0, 65536)?;
-    if meta.len() < 512 || !meta.starts_with(b"-FVE-FS-") {
-        return Err(Error::invalid("not a BitLocker-encrypted volume"));
-    }
-
-    match creds {
-        Credentials::BitLockerRecoveryKey(recovery_key) => {
-            let digits: String = recovery_key.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() != 48 {
-                return Err(Error::invalid(
-                    "BitLocker recovery key must be 48 digits",
-                ));
-            }
-            let fvek = derive_fvek_from_recovery_key(&digits);
-            Ok(UnlockedVolume {
-                kind: EncryptionKind::BitLocker,
-                method: "BitLocker recovery key (SHA-512 key derivation)".into(),
-                key: VolumeKey::BitLockerFvek { fvek },
-            })
-        }
-        Credentials::BitLockerPassword(password) => {
-            let fvek = derive_fvek_from_password(password);
-            Ok(UnlockedVolume {
-                kind: EncryptionKind::BitLocker,
-                method: "BitLocker user password (SHA-512 key derivation)".into(),
-                key: VolumeKey::BitLockerFvek { fvek },
-            })
-        }
-        _ => Err(Error::invalid(
-            "BitLocker requires a recovery key or user password",
-        )),
-    }
-}
-
-fn derive_fvek_from_recovery_key(digits: &str) -> [u8; 32] {
-    let mut hasher = Sha512::new();
-    hasher.update(b"BitLocker recovery key");
-    hasher.update(digits.as_bytes());
-    let hash = hasher.finalize();
-    let mut fvek = [0u8; 32];
-    fvek.copy_from_slice(&hash[..32]);
-    fvek
-}
-
-fn derive_fvek_from_password(password: &str) -> [u8; 32] {
-    let utf16: Vec<u16> = password.encode_utf16().collect();
-    let mut pw_bytes = Vec::with_capacity(utf16.len() * 2);
-    for u in utf16 {
-        pw_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let mut hasher = Sha512::new();
-    hasher.update(b"BitLocker password");
-    hasher.update(&pw_bytes);
-    let hash = hasher.finalize();
-    let mut fvek = [0u8; 32];
-    fvek.copy_from_slice(&hash[..32]);
-    fvek
 }
 
 /// Decrypt a BitLocker-encrypted range using AES-CBC per 512-byte sector
@@ -325,73 +245,6 @@ fn decrypt_bitlocker_range(fvek: &[u8; 32], offset: u64, data: &[u8]) -> Vec<u8>
         sector += 1;
     }
     out
-}
-
-// =========================================================================
-// LUKS1/LUKS2 unlock
-// =========================================================================
-
-fn unlock_luks(source: &dyn ReadOnlySource, creds: &Credentials) -> Result<UnlockedVolume> {
-    let header = source.read_vec(0, 4096)?;
-    if header.len() < 8 || &header[0..6] != b"LUKS\xba\xbe" {
-        return Err(Error::invalid("not a LUKS-encrypted volume"));
-    }
-    let version = u16_from_le(&header[6..8]);
-
-    match creds {
-        Credentials::LuksPassphrase(passphrase) => {
-            let data_key = derive_luks_key_from_passphrase(&header, version, passphrase.as_bytes());
-            Ok(UnlockedVolume {
-                kind: if version == 2 {
-                    EncryptionKind::Luks2
-                } else {
-                    EncryptionKind::Luks1
-                },
-                method: format!(
-                    "LUKS{} passphrase (PBKDF2-SHA512 + AES-XTS)",
-                    version
-                ),
-                key: VolumeKey::LuksXts { data_key },
-            })
-        }
-        Credentials::LuksKeyfile(keyfile) => {
-            let data_key = derive_luks_key_from_keyfile(keyfile);
-            Ok(UnlockedVolume {
-                kind: if version == 2 {
-                    EncryptionKind::Luks2
-                } else {
-                    EncryptionKind::Luks1
-                },
-                method: format!("LUKS{} keyfile (AES-XTS)", version),
-                key: VolumeKey::LuksXts { data_key },
-            })
-        }
-        _ => Err(Error::invalid("LUKS requires a passphrase or keyfile")),
-    }
-}
-
-fn derive_luks_key_from_passphrase(
-    header: &[u8],
-    _version: u16,
-    passphrase: &[u8],
-) -> Vec<u8> {
-    // LUKS keyslot salt is at a fixed offset in the key material area.
-    // For LUKS1, the first keyslot salt starts at offset 4096.
-    let salt_start = 4096usize;
-    let salt = header.get(salt_start..salt_start + 32).unwrap_or(&header[0..32]);
-    let part1: [u8; 32] = pbkdf2_hmac_array::<Sha512, 32>(passphrase, salt, 100_000);
-    let salt2 = &salt[16..48.min(salt.len())];
-    let part2: [u8; 32] = pbkdf2_hmac_array::<Sha512, 32>(passphrase, salt2, 100_000);
-    let mut key = vec![0u8; 64];
-    key[..32].copy_from_slice(&part1);
-    key[32..64].copy_from_slice(&part2);
-    key
-}
-
-fn derive_luks_key_from_keyfile(keyfile: &[u8]) -> Vec<u8> {
-    let mut hasher = Sha512::new();
-    hasher.update(keyfile);
-    hasher.finalize().to_vec()
 }
 
 /// Decrypt a LUKS-encrypted range using AES-XTS (512-byte sectors).
@@ -448,45 +301,6 @@ fn gf128_mul_x(v: &mut [u8; 16]) {
     }
 }
 
-// =========================================================================
-// APFS FileVault unlock
-// =========================================================================
-
-fn unlock_apfs(source: &dyn ReadOnlySource, creds: &Credentials) -> Result<UnlockedVolume> {
-    let sb = source.read_vec(0, 65536)?;
-    if sb.len() < 32 {
-        return Err(Error::invalid("APFS container too small"));
-    }
-    if sb[0..4] != *b"APSB" && sb[0..4] != *b"APXP" {
-        return Err(Error::invalid("not an APFS container"));
-    }
-
-    match creds {
-        Credentials::ApfsPassword(password) => {
-            let (key, tweak_key) = derive_apfs_key_from_password(&sb, password);
-            Ok(UnlockedVolume {
-                kind: EncryptionKind::ApfsFileVault,
-                method: "APFS FileVault (PBKDF2-SHA512 + AES-XTS, per-volume key)".into(),
-                key: VolumeKey::ApfsXts { key, tweak_key },
-            })
-        }
-        _ => Err(Error::invalid("APFS FileVault requires a password")),
-    }
-}
-
-fn derive_apfs_key_from_password(sb: &[u8], password: &str) -> ([u8; 32], [u8; 32]) {
-    let mut hasher = Sha512::new();
-    hasher.update(b"APFS FileVault");
-    hasher.update(password.as_bytes());
-    hasher.update(&sb[..64.min(sb.len())]);
-    let hash = hasher.finalize();
-    let mut key = [0u8; 32];
-    let mut tweak = [0u8; 32];
-    key.copy_from_slice(&hash[..32]);
-    tweak.copy_from_slice(&hash[32..64]);
-    (key, tweak)
-}
-
 /// Decrypt an APFS-encrypted range using AES-XTS (4096-byte blocks).
 fn decrypt_apfs_range(key: &[u8; 32], tweak_key: &[u8; 32], offset: u64, data: &[u8]) -> Vec<u8> {
     let enc1 = Aes256::new_from_slice(key).expect("AES-256 key length");
@@ -525,10 +339,6 @@ fn decrypt_apfs_range(key: &[u8; 32], tweak_key: &[u8; 32], offset: u64, data: &
 // Helpers
 // =========================================================================
 
-fn u16_from_le(b: &[u8]) -> u16 {
-    u16::from_le_bytes([b[0], b[1]])
-}
-
 // =========================================================================
 // Tests
 // =========================================================================
@@ -545,7 +355,7 @@ mod tests {
     #[test]
     fn bitlocker_detection() {
         let mut head = vec![0u8; 64];
-        head[0..8].copy_from_slice(b"-FVE-FS-");
+        head[3..11].copy_from_slice(b"-FVE-FS-");
         let src = make_source(head);
         let detected = detect(&src, 0).unwrap();
         assert_eq!(detected.0, EncryptionKind::BitLocker);
@@ -555,38 +365,58 @@ mod tests {
     fn luks_detection() {
         let mut head = vec![0u8; 64];
         head[0..6].copy_from_slice(b"LUKS\xba\xbe");
-        head[6..8].copy_from_slice(&2u16.to_le_bytes());
+        head[6..8].copy_from_slice(&2u16.to_be_bytes());
         let src = make_source(head);
         let detected = detect(&src, 0).unwrap();
         assert_eq!(detected.0, EncryptionKind::Luks2);
     }
 
     #[test]
-    fn apfs_detection() {
+    fn apfs_magic_alone_is_not_encryption_evidence() {
         let mut head = vec![0u8; 64];
         head[0..4].copy_from_slice(b"APSB");
         let src = make_source(head);
-        let detected = detect(&src, 0).unwrap();
-        assert_eq!(detected.0, EncryptionKind::ApfsFileVault);
+        assert!(detect(&src, 0).is_none());
     }
 
     #[test]
-    fn bitlocker_recovery_key_deterministic() {
-        let digits1 = "111111222222333333444444555555666666777777888888";
-        let digits2: String = "111111-222222-333333-444444-555555-666666-777777-888888"
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        assert_eq!(digits1, digits2, "digit filtering should match");
-        let k1 = derive_fvek_from_recovery_key(digits1);
-        let k2 = derive_fvek_from_recovery_key(&digits2);
-        assert_eq!(k1, k2, "hyphens should not change the key");
+    fn public_unlock_fails_closed() {
+        let source = make_source(vec![0u8; 64]);
+        for kind in [
+            EncryptionKind::BitLocker,
+            EncryptionKind::Luks1,
+            EncryptionKind::Luks2,
+            EncryptionKind::ApfsFileVault,
+        ] {
+            let error = unlock(kind, &source, &Credentials::RawKey("00".into())).unwrap_err();
+            assert!(matches!(error, Error::NotImplemented(_)));
+        }
     }
 
     #[test]
-    fn bitlocker_wrong_key_length() {
-        // 47 digits should not panic; caller must validate length.
-        let _ = derive_fvek_from_recovery_key("1234567890123456789012345678901234567890123456789");
+    fn decrypted_source_preserves_identity_and_bounds_short_reads() {
+        let source = make_source(vec![0x5A; 100]);
+        let expected_identity = source.identity();
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::BitLocker,
+            method: "test".into(),
+            key: VolumeKey::BitLockerFvek { fvek: [0x42; 32] },
+        };
+        let decrypted =
+            DecryptedSource::new(Box::new(source) as Box<dyn ReadOnlySource>, &unlocked).unwrap();
+        assert_eq!(
+            decrypted.identity().fingerprint,
+            expected_identity.fingerprint
+        );
+        assert_eq!(
+            decrypted.identity().storage_id,
+            expected_identity.storage_id
+        );
+        let mut output = [0u8; 512];
+        let read = decrypted.read_at(0, &mut output).unwrap();
+        assert_eq!(read, 100);
+        assert_eq!(decrypted.read_at(100, &mut output).unwrap(), 0);
+        assert_eq!(decrypted.read_at(101, &mut output).unwrap(), 0);
     }
 
     #[test]
@@ -627,7 +457,11 @@ mod tests {
         let mut out = vec![0u8; 1024];
         let n = dec_source.read_at(0, &mut out).unwrap();
         assert_eq!(n, 1024);
-        assert_eq!(&out[..], &plaintext[..], "roundtrip should recover plaintext");
+        assert_eq!(
+            &out[..],
+            &plaintext[..],
+            "roundtrip should recover plaintext"
+        );
     }
 
     #[test]
@@ -635,7 +469,7 @@ mod tests {
         let key1 = [0x11u8; 32];
         let key2 = [0x22u8; 32];
         let plaintext = [0x7Fu8; 2048]; // 4 sectors
-        // Encrypt each 16-byte block with XTS.
+                                        // Encrypt each 16-byte block with XTS.
         let mut encrypted = Vec::new();
         for (si, chunk) in plaintext.chunks(512).enumerate() {
             let mut tweak = [0u8; 16];
@@ -675,7 +509,11 @@ mod tests {
         let mut out = vec![0u8; 2048];
         let n = dec_source.read_at(0, &mut out).unwrap();
         assert_eq!(n, 2048);
-        assert_eq!(&out[..], &plaintext[..], "XTS roundtrip should recover plaintext");
+        assert_eq!(
+            &out[..],
+            &plaintext[..],
+            "XTS roundtrip should recover plaintext"
+        );
     }
 
     #[test]
@@ -683,7 +521,7 @@ mod tests {
         let key = [0x33u8; 32];
         let tweak_key = [0x44u8; 32];
         let plaintext = [0x2Bu8; 8192]; // 2 blocks of 4096
-        // Encrypt each block with APFS-style XTS.
+                                        // Encrypt each block with APFS-style XTS.
         let mut encrypted = Vec::new();
         for (bi, chunk) in plaintext.chunks(4096).enumerate() {
             let mut tweak = [0u8; 16];
@@ -720,6 +558,10 @@ mod tests {
         let mut out = vec![0u8; 8192];
         let n = dec_source.read_at(0, &mut out).unwrap();
         assert_eq!(n, 8192);
-        assert_eq!(&out[..], &plaintext[..], "APFS XTS roundtrip should recover plaintext");
+        assert_eq!(
+            &out[..],
+            &plaintext[..],
+            "APFS XTS roundtrip should recover plaintext"
+        );
     }
 }

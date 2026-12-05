@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Root-free tests for the operating-system recovery lab helpers."""
+
+import hashlib
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+import zipfile
+
+MODULE_PATH = Path(__file__).with_name("realfs_bakeoff.py")
+SPEC = importlib.util.spec_from_file_location("realfs_bakeoff", MODULE_PATH)
+lab = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(lab)
+
+
+class CorpusTests(unittest.TestCase):
+    def test_corpus_hashes_and_containers_are_independent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            records = lab.make_corpus(Path(directory), False, 42)
+            self.assertGreater(len(records), 8)
+            self.assertEqual(sum(1 for record in records if not record["deleted"]), 1)
+            for record in records:
+                payload = (Path(directory) / "originals" / record["path"]).read_bytes()
+                self.assertEqual(len(payload), record["size"])
+                self.assertEqual(hashlib.sha256(payload).hexdigest(), record["sha256"])
+            with zipfile.ZipFile(Path(directory) / "originals/archives/package.zip") as archive:
+                self.assertIsNone(archive.testzip())
+            self.assertTrue((Path(directory) / "originals/media/pixel.png").read_bytes().startswith(b"\x89PNG"))
+            self.assertTrue((Path(directory) / "originals/documents/report.pdf").read_bytes().startswith(b"%PDF-"))
+
+
+class ScoreTests(unittest.TestCase):
+    def setUp(self):
+        self.records = [
+            {"path": "deleted/a.bin", "sha256": "a" * 64, "deleted": True},
+            {"path": "deleted/b.bin", "sha256": "b" * 64, "deleted": True},
+            {"path": "live/keep.bin", "sha256": "c" * 64, "deleted": False},
+        ]
+
+    def test_exact_duplicate_live_unexpected_and_missing_are_separate(self):
+        outputs = [
+            {"path": "carved/one.bin", "sha256": "a" * 64},
+            {"path": "carved/duplicate.bin", "sha256": "a" * 64},
+            {"path": "live/keep.bin", "sha256": "c" * 64},
+            {"path": "unexpected.bin", "sha256": "d" * 64},
+        ]
+        result = lab.score_recovery(self.records, outputs)
+        self.assertEqual(result["byte_exact"], 1)
+        self.assertEqual(result["missing"], ["deleted/b.bin"])
+        self.assertEqual(result["duplicate_outputs"], 1)
+        self.assertEqual(result["known_live_outputs"], 1)
+        self.assertEqual(result["unexpected_outputs"], 1)
+        self.assertEqual(result["byte_exact_recall"], 0.5)
+        self.assertEqual(result["ground_truth_output_precision"], 1 / 3)
+
+    def test_original_path_is_not_required_for_exact_content(self):
+        outputs = [{"path": "recup_dir.1/f0001.bin", "sha256": "a" * 64},
+                   {"path": "deleted/b.bin", "sha256": "b" * 64}]
+        result = lab.score_recovery(self.records, outputs)
+        self.assertEqual(result["byte_exact"], 2)
+        self.assertEqual(result["path_preserved"], 1)
+        self.assertEqual(result["byte_exact_recall"], 1.0)
+
+    def test_empty_expected_set_has_null_rate_not_division_error(self):
+        result = lab.score_recovery([self.records[2]], [])
+        self.assertIsNone(result["byte_exact_recall"])
+
+
+if __name__ == "__main__":
+    unittest.main()

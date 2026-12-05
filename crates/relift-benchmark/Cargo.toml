@@ -14,16 +14,14 @@ relift-core = { path = "../relift-core" }
 relift-testkit = { path = "../relift-testkit" }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 clap = { workspace = true, features = ["derive"] }
-tempfile = "3"
 walkdir.workspace = true
-rayon.workspace = true
 csv.workspace = true
 prettytable-rs.workspace = true
-chrono.workspace = true
-hex.workspace = true
+jiff = { version = "0.2", features = ["serde"] }
 
 [dev-dependencies]
-insta = { version = "1", features = ["json"] }
-proptest = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

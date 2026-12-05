@@ -21,3 +21,6 @@ criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3"
 memchr = { workspace = true }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

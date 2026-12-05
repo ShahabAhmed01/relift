@@ -1,4 +1,9 @@
-# Relift S-Tier Progress Report
+# Historical S-Tier Progress Report (superseded)
+
+> **Historical aspirational report.** “S-tier” is not a verified ranking. Format
+> counts, test totals, Ex01 support, and encryption status below are stale or
+> contradicted by current code. Do not cite this document as capability evidence;
+> use `docs/src/support-matrix.md` and `docs/src/VERIFICATION.md` instead.
 
 ## Executive Summary
 

@@ -1,21 +1,27 @@
 # Test Results — Relift
 
-## Current audit run (2026-11-30)
+## Current audit run (2026-12-05)
 
-Command: `cargo test --workspace --all-targets` (working tree with carver, recovery-cancellation, and GUI responsiveness fixes)
+Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64, Rust stable 1.100.0 MSVC; working tree with the Btrfs on-disk layout and bounds fixes, the carver quadratic-scan fix, and the benchmark scoring fixes)
 
 | Crate | Target | Result | Count |
 |-------|--------|--------|-------|
-| relift-core | lib tests, including end-to-end fixtures | PASS | 131 |
-| relift-cli | lib unit tests | PASS | 18 |
-| relift-cli | contract integration | PASS | 5 |
+| relift-core | lib tests, including end-to-end fixtures | PASS | 325 |
+| relift-cli | lib unit tests | PASS | 25 |
+| relift-cli | contract integration | PASS | 17 |
 | relift-cli | MCP stdio integration | PASS | 3 |
 | relift-gui | lib unit tests | PASS | 6 |
 | relift-gui | main binary | PASS | 0 |
-| relift-testkit | lib unit tests | PASS | 2 |
-| relift-bench | main binary | PASS | 0 |
+| relift-testkit | lib unit tests | PASS | 6 |
+| relift-benchmark | lib unit tests | PASS | 17 |
+| relift-benchmark | main binary | PASS | 0 |
+| relift-bench | main binary (criterion smoke) | PASS | 0 |
 
-**Total: 165 tests passed, 0 failed, 0 ignored.** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo doc --workspace --no-deps` also passed. Pagination tests cover global search/filter/sort, cursor navigation, invalid cursors, and a 250-row backend cap; selection tests cover streamed global rules, manual additions, and exclusions. Regression tests cover moved image paths, raw-device identity mismatch, and refusal to create session, report, imaging, or recovery output on the image source volume. The GUI recovery preflight also refuses a destination on the currently opened image volume before creating output directories. Image source volume identity and sampled fingerprint are captured from the opened read-only handle, and older session JSON remains readable. Imaging tests also cover resume after interruption with a torn map tail, changed-source refusal, unsampled source-prefix changes, modified partial-prefix refusal, hard-link alias refusals for the source and output files, and finishing the manifest after an interrupted final rename. Synthetic workflows use a test-only source adapter to model separate volumes; the real same-volume resolver is exercised on host paths. The fixtures remain synthetic; this run does not validate recovery accuracy on real media. New carver regression tests cover single-pass shared-signature resolution (DOCX not masked by ZIP, RIFF WAVE/WebP/AVI classified separately, HEIC not masked by MP4), carve-format selection, and format-name validation; a recovery test covers mid-file cancellation leaving partial (not failed) output; a GUI test covers the cancel-slot concurrency guard.
+**Total: 399 tests passed, 0 failed, 0 ignored.** The relift-core suite finished in 30.45 s. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo doc --workspace --no-deps --locked` also passed on the same tree.
+
+New in this run: the Btrfs parser now uses the real on-disk layout (101-byte tree headers, 25-byte items, 33-byte key pointers, 160-byte inode items, 30-byte directory-item prefixes) with checked arithmetic and deterministic tree fixtures for leaf parsing, internal-pointer traversal, and crafted overflow inputs. The carver no longer registers all-zero signatures for UFS/E57; those formats now carry real signatures (UFS superblock magic at `0x55C`, E57 `ASTM-E57` header) with validators, MPEG-TS gained a cheap precheck that rejects isolated `0x47` bytes, and a zero-filled 1 MiB image produces zero signature hits. Before this fix, a full-format carve of the 35 MiB synthetic FAT32 fixture took 159.9 s in a debug build; after the fix it takes 2.38 s, and `scan::tests::resume_after_cancelled_carve_matches_uninterrupted_scan` dropped from >900 s to 8.85 s.
+
+Pagination tests cover global search/filter/sort, cursor navigation, invalid cursors, and a 250-row backend cap; selection tests cover streamed global rules, manual additions, and exclusions. Regression tests cover moved image paths, raw-device identity mismatch, and refusal to create session, report, imaging, or recovery output on the image source volume. The GUI recovery preflight also refuses a destination on the currently opened image volume before creating output directories. Image source volume identity and sampled fingerprint are captured from the opened read-only handle, and older session JSON remains readable. Imaging tests also cover resume after interruption with a torn map tail, changed-source refusal, unsampled source-prefix changes, modified partial-prefix refusal, hard-link alias refusals for the source and output files, and finishing the manifest after an interrupted final rename. Synthetic workflows use a test-only source adapter to model separate volumes; the real same-volume resolver is exercised on host paths. The fixtures remain synthetic; this run does not validate recovery accuracy on real media. New carver regression tests cover single-pass shared-signature resolution (DOCX not masked by ZIP, RIFF WAVE/WebP/AVI classified separately, HEIC not masked by MP4), carve-format selection, format-name validation, zero-filled input, UFS/E57 structure, and MPEG-TS noise rejection; a recovery test covers mid-file cancellation leaving partial (not failed) output; a GUI test covers the cancel-slot concurrency guard.
 
 `npm run check` and `npm run build` passed. `npm run tauri build` produced Windows x64 MSI and NSIS installers; they were built but not installed.
 

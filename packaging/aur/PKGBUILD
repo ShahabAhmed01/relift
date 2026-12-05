@@ -1,6 +1,6 @@
 # Maintainer: Shahab Ahmed <shahabahmed01@users.noreply.github.com>
 pkgname=relift
-pkgver=0.1.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Free, open-source data recovery for Windows, macOS, and Linux"
 arch=('x86_64' 'aarch64')

@@ -13,7 +13,7 @@
 //!
 //! When ext4 deletes a file it zeroes the inode's extent tree, but the jbd2
 //! journal (inode 8) usually still holds an older copy of the inode-table
-//! block that contains the intact extents. [`ExtScan`] walks the journal's
+//! block that contains the intact extents. `ExtScan` walks the journal's
 //! descriptor/data blocks and uses those older inode copies to rebuild the
 //! extent map of deleted inodes whose live extent tree is gone — the same
 //! technique as extundelete/ext4magic. Not implemented: ext4 inline-data
@@ -281,7 +281,7 @@ impl ExtBoot {
             format!("{:#010x}", self.feature_compat),
         );
         FsInfo {
-            kind: FsKind::Ext4,
+            kind: self.kind(),
             label: self.volume_name.clone(),
             cluster_size: Some(self.block_size),
             details,
@@ -703,8 +703,11 @@ impl<'a> ExtScan<'a> {
             }
             let take = seg_len.min(size - logical) as usize;
             match segment {
-                Segment::Data { offset, length } => {
-                    let take = take.min(length.saturating_sub(logical) as usize);
+                Segment::Data { offset, .. } => {
+                    // `logical` is the absolute position in the file, not a
+                    // position within this segment. Applying it to `length`
+                    // used to suppress every data segment that followed a
+                    // hole, leaving the sparse tail zeroed instead of read.
                     self.src
                         .read_exact_at(*offset, &mut out[filled..filled + take])?;
                 }
@@ -1367,7 +1370,7 @@ impl<'a> ExtScan<'a> {
             self.alloc_bitmap = allocation_bitmap(self.src, self.volume)
                 .ok()
                 .flatten()
-                .map(|(bits, _)| bits);
+                .map(|(bits, _, _)| bits);
         }
         let block_size = self.boot.block_size.max(1);
         let volume_offset = self.volume.offset;
@@ -1582,13 +1585,22 @@ impl<'a> ExtScan<'a> {
     }
 }
 
+fn block_bitmap_block(desc: &[u8]) -> u64 {
+    u32_le(desc, 0).unwrap_or(0) as u64
+        | (if desc.len() >= 36 {
+            (u32_le(desc, 32).unwrap_or(0) as u64) << 32
+        } else {
+            0
+        })
+}
+
 /// Build an allocation bitmap for an ext2/3/4 volume from the group-descriptor
 /// block bitmaps. Bit `i` (block `i`) is 1 when the block is allocated, 0 when
 /// free.
 pub fn allocation_bitmap(
     src: &dyn ReadOnlySource,
     volume: &VolumeRef,
-) -> Result<Option<(Vec<u8>, u64)>> {
+) -> Result<Option<(Vec<u8>, u64, u64)>> {
     let boot = ExtBoot::parse(src, volume)?;
     let block_count = boot.blocks_count as usize;
     let mut bitmap = vec![0u8; block_count.div_ceil(8)];
@@ -1602,7 +1614,7 @@ pub fn allocation_bitmap(
     for group in 0..boot.group_count as usize {
         let at = group * boot.desc_size as usize;
         let desc = &table[at..at + boot.desc_size as usize];
-        let block_bitmap = u32_le(desc, 0).unwrap_or(0) as u64;
+        let block_bitmap = block_bitmap_block(desc);
         if block_bitmap == 0 || block_bitmap >= boot.blocks_count {
             continue;
         }
@@ -1633,7 +1645,7 @@ pub fn allocation_bitmap(
             }
         }
     }
-    Ok(Some((bitmap, boot.block_size)))
+    Ok(Some((bitmap, boot.block_size, volume.offset)))
 }
 
 /// Identify an ext2/3/4 volume.

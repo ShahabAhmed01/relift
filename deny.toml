@@ -9,6 +9,10 @@ ignore = [
     # Linux GTK stack (Tauri). It is unmaintained, not vulnerable; the advisory
     # has no fixed release and no runtime exposure in Relift itself.
     "RUSTSEC-2024-0370",
+    # `chrono` is unmaintained, not known-vulnerable. Relift's benchmark uses
+    # Jiff directly; the remaining path is `evtx -> winstructs`, which has no
+    # maintained compatible replacement yet. Review on every dependency update.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

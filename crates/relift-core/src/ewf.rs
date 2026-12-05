@@ -26,8 +26,9 @@ use std::sync::{Arc, Mutex};
 use flate2::read::ZlibDecoder;
 
 use crate::error::{Error, Result};
-use crate::hash::hash_bytes;
-use crate::source::{hex, FileSource, ReadOnlySource, SourceIdentity, SourceKind};
+use crate::source::{
+    derive_virtual_fingerprint, hex, FileSource, ReadOnlySource, SourceIdentity, SourceKind,
+};
 use crate::util::{u16_le, u32_le, u64_le};
 
 use crate::virtual_disk::{VirtualDiskFormat, VirtualDiskInfo, VirtualDiskReader};
@@ -302,24 +303,6 @@ impl EwfReader {
 
         let physical_size = opened.iter().map(|s| s.file.len()).sum::<u64>();
         let compressed_chunks = chunks.iter().filter(|c| c.compressed).count();
-        let media_id = md5.clone().or_else(|| sha1.clone()).unwrap_or_else(|| {
-            let mut seed = String::new();
-            for segment in &opened {
-                let identity = segment.file.identity();
-                seed.push_str(&identity.fingerprint);
-                seed.push(':');
-                seed.push_str(&identity.size.to_string());
-                seed.push(';');
-            }
-            seed.push_str(&chunks.len().to_string());
-            hash_bytes(seed.as_bytes())
-        });
-        let fingerprint = format!(
-            "ewf:{}:{}chunks:{}segments",
-            media_id,
-            chunks.len(),
-            opened.len()
-        );
 
         let mut description = format!(
             "EWF/E01 forensic image ({}) with {} segment(s), {} chunks of {} bytes ({} compressed)",
@@ -351,7 +334,7 @@ impl EwfReader {
             is_encrypted: false,
         };
 
-        Ok(Self {
+        let mut reader = Self {
             segments: opened.into_iter().map(|s| s.file).collect(),
             paths,
             chunks,
@@ -360,9 +343,16 @@ impl EwfReader {
             sector_size: volume.sector_size,
             info,
             warnings,
-            fingerprint,
+            fingerprint: String::new(),
             cache: Mutex::new(ChunkCache::new()),
-        })
+        };
+        // The acquisition-time media hash (kept in the description) proves
+        // what was acquired, not that the segment bytes on disk are still
+        // those bytes. The identity fingerprint is therefore sampled from the
+        // decoded media through this reader, like every other virtual format,
+        // and read failures fail identity creation instead of degrading it.
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "ewf")?;
+        Ok(reader)
     }
 
     /// Paths of every segment file in the set, in order.
@@ -471,15 +461,27 @@ impl ReadOnlySource for EwfReader {
     }
 
     fn identity(&self) -> SourceIdentity {
-        let storage_id = self
-            .segments
-            .first()
-            .and_then(|segment| segment.identity().storage_id);
+        // Every segment file contributes its real storage volume: a
+        // multi-segment set can span several volumes and output must be
+        // rejected on any of them.
+        let mut storage_id = None;
+        let mut backing_storage_ids = Vec::new();
+        for segment in &self.segments {
+            if let Some(id) = segment.identity().storage_id {
+                if storage_id.is_none() {
+                    storage_id = Some(id.clone());
+                }
+                if !backing_storage_ids.contains(&id) {
+                    backing_storage_ids.push(id);
+                }
+            }
+        }
         SourceIdentity {
             kind: SourceKind::Image,
             path: self.paths[0].to_string_lossy().into_owned(),
             device_id: None,
             storage_id,
+            backing_storage_ids,
             size: self.virtual_size,
             fingerprint: self.fingerprint.clone(),
         }
@@ -1156,6 +1158,43 @@ mod tests {
             step = (step * 7 + 11) % 60_000 + 1;
         }
         assert_eq!(read, media);
+    }
+
+    #[test]
+    fn identity_fingerprint_tracks_decoded_media_not_the_stored_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = test_media(3 * CHUNK);
+        let segments = build_segments(&media, 2, false);
+        let path = write_segments(dir.path(), &segments);
+        let reader = EwfReader::open(&path).unwrap();
+        let first = reader.identity();
+
+        // All segment files live on the temp volume here, so the backing list
+        // is the deduplicated set of real segment volume IDs.
+        assert!(!first.backing_storage_ids.is_empty());
+        assert!(first
+            .backing_storage_ids
+            .contains(&first.storage_id.clone().unwrap()));
+
+        // Overwrite the same segment paths with different decoded content and
+        // identical sizes. The stored media hash section is unchanged (the
+        // builder writes a constant), so an identity based on that hash would
+        // not notice; the content-derived fingerprint must change.
+        let mut media2 = media.clone();
+        media2[100] ^= 0xFF;
+        media2[CHUNK + 7] ^= 0xFF;
+        let segments2 = build_segments(&media2, 2, false);
+        assert_eq!(segments2.len(), segments.len());
+        let path2 = write_segments(dir.path(), &segments2);
+        let reader2 = EwfReader::open(&path2).unwrap();
+        let second = reader2.identity();
+
+        assert_eq!(first.size, second.size);
+        assert_ne!(first.fingerprint, second.fingerprint);
+        assert!(matches!(
+            crate::source::ensure_same_source(&first, &second),
+            Err(crate::error::Error::SourceMismatch(_))
+        ));
     }
 
     #[test]

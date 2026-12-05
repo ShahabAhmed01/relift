@@ -13,10 +13,14 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+#[cfg(test)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_std::fs::{Dir, OpenOptions as CapabilityOpenOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -73,11 +77,24 @@ pub struct SessionOptions {
     /// Maximum decompressed bytes read from one container when recursing.
     #[serde(default = "default_embed_max_bytes")]
     pub embed_max_bytes: u64,
+    /// Whether carving was restricted to unallocated data-heap blocks.
+    #[serde(default)]
+    pub unallocated: bool,
+    /// Whether ext3/ext4 journal recovery was enabled.
+    #[serde(default = "default_journal_enabled")]
+    pub journal: bool,
+    /// Custom carver definitions required to reproduce the scan on resume.
+    #[serde(default)]
+    pub custom_carvers: Option<Vec<crate::carve::CustomCarver>>,
 }
 
 /// Default budget for one decompressed container entry (32 MiB).
 pub fn default_embed_max_bytes() -> u64 {
     32 * 1024 * 1024
+}
+
+fn default_journal_enabled() -> bool {
+    true
 }
 
 impl Default for SessionOptions {
@@ -93,6 +110,9 @@ impl Default for SessionOptions {
             jobs: 1,
             recursive_depth: 0,
             embed_max_bytes: default_embed_max_bytes(),
+            unallocated: false,
+            journal: true,
+            custom_carvers: None,
         }
     }
 }
@@ -239,6 +259,7 @@ impl SessionHeader {
 
 pub struct Session {
     dir: PathBuf,
+    dir_handle: SessionDirectory,
     header: SessionHeader,
     candidates: BufWriter<File>,
     next_id: u64,
@@ -288,6 +309,7 @@ impl Session {
                 .map_err(|e| Error::Session(format!("create {}: {e}", dir.display())))?;
         }
 
+        let dir_handle = open_session_dir(&dir)?;
         let created = now_iso();
         let session_id = make_session_id(&created, &source.path);
         let header = SessionHeader {
@@ -309,88 +331,12 @@ impl Session {
             warnings: Vec::new(),
             error: None,
         };
-        let candidates_path = dir.join(CANDIDATES_FILE);
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&candidates_path)
-            .map_err(|e| Error::Session(format!("create {}: {e}", candidates_path.display())))?;
+        let mut options = CapabilityOpenOptions::new();
+        options.create_new(true).write(true);
+        let file = open_session_file(&dir_handle, &dir, CANDIDATES_FILE, options)?;
         let session = Self {
             dir,
-            header,
-            candidates: BufWriter::new(file),
-            next_id: 1,
-            since_flush: 0,
-        };
-        session.write_readme()?;
-        session.save_header()?;
-        Ok(session)
-    }
-
-    /// Create a session without destination safety checks.
-    ///
-    /// # Safety
-    ///
-    /// This bypasses the check that ensures the session directory is on a different
-    /// storage volume from the source. **Only use for testing/benchmarking on
-    /// synthetic images.** Using this with real evidence violates Relift's safety
-    /// guarantees and risks overwriting source data.
-    pub fn create_unsafe(
-        dir: impl AsRef<Path>,
-        source: SourceIdentity,
-        options: SessionOptions,
-    ) -> Result<Self> {
-        let dir = dir.as_ref();
-        if dir.exists() {
-            let meta = fs::metadata(dir).map_err(|e| Error::Session(e.to_string()))?;
-            if !meta.is_dir() {
-                return Err(Error::Session(format!(
-                    "{} exists and is not a directory",
-                    dir.display()
-                )));
-            }
-            let mut entries = fs::read_dir(dir)
-                .map_err(|e| Error::Session(format!("{}: {e}", dir.display())))?;
-            if entries.next().is_some() {
-                return Err(Error::Session(format!(
-                    "{} is not empty; choose a new session directory",
-                    dir.display()
-                )));
-            }
-        } else {
-            fs::create_dir_all(dir)
-                .map_err(|e| Error::Session(format!("create {}: {e}", dir.display())))?;
-        }
-
-        let created = now_iso();
-        let session_id = make_session_id(&created, &source.path);
-        let header = SessionHeader {
-            schema: SCHEMA_VERSION,
-            tool: "relift".to_string(),
-            tool_version: VERSION.to_string(),
-            session_id,
-            created,
-            finished: None,
-            status: SessionStatus::Scanning,
-            source,
-            options,
-            checkpoint: Some(ScanCheckpoint::default()),
-            partition_table: None,
-            filesystems: Vec::new(),
-            summary: SessionSummary::default(),
-            destination: None,
-            recovery: None,
-            warnings: Vec::new(),
-            error: None,
-        };
-        let candidates_path = dir.join(CANDIDATES_FILE);
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&candidates_path)
-            .map_err(|e| Error::Session(format!("create {}: {e}", candidates_path.display())))?;
-        let session = Self {
-            dir: dir.to_path_buf(),
+            dir_handle,
             header,
             candidates: BufWriter::new(file),
             next_id: 1,
@@ -422,11 +368,14 @@ impl Session {
                 "session has no scan checkpoint; start a new scan instead of resuming".into(),
             )
         })?;
+        let dir_handle = open_session_dir(&dir)?;
         let candidates_path = dir.join(CANDIDATES_FILE);
-        let file = OpenOptions::new()
-            .write(true)
-            .open(&candidates_path)
-            .map_err(|e| Error::Session(format!("open {}: {e}", candidates_path.display())))?;
+        // Keep one no-follow handle through truncation, validation, and append.
+        // Reopening by path would allow a tampered session to swap the file
+        // between those steps.
+        let mut options = CapabilityOpenOptions::new();
+        options.read(true).write(true);
+        let mut file = open_session_file(&dir_handle, &dir, CANDIDATES_FILE, options)?;
         let actual = file
             .metadata()
             .map_err(|e| Error::Session(format!("stat {}: {e}", candidates_path.display())))?
@@ -445,9 +394,11 @@ impl Session {
             file.sync_all()
                 .map_err(|e| Error::Session(format!("sync {}: {e}", candidates_path.display())))?;
         }
-        drop(file);
 
-        let mut reader = CandidateReader::open(&dir)?;
+        let read_handle = file
+            .try_clone()
+            .map_err(|e| Error::Session(format!("clone {}: {e}", candidates_path.display())))?;
+        let mut reader = CandidateReader::from_file(read_handle);
         let mut summary = SessionSummary::default();
         let mut max_id = 0u64;
         while let Some(candidate) = reader.next_candidate() {
@@ -456,13 +407,12 @@ impl Session {
             summary.observe(&candidate);
         }
         header.summary = summary;
+        file.seek(SeekFrom::End(0))
+            .map_err(|e| Error::Session(format!("seek {}: {e}", candidates_path.display())))?;
 
-        let file = OpenOptions::new()
-            .append(true)
-            .open(&candidates_path)
-            .map_err(|e| Error::Session(format!("open {}: {e}", candidates_path.display())))?;
         Ok(Self {
             dir,
+            dir_handle,
             header,
             candidates: BufWriter::new(file),
             next_id: max_id.saturating_add(1),
@@ -515,7 +465,10 @@ impl Session {
             version = VERSION,
             schema = SCHEMA_VERSION,
         );
-        fs::write(self.dir.join(README_FILE), text)
+        let mut options = CapabilityOpenOptions::new();
+        options.create_new(true).write(true);
+        let mut file = open_session_file(&self.dir_handle, &self.dir, README_FILE, options)?;
+        file.write_all(text.as_bytes())
             .map_err(|e| Error::Session(format!("write README: {e}")))
     }
 
@@ -543,25 +496,18 @@ impl Session {
 
     /// Save the header atomically (write a temp file, then replace).
     pub fn save_header(&self) -> Result<()> {
-        save_header_to(&self.dir, &self.header)
+        save_header_in(&self.dir_handle, &self.dir, &self.header)
     }
 
     pub fn finish(&mut self, status: SessionStatus) -> Result<()> {
-        eprintln!("DEBUG Session::finish: flushing candidates");
         self.flush()?;
-        eprintln!("DEBUG Session::finish: flushed");
-        let file = self.candidates.get_ref();
-        let meta = file.metadata()?;
-        eprintln!("DEBUG Session::finish: file size after flush = {}", meta.len());
-        file.sync_all()?;
-        eprintln!("DEBUG Session::finish: synced");
-        let meta = file.metadata()?;
-        eprintln!("DEBUG Session::finish: file size after sync = {}", meta.len());
+        self.candidates
+            .get_ref()
+            .sync_all()
+            .map_err(|e| Error::Session(format!("sync candidates: {e}")))?;
         self.header.status = status;
         self.header.finished = Some(now_iso());
-        self.save_header()?;
-        eprintln!("DEBUG Session::finish: done");
-        Ok(())
+        self.save_header()
     }
 
     pub fn fail(&mut self, message: impl Into<String>) -> Result<()> {
@@ -572,7 +518,7 @@ impl Session {
     }
 
     pub fn append_recovery<T: Serialize>(&self, value: &T) -> Result<()> {
-        append_json_line(&self.dir, RECOVERED_FILE, value)
+        append_json_line_in(&self.dir_handle, &self.dir, RECOVERED_FILE, value)
     }
 }
 
@@ -596,60 +542,231 @@ impl crate::fs::CandidateSink for Session {
     }
 }
 
+const SESSION_TEMP_FILE: &str = "session.json.tmp";
+
+/// An open session root and its pinned ancestors. Keeping the ancestor handles
+/// is required on Windows before using a path-based atomic replacement API.
+struct SessionDirectory {
+    handle: Dir,
+    _ancestors: Vec<Dir>,
+}
+
+impl std::ops::Deref for SessionDirectory {
+    type Target = Dir;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+
+fn open_session_dir(dir: &Path) -> Result<SessionDirectory> {
+    let canonical = fs::canonicalize(dir).map_err(|e| {
+        Error::Session(format!(
+            "canonicalize session directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    let (handle, ancestors) = crate::safety::open_canonical_directory(&canonical).map_err(|e| {
+        Error::Session(format!(
+            "open session directory {} without following symlinks: {e}",
+            canonical.display()
+        ))
+    })?;
+    Ok(SessionDirectory {
+        handle,
+        _ancestors: ancestors,
+    })
+}
+
+/// Open one regular file directly below an open session directory. The
+/// no-follow and nonblocking flags are applied to every session open so a
+/// tampered symlink, FIFO, device, or directory cannot redirect or stall I/O.
+fn open_session_file(
+    dir_handle: &Dir,
+    dir: &Path,
+    name: &str,
+    mut options: CapabilityOpenOptions,
+) -> Result<File> {
+    let mut components = Path::new(name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(Error::Session(format!(
+            "invalid session filename {name:?}; expected one path component"
+        )));
+    }
+    let path = dir.join(name);
+    match dir_handle.symlink_metadata(name) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(Error::Session(format!(
+                "{} is not a regular file; refusing to open it",
+                path.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::Session(format!("inspect {}: {e}", path.display()))),
+    }
+    options.follow(FollowSymlinks::No).nonblock(true);
+    let file = dir_handle
+        .open_with(name, &options)
+        .map_err(|e| Error::Session(format!("open {}: {e}", path.display())))?
+        .into_std();
+    if !file
+        .metadata()
+        .map_err(|e| Error::Session(format!("stat {}: {e}", path.display())))?
+        .is_file()
+    {
+        return Err(Error::Session(format!(
+            "{} is not a regular file; refusing to use it",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
 /// Save a header into an existing session directory, replacing `session.json`
 /// atomically. Used by the recovery pass, which is not a `Session` writer.
 pub fn save_header_to(dir: &Path, header: &SessionHeader) -> Result<()> {
-    let json = serde_json::to_vec_pretty(header)?;
-    let path = dir.join(SESSION_FILE);
-    let tmp = dir.join(format!("{SESSION_FILE}.tmp"));
-    {
-        let mut f = File::create(&tmp)
-            .map_err(|e| Error::Session(format!("create {}: {e}", tmp.display())))?;
-        f.write_all(&json)
-            .map_err(|e| Error::Session(format!("write {}: {e}", tmp.display())))?;
-        f.write_all(b"\n")
-            .map_err(|e| Error::Session(format!("write {}: {e}", tmp.display())))?;
-        f.sync_all()
-            .map_err(|e| Error::Session(format!("sync {}: {e}", tmp.display())))?;
-    }
-    replace_file(&tmp, &path)
+    let dir_handle = open_session_dir(dir)?;
+    save_header_in(&dir_handle, dir, header)
 }
 
-fn replace_file(tmp: &Path, path: &Path) -> Result<()> {
-    match fs::rename(tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) if path.exists() => {
-            fs::remove_file(path)
-                .map_err(|e| Error::Session(format!("replace {}: {e}", path.display())))?;
-            fs::rename(tmp, path)
-                .map_err(|e| Error::Session(format!("replace {}: {e}", path.display())))
+fn save_header_in(dir_handle: &Dir, dir: &Path, header: &SessionHeader) -> Result<()> {
+    let json = serde_json::to_vec_pretty(header)?;
+    let tmp_path = dir.join(SESSION_TEMP_FILE);
+    // A crash may leave a regular temporary file. Unlink that entry without
+    // truncating its inode (it could be a hard link), but refuse symlinks and
+    // every other non-regular entry. Atomic no-clobber creation handles races.
+    match dir_handle.symlink_metadata(SESSION_TEMP_FILE) {
+        Ok(metadata) if metadata.is_file() => {
+            dir_handle
+                .remove_file(SESSION_TEMP_FILE)
+                .map_err(|e| Error::Session(format!("remove stale {}: {e}", tmp_path.display())))?;
         }
-        Err(e) => Err(Error::Session(format!(
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Error::Session(format!(
+                "inspect {}: {e}",
+                tmp_path.display()
+            )))
+        }
+    }
+    let mut options = CapabilityOpenOptions::new();
+    options.create_new(true).write(true);
+    {
+        let mut file = open_session_file(dir_handle, dir, SESSION_TEMP_FILE, options)?;
+        file.write_all(&json)
+            .map_err(|e| Error::Session(format!("write {}: {e}", tmp_path.display())))?;
+        file.write_all(b"\n")
+            .map_err(|e| Error::Session(format!("write {}: {e}", tmp_path.display())))?;
+        file.sync_all()
+            .map_err(|e| Error::Session(format!("sync {}: {e}", tmp_path.display())))?;
+    }
+    replace_file(dir_handle, dir, SESSION_TEMP_FILE, SESSION_FILE)
+}
+
+/// Atomically replace the header and sync the directory entry. There is no
+/// remove-then-rename fallback: a failed rename always leaves the old header.
+#[cfg(not(windows))]
+fn replace_file(dir_handle: &Dir, dir: &Path, tmp: &str, path: &str) -> Result<()> {
+    dir_handle.rename(tmp, dir_handle, path).map_err(|e| {
+        Error::Session(format!(
             "rename {} -> {}: {e}",
-            tmp.display(),
-            path.display()
-        ))),
+            dir.join(tmp).display(),
+            dir.join(path).display()
+        ))
+    })?;
+    dir_handle
+        .try_clone()
+        .map_err(|e| Error::Session(format!("clone session directory {}: {e}", dir.display())))?
+        .into_std_file()
+        .sync_all()
+        .map_err(|e| Error::Session(format!("sync session directory {}: {e}", dir.display())))
+}
+
+/// Windows cannot replace an existing file with `std::fs::rename`. Keep the
+/// session directory handle open (which prevents it from being renamed) and
+/// use a same-volume write-through replace instead of deleting the old header.
+#[cfg(windows)]
+fn replace_file(_dir_handle: &Dir, dir: &Path, tmp: &str, path: &str) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let canonical = fs::canonicalize(dir).map_err(|e| {
+        Error::Session(format!(
+            "canonicalize session directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    let from = canonical.join(tmp);
+    let to = canonical.join(path);
+    let from_wide = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let to_wide = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: both UTF-16 strings are NUL-terminated and remain alive for the
+    // call. The temporary and destination names are fixed session leaf names.
+    let succeeded = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if succeeded == 0 {
+        Err(Error::Session(format!(
+            "rename {} -> {}: {}",
+            from.display(),
+            to.display(),
+            std::io::Error::last_os_error()
+        )))
+    } else {
+        Ok(())
     }
 }
 
 pub fn append_json_line<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
+    let dir_handle = open_session_dir(dir)?;
+    append_json_line_in(&dir_handle, dir, name, value)
+}
+
+fn append_json_line_in<T: Serialize>(
+    dir_handle: &Dir,
+    dir: &Path,
+    name: &str,
+    value: &T,
+) -> Result<()> {
     let path = dir.join(name);
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| Error::Session(format!("open {}: {e}", path.display())))?;
-    serde_json::to_writer(&mut f, value)
+    let mut options = CapabilityOpenOptions::new();
+    options.create(true).append(true);
+    let mut file = open_session_file(dir_handle, dir, name, options)?;
+    serde_json::to_writer(&mut file, value)
         .map_err(|e| Error::Session(format!("serialize {}: {e}", path.display())))?;
-    f.write_all(b"\n")
+    file.write_all(b"\n")
         .map_err(|e| Error::Session(format!("write {}: {e}", path.display())))?;
     Ok(())
 }
 
 pub fn load_header(dir: impl AsRef<Path>) -> Result<SessionHeader> {
-    let path = dir.as_ref().join(SESSION_FILE);
-    let bytes =
-        fs::read(&path).map_err(|e| Error::Session(format!("read {}: {e}", path.display())))?;
+    let dir = dir.as_ref();
+    let path = dir.join(SESSION_FILE);
+    let dir_handle = open_session_dir(dir)?;
+    let mut options = CapabilityOpenOptions::new();
+    options.read(true);
+    let mut file = open_session_file(&dir_handle, dir, SESSION_FILE, options)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| Error::Session(format!("read {}: {e}", path.display())))?;
     let header: SessionHeader = serde_json::from_slice(&bytes)
         .map_err(|e| Error::Session(format!("parse {}: {e}", path.display())))?;
     if header.schema > SCHEMA_VERSION {
@@ -678,13 +795,19 @@ impl std::fmt::Debug for CandidateReader {
 
 impl CandidateReader {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
-        let path = dir.as_ref().join(CANDIDATES_FILE);
-        let f = File::open(&path)
-            .map_err(|e| Error::Session(format!("open {}: {e}", path.display())))?;
-        Ok(Self {
-            reader: BufReader::with_capacity(1 << 20, f),
+        let dir = dir.as_ref();
+        let dir_handle = open_session_dir(dir)?;
+        let mut options = CapabilityOpenOptions::new();
+        options.read(true);
+        let file = open_session_file(&dir_handle, dir, CANDIDATES_FILE, options)?;
+        Ok(Self::from_file(file))
+    }
+
+    fn from_file(file: File) -> Self {
+        Self {
+            reader: BufReader::with_capacity(1 << 20, file),
             line: 0,
-        })
+        }
     }
 
     pub fn next_candidate(&mut self) -> Option<Result<Candidate>> {
@@ -1236,6 +1359,7 @@ mod tests {
             path: "test-volume://session-test.img".into(),
             device_id: None,
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: 4096,
             fingerprint: "a".repeat(64),
         }
@@ -1318,6 +1442,33 @@ mod tests {
             dedup: false,
             ..SessionOptions::default()
         }
+    }
+
+    #[test]
+    fn options_preserve_resume_semantics() {
+        let custom = crate::carve::CustomCarver {
+            name: "fixture".into(),
+            ext: "fix".into(),
+            magic: b"FIX".to_vec(),
+            magic_offset: 2,
+            max_size: 4096,
+            length: crate::carve::CompiledLengthStrategy::Fixed { size: 64 },
+            secondary: None,
+        };
+        let options = SessionOptions {
+            unallocated: true,
+            journal: false,
+            custom_carvers: Some(vec![custom]),
+            ..SessionOptions::default()
+        };
+        let json = serde_json::to_string(&options).unwrap();
+        let decoded: SessionOptions = serde_json::from_str(&json).unwrap();
+        assert!(decoded.unallocated);
+        assert!(!decoded.journal);
+        let custom = decoded.custom_carvers.unwrap();
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].magic_offset, 2);
+        assert_eq!(custom[0].magic, b"FIX");
     }
 
     fn emit_named(session: &mut Session, name: &str) {
@@ -1633,5 +1784,113 @@ mod tests {
         let e = Session::resume(&dir, header, &current_source).unwrap_err();
         assert!(e.to_string().contains("damaged"), "{e}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_header_rename_preserves_the_existing_header() {
+        let temp = tempfile::tempdir().unwrap();
+        let header_path = temp.path().join(SESSION_FILE);
+        fs::write(&header_path, b"original header").unwrap();
+        let dir_handle = open_session_dir(temp.path()).unwrap();
+
+        let error = replace_file(
+            &dir_handle,
+            temp.path(),
+            "missing-session-header.tmp",
+            SESSION_FILE,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("rename"), "{error}");
+        assert_eq!(fs::read(&header_path).unwrap(), b"original header");
+    }
+
+    #[test]
+    fn repeated_header_saves_replace_the_regular_file_and_remove_the_temp() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("session");
+        let mut session = Session::create(&dir, source(), options()).unwrap();
+        session.header.status = SessionStatus::Cancelled;
+        fs::write(dir.join(SESSION_TEMP_FILE), b"stale crash temporary").unwrap();
+
+        session.save_header().unwrap();
+        session.save_header().unwrap();
+
+        assert_eq!(load_header(&dir).unwrap().status, SessionStatus::Cancelled);
+        assert!(!dir.join(SESSION_TEMP_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn header_temp_symlink_cannot_overwrite_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("session");
+        let session = Session::create(&dir, source(), options()).unwrap();
+        let victim = temp.path().join("evidence.bin");
+        fs::write(&victim, b"evidence must remain unchanged").unwrap();
+        symlink(&victim, dir.join(SESSION_TEMP_FILE)).unwrap();
+
+        let error = session.save_header().unwrap_err();
+
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"evidence must remain unchanged"
+        );
+        assert_eq!(load_header(&dir).unwrap().status, SessionStatus::Scanning);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_log_symlink_cannot_append_to_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("session");
+        Session::create(&dir, source(), options()).unwrap();
+        let victim = temp.path().join("evidence.bin");
+        fs::write(&victim, b"evidence must remain unchanged").unwrap();
+        symlink(&victim, dir.join(RECOVERED_FILE)).unwrap();
+
+        let error =
+            append_json_line(&dir, RECOVERED_FILE, &serde_json::json!({"id": 1})).unwrap_err();
+
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"evidence must remain unchanged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_and_candidate_reads_refuse_a_candidates_symlink_without_truncation() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("session");
+        {
+            let mut session = Session::create(&dir, source(), options()).unwrap();
+            emit_named(&mut session, "a.txt");
+            session.record_volume_complete(0).unwrap();
+            session.finish(SessionStatus::Cancelled).unwrap();
+        }
+        let header = load_header(&dir).unwrap();
+        let original = vec![b'E'; 4096];
+        let victim = temp.path().join("evidence.bin");
+        fs::write(&victim, &original).unwrap();
+        fs::remove_file(dir.join(CANDIDATES_FILE)).unwrap();
+        symlink(&victim, dir.join(CANDIDATES_FILE)).unwrap();
+
+        let current_source = source();
+        let resume_error = Session::resume(&dir, header, &current_source).unwrap_err();
+        assert!(
+            resume_error.to_string().contains("not a regular file"),
+            "{resume_error}"
+        );
+        assert!(load_candidates(&dir).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), original);
     }
 }

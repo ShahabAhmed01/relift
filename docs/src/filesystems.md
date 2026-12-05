@@ -22,7 +22,17 @@ The parser reads inode metadata, supported block/extent mappings, directory entr
 
 ## Experimental parsers
 
-HFS+, APFS, Btrfs, and XFS parsers are wired into scanning. Deterministic probe fixtures and end-to-end detection tests exist (`probe_identifies_hfsplus`, `probe_identifies_apfs`, `probe_identifies_btrfs`, `probe_identifies_xfs`), but metadata-based deleted-file recovery has not been validated against a fixture or real volume. Treat recovery results as experimental. Snapshot enumeration, encryption, compression, hardlink resolution, and other filesystem-specific cases are incomplete; see [limitations](limitations.md).
+HFS+ has fixture-validated catalog B-tree recovery, including slack-recovered
+orphaned records. APFS, Btrfs, and XFS parsers are wired into scanning.
+Deterministic probe fixtures and end-to-end detection tests exist
+(`probe_identifies_hfsplus`, `probe_identifies_apfs`, `probe_identifies_btrfs`,
+`probe_identifies_xfs`). Btrfs additionally has synthetic tree-layout parser
+fixtures for headers, items, inodes, and directory entries, but no extent or
+chunk mapping, so non-empty deleted-file content is not recoverable. APFS/XFS
+metadata-based deleted-file recovery is not implemented. Treat these paths as
+experimental. Snapshot enumeration, encryption, compression, hardlink
+resolution, and other filesystem-specific cases are incomplete; see
+[limitations](limitations.md).
 
 ## Detection without metadata recovery
 
@@ -34,4 +44,9 @@ Quick mode scans supported filesystem metadata. Deep mode also runs the register
 
 ## Evidence boundary
 
-Current metadata recovery evidence is from deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures. No real physical volume or representative real-media corpus has been validated. For details, use the [support matrix](support-matrix.md), [limitations](limitations.md), and [gap report](GAP_REPORT.md).
+Current metadata recovery evidence is from deterministic synthetic FAT32,
+exFAT, NTFS, ext4, and HFS+ fixtures. Btrfs has synthetic tree-layout parser
+tests but no content-extent mapping. No real physical volume or representative
+real-media corpus has been validated. For details, use the [support
+matrix](support-matrix.md), [limitations](limitations.md), and [gap
+report](GAP_REPORT.md).

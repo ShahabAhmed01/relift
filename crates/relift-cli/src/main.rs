@@ -58,7 +58,6 @@ use relift_core::winartifacts;
 use relift_core::yara;
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde::Serialize;
-use serde_json;
 
 mod config;
 mod mcp;
@@ -292,9 +291,9 @@ struct ScanArgs {
     #[arg(long)]
     no_journal: bool,
 
-    /// Unlock an encrypted volume before scanning: bitlocker, luks1, luks2,
-    /// or apfs-fv. Requires --unlock-cred or --unlock-cred-file.
-    #[arg(long, value_enum)]
+    /// Reserved encrypted-volume unlock option. Currently fails closed as
+    /// unsupported; use a validated external tool on a separate copy.
+    #[arg(long, value_enum, hide = true)]
     unlock: Option<UnlockKind>,
 
     /// Credential string for the encrypted volume (recovery key, password,
@@ -307,7 +306,7 @@ struct ScanArgs {
     unlock_cred_file: Option<PathBuf>,
 }
 
-/// Encryption kinds supported for credential-based unlock.
+/// Reserved encryption-kind values accepted for CLI compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 enum UnlockKind {
     BitLocker,
@@ -1203,37 +1202,6 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
     }
 }
 
-/// Read the unlock credential from --unlock-cred or --unlock-cred-file.
-fn read_unlock_credential(args: &ScanArgs) -> anyhow::Result<relift_core::encryption::Credentials> {
-    let cred_text = match (&args.unlock_cred, &args.unlock_cred_file) {
-        (Some(cred), None) => cred.clone(),
-        (None, Some(path)) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("could not read credential file {:#?}", path.display()))?;
-            text.trim_end_matches(['\n', '\r']).to_string()
-        }
-        _ => unreachable!("clap enforces exactly one"),
-    };
-    let creds = match args.unlock.unwrap() {
-        UnlockKind::BitLocker => {
-            // Try as recovery key (digits) first, then as password.
-            let digits: String = cred_text.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() == 48 {
-                relift_core::encryption::Credentials::BitLockerRecoveryKey(digits)
-            } else {
-                relift_core::encryption::Credentials::BitLockerPassword(cred_text)
-            }
-        }
-        UnlockKind::Luks1 | UnlockKind::Luks2 => {
-            relift_core::encryption::Credentials::LuksPassphrase(cred_text)
-        }
-        UnlockKind::ApfsFv => {
-            relift_core::encryption::Credentials::ApfsPassword(cred_text)
-        }
-    };
-    Ok(creds)
-}
-
 fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Result<u8> {
     // --signature-db-export writes a foremost-style conf and exits without
     // touching any source.
@@ -1272,7 +1240,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         (None, None) => None,
         _ => unreachable!("clap enforces --offset/--length together"),
     };
-    let mut src = open_source(&args.source)
+    let src = open_source(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let identity = src.identity();
     if identity.kind == relift_core::source::SourceKind::RawDevice {
@@ -1283,27 +1251,17 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         );
     }
 
-    // Encrypted-volume unlock: detect encryption, require credentials before
-    // scanning, and wrap the source in a transparent decryption layer.
+    // Do not present experimental key derivation as interoperable unlock.
+    // Detection remains available, but scanning encrypted media requires a
+    // validated external unlock/conversion step on a separate copy.
     if args.unlock.is_some() {
-        let kind = match args.unlock.unwrap() {
-            UnlockKind::BitLocker => relift_core::encryption::EncryptionKind::BitLocker,
-            UnlockKind::Luks1 => relift_core::encryption::EncryptionKind::Luks1,
-            UnlockKind::Luks2 => relift_core::encryption::EncryptionKind::Luks2,
-            UnlockKind::ApfsFv => relift_core::encryption::EncryptionKind::ApfsFileVault,
-        };
-        let creds = read_unlock_credential(&args)?;
-        let unlocked = relift_core::encryption::unlock(kind, src.as_ref(), &creds)
-            .with_context(|| format!("could not unlock {kind:?} volume with supplied credentials"))?;
-        eprintln!("info: unlocked encrypted volume ({})", unlocked.method);
-        let decrypted = relift_core::encryption::DecryptedSource::new(src, &unlocked)?;
-        src = Box::new(decrypted) as Box<dyn relift_core::source::ReadOnlySource>;
-    } else if let Some((det_kind, note)) =
-        relift_core::encryption::detect(src.as_ref(), 0)
-    {
+        anyhow::bail!(
+            "encrypted-volume credential unlock is not supported; unlock or convert a separate copy with a validated external tool first"
+        );
+    }
+    if let Some((_det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
         eprintln!(
-            "warning: {} appears to be {note}. Use --unlock {det_kind:?} --unlock-cred <cred> \
-             to scan it. Refusing to scan encrypted media without explicit unlock.",
+            "warning: {} appears to be {note}. Relift cannot currently unlock it; unlock or convert a separate copy with a validated external tool first.",
             args.source.display()
         );
         return Ok(EXIT_USAGE);
@@ -1659,7 +1617,7 @@ fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
             let size = args
                 .size
                 .as_deref()
-                .and_then(|s| parse_size(s))
+                .and_then(parse_size)
                 .ok_or_else(|| anyhow::anyhow!("invalid --size value"))?;
             relift_core::mapfile::validate_runs(&mf.runs, size)
                 .with_context(|| format!("mapfile {} failed validation", args.mapfile.display()))?;
@@ -1932,17 +1890,27 @@ fn cmd_artifacts(args: ArtifactsArgs, json: bool) -> anyhow::Result<u8> {
     };
 
     if let Some(dir) = &args.out_dir {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("could not create output directory {}", dir.display()))?;
-        let artifacts_path = dir.join("artifacts.json");
-        std::fs::write(&artifacts_path, serde_json::to_string_pretty(&summary)?)?;
+        // The output directory must be on a different volume/disk than the
+        // source, and each report file is created new (never truncated) inside
+        // the anchored directory.
+        let identity = src.identity();
+        let out_dir = relift_core::safety::open_auxiliary_directory(&identity, dir)
+            .with_context(|| format!("could not prepare output directory {}", dir.display()))?;
+        let mut artifacts_file = out_dir.create_new_file(Path::new("artifacts.json"))?;
+        artifacts_file
+            .file
+            .write_all(serde_json::to_string_pretty(&summary)?.as_bytes())?;
         if let Some(histogram) = &histogram {
-            std::fs::write(dir.join("histogram.txt"), render_histogram_text(histogram))?;
+            let mut file = out_dir.create_new_file(Path::new("histogram.txt"))?;
+            file.file
+                .write_all(render_histogram_text(histogram).as_bytes())?;
         }
         if let Some(wordlist) = &wordlist {
-            std::fs::write(dir.join("wordlist.txt"), render_wordlist_text(wordlist))?;
+            let mut file = out_dir.create_new_file(Path::new("wordlist.txt"))?;
+            file.file
+                .write_all(render_wordlist_text(wordlist).as_bytes())?;
         }
-        eprintln!("wrote report files to {}", dir.display());
+        eprintln!("wrote report files to {}", out_dir.path().display());
     }
 
     if json {
@@ -2125,14 +2093,24 @@ fn cmd_timeline(args: TimelineArgs, json: bool) -> anyhow::Result<u8> {
     }
     match &args.out {
         Some(path) => {
-            let mut file = std::fs::File::create(path)
-                .with_context(|| format!("could not create {}", path.display()))?;
+            // The output must not land on the evidence the session was scanned
+            // from; resolve the recorded source (reopening images) and run the
+            // same destination preflight as recovery before creating the file.
+            let safety_source = relift_core::report::session_source_identity(&args.session)
+                .with_context(|| {
+                    format!(
+                        "could not resolve the source of session {}",
+                        args.session.display()
+                    )
+                })?;
+            let out = relift_core::safety::create_auxiliary_file(&safety_source, path)?;
+            let mut file = out.file;
             write_rows(&mut file, &rows, format)?;
             println!(
                 "timeline:   {} rows from {} candidates ({})",
                 summary.rows,
                 summary.candidates,
-                path.display()
+                out.path.display()
             );
         }
         None => {
@@ -2382,8 +2360,7 @@ fn cmd_partitions(args: PartitionsArgs, json: bool) -> anyhow::Result<u8> {
                 println!(
                     "{:<34} {:<16} {:>14} {:>14} {}",
                     a.kind.as_str(),
-                    a.source_offset
-                        .map_or_else(|| "-".to_string(), |o| human_bytes(o)),
+                    a.source_offset.map_or_else(|| "-".to_string(), human_bytes),
                     human_bytes(a.target_offset),
                     human_bytes(a.bytes_len),
                     sha
@@ -3537,6 +3514,72 @@ mod tests {
     }
 
     #[test]
+    fn entropy_html_output_cannot_truncate_the_source_image() {
+        let base = std::env::temp_dir().join(format!("relift-entropy-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let image = base.join("evidence.img");
+        let original = vec![0xABu8; 8192];
+        std::fs::write(&image, &original).unwrap();
+
+        let args = EntropyArgs {
+            source: image.clone(),
+            offset: None,
+            length: None,
+            block_size: 4096,
+            max_blocks: 16,
+            html: Some(image.clone()),
+            summary: true,
+            limit: 10,
+        };
+        let err = cmd_entropy(args, false).unwrap_err();
+
+        assert!(err
+            .downcast_ref::<Error>()
+            .is_some_and(|e| matches!(e, Error::UnsafeDestination(_))));
+        assert!(err.to_string().contains("evidence source"));
+        assert_eq!(std::fs::read(&image).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn artifacts_out_dir_cannot_land_on_the_source_volume() {
+        let base =
+            std::env::temp_dir().join(format!("relift-artifacts-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let image = base.join("evidence.img");
+        let original = b"some bytes with an email user@example.com inside".to_vec();
+        std::fs::write(&image, &original).unwrap();
+
+        // The out dir is the same directory (hence same volume) as the image.
+        let args = ArtifactsArgs {
+            source: image.clone(),
+            offset: None,
+            length: None,
+            kinds: vec!["email".into()],
+            min_length: 4,
+            limit: 100,
+            histogram: false,
+            top: 100,
+            wordlist: false,
+            word_min: 4,
+            word_max: 64,
+            word_limit: 1000,
+            word_lowercase: false,
+            out_dir: Some(base.clone()),
+        };
+        let err = cmd_artifacts(args, false).unwrap_err();
+
+        assert!(err
+            .downcast_ref::<Error>()
+            .is_some_and(|e| matches!(e, Error::UnsafeDestination(_))));
+        assert!(!base.join("artifacts.json").exists());
+        assert_eq!(std::fs::read(&image).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn http_range_parser_handles_common_forms() {
         let full = resolve_byte_range(None, 1000, 64).unwrap();
         assert_eq!((full.start, full.length), (0, 64));
@@ -3952,7 +3995,7 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                     h.superblock.position,
                 );
             }
-            return Ok(EXIT_OK);
+            Ok(EXIT_OK)
         }
 
         RaidAction::Assemble | RaidAction::Image => {
@@ -3967,11 +4010,7 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                 Some(s) => anyhow::bail!("raid: unknown level {s}"),
                 None => None,
             };
-            let chunk = args
-                .chunk
-                .as_deref()
-                .and_then(|s| parse_size(s))
-                .unwrap_or(65536);
+            let chunk = args.chunk.as_deref().and_then(parse_size).unwrap_or(65536);
 
             let raid = if args.blind {
                 if members.len() < 2 {
@@ -4060,7 +4099,7 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                     println!("  imaged {} bytes to {}", offset, dest_display);
                 }
             }
-            return Ok(EXIT_OK);
+            Ok(EXIT_OK)
         }
     }
 }
@@ -4137,7 +4176,7 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                     }
                 }
             }
-            return Ok(EXIT_OK);
+            Ok(EXIT_OK)
         }
         LvmAction::Assemble | LvmAction::Scan => {
             let vg_name = args
@@ -4213,7 +4252,7 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                 }
             }
 
-            return Ok(EXIT_OK);
+            Ok(EXIT_OK)
         }
     }
 }
@@ -4579,14 +4618,17 @@ fn cmd_entropy(args: EntropyArgs, json: bool) -> anyhow::Result<u8> {
     let map = entropy::analyze(&*src, offset, length, &options)?;
 
     let html_path = if let Some(path) = args.html.as_deref() {
-        if src.identity().kind == relift_core::source::SourceKind::RawDevice {
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            relift_core::safety::validate_destination(&src.identity(), parent)?;
-        }
         let label = args.source.display().to_string();
-        std::fs::write(path, entropy::render_html(&map, &label))
-            .with_context(|| format!("could not write {}", path.display()))?;
-        Some(path.display().to_string())
+        // Auxiliary output goes through the same evidence-safety preflight as
+        // recovery: the parent must be a separate volume/disk and the path may
+        // never name the source itself. The file is created new, never
+        // truncated, so the source image cannot be destroyed by this flag.
+        let identity = src.identity();
+        let out = relift_core::safety::create_auxiliary_file(&identity, path)?;
+        let mut writer = std::io::BufWriter::new(out.file);
+        writer.write_all(entropy::render_html(&map, &label).as_bytes())?;
+        writer.flush()?;
+        Some(out.path.display().to_string())
     } else {
         None
     };
@@ -4826,12 +4868,13 @@ fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                     continue;
                 }
-                if active
+                #[allow(deprecated)]
+                let connection_claimed = active
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                         (count < MAX_CONNECTIONS).then_some(count + 1)
                     })
-                    .is_err()
-                {
+                    .is_ok();
+                if !connection_claimed {
                     let _ = respond(
                         &mut stream,
                         503,
@@ -5697,6 +5740,26 @@ fn cmd_session_merge(args: SessionMergeArgs, _json: bool) -> anyhow::Result<u8> 
         .with_context(|| format!("could not read session {}", args.b.display()))?;
     let header_a = load_header(&args.a)
         .with_context(|| format!("could not read header {}", args.a.display()))?;
+    // The merged session is output too: it must stay off the evidence media of
+    // both input sessions, and existing session files are never truncated.
+    let safety_a = relift_core::report::session_source_identity(&args.a)
+        .with_context(|| format!("could not resolve the source of {}", args.a.display()))?;
+    let safety_b = relift_core::report::session_source_identity(&args.b)
+        .with_context(|| format!("could not resolve the source of {}", args.b.display()))?;
+    let out_dir = relift_core::safety::open_auxiliary_directory(&safety_a, &args.out)
+        .and_then(|dir| {
+            relift_core::safety::open_auxiliary_directory(&safety_b, &args.out).map(|_| dir)
+        })
+        .with_context(|| format!("unsafe merge output directory {}", args.out.display()))?;
+    for existing in ["session.json", "candidates.jsonl"] {
+        if std::fs::symlink_metadata(args.out.join(existing)).is_ok() {
+            bail!(
+                "{} already exists in {}; refusing to overwrite an existing session file",
+                existing,
+                args.out.display()
+            );
+        }
+    }
     let mut seen: HashMap<String, bool> = HashMap::new();
     let mut merged: Vec<relift_core::candidate::Candidate> = Vec::new();
     for c in a.into_iter().chain(b) {
@@ -5710,20 +5773,16 @@ fn cmd_session_merge(args: SessionMergeArgs, _json: bool) -> anyhow::Result<u8> 
         seen.insert(key, true);
         merged.push(c);
     }
-    std::fs::create_dir_all(&args.out)
-        .with_context(|| format!("could not create output {}", args.out.display()))?;
     // Copy header from the first session, update summary/count.
     let mut header = header_a;
     header.summary = compute_merge_summary(&merged);
     header.created = relift_core::session::now_iso();
     relift_core::session::save_header_to(&args.out, &header)
         .with_context(|| "could not write merged header")?;
-    let candidates_path = args.out.join("candidates.jsonl");
-    let mut f = std::fs::File::create(&candidates_path)
-        .with_context(|| format!("could not create {}", candidates_path.display()))?;
+    let mut f = out_dir.create_new_file(Path::new("candidates.jsonl"))?;
     for c in &merged {
-        serde_json::to_writer(&mut f, c)?;
-        f.write_all(b"\n")?;
+        serde_json::to_writer(&mut f.file, c)?;
+        f.file.write_all(b"\n")?;
     }
     if _json {
         print_json(&serde_json::json!({

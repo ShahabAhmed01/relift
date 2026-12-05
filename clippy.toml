@@ -1,6 +1,6 @@
 # clippy configuration for Relift
-# Minimal configuration - most lints use defaults
-# Individual lint overrides can be added as needed
-
 # MSRV (Minimum Supported Rust Version)
-msrv = "1.90"
+msrv = "1.95"
+
+# Project-wide style-only lint allowances live in Cargo.toml under
+# [workspace.lints.clippy]. CI denies every other warning.

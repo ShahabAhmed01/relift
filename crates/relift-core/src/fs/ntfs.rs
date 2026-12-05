@@ -1335,6 +1335,16 @@ fn segments_from_data(
             Some(v) => v,
             None => return (segments, false, Some("run VCN overflow".into())),
         };
+        if run_off < logical {
+            return (
+                Vec::new(),
+                false,
+                Some(format!(
+                    "data run at VCN {:#x} overlaps an earlier run ending at logical byte {logical:#x}",
+                    run.vcn
+                )),
+            );
+        }
         if run_off > logical {
             gaps = true;
             segments.push(Segment::zero(run_off - logical));
@@ -1648,12 +1658,12 @@ struct RecordSummary {
 pub fn allocation_bitmap(
     src: &dyn ReadOnlySource,
     volume: &VolumeRef,
-) -> Result<Option<(Vec<u8>, u64)>> {
+) -> Result<Option<(Vec<u8>, u64, u64)>> {
     let boot = NtfsBoot::parse(src, volume)?;
     let Some(bitmap) = read_volume_bitmap(src, volume, &boot)? else {
         return Ok(None);
     };
-    Ok(Some((bitmap, boot.cluster_size)))
+    Ok(Some((bitmap, boot.cluster_size, volume.offset)))
 }
 
 /// Identify an NTFS volume.

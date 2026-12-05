@@ -180,7 +180,11 @@ pub fn rescue_acquire(
     }
 
     let mut image = image_target.create()?;
-    let mut map = match map_target.as_ref().map(|target| target.create()).transpose() {
+    let mut map = match map_target
+        .as_ref()
+        .map(|target| target.create())
+        .transpose()
+    {
         Ok(map) => map,
         Err(error) => {
             image.remove();
@@ -288,9 +292,7 @@ fn validate_options(options: &RescueOptions) -> Result<()> {
             )));
         }
     }
-    if options.sector_size > options.sub_block_size
-        || options.sub_block_size > options.block_size
-    {
+    if options.sector_size > options.sub_block_size || options.sub_block_size > options.block_size {
         return Err(Error::invalid(
             "rescue sector size must not exceed sub-block size, and sub-block size must not exceed block size",
         ));
@@ -327,11 +329,18 @@ fn rescue_phase(
         } else {
             let file = image_file(image)?;
             file.seek(SeekFrom::Start(pos))
-                .map_err(|source| Error::Io { offset: pos, source })?;
-            file.write_all(&outcome.buf)
-                .map_err(|source| Error::Io { offset: pos, source })?;
-            file.sync_all()
-                .map_err(|source| Error::Io { offset: pos, source })?;
+                .map_err(|source| Error::Io {
+                    offset: pos,
+                    source,
+                })?;
+            file.write_all(&outcome.buf).map_err(|source| Error::Io {
+                offset: pos,
+                source,
+            })?;
+            file.sync_all().map_err(|source| Error::Io {
+                offset: pos,
+                source,
+            })?;
             let unfinished = match phase {
                 RescuePhase::Copy | RescuePhase::Sweep => '*',
                 RescuePhase::Trim => '/',
@@ -505,7 +514,11 @@ fn next_chunk(
             statuses.contains(&run.status) && run.pos.saturating_add(run.size) > start
         })?;
         let pos = run.pos.max(start);
-        let len = run.pos.saturating_add(run.size).saturating_sub(pos).min(width);
+        let len = run
+            .pos
+            .saturating_add(run.size)
+            .saturating_sub(pos)
+            .min(width);
         if len == 0 {
             *cursor = Some(pos.saturating_add(1));
             return None;
@@ -559,7 +572,13 @@ fn set_run_status(runs: &mut Vec<RescueRun>, pos: u64, len: u64, status: char) -
             "rescue status update at {pos:#x}+{len:#x} exceeds the source map"
         )));
     }
-    *runs = normalize_rescue_runs(updated, runs.iter().map(|run| run.pos.saturating_add(run.size)).max().unwrap_or(0))?;
+    *runs = normalize_rescue_runs(
+        updated,
+        runs.iter()
+            .map(|run| run.pos.saturating_add(run.size))
+            .max()
+            .unwrap_or(0),
+    )?;
     Ok(())
 }
 
@@ -636,9 +655,10 @@ fn image_file(image: &mut DestinationFile) -> Result<&mut std::fs::File> {
 
 /// Persist complete map coverage after each processed chunk.
 fn write_rescue_map(output: &mut DestinationFile, runs: &[RescueRun], total: u64) -> Result<()> {
-    let file = output.file.as_mut().ok_or_else(|| {
-        Error::Other("rescue mapfile did not contain a file handle".into())
-    })?;
+    let file = output
+        .file
+        .as_mut()
+        .ok_or_else(|| Error::Other("rescue mapfile did not contain a file handle".into()))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|source| Error::Io { offset: 0, source })?;
     file.set_len(0)
@@ -648,12 +668,8 @@ fn write_rescue_map(output: &mut DestinationFile, runs: &[RescueRun], total: u64
     writeln!(file, "# Rescue domain: {total} bytes")
         .map_err(|source| Error::Io { offset: 0, source })?;
     for run in runs {
-        writeln!(
-            file,
-            "0x{:08x} 0x{:08x} {}",
-            run.pos, run.size, run.status
-        )
-        .map_err(|source| Error::Io { offset: 0, source })?;
+        writeln!(file, "0x{:08x} 0x{:08x} {}", run.pos, run.size, run.status)
+            .map_err(|source| Error::Io { offset: 0, source })?;
     }
     file.sync_all()
         .map_err(|source| Error::Io { offset: 0, source })?;
@@ -689,9 +705,11 @@ mod tests {
 
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
             let end = offset.saturating_add(buf.len() as u64);
-            if self.bad.iter().any(|(start, length)| {
-                offset < start.saturating_add(*length) && end > *start
-            }) {
+            if self
+                .bad
+                .iter()
+                .any(|(start, length)| offset < start.saturating_add(*length) && end > *start)
+            {
                 return Err(Error::Io {
                     offset,
                     source: std::io::Error::new(std::io::ErrorKind::Other, "injected bad sector"),
@@ -754,15 +772,8 @@ mod tests {
             retry_passes: 0,
             ..Default::default()
         };
-        let result = rescue_acquire(
-            &source,
-            &dest,
-            &options,
-            &mut |_| {},
-            None,
-            Some(&map),
-        )
-        .unwrap();
+        let result =
+            rescue_acquire(&source, &dest, &options, &mut |_| {}, None, Some(&map)).unwrap();
         let mut expected = original.clone();
         expected[4096..4608].fill(0);
         expected[8192..9216].fill(0);
@@ -771,8 +782,14 @@ mod tests {
         assert_eq!(result.bad_bytes, 1536);
         assert_eq!(result.unknown_bytes, 0);
         assert_eq!(result.good_bytes, 16 * 1024 - 1536);
-        assert!(result.phases.iter().any(|phase| phase.phase == RescuePhase::Trim));
-        assert!(result.phases.iter().any(|phase| phase.phase == RescuePhase::Scrape));
+        assert!(result
+            .phases
+            .iter()
+            .any(|phase| phase.phase == RescuePhase::Trim));
+        assert!(result
+            .phases
+            .iter()
+            .any(|phase| phase.phase == RescuePhase::Scrape));
         let map_text = fs::read_to_string(&map).unwrap();
         assert!(map_text.contains('-'));
         let _ = fs::remove_dir_all(dir);

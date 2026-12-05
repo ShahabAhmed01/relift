@@ -12,7 +12,7 @@ members = [
 [workspace.package]
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/ShahabAhmed01/relift"
 authors = ["Shahab Ahmed"]
@@ -54,16 +54,34 @@ base64 = "0.23"
 aes = "0.9"
 cipher = "0.5"
 hybrid-array = "0.4"
-pbkdf2 = { version = "0.13", features = ["sha2"] }
 typenum = "1"
-hmac = "0.13"
 # Benchmark dependencies
-chrono = { version = "0.4", features = ["serde"] }
 csv = "1"
 prettytable-rs = "0.10"
-rayon = "1"
 walkdir = "2"
-hex = "0.4"
+
+[workspace.lints.clippy]
+# Style-only lints intentionally allowed project-wide. CI still denies every
+# other warning, including correctness, suspicious logic, unsafe behavior,
+# unused code/dependencies, and parser/API mistakes.
+bool_comparison = "allow"
+chunks_exact_to_as_chunks = "allow"
+collapsible_if = "allow"
+explicit_auto_deref = "allow"
+explicit_counter_loop = "allow"
+field_reassign_with_default = "allow"
+io_other_error = "allow"
+items_after_test_module = "allow"
+manual_ignore_case_cmp = "allow"
+manual_is_multiple_of = "allow"
+manual_range_contains = "allow"
+needless_borrow = "allow"
+needless_range_loop = "allow"
+question_mark = "allow"
+single_match = "allow"
+too_many_arguments = "allow"
+unnecessary_cast = "allow"
+unnecessary_lazy_evaluations = "allow"
 
 [profile.release]
 lto = "fat"

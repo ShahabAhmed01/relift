@@ -39,6 +39,14 @@ impl FixtureFile {
     }
 }
 
+/// A deleted entry whose metadata survives but whose content cannot be located.
+#[derive(Debug, Clone)]
+pub struct FixtureMetadataOnly {
+    pub path: String,
+    /// Logical size recorded in metadata, which may exceed the recoverable bytes.
+    pub declared_size: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Fat32Fixture {
     pub bytes: Vec<u8>,
@@ -72,11 +80,26 @@ fn pattern(len: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Fragmentation {
+    split_clusters: usize,
+    gap_clusters: u32,
+}
+
+#[derive(Debug, Clone)]
+struct Fat32Entry {
+    path: String,
+    data: Vec<u8>,
+    deleted: bool,
+    chain_retained: bool,
+    fragmentation: Option<Fragmentation>,
+}
+
 pub struct Fat32Builder {
     bytes: Vec<u8>,
     fat: Vec<u32>,
     next_cluster: u32,
-    entries: Vec<(String, Vec<u8>, bool, bool)>, // path, data, deleted, chain_retained
+    entries: Vec<Fat32Entry>,
 }
 
 impl Fat32Builder {
@@ -96,7 +119,7 @@ impl Fat32Builder {
         }
     }
 
-    pub fn alloc(&mut self, data_len: usize) -> Vec<u32> {
+    pub(crate) fn alloc(&mut self, data_len: usize) -> Vec<u32> {
         let needed = (data_len.max(1) as u64).div_ceil(FAT32_CLUSTER_SIZE as u64) as u32;
         let mut clusters = Vec::with_capacity(needed as usize);
         for _ in 0..needed {
@@ -110,15 +133,46 @@ impl Fat32Builder {
         clusters
     }
 
-    pub fn add_file(
+    pub fn add_file(&mut self, path: &str, data: Vec<u8>, deleted: bool, chain_retained: bool) {
+        self.entries.push(Fat32Entry {
+            path: path.to_string(),
+            data,
+            deleted,
+            chain_retained,
+            fragmentation: None,
+        });
+    }
+
+    /// Add a file whose retained FAT chain contains two non-contiguous runs.
+    ///
+    /// `split_clusters` logical clusters are allocated, then `gap_clusters`
+    /// are skipped before the remaining clusters are allocated. This models
+    /// fragmentation in the filesystem metadata rather than merely making a
+    /// file large enough to span multiple contiguous clusters.
+    pub fn add_fragmented_file(
         &mut self,
         path: &str,
         data: Vec<u8>,
         deleted: bool,
-        chain_retained: bool,
+        split_clusters: usize,
+        gap_clusters: u32,
     ) {
-        self.entries
-            .push((path.to_string(), data, deleted, chain_retained));
+        let needed = data.len().max(1).div_ceil(FAT32_CLUSTER_SIZE as usize);
+        assert!(
+            split_clusters > 0 && split_clusters < needed,
+            "fragment split must leave at least one cluster in each run"
+        );
+        assert!(gap_clusters > 0, "fragment gap must not be empty");
+        self.entries.push(Fat32Entry {
+            path: path.to_string(),
+            data,
+            deleted,
+            chain_retained: true,
+            fragmentation: Some(Fragmentation {
+                split_clusters,
+                gap_clusters,
+            }),
+        });
     }
 
     fn write_file_data(&mut self, path: &str, data: &[u8], clusters: &[u32]) {
@@ -188,8 +242,26 @@ impl Fat32Builder {
         let mut live_name = String::new();
 
         let entries = std::mem::take(&mut self.entries);
-        for (idx, (path, data, deleted, chain_retained)) in entries.into_iter().enumerate() {
-            let chain = self.alloc(data.len());
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let Fat32Entry {
+                path,
+                data,
+                deleted,
+                chain_retained,
+                fragmentation,
+            } = entry;
+            let chain = if let Some(fragmentation) = fragmentation {
+                let first_len = fragmentation.split_clusters * FAT32_CLUSTER_SIZE as usize;
+                let mut chain = self.alloc(first_len);
+                self.next_cluster = self
+                    .next_cluster
+                    .checked_add(fragmentation.gap_clusters)
+                    .expect("fat32 fixture cluster overflow");
+                chain.extend(self.alloc(data.len() - first_len));
+                chain
+            } else {
+                self.alloc(data.len())
+            };
             for (i, c) in chain.iter().enumerate() {
                 self.fat[*c as usize] = if !chain_retained {
                     0
@@ -268,6 +340,12 @@ impl Fat32Builder {
         let len = FAT32_FAT_SECTORS as usize * FAT32_BYTES_PER_SECTOR as usize;
         let first = self.bytes[fat_off..fat_off + len].to_vec();
         self.bytes[copy_off..copy_off + len].copy_from_slice(&first);
+    }
+}
+
+impl Default for Fat32Builder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -875,6 +953,7 @@ pub const NTFS_FILETIME_2024: u64 = 133_486_382_460_000_000;
 pub struct NtfsFixture {
     pub bytes: Vec<u8>,
     pub files: Vec<FixtureFile>,
+    pub metadata_only: Vec<FixtureMetadataOnly>,
     pub deleted_name: String,
     pub live_name: String,
 }
@@ -1155,6 +1234,7 @@ fn write_ntfs_boot(bytes: &mut [u8]) {
 pub fn ntfs_image() -> NtfsFixture {
     let mut b = NtfsBuilder::new();
     let mut files = Vec::new();
+    let mut metadata_only = Vec::new();
 
     // Record 0: $MFT itself, with a non-resident run over the whole table.
     let mut rec = ntfs_record_base(0, true, false, 1);
@@ -1328,6 +1408,10 @@ pub fn ntfs_image() -> NtfsFixture {
     ntfs_push_attr(&mut rec, &ntfs_standard_info());
     ntfs_push_attr(&mut rec, &ntfs_file_name("no-content.bin", 5, 4096, 1));
     b.write_record(24, ntfs_finish_record(rec));
+    metadata_only.push(FixtureMetadataOnly {
+        path: "/no-content.bin".to_string(),
+        declared_size: 4096,
+    });
 
     // Record 25: deleted file with an unnamed stream plus a named alternate
     // data stream ($ALTERNATE). Both must be recovered.
@@ -1388,6 +1472,7 @@ pub fn ntfs_image() -> NtfsFixture {
     NtfsFixture {
         bytes: b.bytes,
         files,
+        metadata_only,
         deleted_name: "deleted.txt".to_string(),
         live_name: "live.txt".to_string(),
     }
@@ -2164,23 +2249,24 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
     let sha1 = sha256_hex(data1);
     let sha2 = sha256_hex(data2);
 
-    let mut files = Vec::new();
-    files.push(FixtureFile {
-        path: "/MyFolder/deleted_file.txt".to_string(),
-        data: data1.to_vec(),
-        sha256: sha1.clone(),
-        deleted: true,
-        chain_retained: true,
-        first_cluster: 0,
-    });
-    files.push(FixtureFile {
-        path: "/MyFolder/slack_file.txt".to_string(),
-        data: data2.to_vec(),
-        sha256: sha2.clone(),
-        deleted: true,
-        chain_retained: true,
-        first_cluster: 0,
-    });
+    let files = vec![
+        FixtureFile {
+            path: "/MyFolder/deleted_file.txt".to_string(),
+            data: data1.to_vec(),
+            sha256: sha1.clone(),
+            deleted: true,
+            chain_retained: true,
+            first_cluster: 0,
+        },
+        FixtureFile {
+            path: "/MyFolder/slack_file.txt".to_string(),
+            data: data2.to_vec(),
+            sha256: sha2.clone(),
+            deleted: true,
+            chain_retained: true,
+            first_cluster: 0,
+        },
+    ];
 
     let mut bytes = vec![0u8; 16384];
 
@@ -2192,7 +2278,7 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
 
     // catalog_file BTreeRef at offset 208 within header
     let cbo = vo + 208;
-    bytes[cbo + 0..cbo + 2].copy_from_slice(&0u16.to_be_bytes()); // tree_depth
+    bytes[cbo..cbo + 2].copy_from_slice(&0u16.to_be_bytes()); // tree_depth
     bytes[cbo + 2..cbo + 6].copy_from_slice(&(CATALOG_NODE_NUM as u32).to_be_bytes()); // root_node
     bytes[cbo + 14..cbo + 16].copy_from_slice(&(BLOCK_SIZE as u16).to_be_bytes()); // node_size
     bytes[cbo + 18..cbo + 22].copy_from_slice(&1u32.to_be_bytes()); // total_nodes
@@ -2214,6 +2300,7 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
     let mut record_offsets: Vec<usize> = Vec::new();
 
     // Write a catalog record at data_pos, returning its offset within node.data.
+    #[allow(clippy::too_many_arguments)]
     fn write_catalog_record(
         buf: &mut [u8],
         pos: &mut usize,
@@ -2332,7 +2419,7 @@ pub fn hfsplus_full_image() -> HfsPlusFullFixture {
     // length prefix.
     let offset_array_end = no + node_size;
     for (i, &rec_off) in record_offsets.iter().enumerate() {
-        let entry_off = offset_array_end - 2 - (i as usize) * 2;
+        let entry_off = offset_array_end - 2 - i * 2;
         bytes[entry_off..entry_off + 2].copy_from_slice(&(rec_off as u16).to_be_bytes());
     }
 
@@ -2414,323 +2501,6 @@ pub fn apfs_image() -> ApfsFixture {
     ApfsFixture { bytes }
 }
 
-/// Full APFS image with deleted and live files in B-tree nodes.
-///
-/// Layout (block_size = 4096, 4 blocks = 16384 bytes):
-///   offset 0..4096       : container superblock (NXSB)
-///   offset 4096..8192    : (empty)
-///   offset 8192..12288   : volume superblock (APSB) + extent tree
-///   offset 12288..16384  : root B-tree leaf node with inodes
-#[derive(Debug, Clone)]
-pub struct ApfsFullFixture {
-    pub bytes: Vec<u8>,
-    pub files: Vec<FixtureFile>,
-}
-
-impl ApfsFullFixture {
-    pub fn image(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    pub fn file(&self, path: &str) -> Option<&FixtureFile> {
-        self.files.iter().find(|f| f.path == path)
-    }
-}
-
-/// Build an APFS image with deleted and live files in B-tree leaf nodes.
-/// Uses a minimal B-tree structure with:
-/// - Container superblock at offset 0 (NXSB)
-/// - Volume superblock at offset 8192 (APSB)
-/// - Root B-tree leaf node at offset 12288 with inodes
-/// - Extent data at offset 4096 (reused for extent tree)
-/// - File data blocks at various offsets
-pub fn apfs_full_image() -> ApfsFullFixture {
-    const BLOCK_SIZE: u32 = 4096;
-    const TOTAL_BLOCKS: u64 = 8; // 32KB total
-
-    let data1 = b"APFS DELETED FILE CONTENT - RECOVER ME PLEASE\n";
-    let data2 = b"APFS LIVE FILE CONTENT - SHOULD NOT BE DELETED\n";
-    let data3 = b"ANOTHER DELETED FILE IN APFS\n";
-
-    let sha1 = sha256_hex(data1);
-    let sha2 = sha256_hex(data2);
-    let sha3 = sha256_hex(data3);
-
-    let mut files = Vec::new();
-    files.push(FixtureFile {
-        path: "/MyFolder/deleted_1.txt".to_string(),
-        data: data1.to_vec(),
-        sha256: sha1.clone(),
-        deleted: true,
-        chain_retained: true,
-        first_cluster: 0,
-    });
-    files.push(FixtureFile {
-        path: "/MyFolder/live_1.txt".to_string(),
-        data: data2.to_vec(),
-        sha256: sha2.clone(),
-        deleted: false,
-        chain_retained: true,
-        first_cluster: 0,
-    });
-    files.push(FixtureFile {
-        path: "/MyFolder/deleted_2.bin".to_string(),
-        data: data3.to_vec(),
-        sha256: sha3.clone(),
-        deleted: true,
-        chain_retained: true,
-        first_cluster: 0,
-    });
-
-    let mut bytes = vec![0u8; TOTAL_BLOCKS as usize * BLOCK_SIZE as usize];
-
-    // ========== Container Superblock at offset 0 ==========
-    bytes[0..4].copy_from_slice(b"NXSB");                    // magic
-    bytes[24..28].copy_from_slice(&BLOCK_SIZE.to_le_bytes()); // block_size
-    bytes[32..40].copy_from_slice(&TOTAL_BLOCKS.to_le_bytes()); // total_blocks
-    bytes[40..48].copy_from_slice(&0u64.to_le_bytes());      // features
-    bytes[64..72].copy_from_slice(&100u64.to_le_bytes());     // next_obj_id
-    bytes[72..80].copy_from_slice(&10u64.to_le_bytes());      // next_xid
-
-    // ========== Volume Superblock at offset 8192 (block 2) ==========
-    let vol_off = (BLOCK_SIZE as usize) * 2;
-    bytes[vol_off..vol_off + 4].copy_from_slice(b"APSB");     // magic
-    bytes[vol_off + 24..vol_off + 28].copy_from_slice(&BLOCK_SIZE.to_le_bytes()); // block_size
-    bytes[vol_off + 32..vol_off + 40].copy_from_slice(&(TOTAL_BLOCKS - 2).to_le_bytes()); // total_blocks (for volume)
-    bytes[vol_off + 40..vol_off + 48].copy_from_slice(&0u64.to_le_bytes());      // features
-    bytes[vol_off + 72..vol_off + 80].copy_from_slice(&10u64.to_le_bytes());      // next_doc_id
-    bytes[vol_off + 72..vol_off + 80].copy_from_slice(&2u64.to_le_bytes());       // root_tree_oid (at offset 72 in volume superblock)
-    bytes[vol_off + 80..vol_off + 88].copy_from_slice(&1u64.to_le_bytes());       // extent_tree_oid (at offset 80 in volume superblock)
-
-    // ========== Extent B-tree leaf node at volume block 1 (container block 3, offset 12288) ==========
-    // This is the extent tree root node (leaf) referenced by extent_tree_oid = 1
-    let ext_off = (BLOCK_SIZE as usize) * 3;
-    // Node header: 14 bytes
-    // flags: leaf node (type=1), height=0
-    bytes[ext_off + 0..ext_off + 2].copy_from_slice(&1u16.to_le_bytes()); // flags: leaf
-    bytes[ext_off + 2..ext_off + 4].copy_from_slice(&0u16.to_le_bytes()); // height = 0
-    bytes[ext_off + 4..ext_off + 6].copy_from_slice(&2u16.to_le_bytes()); // num_records = 2
-    // Record 1: extent for inode 10 (deleted_1.txt)
-    // Key: JFileExtentKey { obj_id: 10, flags: 0, offset: 0 }
-    // Value: JFileExtentVal { flags: 0, len_and_start: (len << 32) | start }
-    let rec1_off = ext_off + 24; // after header (14) + key_len/val_len (8)
-    // We'll write records manually with proper key/val lengths
-    // For simplicity, write extent records directly
-    // Extent 1: inode 10, 1 block at block 6
-    let _ext_start_1 = ext_off + 24;
-    // Extent 2: inode 11 (live_1.txt), 1 block at block 7
-    // Extent 3: inode 12 (deleted_2.bin), 1 block at block 8
-
-    // ========== Root B-tree leaf node at block 4 (offset 16384) ==========
-    // This is the root tree root node (leaf) referenced by root_tree_oid = 2
-    // But our image is only 8 blocks (32KB). Let's put it at block 4 (offset 16384)
-    // Actually, let's restructure: put root tree at block 4, extent tree at block 5
-
-    // Since we only have 8 blocks, let's use:
-    // block 0: container
-    // block 1: empty
-    // block 2: volume superblock
-    // block 3: extent tree leaf
-    // block 4: root tree leaf
-    // block 5: data for deleted_1
-    // block 6: data for live_1
-    // block 7: data for deleted_2
-
-    // For now, write minimal extent tree at block 3
-    // flags u16 LE: low byte = node_type (1=leaf), high byte = height
-    bytes[ext_off + 8] = 1;  // node_type = 1 (leaf)
-    bytes[ext_off + 9] = 0;  // height = 0
-    bytes[ext_off + 10..ext_off + 12].copy_from_slice(&3u16.to_le_bytes()); // num_records = 3
-
-    // Write extent records at offset 24 in node
-    // Record 1: inode 10 (deleted_1), key_len=24, val_len=16
-    let ext_rec_start = ext_off + 24;
-    bytes[ext_rec_start..ext_rec_start + 2].copy_from_slice(&24u16.to_le_bytes()); // key_len
-    bytes[ext_rec_start + 2..ext_rec_start + 4].copy_from_slice(&16u16.to_le_bytes()); // val_len
-    // Key: JFileExtentKey (obj_id=10, flags=0, offset=0)
-    bytes[ext_rec_start + 8..ext_rec_start + 16].copy_from_slice(&10u64.to_le_bytes()); // obj_id
-    bytes[ext_rec_start + 16..ext_rec_start + 24].copy_from_slice(&0u64.to_le_bytes()); // flags + offset
-    // Value: JFileExtentVal (flags=0, len_and_start = (1 << 32) | start_block)
-    // Volume block 3 = container block 5 (offset 20480) = deleted_1 data
-    let len_and_start_1 = (1u64 << 32) | 3u64; // 1 block at volume block 3
-    bytes[ext_rec_start + 24..ext_rec_start + 32].copy_from_slice(&len_and_start_1.to_le_bytes());
-
-    // Record 2: inode 11 (live_1), volume block 4 = container block 6 (offset 24576)
-    let ext_rec2_start = ext_rec_start + 40; // 8 + 24 + 16
-    bytes[ext_rec2_start..ext_rec2_start + 2].copy_from_slice(&24u16.to_le_bytes()); // key_len
-    bytes[ext_rec2_start + 2..ext_rec2_start + 4].copy_from_slice(&16u16.to_le_bytes()); // val_len
-    bytes[ext_rec2_start + 8..ext_rec2_start + 16].copy_from_slice(&11u64.to_le_bytes()); // obj_id
-    bytes[ext_rec2_start + 16..ext_rec2_start + 24].copy_from_slice(&0u64.to_le_bytes());
-    let len_and_start_2 = (1u64 << 32) | 4u64; // 1 block at volume block 4
-    bytes[ext_rec2_start + 24..ext_rec2_start + 32].copy_from_slice(&len_and_start_2.to_le_bytes());
-
-    // Record 3: inode 12 (deleted_2), volume block 5 = container block 7 (offset 28672)
-    let ext_rec3_start = ext_rec2_start + 40;
-    bytes[ext_rec3_start..ext_rec3_start + 2].copy_from_slice(&24u16.to_le_bytes());
-    bytes[ext_rec3_start + 2..ext_rec3_start + 4].copy_from_slice(&16u16.to_le_bytes());
-    bytes[ext_rec3_start + 8..ext_rec3_start + 16].copy_from_slice(&12u64.to_le_bytes());
-    bytes[ext_rec3_start + 16..ext_rec3_start + 24].copy_from_slice(&0u64.to_le_bytes());
-    let len_and_start_3 = (1u64 << 32) | 5u64; // 1 block at volume block 5
-    bytes[ext_rec3_start + 24..ext_rec3_start + 32].copy_from_slice(&len_and_start_3.to_le_bytes());
-
-    // ========== Root B-tree leaf node at block 4 (offset 16384) ==========
-    let root_off = (BLOCK_SIZE as usize) * 4;
-    // APFS B-tree node header is 24 bytes:
-    // offset 0-1: flags (node_type=1, height=0 => 0x0001)
-    // offset 2-3: reserved
-    // offset 4-11: left sibling oid (0)
-    // offset 12-19: right sibling oid (0)
-    // offset 20-21: num_records (4)
-    // offset 22-23: reserved
-    bytes[root_off + 0..root_off + 2].copy_from_slice(&1u16.to_le_bytes()); // flags: node_type=1, height=0
-    bytes[root_off + 2..root_off + 4].copy_from_slice(&0u16.to_le_bytes()); // reserved
-    bytes[root_off + 4..root_off + 12].copy_from_slice(&0u64.to_le_bytes()); // left_sibling_oid = 0
-    bytes[root_off + 12..root_off + 20].copy_from_slice(&0u64.to_le_bytes()); // right_sibling_oid = 0
-    bytes[root_off + 20..root_off + 22].copy_from_slice(&4u16.to_le_bytes()); // num_records = 4
-    bytes[root_off + 22..root_off + 24].copy_from_slice(&0u16.to_le_bytes()); // reserved
-
-    // Write inode records (start at offset 24)
-    let root_rec_start = root_off + 24;
-    bytes[root_rec_start..root_rec_start + 2].copy_from_slice(&16u16.to_le_bytes()); // key_len
-    bytes[root_rec_start + 2..root_rec_start + 4].copy_from_slice(&112u16.to_le_bytes()); // val_len
-    // Key: JObjectKey (obj_id=5, obj_type=1, pad=0, sub_type=0)
-    bytes[root_rec_start + 8..root_rec_start + 16].copy_from_slice(&5u64.to_le_bytes()); // obj_id
-    bytes[root_rec_start + 16] = 1; // obj_type = 1 (file inode)
-    bytes[root_rec_start + 17] = 0; // pad
-    bytes[root_rec_start + 18..root_rec_start + 20].copy_from_slice(&0u16.to_le_bytes()); // sub_type
-    // Value: JInodeVal for folder
-    let folder_val = root_rec_start + 24;
-    bytes[folder_val..folder_val + 8].copy_from_slice(&0u64.to_le_bytes()); // private_id
-    bytes[folder_val + 8..folder_val + 16].copy_from_slice(&1704164646000000000u64.to_le_bytes()); // create_time
-    bytes[folder_val + 16..folder_val + 24].copy_from_slice(&1704164646000000000u64.to_le_bytes()); // mod_time
-    bytes[folder_val + 24..folder_val + 32].copy_from_slice(&1704164646000000000u64.to_le_bytes()); // change_time
-    bytes[folder_val + 32..folder_val + 40].copy_from_slice(&1704164646000000000u64.to_le_bytes()); // access_time
-    bytes[folder_val + 40..folder_val + 48].copy_from_slice(&0u64.to_le_bytes()); // internal_flags: NOT deleted
-    bytes[folder_val + 48] = 0; // default_protection_class
-    bytes[folder_val + 49..folder_val + 57].copy_from_slice(&1u64.to_le_bytes()); // write_generation_counter
-    bytes[folder_val + 57..folder_val + 61].copy_from_slice(&0u32.to_le_bytes()); // bsd_flags
-    bytes[folder_val + 61..folder_val + 65].copy_from_slice(&501u32.to_le_bytes()); // owner
-    bytes[folder_val + 65..folder_val + 69].copy_from_slice(&20u32.to_le_bytes()); // group
-    bytes[folder_val + 69..folder_val + 71].copy_from_slice(&0o755u16.to_le_bytes()); // mode (directory)
-    bytes[folder_val + 71..folder_val + 73].copy_from_slice(&0u16.to_le_bytes()); // pad
-    bytes[folder_val + 73..folder_val + 77].copy_from_slice(&2u32.to_le_bytes()); // link_count (2 files + self)
-    bytes[folder_val + 77..folder_val + 81].copy_from_slice(&0u32.to_le_bytes()); // pad2
-    bytes[folder_val + 81..folder_val + 89].copy_from_slice(&1u64.to_le_bytes()); // parent_id = 1 (root)
-    bytes[folder_val + 89..folder_val + 93].copy_from_slice(&2u32.to_le_bytes()); // target_type = 2 (directory)
-    bytes[folder_val + 93..folder_val + 101].copy_from_slice(&0u64.to_le_bytes()); // target_id
-    bytes[folder_val + 101..folder_val + 109].copy_from_slice(&3u64.to_le_bytes()); // extents_ref = 3 (extent tree oid)
-    bytes[folder_val + 109] = 0; // protection_class
-    // reserved 7 bytes zero
-
-    // Record 2: inode 10 (deleted_1.txt)
-    let root_rec2_start = root_rec_start + 136; // 8 + 16 + 112
-    // key: JObjectKey (obj_id=10, obj_type=1=file, pad=0, sub_type=0) = 16 bytes
-    // val: JInodeVal = 112 bytes
-    bytes[root_rec_start..root_rec_start + 2].copy_from_slice(&16u16.to_le_bytes()); // key_len
-    bytes[root_rec_start + 2..root_rec_start + 4].copy_from_slice(&112u16.to_le_bytes()); // val_len
-    // Key
-    bytes[root_rec_start + 8..root_rec_start + 16].copy_from_slice(&10u64.to_le_bytes()); // obj_id
-    bytes[root_rec_start + 16] = 1; // obj_type = 1 (file)
-    bytes[root_rec_start + 17] = 0; // pad
-    bytes[root_rec_start + 18..root_rec_start + 20].copy_from_slice(&0u16.to_le_bytes()); // sub_type
-    // Value: JInodeVal
-    let inode10_val = root_rec_start + 24;
-    bytes[inode10_val..inode10_val + 8].copy_from_slice(&0u64.to_le_bytes()); // private_id
-    bytes[inode10_val + 8..inode10_val + 16].copy_from_slice(&1704164646000000000u64.to_le_bytes()); // create_time (ns since epoch)
-    bytes[inode10_val + 16..inode10_val + 24].copy_from_slice(&1704164646000000000u64.to_le_bytes()); // mod_time
-    bytes[inode10_val + 24..inode10_val + 32].copy_from_slice(&1704164646000000000u64.to_le_bytes()); // change_time
-    bytes[inode10_val + 32..inode10_val + 40].copy_from_slice(&1704164646000000000u64.to_le_bytes()); // access_time
-    bytes[inode10_val + 40..inode10_val + 48].copy_from_slice(&1u64.to_le_bytes()); // internal_flags: bit 0 = deleted
-    bytes[inode10_val + 48] = 0; // default_protection_class
-    bytes[inode10_val + 49..inode10_val + 57].copy_from_slice(&1u64.to_le_bytes()); // write_generation_counter
-    bytes[inode10_val + 57..inode10_val + 61].copy_from_slice(&0u32.to_le_bytes()); // bsd_flags
-    bytes[inode10_val + 61..inode10_val + 65].copy_from_slice(&501u32.to_le_bytes()); // owner
-    bytes[inode10_val + 65..inode10_val + 69].copy_from_slice(&20u32.to_le_bytes()); // group
-    bytes[inode10_val + 69..inode10_val + 71].copy_from_slice(&0o644u16.to_le_bytes()); // mode
-    bytes[inode10_val + 71..inode10_val + 73].copy_from_slice(&0u16.to_le_bytes()); // pad
-    bytes[inode10_val + 73..inode10_val + 77].copy_from_slice(&1u32.to_le_bytes()); // link_count
-    bytes[inode10_val + 77..inode10_val + 81].copy_from_slice(&0u32.to_le_bytes()); // pad2
-    bytes[inode10_val + 81..inode10_val + 89].copy_from_slice(&5u64.to_le_bytes()); // parent_id (5 = MyFolder)
-    bytes[inode10_val + 89..inode10_val + 93].copy_from_slice(&1u32.to_le_bytes()); // target_type = 1 (file)
-    bytes[inode10_val + 93..inode10_val + 101].copy_from_slice(&0u64.to_le_bytes()); // target_id
-    bytes[inode10_val + 101..inode10_val + 109].copy_from_slice(&3u64.to_le_bytes()); // extents_ref = 3 (extent tree oid)
-    bytes[inode10_val + 109] = 0; // protection_class
-    // reserved 7 bytes zero
-
-    // Record 2: inode 11 (live_1.txt) - NOT deleted
-    let root_rec2_start = root_rec_start + 136; // 8 + 16 + 112
-    bytes[root_rec2_start..root_rec2_start + 2].copy_from_slice(&16u16.to_le_bytes()); // key_len
-    bytes[root_rec2_start + 2..root_rec2_start + 4].copy_from_slice(&112u16.to_le_bytes()); // val_len
-    bytes[root_rec2_start + 8..root_rec2_start + 16].copy_from_slice(&11u64.to_le_bytes()); // obj_id
-    bytes[root_rec2_start + 16] = 1; // obj_type = file
-    bytes[root_rec2_start + 17] = 0; // pad
-    bytes[root_rec2_start + 18..root_rec2_start + 20].copy_from_slice(&0u16.to_le_bytes());
-    let inode11_val = root_rec2_start + 24;
-    bytes[inode11_val..inode11_val + 8].copy_from_slice(&0u64.to_le_bytes());
-    bytes[inode11_val + 8..inode11_val + 16].copy_from_slice(&1704164646000000000u64.to_le_bytes());
-    bytes[inode11_val + 16..inode11_val + 24].copy_from_slice(&1704164646000000000u64.to_le_bytes());
-    bytes[inode11_val + 24..inode11_val + 32].copy_from_slice(&1704164646000000000u64.to_le_bytes());
-    bytes[inode11_val + 32..inode11_val + 40].copy_from_slice(&0u64.to_le_bytes()); // internal_flags: NOT deleted
-    bytes[inode11_val + 48] = 0;
-    bytes[inode11_val + 49..inode11_val + 57].copy_from_slice(&1u64.to_le_bytes());
-    bytes[inode11_val + 57..inode11_val + 61].copy_from_slice(&0u32.to_le_bytes());
-    bytes[inode11_val + 61..inode11_val + 65].copy_from_slice(&501u32.to_le_bytes());
-    bytes[inode11_val + 65..inode11_val + 69].copy_from_slice(&20u32.to_le_bytes());
-    bytes[inode11_val + 69..inode11_val + 71].copy_from_slice(&0o644u16.to_le_bytes());
-    bytes[inode11_val + 71..inode11_val + 73].copy_from_slice(&0u16.to_le_bytes());
-    bytes[inode11_val + 73..inode11_val + 77].copy_from_slice(&1u32.to_le_bytes());
-    bytes[inode11_val + 77..inode11_val + 81].copy_from_slice(&0u32.to_le_bytes());
-    bytes[inode11_val + 81..inode11_val + 89].copy_from_slice(&5u64.to_le_bytes()); // parent_id = 5
-    bytes[inode11_val + 89..inode11_val + 93].copy_from_slice(&1u32.to_le_bytes()); // target_type = file
-    bytes[inode11_val + 93..inode11_val + 101].copy_from_slice(&0u64.to_le_bytes());
-    bytes[inode11_val + 101..inode11_val + 109].copy_from_slice(&3u64.to_le_bytes()); // extents_ref = 3
-    bytes[inode11_val + 109] = 0;
-
-    // Record 3: inode 12 (deleted_2.bin) - deleted
-    let root_rec3_start = root_rec2_start + 136;
-    bytes[root_rec3_start..root_rec3_start + 2].copy_from_slice(&16u16.to_le_bytes());
-    bytes[root_rec3_start + 2..root_rec3_start + 4].copy_from_slice(&112u16.to_le_bytes());
-    bytes[root_rec3_start + 8..root_rec3_start + 16].copy_from_slice(&12u64.to_le_bytes());
-    bytes[root_rec3_start + 16] = 1;
-    bytes[root_rec3_start + 17] = 0;
-    bytes[root_rec3_start + 18..root_rec3_start + 20].copy_from_slice(&0u16.to_le_bytes());
-    let inode12_val = root_rec3_start + 24;
-    bytes[inode12_val..inode12_val + 8].copy_from_slice(&0u64.to_le_bytes());
-    bytes[inode12_val + 8..inode12_val + 16].copy_from_slice(&1704164646000000000u64.to_le_bytes());
-    bytes[inode12_val + 16..inode12_val + 24].copy_from_slice(&1704164646000000000u64.to_le_bytes());
-    bytes[inode12_val + 24..inode12_val + 32].copy_from_slice(&1704164646000000000u64.to_le_bytes());
-    bytes[inode12_val + 32..inode12_val + 40].copy_from_slice(&1u64.to_le_bytes()); // deleted
-    bytes[inode12_val + 48] = 0;
-    bytes[inode12_val + 49..inode12_val + 57].copy_from_slice(&1u64.to_le_bytes());
-    bytes[inode12_val + 57..inode12_val + 61].copy_from_slice(&0u32.to_le_bytes());
-    bytes[inode12_val + 61..inode12_val + 65].copy_from_slice(&501u32.to_le_bytes());
-    bytes[inode12_val + 65..inode12_val + 69].copy_from_slice(&20u32.to_le_bytes());
-    bytes[inode12_val + 69..inode12_val + 71].copy_from_slice(&0o644u16.to_le_bytes());
-    bytes[inode12_val + 71..inode12_val + 73].copy_from_slice(&0u16.to_le_bytes());
-    bytes[inode12_val + 73..inode12_val + 77].copy_from_slice(&1u32.to_le_bytes());
-    bytes[inode12_val + 77..inode12_val + 81].copy_from_slice(&0u32.to_le_bytes());
-    bytes[inode12_val + 81..inode12_val + 89].copy_from_slice(&5u64.to_le_bytes());
-    bytes[inode12_val + 89..inode12_val + 93].copy_from_slice(&1u32.to_le_bytes());
-    bytes[inode12_val + 93..inode12_val + 101].copy_from_slice(&0u64.to_le_bytes());
-    bytes[inode12_val + 101..inode12_val + 109].copy_from_slice(&3u64.to_le_bytes()); // extents_ref = 3
-    bytes[inode12_val + 109] = 0;
-
-    // ========== Data blocks ==========
-    // Block 5 (offset 20480): deleted_1.txt data
-    let data1_off = (BLOCK_SIZE as usize) * 5;
-    bytes[data1_off..data1_off + data1.len()].copy_from_slice(data1);
-
-    // Block 6 (offset 24576): live_1.txt data
-    let data2_off = (BLOCK_SIZE as usize) * 6;
-    bytes[data2_off..data2_off + data2.len()].copy_from_slice(data2);
-
-    // Block 7 (offset 28672): deleted_2.bin data
-    let data3_off = (BLOCK_SIZE as usize) * 7;
-    bytes[data3_off..data3_off + data3.len()].copy_from_slice(data3);
-
-    ApfsFullFixture { bytes, files }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2758,77 +2528,34 @@ mod tests {
     }
 
     #[test]
-    fn apfs_full_image_has_correct_layout() {
-        let fixture = apfs_full_image();
-        let bytes = fixture.image();
-        
-        // Check container superblock at offset 0
-        assert_eq!(&bytes[0..4], b"NXSB", "Container superblock missing at offset 0");
-        
-        // Check volume superblock at offset 8192 (block 2)
-        let vol_off = 8192;
-        assert_eq!(&bytes[vol_off..vol_off+4], b"APSB", "Volume superblock missing at offset 8192");
-        
-        // Check extent tree at offset 12288 (block 3)
-        let ext_off = 12288;
-        // Should be B-tree node header, not APSB
-        assert_ne!(&bytes[ext_off..ext_off+4], b"APSB", "Extent tree location has APSB!");
-        
-        // Check root tree at offset 16384 (block 4)
-        let root_off = 16384;
-        // Should be B-tree node header, not APSB
-        assert_ne!(&bytes[root_off..root_off+4], b"APSB", "Root tree location has APSB!");
-        
-        // Verify fixture has expected files
-        assert_eq!(fixture.files.len(), 3);
-        let deleted_count = fixture.files.iter().filter(|f| f.deleted).count();
-        assert_eq!(deleted_count, 2, "Should have 2 deleted files");
-    }
+    fn fragmented_builder_creates_two_non_contiguous_runs() {
+        let mut builder = Fat32Builder::new();
+        let data = pattern(6 * FAT32_CLUSTER_SIZE as usize, 23);
+        builder.add_fragmented_file("/fragmented.bin", data.clone(), true, 2, 3);
+        let fixture = builder.finalize();
+        let file = fixture.file("/fragmented.bin").unwrap();
+        let first = file.first_cluster as usize;
+        let fat_offset = FAT32_RESERVED_SECTORS as usize * FAT32_BYTES_PER_SECTOR as usize;
+        let fat_entry = |cluster: usize| {
+            let at = fat_offset + cluster * 4;
+            u32::from_le_bytes(fixture.bytes[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!(fat_entry(first), first as u32 + 1);
+        assert_eq!(fat_entry(first + 1), first as u32 + 5);
+        assert_ne!(fat_entry(first + 1), first as u32 + 2);
 
-    #[test]
-    fn apfs_full_image_bytes_at_root_tree() {
-        let fixture = apfs_full_image();
-        let bytes = fixture.image();
-        
-        // Read at offset 16384 (root tree location) directly from bytes
-        let buf = &bytes[16384..16384+32];
-        
-        // Should NOT be APSB
-        assert_ne!(&buf[0..4], b"APSB", "Root tree location has APSB in bytes!");
-        
-        // Should have B-tree node header (flags=1 for leaf node)
-        assert_eq!(&buf[0..2], &1u16.to_le_bytes(), "Root tree should have leaf node flags!");
+        let mut chain = Vec::new();
+        let mut cluster = file.first_cluster;
+        for _ in 0..6 {
+            chain.push(cluster);
+            cluster = fat_entry(cluster as usize);
+        }
+        let mut recovered = Vec::new();
+        for cluster in chain {
+            let at =
+                FAT32_DATA_START as usize + (cluster as usize - 2) * FAT32_CLUSTER_SIZE as usize;
+            recovered.extend_from_slice(&fixture.bytes[at..at + FAT32_CLUSTER_SIZE as usize]);
+        }
+        assert_eq!(recovered, data);
     }
-
-    #[test]
-    fn apfs_full_image_file_write_read() {
-        use std::fs;
-        use std::io::Write;
-        
-        let fixture = apfs_full_image();
-        let bytes = fixture.image();
-        
-        // Write to temp file
-        let tmp_dir = std::env::temp_dir();
-        let tmp_path = tmp_dir.join(format!("apfs_test_{}.img", std::process::id()));
-        let mut file = fs::File::create(&tmp_path).unwrap();
-        file.write_all(bytes).unwrap();
-        file.flush().unwrap();
-        drop(file);
-        
-        // Read back
-        let read_bytes = fs::read(&tmp_path).unwrap();
-        
-        // Verify length
-        assert_eq!(read_bytes.len(), bytes.len(), "File length mismatch");
-        
-        // Check root tree location
-        let buf = &read_bytes[16384..16384+32];
-        assert_ne!(&buf[0..4], b"APSB", "File read has APSB at root tree!");
-        assert_eq!(&buf[0..2], &1u16.to_le_bytes(), "File read should have leaf node flags!");
-        
-        // Cleanup
-        let _ = fs::remove_file(&tmp_path);
-    }
-
 }

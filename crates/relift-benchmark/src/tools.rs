@@ -1,10 +1,14 @@
-//! Tool integration wrappers (placeholders for external tools)
+//! External executable discovery helpers.
+//!
+//! Benchmark execution lives in `runner`; these wrappers only centralize
+//! platform-specific version probes. External tools are never required by
+//! Relift itself and are invoked only when explicitly supplied by the user.
 
 use std::path::PathBuf;
 
 use crate::ToolConfig;
 
-/// Relift tool (uses Rust API directly)
+/// Relift CLI configuration.
 pub struct ReliftTool {
     pub config: ToolConfig,
 }

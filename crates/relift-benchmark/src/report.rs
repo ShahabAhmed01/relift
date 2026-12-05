@@ -5,51 +5,62 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
-use prettytable::{Table, row, format, Cell};
-use serde::{Serialize, Deserialize};
+use jiff::Timestamp;
+use prettytable::{format, row, Cell, Table};
+use serde::{Deserialize, Serialize};
 
-use crate::{ToolResult};
+use crate::corpus::{CorpusImage, DeletionScenario, FilesystemType, RecoveryState};
 use crate::runner::{FileRecoveryResult, MatchType};
-use crate::corpus::{RecoveryState, CorpusImage, FilesystemType, DeletionScenario};
+use crate::ToolResult;
 
 /// Precision, Recall, F1 metrics
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrecisionRecallF1 {
+    /// Fraction of emitted outputs that are byte-exact originals.
     pub precision: f64,
+    /// Fraction of recoverable originals restored byte-exactly.
     pub recall: f64,
     pub f1: f64,
     pub true_positives: usize,
     pub false_positives: usize,
     pub false_negatives: usize,
+    pub partial_matches: usize,
+    pub unusable_matches: usize,
+    pub duplicate_matches: usize,
+    pub correctly_unrecovered: usize,
     pub total_ground_truth: usize,
     pub total_candidates: usize,
 }
 
 impl PrecisionRecallF1 {
     pub fn from_results(results: &[FileRecoveryResult]) -> Self {
-        let tp = results.iter().filter(|r| r.match_type == MatchType::Exact).count();
-        let fp = results.iter().filter(|r| r.match_type == MatchType::FalsePositive).count();
-        let fn_ = results.iter().filter(|r| r.match_type == MatchType::Missed).count();
-        let partial = results.iter().filter(|r| r.match_type == MatchType::Partial).count();
-
-        // For precision/recall, we count Exact as TP, Partial as 0.5 TP
-        let effective_tp = tp + (partial as f64 * 0.5) as usize;
-        let total_predicted = tp + fp + partial;
-        let total_actual = tp + fn_ + partial;
-
-        let precision = if total_predicted > 0 {
-            effective_tp as f64 / total_predicted as f64
-        } else {
-            0.0
+        let count = |kind| {
+            results
+                .iter()
+                .filter(|result| result.match_type == kind)
+                .count()
         };
-
-        let recall = if total_actual > 0 {
-            effective_tp as f64 / total_actual as f64
-        } else {
-            0.0
-        };
-
+        let tp = count(MatchType::Exact);
+        let fp = count(MatchType::FalsePositive);
+        let partial = count(MatchType::Partial);
+        let unusable = count(MatchType::Unusable);
+        let duplicates = count(MatchType::Duplicate);
+        let metadata_only = count(MatchType::MetadataOnly);
+        let correctly_unrecovered = count(MatchType::CorrectlyUnrecovered);
+        let total_actual = results
+            .iter()
+            .filter(|result| {
+                !result.ground_truth_sha256.is_empty()
+                    && result.expected_state != RecoveryState::Unrecoverable
+                    && result.expected_state != RecoveryState::Unknown
+            })
+            .count();
+        // A partial or missed original is not byte-exact recovery and therefore
+        // remains a false negative for exact-recall purposes.
+        let fn_ = total_actual.saturating_sub(tp);
+        let total_predicted = tp + fp + partial + unusable + duplicates + metadata_only;
+        let precision = ratio(tp, total_predicted);
+        let recall = ratio(tp, total_actual);
         let f1 = if precision + recall > 0.0 {
             2.0 * precision * recall / (precision + recall)
         } else {
@@ -63,6 +74,10 @@ impl PrecisionRecallF1 {
             true_positives: tp,
             false_positives: fp,
             false_negatives: fn_,
+            partial_matches: partial,
+            unusable_matches: unusable,
+            duplicate_matches: duplicates,
+            correctly_unrecovered,
             total_ground_truth: total_actual,
             total_candidates: total_predicted,
         }
@@ -70,6 +85,14 @@ impl PrecisionRecallF1 {
 
     pub fn format_pct(&self, value: f64) -> String {
         format!("{:.1}%", value * 100.0)
+    }
+}
+
+fn ratio(numerator: usize, denominator: usize) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
     }
 }
 
@@ -96,7 +119,7 @@ pub struct PerToolReport {
 /// Complete accuracy report
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccuracyReport {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub relift_version: String,
     pub corpus_info: CorpusSummary,
     pub tool_reports: Vec<PerToolReport>,
@@ -128,7 +151,7 @@ impl AccuracyReport {
         corpus_images: &[CorpusImage],
         relift_version: String,
     ) -> Self {
-        let generated_at = Utc::now();
+        let generated_at = Timestamp::now();
 
         // Corpus summary
         let mut by_fs = HashMap::new();
@@ -171,19 +194,13 @@ impl AccuracyReport {
 
                 // Group by filesystem (from corpus)
                 if let Some(corpus) = corpus_images.iter().find(|c| c.id == r.corpus_image_id) {
-                    let fs_results: Vec<_> = r.file_results.iter()
-                        .filter(|fr| corpus.ground_truth.iter().any(|gt| gt.path == fr.ground_truth_path))
-                        .cloned()
-                        .collect();
+                    let fs_results: Vec<_> = r.file_results.clone();
                     if !fs_results.is_empty() {
                         let entry = by_fs.entry(corpus.filesystem).or_insert_with(Vec::new);
                         entry.extend(fs_results);
                     }
 
-                    let scenario_results: Vec<_> = r.file_results.iter()
-                        .filter(|fr| corpus.ground_truth.iter().any(|gt| gt.path == fr.ground_truth_path))
-                        .cloned()
-                        .collect();
+                    let scenario_results: Vec<_> = r.file_results.clone();
                     if !scenario_results.is_empty() {
                         let entry = by_scenario.entry(corpus.scenario).or_insert_with(Vec::new);
                         entry.extend(scenario_results);
@@ -208,14 +225,20 @@ impl AccuracyReport {
                 by_filesystem: fs_reports,
                 by_scenario: scenario_reports,
                 overall,
-                avg_duration_ms: if results.is_empty() { 0 } else { total_duration / results.len() as u64 },
+                avg_duration_ms: if results.is_empty() {
+                    0
+                } else {
+                    total_duration / results.len() as u64
+                },
                 total_images: results.len(),
             });
         }
 
+        tool_reports.sort_by(|left, right| left.tool_name.cmp(&right.tool_name));
+        all_tools.sort();
+
         // Cross-tool comparison
         let filesystems = FilesystemType::all();
-        let scenarios = DeletionScenario::all();
 
         let mut precision_table = Vec::new();
         let mut recall_table = Vec::new();
@@ -262,9 +285,12 @@ impl AccuracyReport {
             tool_reports,
             cross_tool_comparison,
             notes: vec![
-                "All validation against deterministic synthetic fixtures".to_string(),
-                "No physical media tested".to_string(),
-                "Precision/Recall weighted: Exact=1.0, Partial=0.5".to_string(),
+                "All validation uses deterministic byte-built synthetic fixtures, not OS-created media".into(),
+                "No physical media tested; no real-media accuracy claim is supported".into(),
+                "Precision = byte-exact originals / emitted outputs (including duplicates and false positives)".into(),
+                "Recall = byte-exact originals / recoverable ground-truth originals; partial output is not exact".into(),
+                "Deliberately unrecoverable originals are excluded from the recall denominator and reported separately".into(),
+                "Only explicitly modeled filesystem/scenario combinations are included; unsupported combinations are skipped".into(),
             ],
         }
     }
@@ -280,24 +306,49 @@ impl AccuracyReport {
     pub fn write_text(&self, path: &Path) -> Result<()> {
         let mut output = String::new();
 
-        output.push_str(&format!("Relift Accuracy Report\n"));
-        output.push_str(&format!("========================\n\n"));
-        output.push_str(&format!("Generated: {}\n", self.generated_at.format("%Y-%m-%d %H:%M:%S UTC")));
+        output.push_str("Relift Accuracy Report\n");
+        output.push_str("========================\n\n");
+        output.push_str(&format!(
+            "Generated: {}\n",
+            self.generated_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+        ));
         output.push_str(&format!("Relift Version: {}\n\n", self.relift_version));
 
-        output.push_str(&format!("Corpus Summary\n"));
-        output.push_str(&format!("--------------\n"));
-        output.push_str(&format!("Total Images: {}\n", self.corpus_info.total_images));
-        output.push_str(&format!("Total Ground Truth Files: {}\n", self.corpus_info.total_ground_truth_files));
-        output.push_str(&format!("By Filesystem: {:?}\n", self.corpus_info.by_filesystem));
-        output.push_str(&format!("By Scenario: {:?}\n\n", self.corpus_info.by_scenario));
+        output.push_str("Corpus Summary\n");
+        output.push_str("--------------\n");
+        output.push_str(&format!(
+            "Total Images: {}\n",
+            self.corpus_info.total_images
+        ));
+        output.push_str(&format!(
+            "Total Ground Truth Files: {}\n",
+            self.corpus_info.total_ground_truth_files
+        ));
+        output.push_str(&format!(
+            "By Filesystem: {:?}\n",
+            self.corpus_info.by_filesystem
+        ));
+        output.push_str(&format!(
+            "By Scenario: {:?}\n\n",
+            self.corpus_info.by_scenario
+        ));
 
         // Per-tool overall
-        output.push_str(&format!("Per-Tool Overall Metrics\n"));
-        output.push_str(&format!("------------------------\n"));
+        output.push_str("Per-Tool Overall Metrics\n");
+        output.push_str("------------------------\n");
         let mut table = Table::new();
         table.set_format(*format::consts::FORMAT_BOX_CHARS);
-        table.add_row(row!["Tool", "Precision", "Recall", "F1", "TP", "FP", "FN", "Images", "Avg Duration"]);
+        table.add_row(row![
+            "Tool",
+            "Precision",
+            "Recall",
+            "F1",
+            "TP",
+            "FP",
+            "FN",
+            "Images",
+            "Avg Duration"
+        ]);
 
         for tr in &self.tool_reports {
             let o = &tr.overall;
@@ -317,13 +368,21 @@ impl AccuracyReport {
         output.push_str("\n\n");
 
         // Per-filesystem breakdown
-        output.push_str(&format!("Per-Filesystem Breakdown\n"));
-        output.push_str(&format!("------------------------\n"));
+        output.push_str("Per-Filesystem Breakdown\n");
+        output.push_str("------------------------\n");
         for tr in &self.tool_reports {
             output.push_str(&format!("\n{}:\n", tr.tool_name));
             let mut table = Table::new();
             table.set_format(*format::consts::FORMAT_BOX_CHARS);
-            table.add_row(row!["Filesystem", "Precision", "Recall", "F1", "TP", "FP", "FN"]);
+            table.add_row(row![
+                "Filesystem",
+                "Precision",
+                "Recall",
+                "F1",
+                "TP",
+                "FP",
+                "FN"
+            ]);
 
             for fs in FilesystemType::all() {
                 if let Some(prf) = tr.by_filesystem.get(&fs) {
@@ -343,13 +402,21 @@ impl AccuracyReport {
         output.push_str("\n\n");
 
         // Per-scenario breakdown
-        output.push_str(&format!("Per-Scenario Breakdown\n"));
-        output.push_str(&format!("----------------------\n"));
+        output.push_str("Per-Scenario Breakdown\n");
+        output.push_str("----------------------\n");
         for tr in &self.tool_reports {
             output.push_str(&format!("\n{}:\n", tr.tool_name));
             let mut table = Table::new();
             table.set_format(*format::consts::FORMAT_BOX_CHARS);
-            table.add_row(row!["Scenario", "Precision", "Recall", "F1", "TP", "FP", "FN"]);
+            table.add_row(row![
+                "Scenario",
+                "Precision",
+                "Recall",
+                "F1",
+                "TP",
+                "FP",
+                "FN"
+            ]);
 
             for sc in DeletionScenario::all() {
                 if let Some(prf) = tr.by_scenario.get(&sc) {
@@ -369,8 +436,8 @@ impl AccuracyReport {
         output.push_str("\n\n");
 
         // Cross-tool comparison
-        output.push_str(&format!("Cross-Tool Comparison: Precision by Filesystem\n"));
-        output.push_str(&format!("----------------------------------------------\n"));
+        output.push_str("Cross-Tool Comparison: Precision by Filesystem\n");
+        output.push_str("----------------------------------------------\n");
         let mut table = Table::new();
         table.set_format(*format::consts::FORMAT_BOX_CHARS);
         let mut header = vec!["Tool"];
@@ -384,8 +451,8 @@ impl AccuracyReport {
         output.push_str(&table.to_string());
         output.push_str("\n\n");
 
-        output.push_str(&format!("Cross-Tool Comparison: Recall by Filesystem\n"));
-        output.push_str(&format!("-------------------------------------------\n"));
+        output.push_str("Cross-Tool Comparison: Recall by Filesystem\n");
+        output.push_str("-------------------------------------------\n");
         let mut table = Table::new();
         table.set_format(*format::consts::FORMAT_BOX_CHARS);
         let mut header = vec!["Tool"];
@@ -399,8 +466,8 @@ impl AccuracyReport {
         output.push_str(&table.to_string());
         output.push_str("\n\n");
 
-        output.push_str(&format!("Cross-Tool Comparison: F1 by Filesystem\n"));
-        output.push_str(&format!("---------------------------------------\n"));
+        output.push_str("Cross-Tool Comparison: F1 by Filesystem\n");
+        output.push_str("---------------------------------------\n");
         let mut table = Table::new();
         table.set_format(*format::consts::FORMAT_BOX_CHARS);
         let mut header = vec!["Tool"];
@@ -414,8 +481,8 @@ impl AccuracyReport {
         output.push_str(&table.to_string());
         output.push_str("\n\n");
 
-        output.push_str(&format!("Notes\n"));
-        output.push_str(&format!("-----\n"));
+        output.push_str("Notes\n");
+        output.push_str("-----\n");
         for note in &self.notes {
             output.push_str(&format!("- {}\n", note));
         }
@@ -429,10 +496,20 @@ impl AccuracyReport {
         let mut wtr = csv::Writer::from_path(path)?;
 
         // Tool overall metrics
-        wtr.write_record(&["Tool", "Precision", "Recall", "F1", "TP", "FP", "FN", "Images", "AvgDurationMs"])?;
+        wtr.write_record([
+            "Tool",
+            "Precision",
+            "Recall",
+            "F1",
+            "TP",
+            "FP",
+            "FN",
+            "Images",
+            "AvgDurationMs",
+        ])?;
         for tr in &self.tool_reports {
             let o = &tr.overall;
-            wtr.write_record(&[
+            wtr.write_record([
                 &tr.tool_name,
                 &format!("{:.4}", o.precision),
                 &format!("{:.4}", o.recall),
@@ -539,8 +616,8 @@ pub fn write_html_report(report: &AccuracyReport, path: &Path) -> Result<()> {
     </div>
 </body>
 </html>"#,
-        report.generated_at.format("%Y-%m-%d"),
-        report.generated_at.format("%Y-%m-%d %H:%M:%S"),
+        report.generated_at.strftime("%Y-%m-%d"),
+        report.generated_at.strftime("%Y-%m-%d %H:%M:%S"),
         report.relift_version,
         report.corpus_info.total_images,
         report.corpus_info.total_ground_truth_files,
@@ -625,4 +702,62 @@ pub fn write_html_report(report: &AccuracyReport, path: &Path) -> Result<()> {
 
     fs::write(path, html)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(kind: MatchType, state: RecoveryState, ground_truth: bool) -> FileRecoveryResult {
+        FileRecoveryResult {
+            ground_truth_path: "file.bin".into(),
+            ground_truth_sha256: if ground_truth {
+                "hash".into()
+            } else {
+                String::new()
+            },
+            expected_state: state,
+            recovered: kind == MatchType::Exact,
+            recovered_sha256: None,
+            match_type: kind,
+            output_path: None,
+            recovery_size: 0,
+            notes: String::new(),
+        }
+    }
+
+    #[test]
+    fn strict_metrics_do_not_turn_partial_output_into_half_a_success() {
+        let metrics = PrecisionRecallF1::from_results(&[
+            result(MatchType::Exact, RecoveryState::Exact, true),
+            result(MatchType::Partial, RecoveryState::Partial, true),
+            result(MatchType::Missed, RecoveryState::Exact, true),
+            result(MatchType::FalsePositive, RecoveryState::Unknown, false),
+            result(MatchType::Duplicate, RecoveryState::Unknown, true),
+            result(MatchType::Unusable, RecoveryState::Unrecoverable, true),
+            result(
+                MatchType::CorrectlyUnrecovered,
+                RecoveryState::Unrecoverable,
+                true,
+            ),
+        ]);
+        assert_eq!(metrics.true_positives, 1);
+        assert_eq!(metrics.false_negatives, 2);
+        assert_eq!(metrics.total_ground_truth, 3);
+        assert_eq!(metrics.total_candidates, 5);
+        assert_eq!(metrics.precision, 0.2);
+        assert!((metrics.recall - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(metrics.partial_matches, 1);
+        assert_eq!(metrics.unusable_matches, 1);
+        assert_eq!(metrics.duplicate_matches, 1);
+        assert_eq!(metrics.correctly_unrecovered, 1);
+    }
+
+    #[test]
+    fn empty_ground_truth_has_defined_zero_metrics() {
+        let metrics = PrecisionRecallF1::from_results(&[]);
+        assert_eq!(metrics.precision, 0.0);
+        assert_eq!(metrics.recall, 0.0);
+        assert_eq!(metrics.f1, 0.0);
+    }
 }

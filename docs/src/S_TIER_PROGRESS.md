@@ -63,7 +63,7 @@ The competitor matrix (`docs/research/COMPETITOR_MATRIX_2026.md`) identifies the
 |----|---------|------------|---------|
 | P0-1 | Real-media validation corpus | 4 | No physical media available locally |
 | P0-2 | APFS deleted-file recovery | 5 | Complex B-tree/node structures |
-| P0-3 | Credentialed encryption unlock (BitLocker/LUKS/FileVault) | 5 | **COMPLETED** — implemented in `encryption.rs`, CLI wired, `DecryptedSource` wraps scan/carve/recover |
+| P0-3 | Credentialed encryption unlock (BitLocker/LUKS/FileVault) | 5 | **NOT SUPPORTED** — experimental derivation was disabled because it did not validate key metadata; OS-produced known-answer fixtures required |
 | P0-4 | Bootable rescue media | 3 | Packaging/signing infrastructure |
 | P0-5 | RAID 5/6 degraded + missing-member auto-detection | 4 | MD RAID only covers linear/0/1/4/5/6/10 |
 | P0-6 | Per-drive/per-file recoverability triage | 2 | Needs SSD/TRIM detection |

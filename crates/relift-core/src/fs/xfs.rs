@@ -440,22 +440,41 @@ fn emit_xfs_candidate(
         // Extent list format
     }
 
-    let data_location = if extents.is_empty() {
-        DataLocation::Raw {
-            offset: 0,
-            length: total_size,
-        }
+    let extents_missing = extents.is_empty() && total_size != 0;
+    let data_location = if total_size == 0 {
+        DataLocation::resident(Vec::new())
+    } else if extents.is_empty() {
+        // No physical extent map means no recoverable byte range. In
+        // particular, source offset zero is the XFS superblock, not file data.
+        DataLocation::None
     } else {
         DataLocation::Segments { segments: extents }
     };
 
-    let confidence = if is_deleted {
+    let confidence = if extents_missing {
+        Confidence::new(
+            ConfidenceLabel::Unverified,
+            20,
+            vec![
+                if is_deleted {
+                    "XFS inode with nlink=0 (deleted)".into()
+                } else {
+                    "XFS live inode from B+tree".into()
+                },
+                "no file extents were decoded; content location is unavailable".into(),
+            ],
+        )
+    } else if is_deleted {
         Confidence::new(
             ConfidenceLabel::Verified,
             70,
             vec![
                 "XFS inode with nlink=0 (deleted)".into(),
-                "Extent list preserved in inode".into(),
+                if total_size == 0 {
+                    "zero-length inode has no data extents".into()
+                } else {
+                    "Extent list preserved in inode".into()
+                },
             ],
         )
     } else {
@@ -464,7 +483,11 @@ fn emit_xfs_candidate(
             90,
             vec![
                 "XFS live inode from B+tree".into(),
-                "Full metadata available".into(),
+                if total_size == 0 {
+                    "zero-length inode has no data extents".into()
+                } else {
+                    "Full metadata available".into()
+                },
             ],
         )
     };
@@ -479,6 +502,7 @@ fn emit_xfs_candidate(
         "xfs",
     );
     candidate.path = path.to_string();
+    candidate.complete = !extents_missing;
     candidate.state = if is_deleted {
         EntryState::Deleted
     } else {

@@ -2,42 +2,52 @@
 
 This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.
 
-## Historical local audit run (2026-11-30)
+## Current local audit run (2026-12-05)
 
-The baseline on commit `148b9f5` passed 121 tests. The then-current Windows
-working tree passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
--- -D warnings`, `cargo doc --workspace --no-deps`, and
-`cargo test --workspace --all-targets` with 165 tests (131 core tests including
-end-to-end fixtures, 18 CLI unit, 5 CLI contract, 3 MCP stdio, 6 GUI, and 2
-testkit). New regression tests cover moved image
-paths, raw-device identity mismatches, refusal to create image, report, or
+On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
+passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+--locked -- -D warnings`, `cargo doc --workspace --no-deps --locked`, and
+`cargo test --workspace --all-targets --locked` with **399 tests** (325 core
+tests including end-to-end fixtures, 25 CLI unit, 17 CLI contract, 3 MCP stdio,
+6 GUI, 6 testkit, and 17 benchmark). The core suite finished in 30.45 s.
+Regression coverage added in this cycle includes the corrected Btrfs on-disk
+layout and checked arithmetic, carver all-zero-marker removal (UFS/E57 now use
+real signatures), an MPEG-TS dense-noise precheck, a zero-filled image carve
+regression, benchmark scoring classes (partial/unusable/metadata-only), moved
+image paths, raw-device identity mismatches, refusal to create image, report, or
 recovery outputs on the source volume, single-pass shared-signature carving
 (DOCX vs ZIP, WAVE/WebP/AVI, HEIC vs MP4), carve-format selection, mid-file
-recovery cancellation, and the GUI cancel-slot guard. These checks
-use synthetic fixtures and do not measure real-media recovery accuracy. This
-is a local run, not a replacement for the cross-platform CI evidence below.
+recovery cancellation, and the GUI cancel-slot guard. These checks use synthetic
+fixtures and do not measure real-media recovery accuracy. This is a local run;
+the current tree has not been pushed, so it does not yet have a new GitHub
+Actions run.
+
 The core crate also cross-compiles for `x86_64-unknown-linux-gnu`; a whole-
 workspace Linux cross-check requires the Tauri `libdbus` sysroot, which is not
 available on this Windows host.
-On 2026-11-28, `npm run tauri build` also produced Windows x64 MSI and NSIS
-installers. The installers were not installed, so clean install/uninstall
-behavior remains unverified.
+
+On 2026-12-05, `npm ci`, `npm run check` (0 errors and 0 warnings), and
+`npm run build` also passed in `crates/relift-gui`, and `npm audit
+--audit-level=low` reported 0 known vulnerabilities. On 2026-11-28,
+`npm run tauri build` produced Windows x64 MSI and NSIS installers. The
+installers were not installed, so clean install/uninstall behavior remains
+unverified.
 
 ## Gate status
 
 | Gate | Requirement | Status | Evidence or remaining work |
 |---|---|---|---|
-| G1 | Linux, macOS, and Windows CI | PASS | [GitHub Actions run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160): frontend, dependency/license, documentation, and Rust jobs passed across Linux, macOS, and Windows on stable and Rust 1.90 |
-| G2 | Metadata recall and precision targets | PARTIAL | Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification (end_to_end tests). Probe detection fixtures added for HFS+, APFS, Btrfs, XFS. No representative labeled corpus for recall/precision percentages yet. |
+| G1 | Linux, macOS, and Windows CI | PARTIAL | [GitHub Actions run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160) passed on Linux, macOS, and Windows with stable and Rust 1.90 before the MSRV was raised to 1.95 and before the current uncommitted fixes; the current tree has not been pushed, so a new CI run is pending. The workflow now includes a Linux MSRV 1.95 job. |
+| G2 | Metadata recall and precision targets | PARTIAL | Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification (end_to_end tests), HFS+ catalog-slack recovery, and Btrfs synthetic tree-layout parser tests. APFS/XFS are probe-only. No representative labeled corpus for recall/precision percentages yet. |
 | G3 | Carving recall and precision targets | PARTIAL | 329 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks; no physical-device before/after test |
 | G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change |
-| G6 | Throughput targets | PARTIAL | Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. No published hardware baseline or 1 TB device measurement yet. |
+| G6 | Throughput targets | PARTIAL | Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet. |
 | G7 | Quick scan of 1 TB NTFS under 90 seconds | PENDING | Not measured on a representative image and documented hardware |
 | G8 | GUI cold start and large-result performance | PARTIAL | Generated JSONL Criterion run on Windows measured 500,000-row global page query at 585 ms median and global selection summary at 542 ms median (10 samples). UI pages cap at 100 and the backend heap at 250 candidates. Full Tauri response time, process RSS, cold start, and accessibility remain unmeasured |
 | G9 | CLI JSON and exit-code contracts | PASS | CLI process tests cover version JSON, help, usage/runtime/safety exit codes, and fail-closed image scans; Tauri DTO casing contract tests |
 | G10 | Resume interrupted scan after process termination | IMPLEMENTED | Volume-level checkpoint resume: `relift scan --resume` revalidates source size/fingerprint, skips completed volumes, and rescans the interrupted volume from its start. Verified by unit tests (cancelled-carve, multi-volume skip, mismatch refusal, completed-session refusal) and a real process-kill test whose resumed `candidates.jsonl` is byte-identical (SHA-256) to an uninterrupted scan. |
-| G11 | 24-hour parser fuzzing | PARTIAL | cargo-fuzz harnesses for the carver and filesystem probes are checked in under fuzz/ and compile cleanly on nightly; a CI fuzz job runs bounded executions on Linux (nightly + clang). Local Windows execution is blocked by the missing clang/libFuzzer runtime DLL. Sustained 24-hour run and crash-minimized corpus remain pending |
+| G11 | 24-hour parser fuzzing | PARTIAL | cargo-fuzz harnesses for the carver and filesystem probes are checked in under fuzz/ and compile on nightly; a CI fuzz job runs bounded executions on Linux (nightly + clang). A local 2026-12-05 bounded smoke run executed 20,000 randomized/magic-spliced buffers (up to 128 KiB) through the filesystem and full carver entry points in a release build without a panic. The native Windows libFuzzer binary could not run locally because LLVM's runtime DLL is unavailable to the MSVC binary, so no crash artifacts were produced locally. Sustained 24-hour run and crash-minimized corpus remain pending |
 | G12 | Signed and notarized platform releases | PENDING | Release assets are unsigned; credentials are not configured |
 | G13 | Screenshots from the running GUI | PASS | Fresh 1280 × 800 captures of the Windows Tauri app against a generated FAT32 image are in `docs/assets/demo/verified-2026-11-28/`; legacy screenshots remain unverified and unused. |
 | G14 | Deployed, indexed documentation site | PARTIAL | [Docs site](https://shahabahmed01.github.io/relift/) returned HTTP 200 on 2026-11-28 with the Relift Documentation title; Google Search Console/Bing indexing and search visibility are unverified. |
@@ -47,9 +57,10 @@ behavior remains unverified.
 | G18 | Current verification record | PASS | This file records current evidence and explicitly marks remaining gates |
 | G19 | Resume interrupted imaging safely | IMPLEMENTED | Synthetic tests cover cancellation after a durable checkpoint, torn JSONL tail recovery, changed source-prefix bytes including an unsampled identity region, modified-prefix refusal, source/output hard-link refusal, and completing manifest publication after a final-rename interruption. Raw-device behavior and power-loss testing remain unvalidated. |
 
-## Local checks on 2026-11-15
+## Historical local checks (2026-11-15)
 
-Host: Windows 11 x86_64. Rust stable 1.100.0 and Rust 1.90.0 MSVC. Node.js 26.13.0.
+These rows predate the MSRV 1.95 change and the 2026-12-05 audit; they are
+retained as a dated record. Host: Windows 11 x86_64. Rust stable 1.100.0 and Rust 1.90.0 MSVC. Node.js 26.13.0.
 
 | Check | Result |
 |---|---|
@@ -71,11 +82,11 @@ lockfile's current dependency tree no longer reports it.
 
 ## CI evidence
 
-The current release workflow source passed [GitHub Actions run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160). Frontend, dependency/license, documentation, and all configured Rust jobs passed, including Linux, macOS, and Windows with stable and Rust 1.90. The release workflow passed [run 43701736196](https://github.com/ShahabAhmed01/relift/actions/runs/43701736196), building 12 binaries and attaching a SHA256SUMS manifest. All 12 manifest entries were checked against the SHA-256 asset digests reported by GitHub. The benchmark job was skipped because the CI run did not request benchmark execution.
+The release workflow source last passed [GitHub Actions run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160) and run 43701736196 before the MSRV 1.95 change and the current uncommitted fixes; those runs used stable and Rust 1.90. The release workflow built 12 binaries and attached a SHA256SUMS manifest whose 12 entries were checked against the GitHub-reported asset digests. The benchmark job was skipped because that CI run did not request benchmark execution.
 
 ## Recovery evidence and limits
 
-The Rust suite uses deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures with byte-exact SHA-256 verification. Probe detection fixtures were added for HFS+, APFS, Btrfs, and XFS (identified but metadata recovery not implemented). The carver registers 329 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. A synthetic validation corpus (`crates/relift-testkit::validation`) models real-world failure modes (zeroed FAT chains, partial cluster overwrite, TRIM-like zeroing) and `validation_corpus_precision_and_recall` measures precision/recall against it, asserting that any file marked `Recovered` has byte-exact output. These tests do not measure precision or recall on a representative real-media corpus and do not exercise physical drives.
+The Rust suite uses deterministic synthetic FAT32, exFAT, NTFS, ext4, and HFS+ fixtures with byte-exact SHA-256 verification. Btrfs has deterministic synthetic tree fixtures for headers, items, inodes, and directory entries, but no extent/chunk mapping. APFS and XFS have probe fixtures only. The carver registers 329 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. A synthetic validation corpus (`crates/relift-testkit::validation`) models real-world failure modes (zeroed FAT chains, partial cluster overwrite, TRIM-like zeroing) and `validation_corpus_precision_and_recall` measures precision/recall against it, asserting that any file marked `Recovered` has byte-exact output. These tests do not measure precision or recall on a representative real-media corpus and do not exercise physical drives.
 
 No physical device was accessed during this verification. macOS raw-device behavior remains untested, Windows raw-device enumeration requires elevation, and Linux destination ancestry tests are synthetic/CI-only.
 

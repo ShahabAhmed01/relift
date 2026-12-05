@@ -23,11 +23,12 @@ A carved candidate is emitted only when all of the following hold:
   size).
 
 Carved candidates use `RecoveryMethod::Carved`, `EntryState::Carved`, and are
-marked `confidence` according to validator strength. ZIP64 is not separately
-handled (it shares the `PK\x03\x04` local-header magic with ZIP and is
-validated by the existing ZIP validator); every other registered format carries
-its own structural validator. Unsupported targets are documented gaps, never
-silently claimed.
+marked `confidence` according to validator strength. ZIP64 shares the
+`PK\x03\x04` local-header magic with ZIP but has a dedicated validator that
+accepts an archive only when it confirms ZIP64-specific structures; an ordinary
+ZIP is left to the ZIP validator. The registry also contains marker-only entries,
+and a marker alone never emits a candidate. Unsupported targets are documented
+gaps, never silently claimed.
 
 ## Consequences
 

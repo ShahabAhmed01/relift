@@ -1,49 +1,102 @@
 # Validation evidence
 
-This directory holds reproducible validation artifacts for Relift's recovery
-behavior. All evidence is generated from deterministic synthetic fixtures and
-loopback filesystem images. **No physical drives are tested here.**
-
-## Structure
-
-| Path | Contents |
-|------|----------|
-| `scripts/` | Reproducible image-generation and test scripts |
-| `corpus/` | Checksums and metadata for pinned test corpora (no actual image files committed) |
-| `logs/` | Raw test logs from CI runs |
-| `scorecards/` | Generated per-format and per-filesystem result scorecards |
+Relift separates reproducible regression tests from recovery-accuracy evidence.
+**No physical drives are tested by these tools.** Do not treat a passing build,
+a fixture count, or a generated percentage as proof of real-media reliability.
 
 ## Evidence states
 
-Relift distinguishes four evidence states, which are never collapsed into a
-vague "supported" label:
+1. **Byte-built synthetic fixture tested** — deterministic in-repo images with
+   independent original SHA-256 hashes. Current metadata-recovery evidence is in
+   this tier. The 329 carve-registry identifiers are not 329 equally validated
+   formats; fixture coverage varies by validator.
+2. **Operating-system-created loopback image tested** — a regular file is
+   formatted, populated, and modified by a real filesystem driver. The lab is
+   implemented at `scripts/validation/realfs_bakeoff.py`, but no result is
+   claimed until a CI/manual run publishes a raw report. This still is not
+   physical-media validation.
+3. **Public corpus tested** — CFReDS, DFRWS, Digital Corpora, or another
+   redistributable corpus with independently documented ground truth. Not done;
+   no corpus has been downloaded, licensed, or scored.
+4. **Physical-media tested** — real drives or volumes. Not done and not
+   attempted by the autonomous agent.
 
-1. **Synthetic fixture tested** — deterministic in-repo fixtures, SHA-256
-   byte comparison. (Current state for FAT32, exFAT, NTFS, ext4 metadata
-   recovery and all 36 carving formats.)
-2. **Loopback filesystem image tested** — filesystem created as a regular
-   file, populated, deleted, and recovered. (Planned; not yet scripted.)
-3. **Public corpus tested** — CFReDS, DFTT, Digital Corpora, or DFRWS images
-   with independently verified checksums and ground truth. (Not yet done;
-   no corpus licensed or downloaded.)
-4. **Physical-media tested** — real drives or volumes. (Not done; prohibited
-   by rule 3.1 of the master prompt for this agent.)
+## Byte-built benchmark crate
 
-## Adding validation evidence
+`relift-benchmark` generates only explicitly modeled filesystem/scenario
+combinations. Unsupported combinations are skipped, not relabeled. Ground truth
+contains original bytes and hashes; trim-like zeroing, partial overwrite, and
+true two-run FAT fragmentation mutate the actual fixture.
 
-1. Create a script under `scripts/` that generates a disposable filesystem
-   image as a regular file in a temporary directory.
-2. Populate it with a deterministic known corpus.
-3. Delete controlled files and run Relift against the image.
-4. Compare recovered output to original SHA-256 hashes.
-5. Record the raw log under `logs/` with date, toolchain, environment, and
-   command.
-6. Generate a scorecard under `scorecards/` with pass/fail per file.
-7. Update `docs/VERIFICATION.md` and `docs/TEST_RESULTS.md` accordingly.
+```sh
+cargo test -p relift-benchmark --locked
+cargo run -p relift-benchmark --locked -- full \
+  --output "$TEMP/relift-benchmark" --seeds 1
+```
 
-## What not to commit
+Metrics are strict:
 
-- Do not commit actual disk image files (too large, may contain identifiable data).
-- Do not commit copyrighted or restricted forensic corpora.
-- Do not commit private paths, usernames, or device identifiers.
-- Do not claim physical-media validation without actual drive testing.
+- exact recovery requires a complete SHA-256 match, even when carving lost the
+  original name;
+- partial output receives no fractional exact-recovery credit;
+- duplicates, unexpected outputs, and deliberately unrecoverable files are
+  reported separately;
+- per-filesystem/scenario aggregation retains false positives;
+- Relift's documented partial-recovery exit code 5 is harvested, not mistaken
+  for total tool failure.
+
+Generated images, original payloads, work directories, and reports are ignored
+by Git. The earlier committed accuracy artifacts were withdrawn because they
+reused unchanged images under different scenario labels and used incompatible,
+misleading metrics. They must not be cited.
+
+## Operating-system recovery lab
+
+The lab requires Linux root for disposable loop/tmpfs mounts and an explicit
+`--allow-loop-mounts` acknowledgement. It creates new regular-file images only;
+it never accepts a source device or an existing evidence image. It uses a
+separate tmpfs for sessions/recovery, performs a dry run before recovery, and
+verifies the source hash before and after every case.
+
+```sh
+cargo build --release --locked -p relift-cli
+sudo python3 scripts/validation/realfs_bakeoff.py \
+  --relift "$PWD/target/release/relift" \
+  --work-dir "$RUNNER_TEMP/relift-realfs-work" \
+  --report "$RUNNER_TEMP/realfs-report.json" \
+  --allow-loop-mounts
+```
+
+Install the platform packages first: `e2fsprogs`, `dosfstools`, `exfatprogs`,
+`ntfs-3g`, `testdisk`, and `sleuthkit`. The lab verifies two-run fragmentation
+with `filefrag`; if the driver does not produce fragmentation, that case is
+rejected rather than scored as fragmented. Quick-format cases use the real
+formatter again and do not assume which old structures survive.
+
+Root-free helper tests run on any supported Python 3 platform:
+
+```sh
+python -m unittest scripts/validation/test_realfs_bakeoff.py
+python -m py_compile \
+  scripts/validation/realfs_bakeoff.py \
+  scripts/validation/test_realfs_bakeoff.py
+```
+
+`.github/workflows/recovery-lab.yml` runs the helper tests on changes and the
+full bake-off on demand/weekly, uploading the raw JSON report. A workflow file
+is not evidence that the job has run successfully.
+
+## Scoring and publication requirements
+
+- Record tool versions, commands, image hashes, original hashes, expected
+  deletion state, and exact/partial/missing outcomes.
+- Keep exact SHA-256 recovery, original-path preservation, duplicates, known
+  live files, and unexpected outputs separate. Unexpected outputs are not
+  automatically false positives.
+- Never count partial output as byte-exact recovery.
+- Publish raw results and methodology before quoting percentages or making a
+  comparative claim. One small deterministic run is not a statistical estimate.
+- Do not commit actual disk images, copyrighted/restricted corpora, private
+  paths, usernames, credentials, or physical-device identifiers.
+- Sanitize any command transcript before publication. Do not claim
+  physical-media validation without actual, separately authorized testing.

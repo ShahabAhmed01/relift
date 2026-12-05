@@ -5,12 +5,12 @@
 //! Table (BAT), and data blocks. Read-only.
 //!
 //! Format reference (publicly documented):
-//!   https://wiki.parallels.com/display/PH12/Parallels+Desktop+Virtual+Disk+Image+Format
+//!   <https://wiki.parallels.com/display/PH12/Parallels+Desktop+Virtual+Disk+Image+Format>
 
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::source::{FileSource, ReadOnlySource, SourceIdentity, SourceKind};
+use crate::source::{derive_virtual_fingerprint, FileSource, ReadOnlySource, SourceIdentity};
 use crate::virtual_disk::{VirtualDiskFormat, VirtualDiskInfo, VirtualDiskReader};
 
 /// Parallels HDD signature: "PARALLELS" at offset 0.
@@ -133,6 +133,7 @@ impl ParallelsContainer {
 pub struct ParallelsReader {
     container: ParallelsContainer,
     info: VirtualDiskInfo,
+    fingerprint: String,
 }
 
 impl ParallelsReader {
@@ -160,7 +161,13 @@ impl ParallelsReader {
             is_encrypted: false,
         };
 
-        Ok(Self { container, info })
+        let mut reader = Self {
+            container,
+            info,
+            fingerprint: String::new(),
+        };
+        reader.fingerprint = derive_virtual_fingerprint(&reader, "parallels")?;
+        Ok(reader)
     }
 }
 
@@ -203,17 +210,10 @@ impl ReadOnlySource for ParallelsReader {
     }
 
     fn identity(&self) -> SourceIdentity {
-        SourceIdentity {
-            kind: SourceKind::Image,
-            path: "parallels".to_string(),
-            device_id: None,
-            storage_id: Some(format!(
-                "parallels:{}",
-                self.container.header.block_size * self.container.header.block_count
-            )),
-            size: self.len(),
-            fingerprint: String::new(),
-        }
+        let mut identity = self.container.file.identity();
+        identity.size = self.len();
+        identity.fingerprint = self.fingerprint.clone();
+        identity
     }
 }
 

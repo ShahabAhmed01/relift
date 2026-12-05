@@ -944,9 +944,10 @@ fn write_mapfile(
     total: u64,
 ) -> Result<()> {
     let mut output = destination.create_new_file(name)?;
-    let file = output.file.as_mut().ok_or_else(|| {
-        Error::Other("new ddrescue mapfile did not contain a file handle".into())
-    })?;
+    let file = output
+        .file
+        .as_mut()
+        .ok_or_else(|| Error::Other("new ddrescue mapfile did not contain a file handle".into()))?;
 
     // Build complete coverage of [0, total) without collecting an additional
     // line per run in memory. The anchored create-new handle refuses symlinks,

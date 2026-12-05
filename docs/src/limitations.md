@@ -13,7 +13,7 @@ tracked work list.
   candidates.
 - `$I30` directory-index slack is scanned for deleted entries whose
   `$FILE_NAME` attributes survive in index-block slack space.
-- LZNT1 compression and EFS encryption are reported, not decoded.
+- LZNT1-compressed deleted files are decoded; EFS encryption is reported, not decoded.
 - `$LogFile` and `$UsnJrnl` are not replayed.
 - Hardlinks/reparse points are not resolved; only the first known name is used.
 
@@ -47,11 +47,15 @@ tracked work list.
 - Journal replay and hardlink/alias resolution not implemented.
 
 ### APFS, Btrfs, XFS
-- Parsers are implemented and probe fixtures exist, but metadata-based
-  deleted-file recovery is not implemented; only probe detection is validated.
+- Parsers are implemented and probe fixtures exist. Btrfs additionally has
+  deterministic synthetic tree fixtures for headers, items, inodes, and
+  directory entries, but its extent and chunk trees are not mapped, so non-empty
+  content is not recoverable. APFS/XFS metadata-based deleted-file recovery is
+  not implemented; only probe detection is validated.
 - APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.
-- APFS clone extents and FileVault-encrypted volumes are not decoded (requires
-  `--unlock apfs-fv`).
+- APFS clone extents are not decoded. BitLocker, LUKS, and FileVault credential
+  unlock/decryption is not implemented; use a validated external tool on a
+  separate copy before scanning.
 - Btrfs compressed extents (zstd/lzo) are not decompressed.
 - XFS inode numbers from B+tree leaves are approximate.
 

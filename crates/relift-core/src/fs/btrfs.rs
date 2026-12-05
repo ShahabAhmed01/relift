@@ -18,7 +18,23 @@ use crate::source::ReadOnlySource;
 use crate::util::{u16_le, u32_le, u64_le, u8_at};
 
 const BTRFS_MAGIC: &[u8] = b"_BHRfS_M";
+const BTRFS_SUPERBLOCK_OFFSET: u64 = 0x10000;
+const BTRFS_SUPERBLOCK_SIZE: u64 = 4096;
+const BTRFS_MAGIC_OFFSET: usize = 0x40;
 const BTRFS_MAX_ROOTS: usize = 256;
+/// Size of `struct btrfs_header` on disk.
+const BTRFS_HEADER_SIZE: usize = 101;
+/// Size of `struct btrfs_item` (disk key + offset + size).
+const BTRFS_ITEM_SIZE: usize = 25;
+/// Size of `struct btrfs_key_ptr` (disk key + blockptr + generation).
+const BTRFS_KEY_PTR_SIZE: usize = 33;
+/// Size of `struct btrfs_inode_item`.
+const BTRFS_INODE_ITEM_SIZE: usize = 160;
+/// Fixed prefix of `struct btrfs_dir_item` before the name bytes.
+const BTRFS_DIR_ITEM_PREFIX: usize = 30;
+const BTRFS_INODE_ITEM_KEY: u8 = 1;
+const BTRFS_DIR_ITEM_KEY: u8 = 84;
+const BTRFS_DIR_INDEX_KEY: u8 = 96;
 
 #[derive(Debug, Clone)]
 struct BtrfsSuperblock {
@@ -54,43 +70,46 @@ struct BtrfsSuperblock {
 
 impl BtrfsSuperblock {
     fn parse(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<Self> {
-        if volume.length < 0x10000 + 4096 {
+        if volume.length < BTRFS_SUPERBLOCK_OFFSET + BTRFS_SUPERBLOCK_SIZE {
             return Err(Error::invalid("volume too small for Btrfs superblock"));
         }
-        let buf = read_at_volume(src, volume, 0x10000, 4096)?;
-        if buf.len() < 4096 {
+        let buf = read_at_volume(src, volume, BTRFS_SUPERBLOCK_OFFSET, BTRFS_SUPERBLOCK_SIZE)?;
+        if buf.len() < BTRFS_SUPERBLOCK_SIZE as usize {
             return Err(Error::invalid("truncated Btrfs superblock"));
         }
-        if &buf[0x10000..0x10008] != BTRFS_MAGIC && &buf[256..264] != BTRFS_MAGIC {
+        if buf.get(BTRFS_MAGIC_OFFSET..BTRFS_MAGIC_OFFSET + BTRFS_MAGIC.len()) != Some(BTRFS_MAGIC)
+        {
             return Err(Error::invalid("missing Btrfs magic"));
         }
 
         let mut warnings = Vec::new();
-        let bytenr = u64_le(&buf, 256).unwrap_or(0);
-        let flags = u64_le(&buf, 264).unwrap_or(0);
-        let magic = buf[272..280].try_into().unwrap();
-        let generation = u64_le(&buf, 280).unwrap_or(0);
-        let root = u64_le(&buf, 288).unwrap_or(0);
-        let chunk_root = u64_le(&buf, 296).unwrap_or(0);
-        let log_root = u64_le(&buf, 304).unwrap_or(0);
-        let log_root_transid = u64_le(&buf, 312).unwrap_or(0);
-        let total_bytes = u64_le(&buf, 320).unwrap_or(0);
-        let bytes_used = u64_le(&buf, 328).unwrap_or(0);
-        let root_dir_objectid = u64_le(&buf, 336).unwrap_or(0);
-        let num_devices = u64_le(&buf, 344).unwrap_or(0);
-        let sectorsize = u32_le(&buf, 352).unwrap_or(4096);
-        let nodesize = u32_le(&buf, 356).unwrap_or(16384);
-        let leafsize = u32_le(&buf, 360).unwrap_or(16384);
-        let stripesize = u32_le(&buf, 364).unwrap_or(4096);
-        let sys_chunk_array_size = u32_le(&buf, 368).unwrap_or(0);
-        let chunk_root_generation = u64_le(&buf, 376).unwrap_or(0);
-        let compat_flags = u64_le(&buf, 384).unwrap_or(0);
-        let compat_ro_flags = u64_le(&buf, 392).unwrap_or(0);
-        let incompat_flags = u64_le(&buf, 400).unwrap_or(0);
-        let csum_type = u16_le(&buf, 408).unwrap_or(0);
-        let root_level = u8_at(&buf, 410).unwrap_or(0);
-        let chunk_root_level = u8_at(&buf, 411).unwrap_or(0);
-        let log_root_level = u8_at(&buf, 412).unwrap_or(0);
+        let bytenr = u64_le(&buf, 0x30).unwrap_or(0);
+        let flags = u64_le(&buf, 0x38).unwrap_or(0);
+        let magic = buf[BTRFS_MAGIC_OFFSET..BTRFS_MAGIC_OFFSET + BTRFS_MAGIC.len()]
+            .try_into()
+            .unwrap();
+        let generation = u64_le(&buf, 0x48).unwrap_or(0);
+        let root = u64_le(&buf, 0x50).unwrap_or(0);
+        let chunk_root = u64_le(&buf, 0x58).unwrap_or(0);
+        let log_root = u64_le(&buf, 0x60).unwrap_or(0);
+        let log_root_transid = u64_le(&buf, 0x68).unwrap_or(0);
+        let total_bytes = u64_le(&buf, 0x70).unwrap_or(0);
+        let bytes_used = u64_le(&buf, 0x78).unwrap_or(0);
+        let root_dir_objectid = u64_le(&buf, 0x80).unwrap_or(0);
+        let num_devices = u64_le(&buf, 0x88).unwrap_or(0);
+        let sectorsize = u32_le(&buf, 0x90).unwrap_or(4096);
+        let nodesize = u32_le(&buf, 0x94).unwrap_or(16384);
+        let leafsize = u32_le(&buf, 0x98).unwrap_or(16384);
+        let stripesize = u32_le(&buf, 0x9C).unwrap_or(4096);
+        let sys_chunk_array_size = u32_le(&buf, 0xA0).unwrap_or(0);
+        let chunk_root_generation = u64_le(&buf, 0xA4).unwrap_or(0);
+        let compat_flags = u64_le(&buf, 0xAC).unwrap_or(0);
+        let compat_ro_flags = u64_le(&buf, 0xB4).unwrap_or(0);
+        let incompat_flags = u64_le(&buf, 0xBC).unwrap_or(0);
+        let csum_type = u16_le(&buf, 0xC4).unwrap_or(0);
+        let root_level = u8_at(&buf, 0xC6).unwrap_or(0);
+        let chunk_root_level = u8_at(&buf, 0xC7).unwrap_or(0);
+        let log_root_level = u8_at(&buf, 0xC8).unwrap_or(0);
 
         if incompat_flags & 0x1 != 0 {
             warnings
@@ -145,7 +164,7 @@ struct BtrfsKey {
 
 impl BtrfsKey {
     fn parse(buf: &[u8], offset: usize) -> Option<Self> {
-        if offset + 17 > buf.len() {
+        if offset.checked_add(17)? > buf.len() {
             return None;
         }
         let objectid = u64_le(buf, offset)?;
@@ -168,7 +187,7 @@ struct BtrfsItem {
 
 impl BtrfsItem {
     fn parse(buf: &[u8], offset: usize) -> Option<Self> {
-        if offset + 25 > buf.len() {
+        if offset.checked_add(BTRFS_ITEM_SIZE)? > buf.len() {
             return None;
         }
         let key = BtrfsKey::parse(buf, offset)?;
@@ -196,7 +215,7 @@ struct BtrfsLeafHeader {
 
 impl BtrfsLeafHeader {
     fn parse(buf: &[u8]) -> Option<Self> {
-        if buf.len() < 111 {
+        if buf.len() < BTRFS_HEADER_SIZE {
             return None;
         }
         Some(Self {
@@ -204,10 +223,10 @@ impl BtrfsLeafHeader {
             fsid: buf[32..48].try_into().unwrap(),
             bytenr: u64_le(buf, 48)?,
             flags: u64_le(buf, 56)?,
-            generation: u64_le(buf, 64)?,
-            owner: u64_le(buf, 72)?,
-            nritems: u32_le(buf, 80)?,
-            level: u8_at(buf, 84)?,
+            generation: u64_le(buf, 80)?,
+            owner: u64_le(buf, 88)?,
+            nritems: u32_le(buf, 96)?,
+            level: u8_at(buf, 100)?,
         })
     }
 }
@@ -241,7 +260,7 @@ struct BtrfsTimespec {
 
 impl BtrfsInodeItem {
     fn parse(buf: &[u8], offset: usize) -> Option<Self> {
-        if offset + 176 > buf.len() {
+        if offset.checked_add(BTRFS_INODE_ITEM_SIZE)? > buf.len() {
             return None;
         }
         Some(Self {
@@ -276,8 +295,8 @@ impl BtrfsInodeItem {
                 nsec: u32_le(buf, offset + 144)?,
             },
             otime: BtrfsTimespec {
-                sec: u64_le(buf, offset + 152)?,
-                nsec: u32_le(buf, offset + 160)?,
+                sec: u64_le(buf, offset + 148)?,
+                nsec: u32_le(buf, offset + 156)?,
             },
         })
     }
@@ -294,7 +313,7 @@ struct BtrfsDirItem {
 
 impl BtrfsDirItem {
     fn parse(buf: &[u8], offset: usize) -> Option<Self> {
-        if offset + 33 > buf.len() {
+        if offset.checked_add(BTRFS_DIR_ITEM_PREFIX)? > buf.len() {
             return None;
         }
         let location = BtrfsKey::parse(buf, offset)?;
@@ -331,20 +350,15 @@ impl BtrfsExtentItem {
 }
 
 pub fn probe(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Option<FsInfo> {
-    if volume.length < 0x10000 + 4096 {
+    if volume.length < BTRFS_SUPERBLOCK_OFFSET + BTRFS_SUPERBLOCK_SIZE {
         return None;
     }
-    let buf = read_at_volume(src, volume, 0x10000, 4096).ok()?;
-    if buf.len() < 4096 {
+    let buf = read_at_volume(src, volume, BTRFS_SUPERBLOCK_OFFSET, BTRFS_SUPERBLOCK_SIZE).ok()?;
+    if buf.len() < BTRFS_SUPERBLOCK_SIZE as usize
+        || buf.get(BTRFS_MAGIC_OFFSET..BTRFS_MAGIC_OFFSET + BTRFS_MAGIC.len()) != Some(BTRFS_MAGIC)
+    {
         return None;
     }
-    let _magic_pos = if &buf[256..264] == BTRFS_MAGIC {
-        256
-    } else if &buf[0x10000..0x10008] == BTRFS_MAGIC {
-        0x10000
-    } else {
-        return None;
-    };
 
     let sb = BtrfsSuperblock::parse(src, volume).ok()?;
     let mut details = std::collections::BTreeMap::new();
@@ -399,6 +413,7 @@ pub fn scan(
 
     let mut visited = std::collections::HashSet::new();
     let mut stack = vec![sb.root];
+    let mut names: HashMap<u64, String> = HashMap::new();
 
     while let Some(tree_bytenr) = stack.pop() {
         if options.is_cancelled() {
@@ -414,7 +429,10 @@ pub fn scan(
         }
 
         let node_offset = tree_bytenr;
-        if node_offset + nodesize as u64 > volume.length {
+        let Some(node_end) = node_offset.checked_add(nodesize as u64) else {
+            continue;
+        };
+        if node_end > volume.length {
             continue;
         }
         let buf = read_at_volume(src, volume, node_offset, nodesize as u64)?;
@@ -424,8 +442,16 @@ pub fn scan(
         };
 
         if header.level == 0 {
-            let mut offset = 111;
-            for _ in 0..header.nritems {
+            let Some(item_table_end) = (header.nritems as usize)
+                .checked_mul(BTRFS_ITEM_SIZE)
+                .and_then(|items| BTRFS_HEADER_SIZE.checked_add(items))
+            else {
+                continue;
+            };
+            if item_table_end > buf.len() {
+                continue;
+            }
+            for index in 0..header.nritems {
                 if options.is_cancelled() {
                     summary.truncated = true;
                     break;
@@ -434,32 +460,38 @@ pub fn scan(
                     summary.truncated = true;
                     break;
                 }
-                if offset + 25 > buf.len() {
+                let Some(offset) = (index as usize)
+                    .checked_mul(BTRFS_ITEM_SIZE)
+                    .and_then(|items| BTRFS_HEADER_SIZE.checked_add(items))
+                else {
                     break;
-                }
+                };
                 let item = match BtrfsItem::parse(&buf, offset) {
                     Some(item) => item,
                     None => break,
                 };
-                offset += 25;
 
-                let data_start = 111 + header.nritems as usize * 25 + item.data_offset as usize;
-                if data_start + item.data_size as usize > buf.len() {
+                let Some(data_start) = BTRFS_HEADER_SIZE.checked_add(item.data_offset as usize)
+                else {
+                    continue;
+                };
+                let Some(data_end) = data_start.checked_add(item.data_size as usize) else {
+                    continue;
+                };
+                if data_start < item_table_end || data_end > buf.len() {
                     continue;
                 }
-                let data = &buf[data_start..data_start + item.data_size as usize];
+                let data = &buf[data_start..data_end];
 
                 match item.key.type_ {
-                    1 => {
+                    BTRFS_INODE_ITEM_KEY => {
                         if let Some(inode) = BtrfsInodeItem::parse(data, 0) {
                             if inode.nlink == 0 || options.include_live {
                                 summary.deleted_entries += if inode.nlink == 0 { 1 } else { 0 };
                                 summary.live_entries += if inode.nlink > 0 { 1 } else { 0 };
 
-                                let path =
-                                    build_btrfs_path(&path_map, inode.flags, item.key.objectid);
-                                let name = format!("inode_{}", item.key.objectid);
-
+                                let (path, name) =
+                                    btrfs_display_location(&path_map, &names, &inode, &item.key);
                                 emit_btrfs_candidate(
                                     sink,
                                     &mut summary,
@@ -474,18 +506,28 @@ pub fn scan(
                             }
                         }
                     }
-                    0x80 => {
+                    BTRFS_DIR_ITEM_KEY | BTRFS_DIR_INDEX_KEY => {
                         if let Some(dir_item) = BtrfsDirItem::parse(data, 0) {
-                            if data.len() >= 33 + dir_item.name_len as usize {
-                                let name_bytes = &data[33..33 + dir_item.name_len as usize];
-                                if let Ok(name) = std::str::from_utf8(name_bytes) {
-                                    let parent_path = path_map
-                                        .get(&dir_item.location.objectid)
-                                        .cloned()
-                                        .unwrap_or_else(|| "/".to_string());
-                                    let full_path = format!("{}/{}", parent_path, name);
-                                    path_map.insert(dir_item.location.objectid, full_path);
-                                }
+                            let name_len = dir_item.name_len as usize;
+                            let Some(name_end) = BTRFS_DIR_ITEM_PREFIX.checked_add(name_len) else {
+                                continue;
+                            };
+                            if name_end > data.len() {
+                                continue;
+                            }
+                            let name_bytes = &data[BTRFS_DIR_ITEM_PREFIX..name_end];
+                            if let Ok(name) = std::str::from_utf8(name_bytes) {
+                                let parent_path = path_map
+                                    .get(&item.key.objectid)
+                                    .cloned()
+                                    .unwrap_or_else(|| "/".to_string());
+                                let full_path = if parent_path == "/" {
+                                    format!("/{name}")
+                                } else {
+                                    format!("{parent_path}/{name}")
+                                };
+                                path_map.insert(dir_item.location.objectid, full_path);
+                                names.insert(dir_item.location.objectid, name.to_string());
                             }
                         }
                     }
@@ -493,22 +535,60 @@ pub fn scan(
                 }
             }
         } else {
-            let item_size = 111 + header.nritems as usize * 25;
-            if item_size + 8 * header.nritems as usize <= buf.len() {
-                for i in 0..header.nritems {
-                    let ptr_off = item_size + i as usize * 8;
-                    if ptr_off + 8 <= buf.len() {
-                        let child_bytenr = u64_le(&buf, ptr_off).unwrap_or(0);
-                        if child_bytenr != 0 {
-                            stack.push(child_bytenr);
-                        }
-                    }
+            let Some(ptr_table_end) = (header.nritems as usize)
+                .checked_mul(BTRFS_KEY_PTR_SIZE)
+                .and_then(|ptrs| BTRFS_HEADER_SIZE.checked_add(ptrs))
+            else {
+                continue;
+            };
+            if ptr_table_end > buf.len() {
+                continue;
+            }
+            for index in 0..header.nritems {
+                let Some(ptr_off) = (index as usize)
+                    .checked_mul(BTRFS_KEY_PTR_SIZE)
+                    .and_then(|ptrs| BTRFS_HEADER_SIZE.checked_add(ptrs))
+                else {
+                    break;
+                };
+                // struct btrfs_key_ptr: disk_key(17) + blockptr(8) + generation(8).
+                let Some(blockptr_off) = ptr_off.checked_add(17) else {
+                    break;
+                };
+                let Some(child_bytenr) = u64_le(&buf, blockptr_off) else {
+                    break;
+                };
+                if child_bytenr != 0 {
+                    stack.push(child_bytenr);
                 }
             }
         }
     }
 
     Ok(summary)
+}
+
+fn btrfs_display_location(
+    path_map: &HashMap<u64, String>,
+    names: &HashMap<u64, String>,
+    inode: &BtrfsInodeItem,
+    key: &BtrfsKey,
+) -> (String, String) {
+    if let Some(name) = names.get(&key.objectid) {
+        if let Some(full_path) = path_map.get(&key.objectid) {
+            if let Some((parent, _)) = full_path.rsplit_once('/') {
+                return (
+                    if parent.is_empty() { "/" } else { parent }.to_string(),
+                    name.clone(),
+                );
+            }
+        }
+        return ("/".to_string(), name.clone());
+    }
+    (
+        build_btrfs_path(path_map, inode.flags, key.objectid),
+        format!("inode_{}", key.objectid),
+    )
 }
 
 fn build_btrfs_path(path_map: &HashMap<u64, String>, flags: u64, objectid: u64) -> String {
@@ -535,18 +615,35 @@ fn emit_btrfs_candidate(
     is_deleted: bool,
 ) -> Result<()> {
     let total_size = inode.size;
-    let data_location = DataLocation::Raw {
-        offset: 0,
-        length: total_size,
+    let data_location = if total_size == 0 {
+        DataLocation::resident(Vec::new())
+    } else {
+        // This scanner has not resolved the inode's file extent items to
+        // physical addresses. Never pretend that the bytes start at source
+        // offset zero merely because the inode itself was parsed.
+        DataLocation::None
     };
 
-    let confidence = if is_deleted {
+    let confidence = if total_size != 0 {
+        Confidence::new(
+            ConfidenceLabel::Unverified,
+            20,
+            vec![
+                if is_deleted {
+                    "Btrfs inode with nlink=0 (deleted)".into()
+                } else {
+                    "Btrfs live inode from tree".into()
+                },
+                "file extents are not mapped; content location is unavailable".into(),
+            ],
+        )
+    } else if is_deleted {
         Confidence::new(
             ConfidenceLabel::Verified,
             75,
             vec![
                 "Btrfs inode with nlink=0 (deleted)".into(),
-                "Extent references may be preserved in tree".into(),
+                "zero-length inode has no data extents".into(),
             ],
         )
     } else {
@@ -555,7 +652,7 @@ fn emit_btrfs_candidate(
             90,
             vec![
                 "Btrfs live inode from tree".into(),
-                "Full metadata available".into(),
+                "zero-length inode has no data extents".into(),
             ],
         )
     };
@@ -570,6 +667,7 @@ fn emit_btrfs_candidate(
         "btrfs",
     );
     candidate.path = path.to_string();
+    candidate.complete = total_size == 0;
     candidate.state = if is_deleted {
         EntryState::Deleted
     } else {
@@ -592,4 +690,216 @@ fn btrfs_time_to_iso(sec: u64, nsec: u32) -> String {
     }
     crate::util::unix_to_iso_nanos(sec as i64, nsec)
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::VecSink;
+    use crate::source::BufferSource;
+
+    const SUPERBLOCK: usize = 0x10000;
+    const LEAF: usize = 0x20000;
+    const INTERNAL: usize = 0x20000;
+    const SECOND_LEAF: usize = 0x21000;
+
+    fn put_u16(buf: &mut [u8], offset: usize, value: u16) {
+        buf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(buf: &mut [u8], offset: usize, value: u32) {
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(buf: &mut [u8], offset: usize, value: u64) {
+        buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_superblock(bytes: &mut [u8], root: u64) {
+        let total_len = bytes.len() as u64;
+        let sb = &mut bytes[SUPERBLOCK..SUPERBLOCK + 4096];
+        put_u64(sb, 0x30, SUPERBLOCK as u64);
+        sb[0x40..0x48].copy_from_slice(BTRFS_MAGIC);
+        put_u64(sb, 0x48, 1);
+        put_u64(sb, 0x50, root);
+        put_u64(sb, 0x70, total_len);
+        put_u64(sb, 0x80, 256);
+        put_u64(sb, 0x88, 1);
+        put_u32(sb, 0x90, 4096);
+        put_u32(sb, 0x94, 4096);
+        put_u32(sb, 0x98, 4096);
+        put_u32(sb, 0x9C, 4096);
+    }
+
+    fn write_header(bytes: &mut [u8], node: usize, bytenr: u64, nritems: u32, level: u8) {
+        let head = &mut bytes[node..node + BTRFS_HEADER_SIZE];
+        put_u64(head, 48, bytenr);
+        put_u64(head, 80, 1);
+        put_u64(head, 88, 1);
+        put_u32(head, 96, nritems);
+        head[100] = level;
+    }
+
+    fn write_item(
+        bytes: &mut [u8],
+        node: usize,
+        index: usize,
+        objectid: u64,
+        type_: u8,
+        offset: u64,
+        data_offset: u32,
+        data_size: u32,
+    ) {
+        let item = node + BTRFS_HEADER_SIZE + index * BTRFS_ITEM_SIZE;
+        put_u64(bytes, item, objectid);
+        bytes[item + 8] = type_;
+        put_u64(bytes, item + 9, offset);
+        put_u32(bytes, item + 17, data_offset);
+        put_u32(bytes, item + 21, data_size);
+    }
+
+    fn write_inode(bytes: &mut [u8], at: usize) {
+        put_u64(bytes, at, 1);
+        put_u64(bytes, at + 8, 1);
+        put_u32(bytes, at + 40, 0); // nlink = 0 => deleted
+        put_u32(bytes, at + 44, 1000);
+        put_u32(bytes, at + 48, 1000);
+        put_u32(bytes, at + 52, 0o100644);
+        put_u64(bytes, at + 112, 1_704_067_200);
+        put_u64(bytes, at + 124, 1_704_067_200);
+        put_u64(bytes, at + 136, 1_704_067_200);
+        put_u64(bytes, at + 148, 1_704_067_200);
+    }
+
+    fn write_leaf(bytes: &mut [u8], node: usize) {
+        write_header(bytes, node, node as u64, 2, 0);
+
+        let name = b"deleted.txt";
+        let dir_size = BTRFS_DIR_ITEM_PREFIX + name.len();
+        let inode_offset = 4096 - BTRFS_HEADER_SIZE - BTRFS_INODE_ITEM_SIZE;
+        let dir_offset = inode_offset - dir_size;
+
+        // DIR_ITEM key (parent objectid 256, type 84) sorts before the child
+        // inode key (objectid 257, type 1), so the name is known when the
+        // inode is emitted.
+        write_item(
+            bytes,
+            node,
+            0,
+            256,
+            BTRFS_DIR_ITEM_KEY,
+            0,
+            dir_offset as u32,
+            dir_size as u32,
+        );
+        write_item(
+            bytes,
+            node,
+            1,
+            257,
+            BTRFS_INODE_ITEM_KEY,
+            0,
+            inode_offset as u32,
+            BTRFS_INODE_ITEM_SIZE as u32,
+        );
+
+        let dir = node + BTRFS_HEADER_SIZE + dir_offset;
+        put_u64(bytes, dir, 257);
+        bytes[dir + 8] = BTRFS_INODE_ITEM_KEY;
+        put_u64(bytes, dir + 17, 1);
+        put_u16(bytes, dir + 27, name.len() as u16);
+        bytes[dir + 29] = 1; // regular file
+        bytes[dir + BTRFS_DIR_ITEM_PREFIX..dir + BTRFS_DIR_ITEM_PREFIX + name.len()]
+            .copy_from_slice(name);
+
+        write_inode(bytes, node + BTRFS_HEADER_SIZE + inode_offset);
+    }
+
+    fn scan_image(bytes: Vec<u8>) -> (VecSink, FsSummary) {
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let summary = scan(&src, &volume, &options, &mut sink).unwrap();
+        (sink, summary)
+    }
+
+    #[test]
+    fn parses_leaf_item_and_directory_layout() {
+        let mut bytes = vec![0u8; LEAF + 4096];
+        write_superblock(&mut bytes, LEAF as u64);
+        write_leaf(&mut bytes, LEAF);
+
+        let (sink, summary) = scan_image(bytes);
+        assert_eq!(summary.deleted_entries, 1);
+        assert_eq!(sink.items.len(), 1);
+        let candidate = &sink.items[0];
+        assert_eq!(candidate.name, "deleted.txt");
+        assert_eq!(candidate.display_path(), "deleted.txt");
+        assert_eq!(candidate.size, 0);
+        assert_eq!(candidate.state, EntryState::Deleted);
+        assert_eq!(
+            candidate.mode,
+            Some(0o100644u32 as u16),
+            "mode is stored as a u16 candidate field"
+        );
+    }
+
+    #[test]
+    fn follows_internal_key_pointer_stride() {
+        let mut bytes = vec![0u8; SECOND_LEAF + 4096];
+        write_superblock(&mut bytes, INTERNAL as u64);
+        write_header(&mut bytes, INTERNAL, INTERNAL as u64, 1, 1);
+        let ptr = INTERNAL + BTRFS_HEADER_SIZE;
+        put_u64(&mut bytes, ptr, 256);
+        bytes[ptr + 8] = BTRFS_INODE_ITEM_KEY;
+        put_u64(&mut bytes, ptr + 17, SECOND_LEAF as u64);
+        put_u64(&mut bytes, ptr + 25, 1);
+        write_leaf(&mut bytes, SECOND_LEAF);
+
+        let (sink, summary) = scan_image(bytes);
+        assert_eq!(summary.deleted_entries, 1);
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].display_path(), "deleted.txt");
+    }
+
+    #[test]
+    fn crafted_root_bytenr_does_not_overflow() {
+        let mut bytes = vec![0u8; LEAF + 4096];
+        write_superblock(&mut bytes, u64::MAX);
+        let (sink, summary) = scan_image(bytes);
+        assert!(sink.items.is_empty());
+        assert_eq!(summary.deleted_entries, 0);
+    }
+
+    #[test]
+    fn crafted_item_offsets_are_rejected_without_panicking() {
+        let mut bytes = vec![0u8; LEAF + 4096];
+        write_superblock(&mut bytes, LEAF as u64);
+        write_leaf(&mut bytes, LEAF);
+        // Second item: the deleted inode. Point its payload past the node.
+        let inode_item = LEAF + BTRFS_HEADER_SIZE + BTRFS_ITEM_SIZE;
+        put_u32(&mut bytes, inode_item + 17, u32::MAX);
+
+        let (sink, summary) = scan_image(bytes);
+        assert!(sink.items.is_empty());
+        assert_eq!(summary.deleted_entries, 0);
+    }
+
+    #[test]
+    fn crafted_item_counts_are_rejected_without_panicking() {
+        let mut leaf = vec![0u8; LEAF + 4096];
+        write_superblock(&mut leaf, LEAF as u64);
+        write_header(&mut leaf, LEAF, LEAF as u64, u32::MAX, 0);
+        let (sink, summary) = scan_image(leaf);
+        assert!(sink.items.is_empty());
+        assert_eq!(summary.deleted_entries, 0);
+
+        let mut internal = vec![0u8; SECOND_LEAF + 4096];
+        write_superblock(&mut internal, INTERNAL as u64);
+        write_header(&mut internal, INTERNAL, INTERNAL as u64, u32::MAX, 1);
+        let (sink, summary) = scan_image(internal);
+        assert!(sink.items.is_empty());
+        assert_eq!(summary.deleted_entries, 0);
+    }
 }

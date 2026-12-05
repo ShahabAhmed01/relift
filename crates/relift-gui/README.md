@@ -4,7 +4,7 @@ The desktop interface uses Tauri 2, SvelteKit 3, Svelte 5, and Vite 8. The front
 
 ## Requirements
 
-- Rust 1.90 or newer.
+- Rust 1.95 or newer.
 - Node.js 22.17 or newer.
 - Tauri platform prerequisites: WebView2 and Visual Studio Build Tools on Windows; Xcode Command Line Tools on macOS; WebKitGTK development packages on Linux.
 

@@ -66,9 +66,9 @@ jobs:
           - name: macOS stable
             os: macos-latest
             toolchain: stable
-          - name: Linux MSRV 1.90
+          - name: Linux MSRV 1.95
             os: ubuntu-latest
-            toolchain: "1.90.0"
+            toolchain: "1.95.0"
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux GUI dependencies
@@ -114,6 +114,58 @@ jobs:
       - name: Audit JavaScript dependencies
         working-directory: crates/relift-gui
         run: npm audit --audit-level=low
+
+  repository-checks:
+    name: Repository and dependency checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check release metadata
+        run: node scripts/check-release-metadata.mjs
+      - name: Check documentation claims and links
+        run: |
+          node scripts/check-docs-consistency.mjs
+          node scripts/check-links.mjs
+          node scripts/check-encoding.mjs
+      - name: Check release target behavior
+        run: node scripts/test-check-release-target.mjs
+      - name: Verify project structure
+        run: bash verify_structure.sh
+      - name: Check recovery-lab helpers
+        run: python -m unittest scripts/validation/test_realfs_bakeoff.py
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+      - name: Check dependencies and licenses
+        run: cargo deny check
+
+  fuzz:
+    name: Bounded parser fuzzing
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install native fuzz dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang build-essential
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz the signature carver
+        working-directory: fuzz
+        run: cargo fuzz run fuzz_carver -- -max_total_time=60
+      - name: Fuzz filesystem probes
+        working-directory: fuzz
+        run: cargo fuzz run fuzz_filesystem -- -max_total_time=60
 
   coverage:
     name: Code coverage

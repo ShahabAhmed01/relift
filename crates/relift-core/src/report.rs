@@ -15,7 +15,7 @@ use crate::candidate::DataLocation;
 use crate::error::{Error, Result};
 use crate::safety::{ensure_destination_directory, DestinationDirectory};
 use crate::session::{load_header, now_iso, CandidateReader, SessionHeader};
-use crate::source::{ensure_same_source, FileSource, ReadOnlySource, SourceKind};
+use crate::source::{ensure_same_source, FileSource, ReadOnlySource, SourceIdentity, SourceKind};
 use crate::util::human_bytes;
 use crate::VERSION;
 
@@ -59,6 +59,35 @@ pub struct ReportInfo {
     pub truncated: bool,
 }
 
+/// Resolve the source identity recorded by a session for output-safety
+/// checks. Image sources are reopened read-only so a fresh storage-volume ID
+/// is available and the current file is checked against the recorded identity;
+/// raw-device identities are used as recorded.
+pub fn session_source_identity(session_dir: &Path) -> Result<SourceIdentity> {
+    resolve_safety_source(&load_header(session_dir)?)
+}
+
+fn resolve_safety_source(header: &SessionHeader) -> Result<SourceIdentity> {
+    if header.source.kind != SourceKind::Image {
+        return Ok(header.source.clone());
+    }
+    // Test-only sources use this URI to model a separately mounted evidence
+    // volume; it is not accepted by FileSource in release builds.
+    #[cfg(test)]
+    if header.source.path.starts_with("test-volume://") {
+        return Ok(header.source.clone());
+    }
+    let opened = FileSource::open(&header.source.path).map_err(|error| {
+        Error::UnsafeDestination(format!(
+            "could not reopen the recorded image source {} to check output storage: {error}",
+            header.source.path
+        ))
+    })?;
+    let current = opened.identity();
+    ensure_same_source(&header.source, &current)?;
+    Ok(current)
+}
+
 pub fn write_report(
     session_dir: &Path,
     format: ReportFormat,
@@ -66,35 +95,7 @@ pub fn write_report(
     limit: usize,
 ) -> Result<ReportInfo> {
     let header = load_header(session_dir)?;
-    let source_handle = if header.source.kind == SourceKind::Image {
-        #[cfg(test)]
-        if header.source.path.starts_with("test-volume://") {
-            None
-        } else {
-            Some(FileSource::open(&header.source.path).map_err(|error| {
-                Error::UnsafeDestination(format!(
-                    "could not reopen the recorded image source {} to check report storage: {error}",
-                    header.source.path
-                ))
-            })?)
-        }
-        #[cfg(not(test))]
-        Some(FileSource::open(&header.source.path).map_err(|error| {
-            Error::UnsafeDestination(format!(
-                "could not reopen the recorded image source {} to check report storage: {error}",
-                header.source.path
-            ))
-        })?)
-    } else {
-        None
-    };
-    let safety_source = if let Some(opened) = &source_handle {
-        let current = opened.identity();
-        ensure_same_source(&header.source, &current)?;
-        current
-    } else {
-        header.source.clone()
-    };
+    let safety_source = resolve_safety_source(&header)?;
     let parent = out
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -673,6 +674,7 @@ mod tests {
             path: "test-volume://report-test.img".into(),
             device_id: None,
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: 1,
             fingerprint: "c".repeat(64),
         };
@@ -743,6 +745,7 @@ mod tests {
                 path: "test-volume://report-test.img".into(),
                 device_id: None,
                 storage_id: None,
+                backing_storage_ids: Vec::new(),
                 size: 14,
                 fingerprint: "c".repeat(64),
             },

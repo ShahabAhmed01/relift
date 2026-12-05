@@ -1,16 +1,19 @@
-//! Relift Benchmark Corpus Builder and Accuracy Harness
+//! Reproducible synthetic recovery fixtures and strict accuracy measurement.
 //!
-//! This crate provides:
-//! 1. `CorpusBuilder` - creates labeled disk images with known ground truth
-//! 2. `BenchmarkRunner` - runs Relift (and optionally other tools) on corpus images
-//! 3. `AccuracyReport` - computes precision/recall/F1 with SHA-256 verification
+//! The corpus records exactly which byte transformations were modeled. Reports
+//! use SHA-256 equality for exact recovery and do not assign arbitrary credit
+//! to partial output or silently exclude false positives.
 
 pub mod corpus;
-pub mod runner;
 pub mod report;
+pub mod runner;
 pub mod tools;
 
-pub use corpus::{CorpusBuilder, CorpusImage, GroundTruthFile, DeletionScenario, FilesystemType, RecoveryState};
-pub use runner::{BenchmarkRunner, ToolResult, ToolConfig, FileRecoveryResult, MatchType};
-pub use report::{AccuracyReport, PrecisionRecallF1, PerFilesystemReport, PerToolReport, write_html_report};
-pub use tools::{ReliftTool, PhotoRecTool, TSKTool, DdrescueTool};
+pub use corpus::{
+    CorpusBuilder, CorpusImage, DeletionScenario, FilesystemType, GroundTruthFile, RecoveryState,
+};
+pub use report::{
+    write_html_report, AccuracyReport, PerFilesystemReport, PerToolReport, PrecisionRecallF1,
+};
+pub use runner::{BenchmarkRunner, FileRecoveryResult, MatchType, ToolConfig, ToolResult};
+pub use tools::{DdrescueTool, PhotoRecTool, ReliftTool, TSKTool};

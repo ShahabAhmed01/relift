@@ -43,6 +43,11 @@ pub struct SourceIdentity {
     /// reopened and supplies a fresh identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_id: Option<String>,
+    /// Storage volumes of every additional backing file when the source spans
+    /// several files (multi-segment EWF sets, backing chains). Destination
+    /// safety rejects output on any of these volumes, not just `storage_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backing_storage_ids: Vec<String>,
     pub size: u64,
     /// SHA-256 over the size and sampled head/tail bytes. Used to refuse a
     /// resume against a different image that happens to reuse the same path.
@@ -288,7 +293,7 @@ impl FileSource {
             )));
         }
         let len = meta.len();
-        let identity = compute_file_identity(path, len, &file);
+        let identity = compute_file_identity(path, len, &file)?;
         Ok(Self {
             file,
             path: path.to_path_buf(),
@@ -364,6 +369,7 @@ impl BufferSource {
             path: "<memory>".into(),
             device_id: None,
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size,
             fingerprint: hex(&hasher.finalize()),
         };
@@ -598,7 +604,7 @@ impl RawDeviceSource {
         let p = path.as_ref();
         let path_str = p.to_string_lossy().to_string();
         let (inner, len, device_id) = raw::open(p)?;
-        let identity = compute_identity(SourceKind::RawDevice, p, len, device_id.clone());
+        let identity = compute_raw_identity(p, len, device_id.clone(), &inner)?;
         Ok(Self {
             inner,
             path: path_str,
@@ -682,47 +688,101 @@ const IDENTITY_BLOCK_SIZE: u64 = 64 * 1024;
 /// logarithmically spaced blocks to keep computation bounded.
 const IDENTITY_MAX_BLOCKS: u64 = 4096;
 
-fn compute_identity(
-    kind: SourceKind,
+fn compute_raw_identity(
     path: &Path,
     size: u64,
     device_id: Option<String>,
-) -> SourceIdentity {
-    compute_identity_inner(kind, path, size, device_id, None, None)
+    inner: &raw::RawInner,
+) -> Result<SourceIdentity> {
+    // Sample the handle that was opened as the device. Reopening the path could
+    // race with device replacement, and regular-file metadata checks exclude
+    // Unix block devices altogether.
+    let fingerprint = fingerprint_samples(
+        size,
+        device_id.as_deref(),
+        b"relift-source-identity-v2",
+        None,
+        |offset, len| {
+            let mut bytes = vec![0u8; len as usize];
+            let mut done = 0usize;
+            while done < bytes.len() {
+                let at = offset + done as u64;
+                let n = inner
+                    .read_at(at, &mut bytes[done..])
+                    .map_err(|error| Error::io(at, error))?;
+                if n == 0 {
+                    return Err(Error::UnexpectedEof {
+                        offset: at,
+                        wanted: bytes.len() - done,
+                        got: 0,
+                    });
+                }
+                done += n;
+            }
+            Ok(bytes)
+        },
+    )?;
+    Ok(SourceIdentity {
+        kind: SourceKind::RawDevice,
+        path: path.to_string_lossy().to_string(),
+        device_id,
+        storage_id: None,
+        backing_storage_ids: Vec::new(),
+        size,
+        fingerprint,
+    })
 }
 
-fn compute_file_identity(path: &Path, size: u64, file: &File) -> SourceIdentity {
-    compute_identity_inner(
-        SourceKind::Image,
-        path,
+fn compute_file_identity(path: &Path, size: u64, file: &File) -> Result<SourceIdentity> {
+    let fingerprint = fingerprint_samples(
         size,
         None,
-        Some(file),
-        storage_id_from_file(file),
+        b"relift-source-identity-v2",
+        Some(path),
+        |offset, len| read_sample(file, offset, len).map_err(|error| Error::io(offset, error)),
+    )?;
+    Ok(SourceIdentity {
+        kind: SourceKind::Image,
+        path: path.to_string_lossy().to_string(),
+        device_id: None,
+        storage_id: storage_id_from_file(file),
+        backing_storage_ids: Vec::new(),
+        size,
+        fingerprint,
+    })
+}
+
+/// Hash samples from the decoded media exposed by a virtual-disk reader.
+///
+/// Container UUIDs and geometry are not content identities: they can remain
+/// unchanged when virtual sectors are modified. This fingerprint deliberately
+/// uses a separate domain from the host file's fingerprint and propagates read
+/// failures instead of falling back to a path-only identity.
+pub(crate) fn derive_virtual_fingerprint<S: ReadOnlySource + ?Sized>(
+    source: &S,
+    format: &str,
+) -> Result<String> {
+    let domain = format!("relift-virtual-source-identity-v1:{format}");
+    fingerprint_samples(
+        source.len(),
+        None,
+        domain.as_bytes(),
+        None,
+        |offset, len| {
+            let mut bytes = vec![0u8; len as usize];
+            source.read_exact_at(offset, &mut bytes)?;
+            Ok(bytes)
+        },
     )
 }
 
-fn compute_identity_inner(
-    kind: SourceKind,
-    path: &Path,
-    size: u64,
-    device_id: Option<String>,
-    opened_file: Option<&File>,
-    storage_id: Option<String>,
-) -> SourceIdentity {
-    let mut hasher = Sha256::new();
-    hasher.update(b"relift-source-identity-v2");
-    hasher.update(size.to_le_bytes());
-    if let Some(id) = &device_id {
-        hasher.update(id.as_bytes());
-    }
-
+fn identity_block_indices(size: u64) -> Vec<u64> {
     let total_blocks = size.div_ceil(IDENTITY_BLOCK_SIZE);
     let sample_count = total_blocks.min(IDENTITY_MAX_BLOCKS);
 
     // For small sources, hash every block. For large sources, sample
     // logarithmically spaced blocks plus head/tail.
-    let block_indices: Vec<u64> = if total_blocks <= IDENTITY_MAX_BLOCKS {
+    if total_blocks <= IDENTITY_MAX_BLOCKS {
         (0..total_blocks).collect()
     } else {
         // Always include first and last block
@@ -739,45 +799,56 @@ fn compute_identity_inner(
         indices.sort_unstable();
         indices.dedup();
         indices
-    };
+    }
+}
 
-    let path_file = if opened_file.is_none() {
-        File::open(path).ok()
-    } else {
-        None
-    };
+fn fingerprint_samples<F>(
+    size: u64,
+    device_id: Option<&str>,
+    domain: &[u8],
+    fallback_path: Option<&Path>,
+    mut read_sample: F,
+) -> Result<String>
+where
+    F: FnMut(u64, u64) -> Result<Vec<u8>>,
+{
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(size.to_le_bytes());
+    if let Some(id) = device_id {
+        hasher.update(id.as_bytes());
+    }
+
+    let block_indices = identity_block_indices(size);
     let mut hit_any = false;
-    if let Some(file) = opened_file.or(path_file.as_ref()) {
-        if file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
-            for &block_idx in &block_indices {
-                let offset = block_idx * IDENTITY_BLOCK_SIZE;
-                let len = (size - offset).min(IDENTITY_BLOCK_SIZE);
-                if let Ok(bytes) = read_sample(file, offset, len) {
-                    // Hash each block individually
-                    let mut block_hasher = Sha256::new();
-                    block_hasher.update(b"relift-block-v1");
-                    block_hasher.update(block_idx.to_le_bytes());
-                    block_hasher.update(&bytes);
-                    hasher.update(block_hasher.finalize());
-                    hit_any = true;
+    for &block_idx in &block_indices {
+        let offset = block_idx * IDENTITY_BLOCK_SIZE;
+        let len = (size - offset).min(IDENTITY_BLOCK_SIZE);
+        match read_sample(offset, len) {
+            Ok(bytes) => {
+                // Hash each block individually
+                let mut block_hasher = Sha256::new();
+                block_hasher.update(b"relift-block-v1");
+                block_hasher.update(block_idx.to_le_bytes());
+                block_hasher.update(&bytes);
+                hasher.update(block_hasher.finalize());
+                hit_any = true;
+            }
+            Err(error) => {
+                if fallback_path.is_none() {
+                    return Err(error);
                 }
             }
         }
     }
 
     if !hit_any {
-        hasher.update(b"unreadable-sample");
-        hasher.update(path.to_string_lossy().as_bytes());
+        if let Some(path) = fallback_path {
+            hasher.update(b"unreadable-sample");
+            hasher.update(path.to_string_lossy().as_bytes());
+        }
     }
-    let fingerprint = hex(&hasher.finalize());
-    SourceIdentity {
-        kind,
-        path: path.to_string_lossy().to_string(),
-        device_id,
-        storage_id,
-        size,
-        fingerprint,
-    }
+    Ok(hex(&hasher.finalize()))
 }
 
 #[cfg(unix)]
@@ -1083,7 +1154,9 @@ mod raw {
                 len = geom.disk_size;
             }
         }
-        if len <= 0 || ok == 0 {
+        // A successful geometry query is a valid fallback when GET_LENGTH_INFO
+        // fails; do not require the earlier ioctl to have succeeded as well.
+        if len <= 0 {
             // SAFETY: handle is valid.
             unsafe {
                 CloseHandle(handle);
@@ -1177,10 +1250,11 @@ mod raw {
 
 #[cfg(unix)]
 mod raw {
-    use std::fs::File;
+    use std::fs::{self, File};
     use std::io::{self, Seek, SeekFrom};
-    use std::os::unix::fs::FileExt;
-    use std::path::Path;
+    use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
 
     #[derive(Debug)]
     pub struct RawInner {
@@ -1209,12 +1283,94 @@ mod raw {
                  if your platform needs that",
             ));
         }
-        let sector_size = 512;
-        Ok((
-            RawInner { file, sector_size },
-            len,
-            Some(path.to_string_lossy().to_string()),
-        ))
+        let meta = file.metadata().map_err(|e| crate::error::Error::Io {
+            offset: 0,
+            source: e,
+        })?;
+        // Query the real logical sector size instead of assuming 512, so 4 Kn
+        // devices are handled correctly; fall back to 512 when the platform
+        // cannot report it.
+        let sector_size = logical_sector_size(&file).unwrap_or(512);
+        // The device identity never uses the path: a different disk reusing
+        // the same node path must be rejected by `ensure_same_source`.
+        let device_id = unix_device_id(&meta);
+        Ok((RawInner { file, sector_size }, len, device_id))
+    }
+
+    /// Stable OS identity for a Unix device node: rdev major:minor plus a
+    /// device serial/WWN when sysfs exposes one. Regular files (used by tests
+    /// and by unusual /dev entries) get a dev:ino identity so the identity
+    /// still follows the file, not its name.
+    pub fn unix_device_id(meta: &fs::Metadata) -> Option<String> {
+        let ft = meta.file_type();
+        if ft.is_block_device() || ft.is_char_device() {
+            let rdev = meta.rdev();
+            let major = libc::major(rdev) as u64;
+            let minor = libc::minor(rdev) as u64;
+            let kind = if ft.is_block_device() { "blk" } else { "chr" };
+            let mut id = format!("unix-{kind}:{major}:{minor}");
+            if let Some(serial) = linux_device_serial(major, minor) {
+                id.push(':');
+                id.push_str(&serial);
+            }
+            Some(id)
+        } else {
+            Some(format!("unix-file:{}:{}", meta.dev(), meta.ino()))
+        }
+    }
+
+    /// Logical sector size via BLKSSZGET on Linux block devices.
+    #[cfg(target_os = "linux")]
+    fn logical_sector_size(file: &File) -> Option<u32> {
+        let mut size: libc::c_int = 0;
+        // SAFETY: the fd is a valid open file and `size` points to a writable
+        // c_int for the duration of the call.
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::BLKSSZGET, &mut size) } == 0 && size >= 512
+        {
+            Some(size as u32)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn logical_sector_size(_file: &File) -> Option<u32> {
+        None
+    }
+
+    /// Best-effort stable serial/WWN from sysfs for a `major:minor` node.
+    /// For partitions the parent directory is the whole disk, so both the
+    /// node and its parent are probed.
+    #[cfg(target_os = "linux")]
+    fn linux_device_serial(major: u64, minor: u64) -> Option<String> {
+        let node = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
+        let canonical = fs::canonicalize(&node).ok()?;
+        let mut dirs: Vec<PathBuf> = vec![canonical.clone()];
+        if let Some(parent) = canonical.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+        for dir in dirs {
+            for rel in ["wwid", "device/serial", "device/unique_number"] {
+                if let Ok(text) = fs::read_to_string(dir.join(rel)) {
+                    let cleaned: String = text
+                        .trim()
+                        .chars()
+                        .filter(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.' | ' ')
+                        })
+                        .collect();
+                    if !cleaned.is_empty() {
+                        return Some(format!("{}:{}", rel.replace('/', "_"), cleaned));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn linux_device_serial(_major: u64, _minor: u64) -> Option<String> {
+        None
     }
 
     impl RawInner {
@@ -1264,6 +1420,7 @@ mod tests {
             path: "old/location.img".into(),
             device_id: None,
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: 4096,
             fingerprint: "same-image".into(),
         };
@@ -1278,6 +1435,7 @@ mod tests {
             path: "\\\\.\\PhysicalDrive1".into(),
             device_id: Some("disk:1:part:0:type:7".into()),
             storage_id: None,
+            backing_storage_ids: Vec::new(),
             size: 4096,
             fingerprint: "same-sampled-bytes".into(),
         };
@@ -1351,6 +1509,85 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn raw_source_identity_follows_the_file_not_the_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-rawid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("device-a");
+        std::fs::write(&a, b"aaaa").unwrap();
+        let hard = dir.join("device-b");
+        std::fs::hard_link(&a, &hard).unwrap();
+        let link = dir.join("device-link");
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let other = dir.join("device-c");
+        std::fs::write(&other, b"cccc").unwrap();
+
+        let id_a = raw::unix_device_id(&std::fs::metadata(&a).unwrap()).unwrap();
+        // Hard links and symlinks to the same file produce the same identity;
+        // the path itself is never part of it.
+        assert!(!id_a.contains("device-a"));
+        assert_eq!(
+            id_a,
+            raw::unix_device_id(&std::fs::metadata(&hard).unwrap()).unwrap()
+        );
+        assert_eq!(
+            id_a,
+            raw::unix_device_id(&std::fs::metadata(&link).unwrap()).unwrap()
+        );
+        let id_c = raw::unix_device_id(&std::fs::metadata(&other).unwrap()).unwrap();
+        assert_ne!(id_a, id_c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_source_fingerprint_detects_replaced_content_at_the_same_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-rawfp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Three 64 KiB identity blocks so every block is sampled.
+        let path = dir.join("disk");
+        std::fs::write(&path, vec![0u8; 3 * 64 * 1024]).unwrap();
+
+        // A regular file stands in for the device node: the identity path is
+        // the same code RawDeviceSource uses for block devices.
+        let first = RawDeviceSource::open(&path).unwrap();
+        assert_eq!(first.identity().kind, SourceKind::RawDevice);
+        assert!(first.identity().device_id.is_some());
+        assert_eq!(first.sector_size(), 512);
+
+        // Same path, same size, completely different content in one sampled
+        // block: the fingerprint must change and a stale session must be
+        // refused.
+        let mut bytes = vec![0u8; 3 * 64 * 1024];
+        bytes[64 * 1024..64 * 1024 + 16].copy_from_slice(&[0xFF; 16]);
+        std::fs::write(&path, &bytes).unwrap();
+        let second = RawDeviceSource::open(&path).unwrap();
+
+        assert_eq!(first.identity().size, second.identity().size);
+        assert_eq!(first.identity().device_id, second.identity().device_id);
+        assert_ne!(first.identity().fingerprint, second.identity().fingerprint);
+        assert!(matches!(
+            ensure_same_source(&first.identity(), &second.identity()),
+            Err(Error::SourceMismatch(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn truncated_reads_error() {
         let dir = std::env::temp_dir().join(format!("relift-src2-{}", std::process::id()));
@@ -1420,5 +1657,31 @@ mod tests {
         assert_eq!(data.len(), 100);
         assert!(unreadable.is_empty());
         assert_eq!(data, vec![0xBB; 100]);
+    }
+
+    #[test]
+    fn virtual_fingerprint_depends_on_decoded_content_not_container_metadata() {
+        let original = BufferSource::new((0..8192).map(|index| index as u8).collect::<Vec<_>>());
+        let first = derive_virtual_fingerprint(&original, "test").unwrap();
+        let same = derive_virtual_fingerprint(&original, "test").unwrap();
+        assert_eq!(first, same);
+
+        let mut changed_bytes = original.as_slice().to_vec();
+        changed_bytes[4096] ^= 0xFF;
+        let changed = BufferSource::new(changed_bytes);
+        assert_ne!(first, derive_virtual_fingerprint(&changed, "test").unwrap());
+        assert_ne!(
+            first,
+            derive_virtual_fingerprint(&original, "other-format").unwrap()
+        );
+    }
+
+    #[test]
+    fn read_vec_enforces_allocation_cap_and_exact_length() {
+        let source = BufferSource::new(vec![0xA5; 128]);
+        assert!(source.read_vec(0, MAX_BUFFERED_READ + 1).is_err());
+        assert!(source.read_vec(120, 16).is_err());
+        assert_eq!(source.read_vec(120, 8).unwrap(), vec![0xA5; 8]);
+        assert!(source.read_vec(128, 0).unwrap().is_empty());
     }
 }

@@ -12,9 +12,10 @@ The main workflows are documented in [`CLI.md`](CLI.md).
 ### Which filesystems are supported?
 
 FAT12/16/32, exFAT, NTFS, and ext2/3/4 have deterministic synthetic fixture
-coverage. HFS+, APFS, Btrfs, and XFS parsers are experimental and have not been
-validated against fixtures or real volumes. See the [support
-matrix](support-matrix.md).
+coverage, as does HFS+ catalog-slack recovery. Btrfs has deterministic synthetic
+tree-layout parser fixtures but no extent/chunk mapping, so non-empty deleted
+content is not recoverable. APFS and XFS are probe-only. No real volume has been
+validated. See the [support matrix](support-matrix.md).
 
 ### What file types can it carve?
 
@@ -47,8 +48,9 @@ full overwrite generally does not.
 
 ### Does Relift support encryption or RAID reconstruction?
 
-Relift does not crack or bypass encryption (BitLocker, LUKS, VeraCrypt,
-FileVault). It does provide read-only LVM2 and Linux MD RAID assembly:
+Relift does not crack, bypass, or currently unlock encryption (BitLocker, LUKS,
+VeraCrypt, FileVault). Unlock or convert a separate copy with a validated
+external tool first. It does provide read-only LVM2 and Linux MD RAID assembly:
 `relift lvm detect|assemble|scan` and `relift raid` build a virtual read-only
 source for scanning, recovery, or imaging. Unsupported or encrypted members must
 be decrypted or assembled with authorized tools first.

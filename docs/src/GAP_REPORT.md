@@ -48,11 +48,15 @@ deliberate, and tracked.
   deleted file records are recovered with CNID-based path resolution via thread
   records. End-to-end byte-verified recovery tests exist
   (`recovers_hfsplus_catalog_slack_files`).
-- APFS/Btrfs/XFS: parsers are implemented and wired into scan. Deterministic
-  probe fixtures exist and are covered by end-to-end detection tests
-  (`probe_identifies_apfs`, `probe_identifies_btrfs`, `probe_identifies_xfs`).
-  Metadata-based deleted-file recovery is not implemented; output is
-  experimental and identified-only.
+- APFS/XFS: parsers are implemented and wired into scan. Deterministic probe
+  fixtures exist and are covered by end-to-end detection tests
+  (`probe_identifies_apfs`, `probe_identifies_xfs`). Metadata-based deleted-file
+  recovery is not implemented; output is experimental and identified-only.
+- Btrfs: probe and tree-layout parsers are implemented. Deterministic synthetic
+  fixtures cover the probe and 101-byte headers, 25-byte items, 33-byte key
+  pointers, inode items, and directory items. Extent and chunk-tree mapping are
+  not implemented, so non-empty deleted-file content is metadata-only and real
+  Btrfs volumes remain unvalidated.
 - APFS/Btrfs snapshots are not enumerated as separate recovery sources.
 - XFS inode-number reconstruction is approximate for B+tree leaf records.
 
@@ -264,8 +268,9 @@ unit/fixture tested:
   archives, browser cookies, Windows artifacts).
 - **File preview engine** (`relift preview`): bounded read-only image
   thumbnails, text, PDF info, video/audio head, hex dump.
-- **Browser forensics** (`relift browser`): Chrome/Edge/Firefox history,
-  cookies, downloads from SQLite databases, including carved/recovered ones.
+- **Browser URL triage** (`relift browser`): best-effort HTTP/HTTPS string
+  extraction from SQLite-looking data with absolute offsets. Schema-aware
+  Chrome/Firefox history, cookie, and download recovery is not implemented.
 - **Local HTTP API** (`relift serve`): read-only JSON API over a session.
 - **Session merge & diff** (`relift session-merge`, `relift session-diff`):
   merge sessions deduplicating by content hash; diff by path+offset.
@@ -283,13 +288,13 @@ unit/fixture tested:
 - **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
   `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
   threading, safe content types.
-- **Expanded carving**: 320 validator-gated formats plus custom carvers,
+- **Expanded carving**: 329 validator-gated formats plus custom carvers,
   foremost-style signature DB import/export, and recursive container carving.
-- **Credentialed encryption unlock** (`relift scan --unlock bitlocker|luks1|luks2|apfs-fv`):
-  BitLocker (recovery key 48 digits or password), LUKS1/LUKS2 (passphrase or keyfile),
-  APFS FileVault (password); credential-based only, no cracking or bypass.
-  `DecryptedSource` wraps the read-only source so scan, carve, and recovery work
-  unchanged on unlocked media. Fixture-validated synthetic tests exist.
+- **Encrypted-media detection:** BitLocker and LUKS1/LUKS2 signatures are
+  detected. Credential unlock/decryption is not implemented. The former
+  experimental derivation was disabled because it did not validate key metadata;
+  restoring support requires independent OS-produced valid/invalid-credential
+  fixtures for each advertised scheme.
 
 ## Release gaps
 

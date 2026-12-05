@@ -1,20 +1,25 @@
-//! Benchmark Runner: Executes recovery tools on corpus images
+//! Recovery-tool execution and byte-exact ground-truth matching.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
-use relift_core::candidate::{Candidate, EntryState};
-use relift_core::recover::{run_recovery, RecoverOptions};
-use relift_core::scan::{run_scan, ScanRequest, ScanProgress};
-use relift_core::session::{load_candidates, load_header};
-use relift_core::source::FileSource;
+use anyhow::{bail, Context, Result};
+use relift_core::candidate::EntryState;
+use relift_core::content::{read_candidate_range, MAX_RANGE_READ};
+use relift_core::fs::{scan_metadata, FsScanOptions, VecSink, VolumeRef};
+use relift_core::hash::{hash_bytes, hash_file};
+use relift_core::session::load_candidates;
+use relift_core::source::{BufferSource, ReadOnlySource};
+use walkdir::WalkDir;
 
 use crate::corpus::{CorpusImage, GroundTruthFile, RecoveryState};
 
-/// Configuration for a recovery tool
+const MAX_OUTPUT_FILES: usize = 100_000;
+const MAX_TOTAL_OUTPUT_BYTES: u64 = 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolConfig {
     pub name: String,
@@ -27,9 +32,9 @@ pub struct ToolConfig {
 impl ToolConfig {
     pub fn relift_cli(relift_path: PathBuf) -> Self {
         Self {
-            name: "relift".to_string(),
-            command: relift_path.to_string_lossy().to_string(),
-            args: vec![],
+            name: "relift".into(),
+            command: relift_path.to_string_lossy().into_owned(),
+            args: Vec::new(),
             env: HashMap::new(),
             timeout_seconds: 3600,
         }
@@ -37,9 +42,9 @@ impl ToolConfig {
 
     pub fn photorec(photorec_path: PathBuf) -> Self {
         Self {
-            name: "photorec".to_string(),
-            command: photorec_path.to_string_lossy().to_string(),
-            args: vec![],
+            name: "photorec".into(),
+            command: photorec_path.to_string_lossy().into_owned(),
+            args: Vec::new(),
             env: HashMap::new(),
             timeout_seconds: 3600,
         }
@@ -47,36 +52,38 @@ impl ToolConfig {
 
     pub fn tsk_recover(tsk_path: PathBuf) -> Self {
         Self {
-            name: "tsk_recover".to_string(),
-            command: tsk_path.to_string_lossy().to_string(),
-            args: vec![],
+            name: "tsk_recover".into(),
+            command: tsk_path.to_string_lossy().into_owned(),
+            args: Vec::new(),
             env: HashMap::new(),
             timeout_seconds: 3600,
         }
     }
 }
 
-/// Result of running a tool on a corpus image
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolResult {
     pub tool_name: String,
     pub corpus_image_id: String,
+    /// Whether the tool completed its workflow. This is not a recovery-rate
+    /// claim; per-file outcomes are recorded separately.
     pub success: bool,
     pub duration_ms: u64,
     pub candidates_found: usize,
     pub candidates_recovered: usize,
     pub exact_matches: usize,
     pub partial_matches: usize,
+    pub unusable_matches: usize,
     pub false_positives: usize,
     pub missed_files: usize,
+    pub duplicate_matches: usize,
+    pub correctly_unrecovered: usize,
     pub stdout: String,
     pub stderr: String,
     pub error: Option<String>,
-    /// Per-file recovery details
     pub file_results: Vec<FileRecoveryResult>,
 }
 
-/// Per-file recovery result
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FileRecoveryResult {
     pub ground_truth_path: String,
@@ -92,20 +99,50 @@ pub struct FileRecoveryResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MatchType {
+    /// Complete SHA-256 match against an original file.
     Exact,
+    /// A non-empty strict prefix of the original file.
     Partial,
+    /// Same file identity was emitted, but the content contains no usable
+    /// original bytes (for example, a zero-filled output for trimmed media).
+    Unusable,
+    /// Output does not establish any unmatched original file.
     FalsePositive,
+    /// No output was associated with recoverable ground truth.
     Missed,
+    /// A name/metadata record had no locatable content.
     MetadataOnly,
+    /// Another copy of an already matched original; not a false positive.
+    Duplicate,
+    /// No original bytes were recovered for a deliberately unrecoverable file.
+    CorrectlyUnrecovered,
 }
 
-/// Benchmark runner that executes tools on corpus images
 pub struct BenchmarkRunner {
     relift_path: Option<PathBuf>,
     photorec_path: Option<PathBuf>,
     tsk_path: Option<PathBuf>,
-    output_dir: PathBuf,
     work_base_dir: PathBuf,
+}
+
+#[derive(Debug)]
+struct OutputFile {
+    path: String,
+    bytes: Vec<u8>,
+    sha256: String,
+    locatable: bool,
+}
+
+impl OutputFile {
+    fn new(path: String, bytes: Vec<u8>, locatable: bool) -> Self {
+        let sha256 = hash_bytes(&bytes);
+        Self {
+            path,
+            bytes,
+            sha256,
+            locatable,
+        }
+    }
 }
 
 impl BenchmarkRunner {
@@ -115,414 +152,798 @@ impl BenchmarkRunner {
         tsk_path: Option<PathBuf>,
         output_dir: impl AsRef<Path>,
     ) -> Result<Self> {
-        let output_dir = output_dir.as_ref().to_path_buf();
-        // Use system temp dir for work directories to avoid same-volume safety checks
-        // The temp dir is typically on the system drive (C:), while corpus may be on a different drive
-        let work_base_dir = std::env::temp_dir().join("relift-benchmark-work");
-        std::fs::create_dir_all(&output_dir).context("create output dir")?;
-        std::fs::create_dir_all(&work_base_dir).context("create work base dir")?;
-
+        fs::create_dir_all(output_dir.as_ref()).context("create output dir")?;
+        let work_base_dir = std::env::var_os("RELIFT_BENCHMARK_WORK_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("relift-benchmark-work"));
+        fs::create_dir_all(&work_base_dir).context("create work base dir")?;
         Ok(Self {
             relift_path,
             photorec_path,
             tsk_path,
-            output_dir,
             work_base_dir,
         })
     }
 
-    /// Run Relift on a corpus image using the Rust API directly
+    /// Scan a read-only memory source and compare bounded candidate content.
+    /// No session, recovery output, or safety-check bypass is needed.
     pub fn run_relift_api(&self, corpus: &CorpusImage) -> Result<ToolResult> {
         let start = Instant::now();
-        let work_dir = self.work_base_dir.join(&corpus.id);
-        // Clean any previous run
-        if work_dir.exists() {
-            std::fs::remove_dir_all(&work_dir)?;
+        let image = fs::read(&corpus.image_path).context("read source image")?;
+        if hash_bytes(&image) != corpus.image_sha256 {
+            bail!("source image hash differs from its corpus manifest");
         }
-        std::fs::create_dir_all(&work_dir)?;
+        let source = BufferSource::new(image);
+        let volume = VolumeRef::new(0, source.len());
+        let mut sink = VecSink::default();
+        let summary = scan_metadata(&source, &volume, &FsScanOptions::default(), &mut sink)
+            .context("scan synthetic image")?;
 
-        let session_dir = work_dir.join("session");
-        let recovery_dir = work_dir.join("recovery");
-
-        // Open source image
-        let src = FileSource::open(&corpus.image_path)
-            .context("open source image")?;
-
-        // Run scan
-        let mut request = ScanRequest::new(&session_dir);
-        request.skip_session_safety_check = true; // Benchmark: session on same volume as corpus
-        let mut scan_progress = |_p: ScanProgress| {};
-        let header = run_scan(&src, &request, &mut scan_progress)
-            .context("run scan")?;
-
-        // Load candidates
-        let candidates = load_candidates(&session_dir).context("load candidates")?;
-        let deleted_candidates: Vec<&Candidate> = candidates
+        let deleted: Vec<_> = sink
+            .items
             .iter()
-            .filter(|c| c.state == EntryState::Deleted)
+            .filter(|candidate| candidate.state == EntryState::Deleted)
             .collect();
+        let mut outputs = Vec::new();
+        for candidate in &deleted {
+            if candidate.size > MAX_RANGE_READ {
+                bail!(
+                    "candidate {} exceeds the benchmark's {}-byte comparison cap",
+                    candidate.display_path(),
+                    MAX_RANGE_READ
+                );
+            }
+            match read_candidate_range(&source, Path::new(""), candidate, 0, candidate.size) {
+                Ok(bytes) => outputs.push(OutputFile::new(
+                    candidate.display_path(),
+                    bytes,
+                    !matches!(&candidate.data, relift_core::candidate::DataLocation::None),
+                )),
+                Err(_) if matches!(&candidate.data, relift_core::candidate::DataLocation::None) => {
+                    outputs.push(OutputFile::new(candidate.display_path(), Vec::new(), false));
+                }
+                Err(error) => {
+                    bail!(
+                        "read candidate {} for comparison: {error}",
+                        candidate.display_path()
+                    )
+                }
+            }
+        }
 
-        // Run recovery
-        std::fs::create_dir_all(&recovery_dir)?;
-        let mut options = RecoverOptions::new(&recovery_dir);
-        options.skip_destination_safety_check = true; // Benchmark: destination on same volume as corpus
-        let mut recovery_progress = |_p| {};
-        let summary = run_recovery(&session_dir, &src, &options, &mut recovery_progress)
-            .context("run recovery")?;
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        // Match results against ground truth
-        let file_results = self.match_recovery_results(&corpus, &candidates, &summary.results, &recovery_dir);
-
-        let exact_matches = file_results.iter().filter(|r| r.match_type == MatchType::Exact).count();
-        let partial_matches = file_results.iter().filter(|r| r.match_type == MatchType::Partial).count();
-        let false_positives = file_results.iter().filter(|r| r.match_type == MatchType::FalsePositive).count();
-        let missed_files = file_results.iter().filter(|r| r.match_type == MatchType::Missed).count();
-        let candidates_recovered = summary.succeeded as usize;
-
-        Ok(ToolResult {
-            tool_name: "relift".to_string(),
-            corpus_image_id: corpus.id.clone(),
-            success: true,
-            duration_ms,
-            candidates_found: deleted_candidates.len(),
-            candidates_recovered,
-            exact_matches,
-            partial_matches,
-            false_positives,
-            missed_files,
-            stdout: format!("Scan: {} candidates, Recovery: {} succeeded", deleted_candidates.len(), summary.succeeded),
-            stderr: summary.warnings.join("\n"),
-            error: None,
+        let file_results = match_recovery_results(corpus, outputs)?;
+        Ok(make_tool_result(
+            "relift",
+            corpus,
+            true,
+            start.elapsed().as_millis() as u64,
+            deleted.len(),
             file_results,
-        })
+            format!("metadata scan emitted {} deleted candidates", deleted.len()).into_bytes(),
+            summary.warnings.join("\n").into_bytes(),
+            None,
+        ))
     }
 
-    /// Run Relift via CLI (for testing CLI parity)
+    /// Exercise the production CLI with every source/destination check enabled.
+    /// Set RELIFT_BENCHMARK_WORK_DIR to a suitable separate volume when the
+    /// selected image and the default temporary directory share storage.
     pub fn run_relift_cli(&self, corpus: &CorpusImage) -> Result<ToolResult> {
-        let relift_path = self.relift_path.as_ref()
+        let relift_path = self
+            .relift_path
+            .as_ref()
             .context("Relift CLI path not configured")?;
-
         let start = Instant::now();
-        let work_dir = self.work_base_dir.join(&corpus.id);
-        std::fs::create_dir_all(&work_dir)?;
-
+        let work_dir = self.prepare_work_dir(corpus, "relift-cli")?;
         let session_dir = work_dir.join("session");
         let recovery_dir = work_dir.join("recovery");
+        let before_hash = hash_file(&corpus.image_path)?;
 
-        // Scan
-        let scan_output = Command::new(relift_path)
-            .args([
-                "scan",
-                corpus.image_path.to_str().unwrap(),
-                "--session",
-                session_dir.to_str().unwrap(),
-                "--mode",
-                "deep",
-                "--json",
-            ])
+        let scan = Command::new(relift_path)
+            .arg("scan")
+            .arg(&corpus.image_path)
+            .arg("--session")
+            .arg(&session_dir)
+            .arg("--mode")
+            .arg("quick")
+            .arg("--json")
             .output()
             .context("run relift scan")?;
-
-        if !scan_output.status.success() {
-            return Ok(ToolResult {
-                tool_name: "relift-cli".to_string(),
-                corpus_image_id: corpus.id.clone(),
-                success: false,
-                duration_ms: start.elapsed().as_millis() as u64,
-                candidates_found: 0,
-                candidates_recovered: 0,
-                exact_matches: 0,
-                partial_matches: 0,
-                false_positives: 0,
-                missed_files: corpus.ground_truth.len(),
-                stdout: String::from_utf8_lossy(&scan_output.stdout).to_string(),
-                stderr: String::from_utf8_lossy(&scan_output.stderr).to_string(),
-                error: Some("scan failed".to_string()),
-                file_results: vec![],
-            });
+        if !scan.status.success() {
+            return Ok(self.failed_external_result(
+                "relift-cli",
+                corpus,
+                start,
+                scan.stdout,
+                scan.stderr,
+                format!("relift scan exited with {}", scan.status),
+            ));
         }
 
-        // Recover
-        let recover_output = Command::new(relift_path)
-            .args([
-                "recover",
-                session_dir.to_str().unwrap(),
-                "--dest",
-                recovery_dir.to_str().unwrap(),
-                "--json",
-            ])
+        let recover = Command::new(relift_path)
+            .arg("recover")
+            .arg(&session_dir)
+            .arg("--dest")
+            .arg(&recovery_dir)
+            .arg("--json")
             .output()
             .context("run relift recover")?;
+        let after_hash = hash_file(&corpus.image_path)?;
+        if before_hash != after_hash {
+            bail!("source image changed while running the Relift CLI");
+        }
+        // Exit 5 is Relift's documented partial-recovery result; partial files
+        // must still be harvested and scored instead of discarded.
+        let recover_completed = recover.status.success() || recover.status.code() == Some(5);
+        if !recover_completed {
+            return Ok(self.failed_external_result(
+                "relift-cli",
+                corpus,
+                start,
+                [scan.stdout.as_slice(), recover.stdout.as_slice()].concat(),
+                [scan.stderr.as_slice(), recover.stderr.as_slice()].concat(),
+                format!("relift recover exited with {}", recover.status),
+            ));
+        }
 
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        // Parse JSON output and match results
-        // (simplified - in practice would parse the JSON)
-        let file_results = vec![];
-
-        Ok(ToolResult {
-            tool_name: "relift-cli".to_string(),
-            corpus_image_id: corpus.id.clone(),
-            success: recover_output.status.success(),
-            duration_ms,
-            candidates_found: 0, // Would parse from scan JSON
-            candidates_recovered: 0, // Would parse from recover JSON
-            exact_matches: 0,
-            partial_matches: 0,
-            false_positives: 0,
-            missed_files: corpus.ground_truth.len(),
-            stdout: String::from_utf8_lossy(&recover_output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&recover_output.stderr).to_string(),
-            error: if recover_output.status.success() { None } else { Some("recover failed".to_string()) },
+        let candidates = load_candidates(&session_dir).context("load CLI candidates")?;
+        let deleted = candidates
+            .iter()
+            .filter(|candidate| candidate.state == EntryState::Deleted)
+            .count();
+        let outputs = harvest_outputs(&recovery_dir)?;
+        let file_results = match_recovery_results(corpus, outputs)?;
+        Ok(make_tool_result(
+            "relift-cli",
+            corpus,
+            true,
+            start.elapsed().as_millis() as u64,
+            deleted,
             file_results,
-        })
+            [scan.stdout.as_slice(), recover.stdout.as_slice()].concat(),
+            [scan.stderr.as_slice(), recover.stderr.as_slice()].concat(),
+            None,
+        ))
     }
 
-    /// Run PhotoRec on a corpus image (requires PhotoRec installed)
     pub fn run_photorec(&self, corpus: &CorpusImage) -> Result<ToolResult> {
-        let photorec_path = self.photorec_path.as_ref()
+        let executable = self
+            .photorec_path
+            .as_ref()
             .context("PhotoRec path not configured")?;
-
         let start = Instant::now();
-        let work_dir = self.work_base_dir.join(&corpus.id).join("photorec");
-        std::fs::create_dir_all(&work_dir)?;
-
-        // PhotoRec doesn't have a simple CLI for automation
-        // This is a placeholder - real implementation would use photorec's batch mode
-        let output = Command::new(photorec_path)
-            .args([
-                "/log",
-                "/cmd",
-                corpus.image_path.to_str().unwrap(),
-                "options,paranoid,keep_corrupted_file_no",
-                "fileopt,everything,disable",
-                "fileopt,jpg,enable",
-                "fileopt,png,enable",
-                "fileopt,pdf,enable",
-                "search",
-            ])
+        let work_dir = self.prepare_work_dir(corpus, "photorec")?;
+        let output_dir = work_dir.join("output");
+        fs::create_dir_all(&output_dir)?;
+        let before_hash = hash_file(&corpus.image_path)?;
+        let output = Command::new(executable)
+            .arg("/log")
+            .arg("/d")
+            .arg(&output_dir)
+            .arg("/cmd")
+            .arg(&corpus.image_path)
+            .arg("options,paranoid,keep_corrupted_file_no")
+            .arg("fileopt,everything,enable")
+            .arg("search")
             .current_dir(&work_dir)
             .output()
             .context("run photorec")?;
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        Ok(ToolResult {
-            tool_name: "photorec".to_string(),
-            corpus_image_id: corpus.id.clone(),
-            success: output.status.success(),
-            duration_ms,
-            candidates_found: 0,
-            candidates_recovered: 0,
-            exact_matches: 0,
-            partial_matches: 0,
-            false_positives: 0,
-            missed_files: corpus.ground_truth.len(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            error: if output.status.success() { None } else { Some("photorec failed".to_string()) },
-            file_results: vec![],
-        })
+        self.finish_external_result(
+            "photorec",
+            corpus,
+            start,
+            &work_dir,
+            &output_dir,
+            before_hash,
+            output.status.success(),
+            output.stdout,
+            output.stderr,
+            output.status.to_string(),
+        )
     }
 
-    /// Run TSK recover (The Sleuth Kit)
     pub fn run_tsk_recover(&self, corpus: &CorpusImage) -> Result<ToolResult> {
-        let tsk_path = self.tsk_path.as_ref()
+        let executable = self
+            .tsk_path
+            .as_ref()
             .context("tsk_recover path not configured")?;
-
         let start = Instant::now();
-        let work_dir = self.work_base_dir.join(&corpus.id).join("tsk");
-        std::fs::create_dir_all(&work_dir)?;
-
-        let output = Command::new(tsk_path)
-            .args([
-                "-a", // recover all
-                "-e", // extract
-                corpus.image_path.to_str().unwrap(),
-                work_dir.to_str().unwrap(),
-            ])
+        let work_dir = self.prepare_work_dir(corpus, "tsk")?;
+        let output_dir = work_dir.join("output");
+        fs::create_dir_all(&output_dir)?;
+        let before_hash = hash_file(&corpus.image_path)?;
+        let output = Command::new(executable)
+            .arg("-e")
+            .arg(&corpus.image_path)
+            .arg(&output_dir)
+            .current_dir(&work_dir)
             .output()
             .context("run tsk_recover")?;
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        Ok(ToolResult {
-            tool_name: "tsk_recover".to_string(),
-            corpus_image_id: corpus.id.clone(),
-            success: output.status.success(),
-            duration_ms,
-            candidates_found: 0,
-            candidates_recovered: 0,
-            exact_matches: 0,
-            partial_matches: 0,
-            false_positives: 0,
-            missed_files: corpus.ground_truth.len(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            error: if output.status.success() { None } else { Some("tsk_recover failed".to_string()) },
-            file_results: vec![],
-        })
+        self.finish_external_result(
+            "tsk_recover",
+            corpus,
+            start,
+            &work_dir,
+            &output_dir,
+            before_hash,
+            output.status.success(),
+            output.stdout,
+            output.stderr,
+            output.status.to_string(),
+        )
     }
 
-    /// Run all configured tools on a corpus image
+    #[allow(clippy::too_many_arguments)]
+    fn finish_external_result(
+        &self,
+        tool_name: &str,
+        corpus: &CorpusImage,
+        start: Instant,
+        _work_dir: &Path,
+        output_dir: &Path,
+        before_hash: String,
+        command_succeeded: bool,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        status: String,
+    ) -> Result<ToolResult> {
+        let after_hash = hash_file(&corpus.image_path)?;
+        if before_hash != after_hash {
+            bail!("{tool_name} changed the source image during the benchmark");
+        }
+        if !command_succeeded {
+            return Ok(self.failed_external_result(
+                tool_name,
+                corpus,
+                start,
+                stdout,
+                stderr,
+                format!("external tool exited with {status}"),
+            ));
+        }
+        let outputs = harvest_outputs(output_dir)?;
+        let candidates_found = outputs.len();
+        let file_results = match_recovery_results(corpus, outputs)?;
+        Ok(make_tool_result(
+            tool_name,
+            corpus,
+            true,
+            start.elapsed().as_millis() as u64,
+            candidates_found,
+            file_results,
+            stdout,
+            stderr,
+            None,
+        ))
+    }
+
+    fn failed_external_result(
+        &self,
+        tool_name: &str,
+        corpus: &CorpusImage,
+        start: Instant,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+        error: String,
+    ) -> ToolResult {
+        let file_results = match_recovery_results(corpus, Vec::new())
+            .unwrap_or_else(|match_error| panic!("failed to score empty output: {match_error}"));
+        make_tool_result(
+            tool_name,
+            corpus,
+            false,
+            start.elapsed().as_millis() as u64,
+            0,
+            file_results,
+            stdout,
+            stderr,
+            Some(error),
+        )
+    }
+
+    fn prepare_work_dir(&self, corpus: &CorpusImage, tool: &str) -> Result<PathBuf> {
+        if !corpus
+            .id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            bail!("corpus image id contains unsafe path characters");
+        }
+        let work_dir = self.work_base_dir.join(format!("{}-{tool}", corpus.id));
+        if work_dir.exists() {
+            fs::remove_dir_all(&work_dir).context("clean previous benchmark work dir")?;
+        }
+        fs::create_dir_all(&work_dir)?;
+        Ok(work_dir)
+    }
+
     pub fn run_all_tools(&self, corpus: &CorpusImage) -> Result<Vec<ToolResult>> {
-        let mut results = Vec::new();
-
-        // Always run Relift via API (most accurate)
-        results.push(self.run_relift_api(corpus)?);
-
-        // Run CLI version if configured
+        let mut results = vec![self.run_relift_api(corpus)?];
         if self.relift_path.is_some() {
             results.push(self.run_relift_cli(corpus)?);
         }
-
-        // Run PhotoRec if configured
         if self.photorec_path.is_some() {
             results.push(self.run_photorec(corpus)?);
         }
-
-        // Run TSK if configured
         if self.tsk_path.is_some() {
             results.push(self.run_tsk_recover(corpus)?);
         }
-
         Ok(results)
     }
+}
 
-    /// Match recovery results against ground truth
-    fn match_recovery_results(
-        &self,
-        corpus: &CorpusImage,
-        candidates: &[Candidate],
-        recovery_results: &[relift_core::recover::RecoveredFile],
-        recovery_dir: &Path,
-    ) -> Vec<FileRecoveryResult> {
-        let mut file_results = Vec::new();
-        let mut matched_gt = std::collections::HashSet::new();
-
-        // Normalize path for matching (strip leading slashes)
-        fn normalize_path(path: &str) -> String {
-            path.trim_start_matches('/').to_string()
-        }
-
-        // Index ground truth by normalized path
-        let gt_by_path: HashMap<_, _> = corpus.ground_truth
-            .iter()
-            .map(|g| (normalize_path(&g.path), g))
-            .collect();
-
-        // Index recovery results by normalized path
-        let recovery_by_path: HashMap<_, _> = recovery_results
-            .iter()
-            .map(|r| (normalize_path(&r.original_path), r))
-            .collect();
-
-        // Check each ground truth file
-        for gt in &corpus.ground_truth {
-            let gt_norm = normalize_path(&gt.path);
-            let recovered_file = recovery_by_path.get(&gt_norm);
-
-            if let Some(rf) = recovered_file {
-                matched_gt.insert(gt.path.as_str());
-
-                let (match_type, recovered_sha256, notes) = if rf.status == relift_core::recover::RecoveryStatus::Recovered {
-                    if let Some(output_path) = &rf.output_path {
-                        let path = recovery_dir.join(output_path);
-                        if path.exists() {
-                            let bytes = std::fs::read(&path).unwrap_or_default();
-                            let sha256 = relift_core::hash::hash_bytes_with(relift_core::hash::HashAlgorithm::Sha256, &bytes);
-                            if sha256 == gt.expected_sha256 {
-                                (MatchType::Exact, Some(sha256), "Byte-exact match".to_string())
-                            } else {
-                                (MatchType::Partial, Some(sha256), "Content differs from ground truth".to_string())
-                            }
-                        } else {
-                            (MatchType::Missed, None, "Output file not found".to_string())
-                        }
-                    } else {
-                        (MatchType::Missed, None, "No output path recorded".to_string())
-                    }
-                } else if rf.status == relift_core::recover::RecoveryStatus::Partial {
-                    if let Some(output_path) = &rf.output_path {
-                        let path = recovery_dir.join(output_path);
-                        if path.exists() {
-                            let bytes = std::fs::read(&path).unwrap_or_default();
-                            let sha256 = relift_core::hash::hash_bytes_with(relift_core::hash::HashAlgorithm::Sha256, &bytes);
-                            (MatchType::Partial, Some(sha256), "Partial recovery".to_string())
-                        } else {
-                            (MatchType::Partial, None, "Partial status but no output".to_string())
-                        }
-                    } else {
-                        (MatchType::Partial, None, "Partial status".to_string())
-                    }
-                } else {
-                    (MatchType::Missed, None, format!("Recovery status: {:?}", rf.status))
-                };
-
-                file_results.push(FileRecoveryResult {
-                    ground_truth_path: gt.path.clone(),
-                    ground_truth_sha256: gt.expected_sha256.clone(),
-                    expected_state: gt.recovery_state,
-                    recovered: matches!(match_type, MatchType::Exact | MatchType::Partial),
-                    recovered_sha256,
-                    match_type,
-                    output_path: rf.output_path.clone(),
-                    recovery_size: rf.bytes_written,
-                    notes,
-                });
-            } else {
-                // Not recovered at all
-                file_results.push(FileRecoveryResult {
-                    ground_truth_path: gt.path.clone(),
-                    ground_truth_sha256: gt.expected_sha256.clone(),
-                    expected_state: gt.recovery_state,
-                    recovered: false,
-                    recovered_sha256: None,
-                    match_type: MatchType::Missed,
-                    output_path: None,
-                    recovery_size: 0,
-                    notes: "No candidate found or not recovered".to_string(),
-                });
-            }
-        }
-
-        // Check for false positives (recovered files not in ground truth)
-        for rf in recovery_results {
-            let rf_norm = normalize_path(&rf.original_path);
-            if !gt_by_path.contains_key(&rf_norm) {
-                let (match_type, recovered_sha256, notes) = if rf.status == relift_core::recover::RecoveryStatus::Recovered {
-                    if let Some(output_path) = &rf.output_path {
-                        let path = recovery_dir.join(output_path);
-                        if path.exists() {
-                            let bytes = std::fs::read(&path).unwrap_or_default();
-                            let sha256 = relift_core::hash::hash_bytes_with(relift_core::hash::HashAlgorithm::Sha256, &bytes);
-                            (MatchType::FalsePositive, Some(sha256), "Recovered file not in ground truth".to_string())
-                        } else {
-                            (MatchType::FalsePositive, None, "No output path".to_string())
-                        }
-                    } else {
-                        (MatchType::FalsePositive, None, "No output path".to_string())
-                    }
-                } else {
-                    (MatchType::FalsePositive, None, format!("Status: {:?}", rf.status))
-                };
-
-                file_results.push(FileRecoveryResult {
-                    ground_truth_path: rf.original_path.clone(),
-                    ground_truth_sha256: String::new(),
-                    expected_state: RecoveryState::Unknown,
-                    recovered: true,
-                    recovered_sha256,
-                    match_type,
-                    output_path: rf.output_path.clone(),
-                    recovery_size: rf.bytes_written,
-                    notes,
-                });
-            }
-        }
-
+#[allow(clippy::too_many_arguments)]
+fn make_tool_result(
+    tool_name: &str,
+    corpus: &CorpusImage,
+    success: bool,
+    duration_ms: u64,
+    candidates_found: usize,
+    file_results: Vec<FileRecoveryResult>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    error: Option<String>,
+) -> ToolResult {
+    let count = |kind| {
         file_results
+            .iter()
+            .filter(|result| result.match_type == kind)
+            .count()
+    };
+    let exact_matches = count(MatchType::Exact);
+    let partial_matches = count(MatchType::Partial);
+    ToolResult {
+        tool_name: tool_name.into(),
+        corpus_image_id: corpus.id.clone(),
+        success,
+        duration_ms,
+        candidates_found,
+        candidates_recovered: exact_matches + partial_matches,
+        exact_matches,
+        partial_matches,
+        unusable_matches: count(MatchType::Unusable),
+        false_positives: count(MatchType::FalsePositive),
+        missed_files: count(MatchType::Missed),
+        duplicate_matches: count(MatchType::Duplicate),
+        correctly_unrecovered: count(MatchType::CorrectlyUnrecovered),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        error,
+        file_results,
+    }
+}
+
+fn harvest_outputs(root: &Path) -> Result<Vec<OutputFile>> {
+    let mut outputs = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = entry?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if outputs.len() >= MAX_OUTPUT_FILES {
+            bail!("recovery output exceeds the {MAX_OUTPUT_FILES}-file scoring cap");
+        }
+        let metadata = entry.metadata()?;
+        if metadata.len() > MAX_RANGE_READ {
+            bail!(
+                "output {} exceeds the {}-byte scoring cap",
+                entry.path().display(),
+                MAX_RANGE_READ
+            );
+        }
+        total_bytes = total_bytes.saturating_add(metadata.len());
+        if total_bytes > MAX_TOTAL_OUTPUT_BYTES {
+            bail!("recovery output exceeds the aggregate scoring cap");
+        }
+        let bytes = fs::read(entry.path())?;
+        let relative = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or(entry.path())
+            .to_string_lossy()
+            .replace('\\', "/");
+        outputs.push(OutputFile::new(relative, bytes, metadata.len() > 0));
+    }
+    Ok(outputs)
+}
+
+fn match_recovery_results(
+    corpus: &CorpusImage,
+    outputs: Vec<OutputFile>,
+) -> Result<Vec<FileRecoveryResult>> {
+    let mut results = Vec::new();
+    let mut used_outputs = vec![false; outputs.len()];
+    let expected_hashes: HashSet<_> = corpus
+        .ground_truth
+        .iter()
+        .map(|file| file.expected_sha256.as_str())
+        .collect();
+
+    for ground_truth in &corpus.ground_truth {
+        let original = if ground_truth.recovery_state == RecoveryState::MetadataOnly {
+            Vec::new()
+        } else {
+            ground_truth_bytes(corpus, ground_truth)?
+        };
+        let exact = outputs.iter().enumerate().position(|(index, output)| {
+            !used_outputs[index]
+                && !ground_truth.expected_sha256.is_empty()
+                && output.sha256 == ground_truth.expected_sha256
+        });
+        if let Some(index) = exact {
+            used_outputs[index] = true;
+            let output = &outputs[index];
+            let unexpected = ground_truth.recovery_state == RecoveryState::Unrecoverable;
+            results.push(file_result(
+                ground_truth,
+                output,
+                if unexpected {
+                    MatchType::FalsePositive
+                } else {
+                    MatchType::Exact
+                },
+                if unexpected {
+                    "Original bytes were recovered although the fixture labels them unrecoverable; review the fixture"
+                        .into()
+                } else {
+                    "Byte-exact SHA-256 match".into()
+                },
+            ));
+            continue;
+        }
+
+        let same_path = outputs.iter().enumerate().find(|(index, output)| {
+            !used_outputs[*index]
+                && normalize_path(&output.path) == normalize_path(&ground_truth.path)
+        });
+        if let Some((index, output)) = same_path {
+            used_outputs[index] = true;
+            let empty_output = !output.locatable || output.bytes.is_empty();
+            let (kind, note) = if ground_truth.recovery_state == RecoveryState::MetadataOnly {
+                if empty_output {
+                    (
+                        MatchType::MetadataOnly,
+                        "Metadata/name found; the fixture has no locatable content".to_string(),
+                    )
+                } else {
+                    (
+                        MatchType::FalsePositive,
+                        "Content was emitted for a metadata-only fixture".to_string(),
+                    )
+                }
+            } else if empty_output {
+                (
+                    MatchType::MetadataOnly,
+                    "Metadata/name found without locatable content".to_string(),
+                )
+            } else if ground_truth.recovery_state == RecoveryState::Unrecoverable {
+                (
+                    MatchType::Unusable,
+                    "Output was emitted for deliberately destroyed content; no usable original bytes remain"
+                        .to_string(),
+                )
+            } else if let Some(note) =
+                partial_match_note(&output.bytes, &original, &ground_truth.overwritten_ranges)
+            {
+                (MatchType::Partial, note)
+            } else {
+                (
+                    MatchType::FalsePositive,
+                    "Same-name output differs from the original and is not a valid prefix"
+                        .to_string(),
+                )
+            };
+            results.push(file_result(ground_truth, output, kind, note));
+        } else if ground_truth.recovery_state == RecoveryState::Unrecoverable {
+            results.push(FileRecoveryResult {
+                ground_truth_path: ground_truth.path.clone(),
+                ground_truth_sha256: ground_truth.expected_sha256.clone(),
+                expected_state: ground_truth.recovery_state,
+                recovered: false,
+                recovered_sha256: None,
+                match_type: MatchType::CorrectlyUnrecovered,
+                output_path: None,
+                recovery_size: 0,
+                notes: "No original bytes recovered, as expected for this damage model".into(),
+            });
+        } else {
+            results.push(FileRecoveryResult {
+                ground_truth_path: ground_truth.path.clone(),
+                ground_truth_sha256: ground_truth.expected_sha256.clone(),
+                expected_state: ground_truth.recovery_state,
+                recovered: false,
+                recovered_sha256: None,
+                match_type: MatchType::Missed,
+                output_path: None,
+                recovery_size: 0,
+                notes: "No exact, prefix, metadata-only, or same-path output found".into(),
+            });
+        }
+    }
+
+    for (index, output) in outputs.iter().enumerate() {
+        if used_outputs[index] {
+            continue;
+        }
+        if !output.locatable || output.bytes.is_empty() {
+            results.push(FileRecoveryResult {
+                ground_truth_path: output.path.clone(),
+                ground_truth_sha256: String::new(),
+                expected_state: RecoveryState::Unknown,
+                recovered: false,
+                recovered_sha256: Some(output.sha256.clone()),
+                match_type: MatchType::MetadataOnly,
+                output_path: Some(output.path.clone()),
+                recovery_size: 0,
+                notes: "Output had no locatable content and matched no metadata ground truth"
+                    .into(),
+            });
+            continue;
+        }
+        let duplicate = expected_hashes.contains(output.sha256.as_str());
+        results.push(FileRecoveryResult {
+            ground_truth_path: output.path.clone(),
+            ground_truth_sha256: if duplicate {
+                output.sha256.clone()
+            } else {
+                String::new()
+            },
+            expected_state: RecoveryState::Unknown,
+            recovered: true,
+            recovered_sha256: Some(output.sha256.clone()),
+            match_type: if duplicate {
+                MatchType::Duplicate
+            } else {
+                MatchType::FalsePositive
+            },
+            output_path: Some(output.path.clone()),
+            recovery_size: output.bytes.len() as u64,
+            notes: if duplicate {
+                "Duplicate content of an already matched original".into()
+            } else {
+                "Output did not match any ground-truth original".into()
+            },
+        });
+    }
+    Ok(results)
+}
+
+fn partial_match_note(
+    output: &[u8],
+    original: &[u8],
+    overwritten_ranges: &[(u64, u64)],
+) -> Option<String> {
+    if output.is_empty() {
+        return None;
+    }
+    if output.len() < original.len() && original.starts_with(output) {
+        return Some(
+            "Recovered bytes are a strict original prefix; this is not exact recovery".to_string(),
+        );
+    }
+    if output.len() > original.len() && output.starts_with(original) {
+        return Some(
+            "Output contains all original bytes plus trailing data; this is not exact recovery"
+                .to_string(),
+        );
+    }
+    if matches_outside_damage(output, original, overwritten_ranges) {
+        return Some(
+            "Output matches the original outside the modeled damaged ranges; this is partial recovery"
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn matches_outside_damage(
+    output: &[u8],
+    original: &[u8],
+    overwritten_ranges: &[(u64, u64)],
+) -> bool {
+    if overwritten_ranges.is_empty() || output.len() < original.len() {
+        return false;
+    }
+    let mut compared = 0usize;
+    for (offset, expected) in original.iter().enumerate() {
+        if overwritten_ranges.iter().any(|&(start, length)| {
+            let end = start.saturating_add(length);
+            (offset as u64) >= start && (offset as u64) < end
+        }) {
+            continue;
+        }
+        compared += 1;
+        if output[offset] != *expected {
+            return false;
+        }
+    }
+    compared > 0
+}
+
+fn file_result(
+    ground_truth: &GroundTruthFile,
+    output: &OutputFile,
+    match_type: MatchType,
+    notes: String,
+) -> FileRecoveryResult {
+    FileRecoveryResult {
+        ground_truth_path: ground_truth.path.clone(),
+        ground_truth_sha256: ground_truth.expected_sha256.clone(),
+        expected_state: ground_truth.recovery_state,
+        recovered: matches!(
+            match_type,
+            MatchType::Exact | MatchType::Partial | MatchType::Duplicate
+        ),
+        recovered_sha256: Some(output.sha256.clone()),
+        match_type,
+        output_path: Some(output.path.clone()),
+        recovery_size: output.bytes.len() as u64,
+        notes,
+    }
+}
+
+fn ground_truth_bytes(corpus: &CorpusImage, ground_truth: &GroundTruthFile) -> Result<Vec<u8>> {
+    if !ground_truth.expected_bytes.is_empty() || ground_truth.size == 0 {
+        return Ok(ground_truth.expected_bytes.clone());
+    }
+    if ground_truth.content_path.as_os_str().is_empty() {
+        bail!("ground truth {} has no original content", ground_truth.path);
+    }
+    let base = corpus.image_path.parent().unwrap_or_else(|| Path::new("."));
+    let path = if ground_truth.content_path.is_absolute() {
+        ground_truth.content_path.clone()
+    } else {
+        base.join(&ground_truth.content_path)
+    };
+    let bytes = fs::read(&path)
+        .with_context(|| format!("read original ground truth {}", path.display()))?;
+    if bytes.len() as u64 != ground_truth.size || hash_bytes(&bytes) != ground_truth.expected_sha256
+    {
+        bail!(
+            "ground-truth content failed its size/hash check: {}",
+            path.display()
+        );
+    }
+    Ok(bytes)
+}
+
+fn normalize_path(path: &str) -> String {
+    path.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::corpus::{DeletionScenario, FilesystemType};
+
+    fn corpus_with(states: &[RecoveryState]) -> CorpusImage {
+        let ground_truth = states
+            .iter()
+            .enumerate()
+            .map(|(index, state)| {
+                let bytes = format!("original-content-{index}").into_bytes();
+                GroundTruthFile {
+                    path: format!("/deleted-{index}.bin"),
+                    expected_sha256: hash_bytes(&bytes),
+                    expected_bytes: bytes.clone(),
+                    content_path: PathBuf::new(),
+                    recovery_state: *state,
+                    scenario: DeletionScenario::SimpleDelete,
+                    filesystem: FilesystemType::Fat32,
+                    size: bytes.len() as u64,
+                    fragmented: false,
+                    extent_count: 0,
+                    overwritten_ranges: Vec::new(),
+                    created: None,
+                    modified: None,
+                    accessed: None,
+                    deleted: None,
+                }
+            })
+            .collect();
+        CorpusImage {
+            id: "test".into(),
+            filesystem: FilesystemType::Fat32,
+            scenario: DeletionScenario::SimpleDelete,
+            image_path: PathBuf::new(),
+            image_size: 0,
+            image_sha256: String::new(),
+            ground_truth,
+            created_at: jiff::Timestamp::from_second(0).unwrap(),
+            relift_version: "test".into(),
+            generator_params: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn exact_content_matches_even_when_a_carver_loses_the_name() {
+        let corpus = corpus_with(&[RecoveryState::Exact]);
+        let output = OutputFile::new(
+            "recup_dir.1/f0001.bin".into(),
+            b"original-content-0".to_vec(),
+            true,
+        );
+        let results = match_recovery_results(&corpus, vec![output]).unwrap();
+        assert_eq!(results[0].match_type, MatchType::Exact);
+    }
+
+    #[test]
+    fn duplicates_are_not_counted_as_false_positives() {
+        let corpus = corpus_with(&[RecoveryState::Exact]);
+        let a = OutputFile::new("a.bin".into(), b"original-content-0".to_vec(), true);
+        let b = OutputFile::new("b.bin".into(), b"original-content-0".to_vec(), true);
+        let results = match_recovery_results(&corpus, vec![a, b]).unwrap();
+        assert_eq!(results[0].match_type, MatchType::Exact);
+        assert_eq!(results[1].match_type, MatchType::Duplicate);
+    }
+
+    #[test]
+    fn arbitrary_same_name_bytes_are_not_called_partial() {
+        let corpus = corpus_with(&[RecoveryState::Partial]);
+        let output = OutputFile::new("deleted-0.bin".into(), b"unrelated".to_vec(), true);
+        let results = match_recovery_results(&corpus, vec![output]).unwrap();
+        assert_eq!(results[0].match_type, MatchType::FalsePositive);
+    }
+
+    #[test]
+    fn strict_original_prefix_is_partial() {
+        let corpus = corpus_with(&[RecoveryState::Partial]);
+        let output = OutputFile::new("deleted-0.bin".into(), b"original".to_vec(), true);
+        let results = match_recovery_results(&corpus, vec![output]).unwrap();
+        assert_eq!(results[0].match_type, MatchType::Partial);
+    }
+
+    #[test]
+    fn middle_overwrite_is_partial_not_a_false_positive() {
+        let mut corpus = corpus_with(&[RecoveryState::Partial]);
+        corpus.ground_truth[0].overwritten_ranges = vec![(8, 8)];
+        let mut damaged = corpus.ground_truth[0].expected_bytes.clone();
+        damaged[8..16].fill(0xA5);
+        let output = OutputFile::new("deleted-0.bin".into(), damaged, true);
+        let results = match_recovery_results(&corpus, vec![output]).unwrap();
+        assert_eq!(results[0].match_type, MatchType::Partial);
+        assert!(results[0].recovered);
+    }
+
+    #[test]
+    fn destroyed_output_with_correct_name_is_unusable_not_a_false_positive() {
+        let corpus = corpus_with(&[RecoveryState::Unrecoverable]);
+        let output = OutputFile::new(
+            "deleted-0.bin".into(),
+            vec![0; corpus.ground_truth[0].expected_bytes.len()],
+            true,
+        );
+        let results = match_recovery_results(&corpus, vec![output]).unwrap();
+        assert_eq!(results[0].match_type, MatchType::Unusable);
+        assert!(!results[0].recovered);
+    }
+
+    #[test]
+    fn metadata_only_fixture_matches_an_empty_output() {
+        let mut corpus = corpus_with(&[RecoveryState::MetadataOnly]);
+        corpus.ground_truth[0].expected_bytes.clear();
+        corpus.ground_truth[0].expected_sha256.clear();
+        corpus.ground_truth[0].size = 4096;
+        let output = OutputFile::new("deleted-0.bin".into(), Vec::new(), false);
+        let results = match_recovery_results(&corpus, vec![output]).unwrap();
+        assert_eq!(results[0].match_type, MatchType::MetadataOnly);
+        assert!(!results[0].recovered);
+    }
+
+    #[test]
+    fn empty_output_without_ground_truth_is_not_a_false_positive() {
+        let corpus = corpus_with(&[]);
+        let output = OutputFile::new("unnamed.bin".into(), Vec::new(), false);
+        let results = match_recovery_results(&corpus, vec![output]).unwrap();
+        assert_eq!(results[0].match_type, MatchType::MetadataOnly);
+        assert!(!results[0].recovered);
+    }
+
+    #[test]
+    fn unrecoverable_file_without_original_bytes_is_not_a_false_negative() {
+        let corpus = corpus_with(&[RecoveryState::Unrecoverable]);
+        let results = match_recovery_results(&corpus, Vec::new()).unwrap();
+        assert_eq!(results[0].match_type, MatchType::CorrectlyUnrecovered);
     }
 }

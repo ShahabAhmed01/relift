@@ -12,8 +12,8 @@ Relift scans disk images and raw devices without writing to them, records what i
 
 - **Read-only by construction** – `ReadOnlySource` exposes no write method; the engine cannot modify the source device
 - **Byte-for-byte recovery** verified against synthetic fixtures with SHA-256
-- **Filesystem metadata recovery** – FAT12/16/32, exFAT, NTFS, ext2/3/4 (fixture-validated); HFS+, APFS, Btrfs and XFS parsers are implemented but experimental
-- **Signature carving** – 250 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in [Supported Formats](formats.md))
+- **Filesystem metadata recovery** – FAT12/16/32, exFAT, NTFS, ext2/3/4 and HFS+ catalog slack (fixture-validated); APFS, Btrfs and XFS parsers are implemented but experimental
+- **Signature carving** – 329 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in [Supported Formats](formats.md))
 - **Session-based workflow** – scan → session → recover → report, with checkpoint resume
 - **Cross-platform** – Windows, macOS, and Linux
 - **No telemetry** – fully offline by default

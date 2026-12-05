@@ -33,7 +33,7 @@ Capture the **real running application** using only a deterministic synthetic fi
 ### Prerequisites
 
 - A machine with a graphical desktop (Windows, macOS, or Linux)
-- Rust 1.90+ and Node.js 22.17+ installed
+- Rust 1.95+ and Node.js 22.17+ installed
 - The Relift repository cloned
 
 ### Build the GUI
