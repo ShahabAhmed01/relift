@@ -294,6 +294,13 @@ unit/fixture tested:
   reused, so recovery is partial-by-design (reported as Partial confidence).
   Encrypted volumes (FileVault) are skipped. 13 unit tests; no real-volume
   validation yet.
+- **ZFS deleted-file metadata recovery** (`crates/relift-core/src/fs/zfs.rs`):
+  uberblock parsing (magic 0xBABEAC00 at label offsets), dnode scanning for
+  deleted/freed dnodes with remaining block pointers, and ZAP leaf directory
+  entry parsing. Copy-on-write means physical blocks may have been reused, so
+  recovery is partial-by-design (reported as Partial confidence). Paths fall
+  back to object numbers without MOS tree traversal. 11 unit tests; no
+  real-volume validation yet.
 - **XFS deleted-file metadata recovery** (`crates/relift-core/src/fs/xfs.rs`):
   superblock parsing, allocation-group inode scanning, deleted-inode
   (nlink=0) detection, freed-inode-with-extents detection (older-kernel

@@ -19,6 +19,7 @@ pub mod hfs;
 pub mod identify;
 pub mod ntfs;
 pub mod xfs;
+pub mod zfs;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,6 +122,9 @@ impl FsKind {
                 | Self::Ext3
                 | Self::Ext4
                 | Self::HfsPlus
+                | Self::Xfs
+                | Self::Apfs
+                | Self::Zfs
         )
     }
 
@@ -360,6 +364,7 @@ pub fn scan_metadata(
         FsKind::HfsPlus => hfs::scan(src, volume, options, sink),
         FsKind::Btrfs => btrfs::scan(src, volume, options, sink),
         FsKind::Xfs => xfs::scan(src, volume, options, sink),
+        FsKind::Zfs => zfs::scan(src, volume, options, sink),
         k if k.is_fat() => fat::scan(src, volume, options, sink),
         k if k.is_ext() => ext::scan(src, volume, options, sink),
         other => Ok(FsSummary {

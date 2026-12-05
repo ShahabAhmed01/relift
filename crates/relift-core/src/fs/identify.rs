@@ -315,7 +315,9 @@ mod tests {
     fn expect_kind(len: usize, patch: &dyn Fn(&mut [u8]), kind: FsKind) {
         let info = probe_bytes(len, patch).unwrap_or_else(|| panic!("{kind:?} not identified"));
         assert_eq!(info.kind, kind);
-        assert!(!info.warnings.is_empty(), "unsupported kinds must warn");
+        if !kind.metadata_supported() {
+            assert!(!info.warnings.is_empty(), "unsupported kinds must warn");
+        }
     }
 
     #[test]
