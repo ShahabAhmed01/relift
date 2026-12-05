@@ -17,6 +17,7 @@ pub mod content;
 pub mod devices;
 pub mod dmg;
 pub mod encryption;
+pub mod engines;
 pub mod entropy;
 pub mod error;
 pub mod ewf;

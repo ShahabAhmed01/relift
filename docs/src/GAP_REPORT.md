@@ -284,6 +284,13 @@ unit/fixture tested:
 - **Local HTTP API** (`relift serve`): read-only JSON API over a session.
 - **Session merge & diff** (`relift session-merge`, `relift session-diff`):
   merge sessions deduplicating by content hash; diff by path+offset.
+- **Optional external-engine orchestration** (`crates/relift-core/src/engines.rs`,
+  `relift engines` CLI command): run PhotoRec, TSK `tsk_recover`, or GNU ddrescue
+  on the same read-only source after validating destination separation. Engines
+  are optional (missing binaries are `Unsupported`, never silently skipped) and
+  preserve Relift's read-only/destination-safety guarantees. No engine binary is
+  installed on the development host, so end-to-end engine runs are not yet
+  validated; unit tests cover command-line syntax and destination validation.
 - **NTFS LZNT1 compression** (`crates/relift-core/src/lznt1.rs`): variable-width
   phrase offsets, bounded decompressor, compression-unit grouping from 16-cluster
   runs, decompressing recovery writer. Fixture-validated end-to-end recovery of

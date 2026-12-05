@@ -21,6 +21,7 @@ use relift_core::browser;
 use relift_core::candidate::ConfidenceLabel;
 use relift_core::carve::{parse_format_selection, registered_format_count, registered_formats};
 use relift_core::devices::{doctor, list_devices, CheckStatus};
+use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
 use relift_core::exif;
@@ -186,6 +187,10 @@ enum Command {
     /// Recover browser history, cookies and downloads from Chrome/Edge/Firefox
     /// SQLite databases on a source.
     Browser(BrowserArgs),
+    /// Optional orchestration of mature external engines (PhotoRec, TSK
+    /// tsk_recover, GNU ddrescue). Relift's native engine stays primary; these
+    /// are fallbacks for filesystems or fragments native recovery cannot reach.
+    Engines(EnginesArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -740,6 +745,77 @@ struct BrowserArgs {
     json: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum EnginesSubcommand {
+    /// List external engines available on this host (PhotoRec, TSK
+    /// tsk_recover, GNU ddrescue) and what each can do.
+    List,
+    /// Run an external engine on a read-only source. Requires --dest and the
+    /// engine's format-specific options. Relift validates destination
+    /// separation before anything is written.
+    Run {
+        /// Engine to run: photorec, tsk_recover, or ddrescue.
+        #[arg(value_enum)]
+        engine: ExternalEngineCli,
+        /// Disk image or raw device path.
+        #[arg(long)]
+        source: PathBuf,
+        /// Destination directory (must be on a different volume than source).
+        #[arg(long)]
+        dest: PathBuf,
+        /// PhotoRec only: carve unallocated/free space instead of the whole volume.
+        #[arg(long)]
+        freespace: bool,
+        /// PhotoRec only: file extensions to carve (comma-separated, e.g. jpg,png,pdf).
+        #[arg(long, value_name = "EXTS")]
+        formats: Option<String>,
+        /// PhotoRec only: keep corrupted/incomplete files.
+        #[arg(long)]
+        keep_corrupted: bool,
+        /// tsk_recover only: filesystem type (e.g. ntfs, ext4, fat).
+        #[arg(long, value_name = "FSTYPE")]
+        fstype: Option<String>,
+        /// tsk_recover only: sector offset for a volume.
+        #[arg(long, value_name = "SECTORS")]
+        sector_offset: Option<u64>,
+        /// tsk_recover only: recover allocated files too.
+        #[arg(long)]
+        all: bool,
+        /// ddrescue only: max retry passes.
+        #[arg(long, value_name = "N")]
+        retry_passes: Option<u32>,
+        /// ddrescue only: existing ddrescue-compatible mapfile to import/resume.
+        #[arg(long, value_name = "FILE")]
+        mapfile: Option<PathBuf>,
+        /// Explicitly confirm touching a raw physical device (read-only).
+        #[arg(long)]
+        allow_raw_device: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+enum ExternalEngineCli {
+    Photorec,
+    TskRecover,
+    Ddrescue,
+}
+
+impl From<ExternalEngineCli> for relift_core::engines::ExternalEngine {
+    fn from(e: ExternalEngineCli) -> Self {
+        match e {
+            ExternalEngineCli::Photorec => relift_core::engines::ExternalEngine::Photorec,
+            ExternalEngineCli::TskRecover => relift_core::engines::ExternalEngine::TskRecover,
+            ExternalEngineCli::Ddrescue => relift_core::engines::ExternalEngine::Ddrescue,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct EnginesArgs {
+    #[command(subcommand)]
+    sub: EnginesSubcommand,
+}
+
 #[derive(Debug, Args)]
 struct ReportArgs {
     /// Session directory produced by `relift scan`.
@@ -1199,6 +1275,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Evtx(args) => cmd_evtx(args, cli.json),
         Command::Yara(args) => cmd_yara(args, cli.json),
         Command::Browser(args) => cmd_browser(args, cli.json),
+        Command::Engines(args) => cmd_engines(args, cli.json),
     }
 }
 
@@ -5962,6 +6039,140 @@ fn cmd_evtx(args: EvtxArgs, json: bool) -> anyhow::Result<u8> {
         println!("total: {}", evtx.len());
     }
     Ok(EXIT_OK)
+}
+
+/// Optional orchestration of mature external engines.
+fn cmd_engines(args: EnginesArgs, json: bool) -> anyhow::Result<u8> {
+    match args.sub {
+        EnginesSubcommand::List => {
+            let available = engines::available_engines();
+            let all = [
+                engines::ExternalEngine::Photorec,
+                engines::ExternalEngine::TskRecover,
+                engines::ExternalEngine::Ddrescue,
+            ];
+            let mut rows = Vec::new();
+            for engine in all {
+                let present = available.contains(&engine);
+                rows.push(serde_json::json!({
+                    "engine": format!("{engine:?}").to_lowercase(),
+                    "binary": engine.binary_name(),
+                    "available": present,
+                    "preserves_names": engine.preserves_names(),
+                    "carves_signatures": engine.carves_signatures(),
+                    "images_media": engine.images_media(),
+                    "package": engines::engine_package(engine),
+                }));
+            }
+            if json {
+                print_json(&serde_json::json!({ "engines": rows }))?;
+            } else {
+                println!("External engines available on this host:");
+                for row in &rows {
+                    let available = row["available"].as_bool().unwrap_or(false);
+                    let status = if available {
+                        "yes".to_string()
+                    } else {
+                        format!("no  (install {})", row["package"].as_str().unwrap_or(""))
+                    };
+                    println!(
+                        "  {} ({}): {}  names={} carving={} imaging={}",
+                        row["engine"],
+                        row["binary"],
+                        status,
+                        row["preserves_names"],
+                        row["carves_signatures"],
+                        row["images_media"],
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        EnginesSubcommand::Run {
+            engine,
+            source,
+            dest,
+            freespace,
+            formats,
+            keep_corrupted,
+            fstype,
+            sector_offset,
+            all,
+            retry_passes,
+            mapfile,
+            allow_raw_device,
+        } => {
+            let src = open_source(&source)
+                .with_context(|| format!("could not open source {}", source.display()))?;
+            let args = match engine {
+                ExternalEngineCli::Photorec => {
+                    let file_opt = match &formats {
+                        Some(list) if !list.is_empty() => {
+                            let exts: Vec<String> = list
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            engines::PhotoRecFileOpt::Only(exts)
+                        }
+                        _ => engines::PhotoRecFileOpt::All,
+                    };
+                    engines::EngineArgs::Photorec(engines::PhotoRecOptions {
+                        source,
+                        destination: dest,
+                        freespace,
+                        file_opt,
+                        keep_corrupted,
+                        partition_type: None,
+                        offset_bytes: None,
+                    })
+                }
+                ExternalEngineCli::TskRecover => {
+                    engines::EngineArgs::TskRecover(engines::TskRecoverOptions {
+                        source,
+                        destination: dest,
+                        filesystem: fstype,
+                        sector_size: None,
+                        sector_offset,
+                        recovered_all: all,
+                    })
+                }
+                ExternalEngineCli::Ddrescue => {
+                    engines::EngineArgs::Ddrescue(engines::DdrescueOptions {
+                        source,
+                        destination: dest,
+                        mapfile,
+                        max_retries: None,
+                        retry_passes,
+                    })
+                }
+            };
+            // `run_engine` enforces the raw-device confirmation gate before
+            // anything is executed.
+            let result = engines::run_engine(src.as_ref(), allow_raw_device, args)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                println!(
+                    "engine={engine:?} source={} dest={} files={} bytes={} \
+                     exit={:?} wall={:.2}s",
+                    result.source,
+                    result.destination,
+                    result.files_recovered,
+                    result.bytes_written,
+                    result.exit_status,
+                    result.wall_seconds,
+                );
+                if !result.stderr.is_empty() {
+                    println!("stderr:\n{}", result.stderr);
+                }
+                if !result.stdout.is_empty() {
+                    println!("stdout:\n{}", result.stdout);
+                }
+            }
+            Ok(EXIT_OK)
+        }
+    }
 }
 
 /// Scan a file or source with embedded YARA rules.
