@@ -321,6 +321,13 @@ unit/fixture tested:
   Read-only by design (no deletions), but useful for extracting files from
   unmountable optical media. Paths fall back to extent locations. 7 unit tests;
   no real-volume validation yet.
+- **UDF metadata recovery** (`crates/relift-core/src/fs/udf.rs`):
+  Volume Recognition Sequence parsing ("BEA01"/"NSR02"/"NSR03"), Volume
+  Descriptor Pointer and File Set Descriptor resolution, directory descriptor
+  scanning for files and directories, extent block pointer mapping. Read-only
+  by design (no deletions), but useful for extracting files from optical media.
+  Paths fall back to extent locations. 5 unit tests; no real-volume validation
+  yet.
 - **ZFS deleted-file metadata recovery** (`crates/relift-core/src/fs/zfs.rs`):
   uberblock parsing (magic 0xBABEAC00 at label offsets), dnode scanning for
   deleted/freed dnodes with remaining block pointers, and ZAP leaf directory
