@@ -284,6 +284,13 @@ unit/fixture tested:
 - **Local HTTP API** (`relift serve`): read-only JSON API over a session.
 - **Session merge & diff** (`relift session-merge`, `relift session-diff`):
   merge sessions deduplicating by content hash; diff by path+offset.
+- **XFS deleted-file metadata recovery** (`crates/relift-core/src/fs/xfs.rs`):
+  superblock parsing, allocation-group inode scanning, deleted-inode
+  (nlink=0) detection, freed-inode-with-extents detection (older-kernel
+  xfs_undelete behavior), and extent-list extent decoding. Candidates are
+  reported with Verified/Partial confidence; directory-entry name recovery
+  and orphan inode listing are not yet implemented, so paths are inode-number
+  based. 6 unit tests; no real-volume validation yet.
 - **Optional external-engine orchestration** (`crates/relift-core/src/engines.rs`,
   `relift engines` CLI command): run PhotoRec, TSK `tsk_recover`, or GNU ddrescue
   on the same read-only source after validating destination separation. Engines

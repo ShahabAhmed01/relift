@@ -15,7 +15,7 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 | HFS+ | ✓ | Fixture-validated | Catalog B-tree leaf-node parsing; linked + slack-recovered orphaned records; CNID-based path resolution via thread records |
 | APFS | ✗ | Experimental (probe-tested) | Container/volume detection fixture exists; deleted-file metadata recovery is not implemented |
 | Btrfs | Partial | Experimental (parser-tested) | 101-byte tree headers, 25-byte items, 33-byte key pointers, inode items, and directory items have deterministic synthetic tree fixtures; inode and directory metadata can be listed. Extent/chunk mapping is not implemented, so non-empty file content is not recovered |
-| XFS | ✗ | Experimental (probe-tested) | Detected by probe; deleted-file metadata recovery is not implemented |
+| XFS | Partial | Experimental (parser-tested) | Superblock parsed; AG inode scan recovers deleted (nlink=0) and freed inodes with remaining extent records (older-kernel xfs_undelete behavior). Extent-list format decoded; B+tree-mapped files reported metadata-only. Directory-entry name recovery and orphan inode listing are not implemented, so paths are inode-number based. |
 | ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | ✗ | Identified only | Detected by `probe()`; metadata recovery not implemented |
 | LVM2 | ✓ | Fixture-validated | PV label parsing, text-format metadata parsing, LV segment mapping, read-only virtual LV assembly (`relift lvm detect|assemble|scan`) |
 
