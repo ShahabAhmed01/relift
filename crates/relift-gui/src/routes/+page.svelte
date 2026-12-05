@@ -10,6 +10,7 @@
     Info, 
     ChevronRight,
     Settings,
+    Loader2,
   } from '@lucide/svelte';
 
   // Types
@@ -38,6 +39,17 @@
   // Base folder for scan sessions. Must be on a different volume than the
   // source image; the backend rejects a session dir that shares it.
   let sessionBase = $state('');
+
+  // Boot-sector check state
+  let fsChecking = $state(false);
+  let fsCheckResult = $state<{
+    kind: string;
+    volume_offset: number;
+    volume_length: number;
+    copies: Array<{offset: number; label: string; intact: boolean; failure?: string; summary: string}>;
+    verdict: string;
+    any_intact: boolean;
+  } | null>(null);
 
   // Computed
   let scanDisabled = $derived(!selectedDevice && !selectedImage);
@@ -134,6 +146,37 @@
       if (path) sessionBase = path;
     } catch (e) {
       console.error('Session folder selection failed:', e);
+    }
+  }
+
+  async function startFsCheck() {
+    const source = selectedImage || selectedDevice!.path;
+    fsChecking = true;
+    fsCheckResult = null;
+    try {
+      const result = await invoke<{
+        kind: string;
+        volume_offset: number;
+        volume_length: number;
+        copies: Array<{offset: number; label: string; intact: boolean; failure?: string; summary: string}>;
+        verdict: string;
+        any_intact: boolean;
+      }>('fs_check_cmd', {
+        source
+      });
+      fsCheckResult = {
+        kind: result.kind,
+        volume_offset: result.volume_offset,
+        volume_length: result.volume_length,
+        copies: result.copies,
+        verdict: result.verdict,
+        any_intact: result.any_intact,
+      };
+    } catch (e) {
+      console.error('Boot-sector check failed:', e);
+      alert(`Boot-sector check failed: ${e}`);
+    } finally {
+      fsChecking = false;
     }
   }
 
@@ -315,6 +358,56 @@
         </div>
       </section>
     {/if}
+
+    <!-- Filesystem check -->
+    <section class="mb-6 card p-4 animate-fade-in">
+      <h3 class="text-sm font-medium text-text mb-3 flex items-center gap-2">
+        <HardDrive class="w-4 h-4" />
+        Boot-sector redundancy check
+      </h3>
+      <p class="text-xs text-text-muted mb-3">
+        Inspects primary boot/superblock and all documented redundant copies
+        (FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS
+        $MFTMirr). Read-only; nothing is written to media.
+      </p>
+      <div class="flex gap-2">
+        <button
+          class="btn-secondary min-w-[200px]"
+          onclick={startFsCheck}
+          disabled={fsChecking || !selectedDevice && !selectedImage}
+        >
+          {#if fsChecking}<Loader2 class="animate-spin w-4 h-4" />{:else}<HardDrive class="w-4 h-4" />{/if}
+          Check boot sectors
+        </button>
+      </div>
+      {#if fsCheckResult}
+        <div class="mt-3 p-3 rounded-lg border border-border/50">
+          <h4 class="text-sm font-medium text-text mb-2">
+            Verdict: <span class={fsCheckResult.verdict === 'intact' ? 'text-success' : 'text-warning'}>
+              {fsCheckResult.verdict}
+            </span>
+          </h4>
+          <p class="text-xs text-text-muted">
+            {fsCheckResult.copies.length} copy(s) checked,
+            {fsCheckResult.copies.filter(c => c.intact).length} intact
+          </p>
+          <ul class="text-xs text-text-muted space-y-1 mt-2">
+            {#each fsCheckResult.copies as copy}
+              <li class="flex items-start gap-2">
+                <span class={copy.intact ? 'text-success' : 'text-error'}>
+                  {copy.intact ? '●' : '●'}
+                </span>
+                <span class="text-sm">{copy.label}</span>
+                <span class="monospace">{copy.offset}</span>
+                {#if copy.failure}
+                  <span class="text-error">{copy.failure}</span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+    </section>
 
     <!-- Primary Action -->
     <div class="sticky bottom-0 bg-bg/80 backdrop-blur-sm border-t border-border px-4 py-4 flex justify-end">
