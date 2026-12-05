@@ -308,6 +308,13 @@ unit/fixture tested:
   recovery is partial-by-design (reported as Partial confidence for deleted
   files). Paths fall back to object numbers. 9 unit tests; no real-volume
   validation yet.
+- **ReiserFS deleted-file metadata recovery** (`crates/relift-core/src/fs/reiserfs.rs`):
+  superblock parsing (magic "ReIsErFs"/"ReIsEr2Fs"/"ReIsEr3Fs" at offset 64 KiB),
+  B+ tree node scanning for stat_data items (inode equivalents), extent block
+  pointer mapping. Copy-on-write means physical blocks may have been reused, so
+  recovery is partial-by-design (reported as Partial confidence for deleted
+  files). Paths fall back to inode numbers; directory entry parsing not yet
+  implemented. 9 unit tests; no real-volume validation yet.
 - **ZFS deleted-file metadata recovery** (`crates/relift-core/src/fs/zfs.rs`):
   uberblock parsing (magic 0xBABEAC00 at label offsets), dnode scanning for
   deleted/freed dnodes with remaining block pointers, and ZAP leaf directory
