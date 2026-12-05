@@ -473,6 +473,13 @@ mapping, and inline data support. Copy-on-write means physical blocks may
 have been reused, so recovery is partial-by-design (reported as Partial
 confidence for deleted files). Paths fall back to inode numbers. 7 unit
 tests; no real-volume validation yet.</li>
+<li><strong>ReFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/refs.rs</code>):
+boot block parsing (magic &quot;ReFS&quot; at bytes 3..7), object record scanning
+across the volume for deleted and live objects, extent block pointer
+mapping. Copy-on-write means physical blocks may have been reused, so
+recovery is partial-by-design (reported as Partial confidence for deleted
+files). Paths fall back to object numbers. 9 unit tests; no real-volume
+validation yet.</li>
 <li><strong>ZFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/zfs.rs</code>):
 uberblock parsing (magic 0xBABEAC00 at label offsets), dnode scanning for
 deleted/freed dnodes with remaining block pointers, and ZAP leaf directory
