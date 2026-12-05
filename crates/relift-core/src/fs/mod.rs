@@ -18,6 +18,7 @@ pub mod f2fs;
 pub mod fat;
 pub mod hfs;
 pub mod identify;
+pub mod iso9660;
 pub mod ntfs;
 pub mod refs;
 pub mod reiserfs;
@@ -131,6 +132,7 @@ impl FsKind {
                 | Self::F2fs
                 | Self::Refs
                 | Self::ReiserFs
+                | Self::Iso9660
         )
     }
 
@@ -374,6 +376,7 @@ pub fn scan_metadata(
         FsKind::F2fs => f2fs::scan(src, volume, options, sink),
         FsKind::Refs => refs::scan(src, volume, options, sink),
         FsKind::ReiserFs => reiserfs::scan(src, volume, options, sink),
+        FsKind::Iso9660 => iso9660::scan(src, volume, options, sink),
         k if k.is_fat() => fat::scan(src, volume, options, sink),
         k if k.is_ext() => ext::scan(src, volume, options, sink),
         other => Ok(FsSummary {

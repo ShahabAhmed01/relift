@@ -7,7 +7,7 @@ This record separates local checks from product-release evidence. A successful s
 On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
 passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
 --locked -- -D warnings`, `cargo doc --workspace --no-deps --locked`, and
-`cargo test --workspace --all-targets --locked` with **468 tests** (387 core
+`cargo test --workspace --all-targets --locked` with **476 tests** (393 core
 tests including end-to-end fixtures, 25 CLI unit, 17 CLI contract, 3 MCP stdio,
 12 GUI, 6 testkit, and 17 benchmark). The core suite finished in ~18 s.
 Regression coverage added in this cycle includes the corrected Btrfs on-disk
@@ -33,7 +33,7 @@ mapping — 7 unit tests, no real-volume validation yet), ReFS deleted-file
 metadata recovery (boot block parsing, object record scanning for deleted
 and live objects, extent block pointer mapping — 9 unit tests, no real-volume
 validation yet), ReiserFS deleted-file metadata recovery (superblock parsing,
-B+ tree node scanning for stat_data items — 9 unit tests, no real-volume validation yet), a GUI raw-device confirmation gate
+B+ tree node scanning for stat_data items — 9 unit tests, no real-volume validation yet), ISO 9660 metadata recovery (Primary Volume Descriptor parsing, directory record scanning for files and directories, extent block pointer mapping — 7 unit tests, no real-volume validation yet), a GUI raw-device confirmation gate
 (`allow_raw_device` is required for scanning, previewing, or recovering from
 a physical disk), a GUI session-directory preflight that rejects a session on
 the evidence volume before scanning starts, GUI dry-run recovery plans

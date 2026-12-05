@@ -315,6 +315,12 @@ unit/fixture tested:
   recovery is partial-by-design (reported as Partial confidence for deleted
   files). Paths fall back to inode numbers; directory entry parsing not yet
   implemented. 9 unit tests; no real-volume validation yet.
+- **ISO 9660 metadata recovery** (`crates/relift-core/src/fs/iso9660.rs`):
+  Primary Volume Descriptor parsing (magic "CD001" at sector 16), directory
+  record scanning for files and directories, extent block pointer mapping.
+  Read-only by design (no deletions), but useful for extracting files from
+  unmountable optical media. Paths fall back to extent locations. 7 unit tests;
+  no real-volume validation yet.
 - **ZFS deleted-file metadata recovery** (`crates/relift-core/src/fs/zfs.rs`):
   uberblock parsing (magic 0xBABEAC00 at label offsets), dnode scanning for
   deleted/freed dnodes with remaining block pointers, and ZAP leaf directory
