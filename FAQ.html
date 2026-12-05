@@ -180,9 +180,10 @@ session directory, then can write selected files to a separate destination.
 The main workflows are documented in <a href="CLI.html"><code>CLI.md</code></a>.</p>
 <h3 id="which-filesystems-are-supported"><a class="header" href="#which-filesystems-are-supported">Which filesystems are supported?</a></h3>
 <p>FAT12/16/32, exFAT, NTFS, and ext2/3/4 have deterministic synthetic fixture
-coverage. HFS+, APFS, Btrfs, and XFS parsers are experimental and have not been
-validated against fixtures or real volumes. See the <a href="support-matrix.html">support
-matrix</a>.</p>
+coverage, as does HFS+ catalog-slack recovery. Btrfs has deterministic synthetic
+tree-layout parser fixtures but no extent/chunk mapping, so non-empty deleted
+content is not recoverable. APFS and XFS are probe-only. No real volume has been
+validated. See the <a href="support-matrix.html">support matrix</a>.</p>
 <h3 id="what-file-types-can-it-carve"><a class="header" href="#what-file-types-can-it-carve">What file types can it carve?</a></h3>
 <p>Relift emits only formats with structural validators. The current list and
 known omissions are in <a href="support-matrix.html"><code>support-matrix.md</code></a>. A recognized
@@ -205,8 +206,9 @@ determine that data is recoverable just because metadata remains.</p>
 recovered by software. A quick format may leave some metadata or content; a
 full overwrite generally does not.</p>
 <h3 id="does-relift-support-encryption-or-raid-reconstruction"><a class="header" href="#does-relift-support-encryption-or-raid-reconstruction">Does Relift support encryption or RAID reconstruction?</a></h3>
-<p>Relift does not crack or bypass encryption (BitLocker, LUKS, VeraCrypt,
-FileVault). It does provide read-only LVM2 and Linux MD RAID assembly:
+<p>Relift does not crack, bypass, or currently unlock encryption (BitLocker, LUKS,
+VeraCrypt, FileVault). Unlock or convert a separate copy with a validated
+external tool first. It does provide read-only LVM2 and Linux MD RAID assembly:
 <code>relift lvm detect|assemble|scan</code> and <code>relift raid</code> build a virtual read-only
 source for scanning, recovery, or imaging. Unsupported or encrypted members must
 be decrypted or assembled with authorized tools first.</p>

@@ -183,8 +183,8 @@
 <ul>
 <li><strong>Read-only by construction</strong> – <code>ReadOnlySource</code> exposes no write method; the engine cannot modify the source device</li>
 <li><strong>Byte-for-byte recovery</strong> verified against synthetic fixtures with SHA-256</li>
-<li><strong>Filesystem metadata recovery</strong> – FAT12/16/32, exFAT, NTFS, ext2/3/4 (fixture-validated); HFS+, APFS, Btrfs and XFS parsers are implemented but experimental</li>
-<li><strong>Signature carving</strong> – 250 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in <a href="formats.html">Supported Formats</a>)</li>
+<li><strong>Filesystem metadata recovery</strong> – FAT12/16/32, exFAT, NTFS, ext2/3/4 and HFS+ catalog slack (fixture-validated); APFS, Btrfs and XFS parsers are implemented but experimental</li>
+<li><strong>Signature carving</strong> – 329 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in <a href="formats.html">Supported Formats</a>)</li>
 <li><strong>Session-based workflow</strong> – scan → session → recover → report, with checkpoint resume</li>
 <li><strong>Cross-platform</strong> – Windows, macOS, and Linux</li>
 <li><strong>No telemetry</strong> – fully offline by default</li>
@@ -203,7 +203,7 @@
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="installation"><a class="header" href="#installation">Installation</a></h1>
 <h2 id="from-source-rust"><a class="header" href="#from-source-rust">From Source (Rust)</a></h2>
-<p>Requires Rust 1.90 or newer. On Windows, the MSVC toolchain is recommended:</p>
+<p>Requires Rust 1.95 or newer. On Windows, the MSVC toolchain is recommended:</p>
 <pre><code class="language-sh">rustup default stable-x86_64-pc-windows-msvc
 cargo build --release --workspace
 </code></pre>
@@ -1044,13 +1044,28 @@ measured as release gates. See <a href="VERIFICATION.html"><code>VERIFICATION.md
 <h3 id="ext2-ext3-ext4"><a class="header" href="#ext2-ext3-ext4">ext2, ext3, ext4</a></h3>
 <p>The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It does not replay the journal, recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.</p>
 <h2 id="experimental-parsers"><a class="header" href="#experimental-parsers">Experimental parsers</a></h2>
-<p>HFS+, APFS, Btrfs, and XFS parsers are wired into scanning. Deterministic probe fixtures and end-to-end detection tests exist (<code>probe_identifies_hfsplus</code>, <code>probe_identifies_apfs</code>, <code>probe_identifies_btrfs</code>, <code>probe_identifies_xfs</code>), but metadata-based deleted-file recovery has not been validated against a fixture or real volume. Treat recovery results as experimental. Snapshot enumeration, encryption, compression, hardlink resolution, and other filesystem-specific cases are incomplete; see <a href="limitations.html">limitations</a>.</p>
+<p>HFS+ has fixture-validated catalog B-tree recovery, including slack-recovered
+orphaned records. APFS, Btrfs, and XFS parsers are wired into scanning.
+Deterministic probe fixtures and end-to-end detection tests exist
+(<code>probe_identifies_hfsplus</code>, <code>probe_identifies_apfs</code>, <code>probe_identifies_btrfs</code>,
+<code>probe_identifies_xfs</code>). Btrfs additionally has synthetic tree-layout parser
+fixtures for headers, items, inodes, and directory entries, but no extent or
+chunk mapping, so non-empty deleted-file content is not recoverable. APFS/XFS
+metadata-based deleted-file recovery is not implemented. Treat these paths as
+experimental. Snapshot enumeration, encryption, compression, hardlink
+resolution, and other filesystem-specific cases are incomplete; see
+<a href="limitations.html">limitations</a>.</p>
 <h2 id="detection-without-metadata-recovery"><a class="header" href="#detection-without-metadata-recovery">Detection without metadata recovery</a></h2>
 <p>ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF may be identified by probing, but metadata recovery is not implemented.</p>
 <h2 id="scan-mode"><a class="header" href="#scan-mode">Scan mode</a></h2>
 <p>Quick mode scans supported filesystem metadata. Deep mode also runs the registered signature validators. The separate <code>partitions-scan</code> command searches for lost partition boot-sector signatures and stores its results in a catalog-only session; it does not reconstruct partition tables or recover files directly. See <a href="CLI.html">CLI</a> for exact options.</p>
 <h2 id="evidence-boundary"><a class="header" href="#evidence-boundary">Evidence boundary</a></h2>
-<p>Current metadata recovery evidence is from deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures. No real physical volume or representative real-media corpus has been validated. For details, use the <a href="support-matrix.html">support matrix</a>, <a href="limitations.html">limitations</a>, and <a href="GAP_REPORT.html">gap report</a>.</p>
+<p>Current metadata recovery evidence is from deterministic synthetic FAT32,
+exFAT, NTFS, ext4, and HFS+ fixtures. Btrfs has synthetic tree-layout parser
+tests but no content-extent mapping. No real physical volume or representative
+real-media corpus has been validated. For details, use the <a href="support-matrix.html">support
+matrix</a>, <a href="limitations.html">limitations</a>, and <a href="GAP_REPORT.html">gap
+report</a>.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="carved-format-reference"><a class="header" href="#carved-format-reference">Carved Format Reference</a></h1>
 <p>Relift searches for registered signatures and emits a candidate only when the
 corresponding validator accepts the structure. A candidate passing validation
@@ -1504,7 +1519,7 @@ bounded number of extension records.</li>
 candidates.</li>
 <li><code>$I30</code> directory-index slack is scanned for deleted entries whose
 <code>$FILE_NAME</code> attributes survive in index-block slack space.</li>
-<li>LZNT1 compression and EFS encryption are reported, not decoded.</li>
+<li>LZNT1-compressed deleted files are decoded; EFS encryption is reported, not decoded.</li>
 <li><code>$LogFile</code> and <code>$UsnJrnl</code> are not replayed.</li>
 <li>Hardlinks/reparse points are not resolved; only the first known name is used.</li>
 </ul>
@@ -1543,11 +1558,15 @@ recovery tests exist (<code>recovers_hfsplus_catalog_slack_files</code>).</li>
 </ul>
 <h3 id="apfs-btrfs-xfs"><a class="header" href="#apfs-btrfs-xfs">APFS, Btrfs, XFS</a></h3>
 <ul>
-<li>Parsers are implemented and probe fixtures exist, but metadata-based
-deleted-file recovery is not implemented; only probe detection is validated.</li>
+<li>Parsers are implemented and probe fixtures exist. Btrfs additionally has
+deterministic synthetic tree fixtures for headers, items, inodes, and
+directory entries, but its extent and chunk trees are not mapped, so non-empty
+content is not recoverable. APFS/XFS metadata-based deleted-file recovery is
+not implemented; only probe detection is validated.</li>
 <li>APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.</li>
-<li>APFS clone extents and FileVault-encrypted volumes are not decoded (requires
-<code>--unlock apfs-fv</code>).</li>
+<li>APFS clone extents are not decoded. BitLocker, LUKS, and FileVault credential
+unlock/decryption is not implemented; use a validated external tool on a
+separate copy before scanning.</li>
 <li>Btrfs compressed extents (zstd/lzo) are not decompressed.</li>
 <li>XFS inode numbers from B+tree leaves are approximate.</li>
 </ul>
@@ -1700,20 +1719,20 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>R10</td><td>NTFS LZNT1-compressed deleted files are decompressed to original bytes</td><td>End-to-end test: <code>recovers_ntfs_compressed_bytes</code> recovers an 8 KiB zero file stored in two LZNT1 chunks</td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code>, <code>crates/relift-core/src/lznt1.rs</code></td><td>Yes</td></tr>
 <tr><td>R11</td><td>FAT deleted 8.3 first character is reconstructed from LFN checksum</td><td>Unit test: <code>first_short_byte_is_reconstructed_from_checksum</code>, <code>deleted_lfn_and_first_character_are_recovered_together</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/fat.rs</code></td><td>Yes</td></tr>
 <tr><td>R12</td><td>FAT chain reconstruction falls back to FAT2 when FAT1 clusters are zeroed</td><td>Unit test: <code>deleted_chain_is_recovered_from_the_secondary_fat</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/fat.rs</code></td><td>Yes</td></tr>
-<tr><td>R13</td><td>BitLocker recovery key unlock derives FVEK and decrypts via AES-CBC per sector</td><td><code>unlock_bitlocker</code> + <code>decrypt_bitlocker_range</code> in <code>encryption.rs</code>; <code>DecryptedSource</code> wraps scan/carve/recover</td><td>implemented</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
-<tr><td>R14</td><td>LUKS1/LUKS2 passphrase/keyfile unlock derives AES-XTS data key and decrypts per sector</td><td><code>unlock_luks</code> + <code>decrypt_luks_range</code> in <code>encryption.rs</code>; PBKDF2-SHA512 keyslot handling</td><td>implemented</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
-<tr><td>R15</td><td>APFS FileVault password unlock derives per-volume AES-XTS key and decrypts 4096-byte blocks</td><td><code>unlock_apfs</code> + <code>decrypt_apfs_range</code> in <code>encryption.rs</code>; PBKDF2-SHA512 per-volume key</td><td>implemented</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
+<tr><td>R13</td><td>BitLocker signature detection uses <code>-FVE-FS-</code> at offset 3</td><td>Detection unit test; credential unlock is not implemented</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
+<tr><td>R14</td><td>LUKS1/LUKS2 signature detection reads a big-endian version</td><td>Detection unit test; keyslot/master-key unlock is not implemented</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
+<tr><td>R15</td><td>Encrypted-volume public unlock fails closed as unsupported</td><td><code>public_unlock_fails_closed</code>; no OS-produced encrypted-media interoperability has been validated</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="carving-claims"><a class="header" href="#carving-claims">Carving claims</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Evidence</th><th>Level</th><th>Location</th><th>Verified</th></tr></thead><tbody>
-<tr><td>C1</td><td>320 unique format identifiers are registered; some entries are marker-only and cannot emit candidates</td><td><code>registered_format_count_is_stable</code> asserts the registry count; the dispatch path emits only when a validator returns a result</td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
+<tr><td>C1</td><td>329 unique format identifiers are registered; some entries are marker-only and cannot emit candidates</td><td><code>registered_format_count_is_stable</code> asserts the registry count; the dispatch path emits only when a validator returns a result</td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
 <tr><td>C2</td><td>Fixed noise patterns produce no candidates in the tested fixtures</td><td>Unit tests: <code>random_bytes_rejects_new_carvers</code>, <code>random_mz_is_rejected</code>; this is not a general false-positive rate</td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
-<tr><td>C3</td><td>MPEG-TS requires &gt;=4 consecutive valid 188-byte packets</td><td>Unit test: <code>mpegts_rejects_random_sync_bytes</code></td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
+<tr><td>C3</td><td>MPEG-TS requires &gt;=8 consecutive valid 188-byte packets with at least two PIDs; dense isolated sync bytes fail a cheap precheck</td><td>Unit tests: <code>mpegts_rejects_random_sync_bytes</code>, <code>mpegts_dense_sync_noise_fails_precheck</code></td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
 <tr><td>C4</td><td>Valid MPEG-TS is still carved</td><td>Unit test: <code>valid_mpegts_is_carved</code></td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
 <tr><td>C5</td><td>Chunk overlap &gt;= max signature length - 1</td><td>Unit test: <code>overlap_covers_longest_signature</code></td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
 <tr><td>C6</td><td>Signatures spanning chunk boundaries are found</td><td>Unit test: <code>signatures_at_chunk_boundaries_are_found</code></td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
-<tr><td>C7</td><td>ZIP64 is not separately emitted</td><td>Code comment: shares <code>PK\x03\x04</code> magic with ZIP validator</td><td>implemented</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
+<tr><td>C7</td><td>ZIP64 has a dedicated validator and is not masked by the ZIP validator</td><td>Unit test: <code>zip64_validator_accepts_zip64_and_rejects_regular_zip</code></td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
 <tr><td>C8</td><td>Unvalidated carves are never emitted</td><td><code>validate()</code> returns <code>Option</code>; only <code>Some</code> candidates are emitted</td><td>implemented</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
 <tr><td>C9</td><td>CR3, RAF, MRW and DDS require format-specific structure before emission</td><td>Validator tests include accepted synthetic samples and malformed headers/bounds</td><td>unit-tested</td><td><code>crates/relift-core/src/carve.rs</code></td><td>Yes</td></tr>
 </tbody></table>
@@ -1724,7 +1743,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>F2</td><td>APFS probe identifies 'NXSB' at offset 0</td><td>Unit test: <code>probe_identifies_apfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 <tr><td>F3</td><td>Btrfs probe identifies <code>_BHRfS_M</code></td><td>Unit test: <code>probe_identifies_btrfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 <tr><td>F4</td><td>XFS probe identifies 'XFSB'</td><td>Unit test: <code>probe_identifies_xfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
-<tr><td>F5</td><td>HFS+ metadata recovery implemented (catalog B-tree + slack); APFS/Btrfs/XFS metadata recovery not implemented</td><td>HFS+: end-to-end fixture test <code>recovers_hfsplus_catalog_slack_files</code>; APFS/Btrfs/XFS: probe only</td><td>fixture-validated (HFS+) / implemented (APFS/Btrfs/XFS probe)</td><td><code>crates/relift-core/src/fs/hfs.rs</code>, <code>crates/relift-core/src/fs/mod.rs</code></td><td>Yes</td></tr>
+<tr><td>F5</td><td>HFS+ metadata recovery implemented (catalog B-tree + slack); Btrfs has tree-layout parser fixtures but no extent/chunk mapping; APFS/XFS metadata recovery not implemented</td><td>HFS+: end-to-end fixture test <code>recovers_hfsplus_catalog_slack_files</code>; Btrfs: <code>parses_leaf_item_and_directory_layout</code> and <code>follows_internal_key_pointer_stride</code>; APFS/XFS: probe only</td><td>fixture-validated (HFS+) / parser-tested (Btrfs) / probe-tested (APFS, XFS)</td><td><code>crates/relift-core/src/fs/hfs.rs</code>, <code>crates/relift-core/src/fs/btrfs.rs</code>, <code>crates/relift-core/src/fs/mod.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="cli-claims"><a class="header" href="#cli-claims">CLI claims</a></h2>
@@ -1766,7 +1785,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>G2</td><td>ddrescue mapfile import and full trim/scrape passes</td><td>Implemented: <code>relift image --rescue</code> and <code>--rescue-mapfile</code>; retries, retry passes, and mapfile export also implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G3</td><td>TUI (ratatui)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G4</td><td>RAID assembly</td><td>Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
-<tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault)</td><td>Implemented: `relift scan --unlock bitlocker</td><td>luks1</td></tr>
+<tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault)</td><td>Not implemented; public unlock fails closed as unsupported. Detection-only signatures are tested; OS-produced known-answer media is required before enabling unlock</td><td><code>crates/relift-core/src/encryption.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
 <tr><td>G6</td><td>Signed releases / notarization</td><td>Not implemented; releases are unsigned</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G7</td><td>Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap)</td><td>None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted</td><td><code>../RELEASE_READINESS.md</code>, <code>../../SUBMISSION_GUIDE.md</code></td></tr>
 <tr><td>G8</td><td>Real-media validation</td><td>Not performed on physical media; synthetic validation corpus added (see V1-V3)</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
@@ -1782,7 +1801,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <h2 id="claims-that-must-be-corrected-if-code-changes"><a class="header" href="#claims-that-must-be-corrected-if-code-changes">Claims that must be corrected if code changes</a></h2>
 <p>If any of the following change, the corresponding documentation must be updated at the same time:</p>
 <ul>
-<li>The number of registered carve identifiers (320): <code>registered_format_count_is_stable</code> test, <code>docs/src/formats.md</code>, <code>docs/src/support-matrix.md</code>, README, <code>llms.txt</code>, <code>llms-full.txt</code>.</li>
+<li>The number of registered carve identifiers (329): <code>registered_format_count_is_stable</code> test, <code>docs/src/formats.md</code>, <code>docs/src/support-matrix.md</code>, README, <code>llms.txt</code>, <code>llms-full.txt</code>.</li>
 <li>The test count: README badge and text, <code>docs/TEST_RESULTS.md</code>, <code>docs/src/VERIFICATION.md</code>.</li>
 <li>Filesystem support levels: <code>docs/src/support-matrix.md</code>, <code>docs/src/limitations.md</code>, README.</li>
 <li>Exit codes: <code>docs/src/CLI.md</code>, README, <code>crates/relift-cli/src/main.rs</code>.</li>
@@ -1802,10 +1821,12 @@ therefore does not rank recovery tools or claim that Relift is faster, more
 accurate, safer in practice, or more complete than another product.</p>
 <h2 id="what-has-evidence-in-this-repository"><a class="header" href="#what-has-evidence-in-this-repository">What has evidence in this repository</a></h2>
 <ul>
-<li>FAT12/16/32, exFAT, NTFS, and ext2/3/4 have synthetic fixture tests.</li>
-<li>HFS+, APFS, Btrfs, and XFS have synthetic probe-detection fixtures, but no
-fixture evidence for deleted-file recovery; those recovery paths remain
-experimental or unimplemented.</li>
+<li>FAT12/16/32, exFAT, NTFS, ext2/3/4, and HFS+ catalog-slack recovery have
+synthetic fixture tests.</li>
+<li>APFS and XFS have synthetic probe-detection fixtures, but no fixture evidence
+for deleted-file recovery. Btrfs has probe and synthetic tree-layout parser
+fixtures but no extent/chunk mapping, so non-empty content recovery is not
+implemented.</li>
 <li>Carved candidates are emitted only after a format-specific validator accepts
 them; that does not establish recovery accuracy on real-world data.</li>
 <li>Raw-device session and recovery destinations are checked against physical
@@ -1838,9 +1859,10 @@ session directory, then can write selected files to a separate destination.
 The main workflows are documented in <a href="CLI.html"><code>CLI.md</code></a>.</p>
 <h3 id="which-filesystems-are-supported"><a class="header" href="#which-filesystems-are-supported">Which filesystems are supported?</a></h3>
 <p>FAT12/16/32, exFAT, NTFS, and ext2/3/4 have deterministic synthetic fixture
-coverage. HFS+, APFS, Btrfs, and XFS parsers are experimental and have not been
-validated against fixtures or real volumes. See the <a href="support-matrix.html">support
-matrix</a>.</p>
+coverage, as does HFS+ catalog-slack recovery. Btrfs has deterministic synthetic
+tree-layout parser fixtures but no extent/chunk mapping, so non-empty deleted
+content is not recoverable. APFS and XFS are probe-only. No real volume has been
+validated. See the <a href="support-matrix.html">support matrix</a>.</p>
 <h3 id="what-file-types-can-it-carve"><a class="header" href="#what-file-types-can-it-carve">What file types can it carve?</a></h3>
 <p>Relift emits only formats with structural validators. The current list and
 known omissions are in <a href="support-matrix.html"><code>support-matrix.md</code></a>. A recognized
@@ -1863,8 +1885,9 @@ determine that data is recoverable just because metadata remains.</p>
 recovered by software. A quick format may leave some metadata or content; a
 full overwrite generally does not.</p>
 <h3 id="does-relift-support-encryption-or-raid-reconstruction"><a class="header" href="#does-relift-support-encryption-or-raid-reconstruction">Does Relift support encryption or RAID reconstruction?</a></h3>
-<p>Relift does not crack or bypass encryption (BitLocker, LUKS, VeraCrypt,
-FileVault). It does provide read-only LVM2 and Linux MD RAID assembly:
+<p>Relift does not crack, bypass, or currently unlock encryption (BitLocker, LUKS,
+VeraCrypt, FileVault). Unlock or convert a separate copy with a validated
+external tool first. It does provide read-only LVM2 and Linux MD RAID assembly:
 <code>relift lvm detect|assemble|scan</code> and <code>relift raid</code> build a virtual read-only
 source for scanning, recovery, or imaging. Unsupported or encrypted members must
 be decrypted or assembled with authorized tools first.</p>
@@ -1952,37 +1975,44 @@ forensic evidence acquisition; see <a href="forensic-use.html"><code>forensic-us
 <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a>.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="verification-status"><a class="header" href="#verification-status">Verification status</a></h1>
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
-<h2 id="historical-local-audit-run-2026-11-30"><a class="header" href="#historical-local-audit-run-2026-11-30">Historical local audit run (2026-11-30)</a></h2>
-<p>The baseline on commit <code>148b9f5</code> passed 121 tests. The then-current Windows
-working tree passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets -- -D warnings</code>, <code>cargo doc --workspace --no-deps</code>, and
-<code>cargo test --workspace --all-targets</code> with 165 tests (131 core tests including
-end-to-end fixtures, 18 CLI unit, 5 CLI contract, 3 MCP stdio, 6 GUI, and 2
-testkit). New regression tests cover moved image
-paths, raw-device identity mismatches, refusal to create image, report, or
+<h2 id="current-local-audit-run-2026-12-05"><a class="header" href="#current-local-audit-run-2026-12-05">Current local audit run (2026-12-05)</a></h2>
+<p>On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
+passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, <code>cargo doc --workspace --no-deps --locked</code>, and
+<code>cargo test --workspace --all-targets --locked</code> with <strong>399 tests</strong> (325 core
+tests including end-to-end fixtures, 25 CLI unit, 17 CLI contract, 3 MCP stdio,
+6 GUI, 6 testkit, and 17 benchmark). The core suite finished in 30.45 s.
+Regression coverage added in this cycle includes the corrected Btrfs on-disk
+layout and checked arithmetic, carver all-zero-marker removal (UFS/E57 now use
+real signatures), an MPEG-TS dense-noise precheck, a zero-filled image carve
+regression, benchmark scoring classes (partial/unusable/metadata-only), moved
+image paths, raw-device identity mismatches, refusal to create image, report, or
 recovery outputs on the source volume, single-pass shared-signature carving
 (DOCX vs ZIP, WAVE/WebP/AVI, HEIC vs MP4), carve-format selection, mid-file
-recovery cancellation, and the GUI cancel-slot guard. These checks
-use synthetic fixtures and do not measure real-media recovery accuracy. This
-is a local run, not a replacement for the cross-platform CI evidence below.
-The core crate also cross-compiles for <code>x86_64-unknown-linux-gnu</code>; a whole-
+recovery cancellation, and the GUI cancel-slot guard. These checks use synthetic
+fixtures and do not measure real-media recovery accuracy. This is a local run;
+the current tree has not been pushed, so it does not yet have a new GitHub
+Actions run.</p>
+<p>The core crate also cross-compiles for <code>x86_64-unknown-linux-gnu</code>; a whole-
 workspace Linux cross-check requires the Tauri <code>libdbus</code> sysroot, which is not
-available on this Windows host.
-On 2026-11-28, <code>npm run tauri build</code> also produced Windows x64 MSI and NSIS
-installers. The installers were not installed, so clean install/uninstall
-behavior remains unverified.</p>
+available on this Windows host.</p>
+<p>On 2026-12-05, <code>npm ci</code>, <code>npm run check</code> (0 errors and 0 warnings), and
+<code>npm run build</code> also passed in <code>crates/relift-gui</code>, and <code>npm audit --audit-level=low</code> reported 0 known vulnerabilities. On 2026-11-28,
+<code>npm run tauri build</code> produced Windows x64 MSI and NSIS installers. The
+installers were not installed, so clean install/uninstall behavior remains
+unverified.</p>
 <h2 id="gate-status"><a class="header" href="#gate-status">Gate status</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>Requirement</th><th>Status</th><th>Evidence or remaining work</th></tr></thead><tbody>
-<tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>PASS</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/43701255160">GitHub Actions run 43701255160</a>: frontend, dependency/license, documentation, and Rust jobs passed across Linux, macOS, and Windows on stable and Rust 1.90</td></tr>
-<tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification (end_to_end tests). Probe detection fixtures added for HFS+, APFS, Btrfs, XFS. No representative labeled corpus for recall/precision percentages yet.</td></tr>
+<tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>PARTIAL</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/43701255160">GitHub Actions run 43701255160</a> passed on Linux, macOS, and Windows with stable and Rust 1.90 before the MSRV was raised to 1.95 and before the current uncommitted fixes; the current tree has not been pushed, so a new CI run is pending. The workflow now includes a Linux MSRV 1.95 job.</td></tr>
+<tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification (end_to_end tests), HFS+ catalog-slack recovery, and Btrfs synthetic tree-layout parser tests. APFS/XFS are probe-only. No representative labeled corpus for recall/precision percentages yet.</td></tr>
 <tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>329 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet.</td></tr>
 <tr><td>G4</td><td>No source writes</td><td>PARTIAL</td><td>Read-only source abstraction and synthetic image hash checks; no physical-device before/after test</td></tr>
 <tr><td>G5</td><td>Refuse destination on source device</td><td>PARTIAL</td><td>Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change</td></tr>
-<tr><td>G6</td><td>Throughput targets</td><td>PARTIAL</td><td>Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. No published hardware baseline or 1 TB device measurement yet.</td></tr>
+<tr><td>G6</td><td>Throughput targets</td><td>PARTIAL</td><td>Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet.</td></tr>
 <tr><td>G7</td><td>Quick scan of 1 TB NTFS under 90 seconds</td><td>PENDING</td><td>Not measured on a representative image and documented hardware</td></tr>
 <tr><td>G8</td><td>GUI cold start and large-result performance</td><td>PARTIAL</td><td>Generated JSONL Criterion run on Windows measured 500,000-row global page query at 585 ms median and global selection summary at 542 ms median (10 samples). UI pages cap at 100 and the backend heap at 250 candidates. Full Tauri response time, process RSS, cold start, and accessibility remain unmeasured</td></tr>
 <tr><td>G9</td><td>CLI JSON and exit-code contracts</td><td>PASS</td><td>CLI process tests cover version JSON, help, usage/runtime/safety exit codes, and fail-closed image scans; Tauri DTO casing contract tests</td></tr>
 <tr><td>G10</td><td>Resume interrupted scan after process termination</td><td>IMPLEMENTED</td><td>Volume-level checkpoint resume: <code>relift scan --resume</code> revalidates source size/fingerprint, skips completed volumes, and rescans the interrupted volume from its start. Verified by unit tests (cancelled-carve, multi-volume skip, mismatch refusal, completed-session refusal) and a real process-kill test whose resumed <code>candidates.jsonl</code> is byte-identical (SHA-256) to an uninterrupted scan.</td></tr>
-<tr><td>G11</td><td>24-hour parser fuzzing</td><td>PARTIAL</td><td>cargo-fuzz harnesses for the carver and filesystem probes are checked in under fuzz/ and compile cleanly on nightly; a CI fuzz job runs bounded executions on Linux (nightly + clang). Local Windows execution is blocked by the missing clang/libFuzzer runtime DLL. Sustained 24-hour run and crash-minimized corpus remain pending</td></tr>
+<tr><td>G11</td><td>24-hour parser fuzzing</td><td>PARTIAL</td><td>cargo-fuzz harnesses for the carver and filesystem probes are checked in under fuzz/ and compile on nightly; a CI fuzz job runs bounded executions on Linux (nightly + clang). A local 2026-12-05 bounded smoke run executed 20,000 randomized/magic-spliced buffers (up to 128 KiB) through the filesystem and full carver entry points in a release build without a panic. The native Windows libFuzzer binary could not run locally because LLVM's runtime DLL is unavailable to the MSVC binary, so no crash artifacts were produced locally. Sustained 24-hour run and crash-minimized corpus remain pending</td></tr>
 <tr><td>G12</td><td>Signed and notarized platform releases</td><td>PENDING</td><td>Release assets are unsigned; credentials are not configured</td></tr>
 <tr><td>G13</td><td>Screenshots from the running GUI</td><td>PASS</td><td>Fresh 1280 × 800 captures of the Windows Tauri app against a generated FAT32 image are in <code>docs/assets/demo/verified-2026-11-28/</code>; legacy screenshots remain unverified and unused.</td></tr>
 <tr><td>G14</td><td>Deployed, indexed documentation site</td><td>PARTIAL</td><td><a href="https://shahabahmed01.github.io/relift/">Docs site</a> returned HTTP 200 on 2026-11-28 with the Relift Documentation title; Google Search Console/Bing indexing and search visibility are unverified.</td></tr>
@@ -1993,8 +2023,9 @@ behavior remains unverified.</p>
 <tr><td>G19</td><td>Resume interrupted imaging safely</td><td>IMPLEMENTED</td><td>Synthetic tests cover cancellation after a durable checkpoint, torn JSONL tail recovery, changed source-prefix bytes including an unsampled identity region, modified-prefix refusal, source/output hard-link refusal, and completing manifest publication after a final-rename interruption. Raw-device behavior and power-loss testing remain unvalidated.</td></tr>
 </tbody></table>
 </div>
-<h2 id="local-checks-on-2026-11-15"><a class="header" href="#local-checks-on-2026-11-15">Local checks on 2026-11-15</a></h2>
-<p>Host: Windows 11 x86_64. Rust stable 1.100.0 and Rust 1.90.0 MSVC. Node.js 26.13.0.</p>
+<h2 id="historical-local-checks-2026-11-15"><a class="header" href="#historical-local-checks-2026-11-15">Historical local checks (2026-11-15)</a></h2>
+<p>These rows predate the MSRV 1.95 change and the 2026-12-05 audit; they are
+retained as a dated record. Host: Windows 11 x86_64. Rust stable 1.100.0 and Rust 1.90.0 MSVC. Node.js 26.13.0.</p>
 <div class="table-wrapper"><table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody>
 <tr><td>cargo test --workspace --all-targets --offline</td><td>PASS, 93 tests</td></tr>
 <tr><td>cargo +1.90.0 test --workspace --all-targets --offline</td><td>PASS, 93 tests</td></tr>
@@ -2013,9 +2044,9 @@ behavior remains unverified.</p>
 2026-11-15 reported a low-severity transitive <code>deepmerge</code> advisory; the
 lockfile's current dependency tree no longer reports it.</p>
 <h2 id="ci-evidence"><a class="header" href="#ci-evidence">CI evidence</a></h2>
-<p>The current release workflow source passed <a href="https://github.com/ShahabAhmed01/relift/actions/runs/43701255160">GitHub Actions run 43701255160</a>. Frontend, dependency/license, documentation, and all configured Rust jobs passed, including Linux, macOS, and Windows with stable and Rust 1.90. The release workflow passed <a href="https://github.com/ShahabAhmed01/relift/actions/runs/43701736196">run 43701736196</a>, building 12 binaries and attaching a SHA256SUMS manifest. All 12 manifest entries were checked against the SHA-256 asset digests reported by GitHub. The benchmark job was skipped because the CI run did not request benchmark execution.</p>
+<p>The release workflow source last passed <a href="https://github.com/ShahabAhmed01/relift/actions/runs/43701255160">GitHub Actions run 43701255160</a> and run 43701736196 before the MSRV 1.95 change and the current uncommitted fixes; those runs used stable and Rust 1.90. The release workflow built 12 binaries and attached a SHA256SUMS manifest whose 12 entries were checked against the GitHub-reported asset digests. The benchmark job was skipped because that CI run did not request benchmark execution.</p>
 <h2 id="recovery-evidence-and-limits"><a class="header" href="#recovery-evidence-and-limits">Recovery evidence and limits</a></h2>
-<p>The Rust suite uses deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures with byte-exact SHA-256 verification. Probe detection fixtures were added for HFS+, APFS, Btrfs, and XFS (identified but metadata recovery not implemented). The carver registers 329 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. A synthetic validation corpus (<code>crates/relift-testkit::validation</code>) models real-world failure modes (zeroed FAT chains, partial cluster overwrite, TRIM-like zeroing) and <code>validation_corpus_precision_and_recall</code> measures precision/recall against it, asserting that any file marked <code>Recovered</code> has byte-exact output. These tests do not measure precision or recall on a representative real-media corpus and do not exercise physical drives.</p>
+<p>The Rust suite uses deterministic synthetic FAT32, exFAT, NTFS, ext4, and HFS+ fixtures with byte-exact SHA-256 verification. Btrfs has deterministic synthetic tree fixtures for headers, items, inodes, and directory entries, but no extent/chunk mapping. APFS and XFS have probe fixtures only. The carver registers 329 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. A synthetic validation corpus (<code>crates/relift-testkit::validation</code>) models real-world failure modes (zeroed FAT chains, partial cluster overwrite, TRIM-like zeroing) and <code>validation_corpus_precision_and_recall</code> measures precision/recall against it, asserting that any file marked <code>Recovered</code> has byte-exact output. These tests do not measure precision or recall on a representative real-media corpus and do not exercise physical drives.</p>
 <p>No physical device was accessed during this verification. macOS raw-device behavior remains untested, Windows raw-device enumeration requires elevation, and Linux destination ancestry tests are synthetic/CI-only.</p>
 <h2 id="release-state"><a class="header" href="#release-state">Release state</a></h2>
 <p>The latest GitHub release is <a href="https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0">v1.0.0</a>, marked stable, with unsigned assets and a SHA256SUMS manifest. The checksum file detects byte mismatches but does not authenticate the publisher. No signing or notarization credentials are configured. Release assets still identify the application as <code>0.1.0</code>, while the Git tag is <code>v1.0.0</code>; reconcile this version drift before the next release. Package-manager submissions have not been accepted; the current PR states and blockers are recorded in <code>../RELEASE_READINESS.md</code>.</p>
@@ -2070,11 +2101,15 @@ records (via the offset array) and slack-recovered orphaned records. Live and
 deleted file records are recovered with CNID-based path resolution via thread
 records. End-to-end byte-verified recovery tests exist
 (<code>recovers_hfsplus_catalog_slack_files</code>).</li>
-<li>APFS/Btrfs/XFS: parsers are implemented and wired into scan. Deterministic
-probe fixtures exist and are covered by end-to-end detection tests
-(<code>probe_identifies_apfs</code>, <code>probe_identifies_btrfs</code>, <code>probe_identifies_xfs</code>).
-Metadata-based deleted-file recovery is not implemented; output is
-experimental and identified-only.</li>
+<li>APFS/XFS: parsers are implemented and wired into scan. Deterministic probe
+fixtures exist and are covered by end-to-end detection tests
+(<code>probe_identifies_apfs</code>, <code>probe_identifies_xfs</code>). Metadata-based deleted-file
+recovery is not implemented; output is experimental and identified-only.</li>
+<li>Btrfs: probe and tree-layout parsers are implemented. Deterministic synthetic
+fixtures cover the probe and 101-byte headers, 25-byte items, 33-byte key
+pointers, inode items, and directory items. Extent and chunk-tree mapping are
+not implemented, so non-empty deleted-file content is metadata-only and real
+Btrfs volumes remain unvalidated.</li>
 <li>APFS/Btrfs snapshots are not enumerated as separate recovery sources.</li>
 <li>XFS inode-number reconstruction is approximate for B+tree leaf records.</li>
 </ul>
@@ -2285,8 +2320,9 @@ triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
 archives, browser cookies, Windows artifacts).</li>
 <li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
 thumbnails, text, PDF info, video/audio head, hex dump.</li>
-<li><strong>Browser forensics</strong> (<code>relift browser</code>): Chrome/Edge/Firefox history,
-cookies, downloads from SQLite databases, including carved/recovered ones.</li>
+<li><strong>Browser URL triage</strong> (<code>relift browser</code>): best-effort HTTP/HTTPS string
+extraction from SQLite-looking data with absolute offsets. Schema-aware
+Chrome/Firefox history, cookie, and download recovery is not implemented.</li>
 <li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
 <li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
 merge sessions deduplicating by content hash; diff by path+offset.</li>
@@ -2303,13 +2339,13 @@ SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --rep
 <li><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
 <code>GET /</code>, Range requests on content endpoints, <code>HEAD</code> support, per-connection
 threading, safe content types.</li>
-<li><strong>Expanded carving</strong>: 320 validator-gated formats plus custom carvers,
+<li><strong>Expanded carving</strong>: 329 validator-gated formats plus custom carvers,
 foremost-style signature DB import/export, and recursive container carving.</li>
-<li><strong>Credentialed encryption unlock</strong> (<code>relift scan --unlock bitlocker|luks1|luks2|apfs-fv</code>):
-BitLocker (recovery key 48 digits or password), LUKS1/LUKS2 (passphrase or keyfile),
-APFS FileVault (password); credential-based only, no cracking or bypass.
-<code>DecryptedSource</code> wraps the read-only source so scan, carve, and recovery work
-unchanged on unlocked media. Fixture-validated synthetic tests exist.</li>
+<li><strong>Encrypted-media detection:</strong> BitLocker and LUKS1/LUKS2 signatures are
+detected. Credential unlock/decryption is not implemented. The former
+experimental derivation was disabled because it did not validate key metadata;
+restoring support requires independent OS-produced valid/invalid-credential
+fixtures for each advertised scheme.</li>
 </ul>
 <h2 id="release-gaps"><a class="header" href="#release-gaps">Release gaps</a></h2>
 <ul>

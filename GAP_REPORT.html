@@ -221,11 +221,15 @@ records (via the offset array) and slack-recovered orphaned records. Live and
 deleted file records are recovered with CNID-based path resolution via thread
 records. End-to-end byte-verified recovery tests exist
 (<code>recovers_hfsplus_catalog_slack_files</code>).</li>
-<li>APFS/Btrfs/XFS: parsers are implemented and wired into scan. Deterministic
-probe fixtures exist and are covered by end-to-end detection tests
-(<code>probe_identifies_apfs</code>, <code>probe_identifies_btrfs</code>, <code>probe_identifies_xfs</code>).
-Metadata-based deleted-file recovery is not implemented; output is
-experimental and identified-only.</li>
+<li>APFS/XFS: parsers are implemented and wired into scan. Deterministic probe
+fixtures exist and are covered by end-to-end detection tests
+(<code>probe_identifies_apfs</code>, <code>probe_identifies_xfs</code>). Metadata-based deleted-file
+recovery is not implemented; output is experimental and identified-only.</li>
+<li>Btrfs: probe and tree-layout parsers are implemented. Deterministic synthetic
+fixtures cover the probe and 101-byte headers, 25-byte items, 33-byte key
+pointers, inode items, and directory items. Extent and chunk-tree mapping are
+not implemented, so non-empty deleted-file content is metadata-only and real
+Btrfs volumes remain unvalidated.</li>
 <li>APFS/Btrfs snapshots are not enumerated as separate recovery sources.</li>
 <li>XFS inode-number reconstruction is approximate for B+tree leaf records.</li>
 </ul>
@@ -436,8 +440,9 @@ triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
 archives, browser cookies, Windows artifacts).</li>
 <li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
 thumbnails, text, PDF info, video/audio head, hex dump.</li>
-<li><strong>Browser forensics</strong> (<code>relift browser</code>): Chrome/Edge/Firefox history,
-cookies, downloads from SQLite databases, including carved/recovered ones.</li>
+<li><strong>Browser URL triage</strong> (<code>relift browser</code>): best-effort HTTP/HTTPS string
+extraction from SQLite-looking data with absolute offsets. Schema-aware
+Chrome/Firefox history, cookie, and download recovery is not implemented.</li>
 <li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
 <li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
 merge sessions deduplicating by content hash; diff by path+offset.</li>
@@ -454,13 +459,13 @@ SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --rep
 <li><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
 <code>GET /</code>, Range requests on content endpoints, <code>HEAD</code> support, per-connection
 threading, safe content types.</li>
-<li><strong>Expanded carving</strong>: 320 validator-gated formats plus custom carvers,
+<li><strong>Expanded carving</strong>: 329 validator-gated formats plus custom carvers,
 foremost-style signature DB import/export, and recursive container carving.</li>
-<li><strong>Credentialed encryption unlock</strong> (<code>relift scan --unlock bitlocker|luks1|luks2|apfs-fv</code>):
-BitLocker (recovery key 48 digits or password), LUKS1/LUKS2 (passphrase or keyfile),
-APFS FileVault (password); credential-based only, no cracking or bypass.
-<code>DecryptedSource</code> wraps the read-only source so scan, carve, and recovery work
-unchanged on unlocked media. Fixture-validated synthetic tests exist.</li>
+<li><strong>Encrypted-media detection:</strong> BitLocker and LUKS1/LUKS2 signatures are
+detected. Credential unlock/decryption is not implemented. The former
+experimental derivation was disabled because it did not validate key metadata;
+restoring support requires independent OS-produced valid/invalid-credential
+fixtures for each advertised scheme.</li>
 </ul>
 <h2 id="release-gaps"><a class="header" href="#release-gaps">Release gaps</a></h2>
 <ul>

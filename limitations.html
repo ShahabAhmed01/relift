@@ -184,7 +184,7 @@ bounded number of extension records.</li>
 candidates.</li>
 <li><code>$I30</code> directory-index slack is scanned for deleted entries whose
 <code>$FILE_NAME</code> attributes survive in index-block slack space.</li>
-<li>LZNT1 compression and EFS encryption are reported, not decoded.</li>
+<li>LZNT1-compressed deleted files are decoded; EFS encryption is reported, not decoded.</li>
 <li><code>$LogFile</code> and <code>$UsnJrnl</code> are not replayed.</li>
 <li>Hardlinks/reparse points are not resolved; only the first known name is used.</li>
 </ul>
@@ -223,11 +223,15 @@ recovery tests exist (<code>recovers_hfsplus_catalog_slack_files</code>).</li>
 </ul>
 <h3 id="apfs-btrfs-xfs"><a class="header" href="#apfs-btrfs-xfs">APFS, Btrfs, XFS</a></h3>
 <ul>
-<li>Parsers are implemented and probe fixtures exist, but metadata-based
-deleted-file recovery is not implemented; only probe detection is validated.</li>
+<li>Parsers are implemented and probe fixtures exist. Btrfs additionally has
+deterministic synthetic tree fixtures for headers, items, inodes, and
+directory entries, but its extent and chunk trees are not mapped, so non-empty
+content is not recoverable. APFS/XFS metadata-based deleted-file recovery is
+not implemented; only probe detection is validated.</li>
 <li>APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.</li>
-<li>APFS clone extents and FileVault-encrypted volumes are not decoded (requires
-<code>--unlock apfs-fv</code>).</li>
+<li>APFS clone extents are not decoded. BitLocker, LUKS, and FileVault credential
+unlock/decryption is not implemented; use a validated external tool on a
+separate copy before scanning.</li>
 <li>Btrfs compressed extents (zstd/lzo) are not decompressed.</li>
 <li>XFS inode numbers from B+tree leaves are approximate.</li>
 </ul>

@@ -179,10 +179,12 @@ therefore does not rank recovery tools or claim that Relift is faster, more
 accurate, safer in practice, or more complete than another product.</p>
 <h2 id="what-has-evidence-in-this-repository"><a class="header" href="#what-has-evidence-in-this-repository">What has evidence in this repository</a></h2>
 <ul>
-<li>FAT12/16/32, exFAT, NTFS, and ext2/3/4 have synthetic fixture tests.</li>
-<li>HFS+, APFS, Btrfs, and XFS have synthetic probe-detection fixtures, but no
-fixture evidence for deleted-file recovery; those recovery paths remain
-experimental or unimplemented.</li>
+<li>FAT12/16/32, exFAT, NTFS, ext2/3/4, and HFS+ catalog-slack recovery have
+synthetic fixture tests.</li>
+<li>APFS and XFS have synthetic probe-detection fixtures, but no fixture evidence
+for deleted-file recovery. Btrfs has probe and synthetic tree-layout parser
+fixtures but no extent/chunk mapping, so non-empty content recovery is not
+implemented.</li>
 <li>Carved candidates are emitted only after a format-specific validator accepts
 them; that does not establish recovery accuracy on real-world data.</li>
 <li>Raw-device session and recovery destinations are checked against physical
