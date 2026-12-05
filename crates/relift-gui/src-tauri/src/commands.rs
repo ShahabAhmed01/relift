@@ -41,6 +41,10 @@ pub struct ScanOptionsDto {
     /// Restrict carving to these registered format names; null scans all.
     #[serde(default)]
     pub carve_formats: Option<Vec<String>>,
+    /// Must be set by the user after confirming the device; raw-device scans
+    /// are refused without it.
+    #[serde(default)]
+    pub allow_raw_device: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -54,6 +58,13 @@ pub struct RecoverOptionsDto {
     #[serde(default)]
     pub excluded_ids: Vec<u64>,
     pub verify: bool,
+    /// Validate and plan without creating outputs or changing the session.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Must be set by the user after confirming the device; recovering from a
+    /// raw-device session is refused without it.
+    #[serde(default)]
+    pub allow_raw_device: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -82,6 +93,7 @@ pub struct RecoveryProgressDto {
 pub struct SessionSummaryDto {
     pub session_dir: String,
     pub source_path: String,
+    pub source_kind: String,
     pub source_size: u64,
     pub source_size_human: String,
     pub status: String,
@@ -110,6 +122,7 @@ pub struct FilesystemSummaryDto {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecoverySummaryDto {
     pub destination: String,
+    pub dry_run: bool,
     pub considered: u64,
     pub attempted: u64,
     pub succeeded: u64,
@@ -118,6 +131,8 @@ pub struct RecoverySummaryDto {
     pub skipped: u64,
     pub bytes_written: u64,
     pub bytes_written_human: String,
+    pub bytes_planned: u64,
+    pub bytes_planned_human: String,
     pub warnings: Vec<String>,
 }
 
@@ -176,6 +191,22 @@ pub struct CandidateSelectionSummaryRequestDto {
     pub excluded_ids: Vec<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CandidatePreviewRequestDto {
+    pub session_dir: String,
+    pub candidate_id: u64,
+    #[serde(default = "default_candidate_preview_bytes")]
+    pub max_bytes: u64,
+    /// Must be set by the user after confirming the device; previewing from a
+    /// raw-device session is refused without it.
+    #[serde(default)]
+    pub allow_raw_device: bool,
+}
+
+const fn default_candidate_preview_bytes() -> u64 {
+    1024 * 1024
+}
+
 fn candidate_dto(candidate: relift_core::candidate::Candidate) -> CandidateDto {
     CandidateDto {
         id: candidate.id,
@@ -208,6 +239,30 @@ fn validate_recovery_destination(
     // identity from the currently opened read-only handle before creating the
     // destination; the session identity is only used to verify source content.
     validate_destination(&src.identity(), dest)
+}
+
+/// Raw devices are physical evidence: refuse to touch one unless the UI
+/// passed the explicit per-operation confirmation flag.
+fn ensure_raw_device_confirmed(
+    identity: &relift_core::source::SourceIdentity,
+    allow_raw_device: bool,
+) -> Result<(), String> {
+    if identity.kind == relift_core::source::SourceKind::RawDevice && !allow_raw_device {
+        return Err(format!(
+            "{} is a raw device. Relift only ever opens it read-only, but touching a physical \
+             device requires explicit confirmation: confirm the source and destination first, \
+             then retry with allow_raw_device set",
+            identity.path
+        ));
+    }
+    Ok(())
+}
+
+fn source_kind_str(kind: relift_core::source::SourceKind) -> &'static str {
+    match kind {
+        relift_core::source::SourceKind::Image => "image",
+        relift_core::source::SourceKind::RawDevice => "raw_device",
+    }
 }
 
 #[tauri::command]
@@ -262,20 +317,64 @@ fn release_cancel_slot(
     }
 }
 
+type CancelSlot = Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>;
+
+/// Releases the operation slot on every return path, including parser, source
+/// open, join, and recovery errors. Cancellation itself does not release it:
+/// the worker must finish before another operation can start.
+struct CancelOperationGuard {
+    slot: CancelSlot,
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CancelOperationGuard {
+    fn claim(slot: &CancelSlot, what: &str) -> Result<Self, String> {
+        let flag = claim_cancel_slot(slot, what)?;
+        Ok(Self {
+            slot: slot.clone(),
+            flag,
+        })
+    }
+
+    fn flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.flag.clone()
+    }
+}
+
+impl Drop for CancelOperationGuard {
+    fn drop(&mut self) {
+        release_cancel_slot(&self.slot, &self.flag);
+    }
+}
+
+fn request_cancellation(slot: &CancelSlot) {
+    if let Some(flag) = slot.lock().unwrap().as_ref() {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[tauri::command]
 pub async fn scan_cmd(
     app: AppHandle,
     options: ScanOptionsDto,
     state: State<'_, AppState>,
 ) -> Result<SessionSummaryDto, String> {
-    let cancel_flag = claim_cancel_slot(&state.scan_cancel, "scan")?;
+    let cancel_guard = CancelOperationGuard::claim(&state.scan_cancel, "scan")?;
+    let cancel_flag = cancel_guard.flag();
 
     let src = open_source(&options.source).map_err(|e| format!("could not open source: {}", e))?;
 
     let identity = src.identity();
-    if identity.kind == relift_core::source::SourceKind::RawDevice {
-        // Warn but continue
-    }
+    ensure_raw_device_confirmed(&identity, options.allow_raw_device)?;
+    // Sessions are output too: prove the session directory is off the evidence
+    // volume before any scanning starts, so a default location on the same
+    // drive as the image fails immediately with a clear message instead of
+    // after a long scan.
+    relift_core::safety::validate_destination_path(
+        &identity,
+        std::path::Path::new(&options.session_dir),
+    )
+    .map_err(|e| format!("unsafe session directory: {e}"))?;
 
     let mut request = ScanRequest::new(&options.session_dir);
     request.include_live = options.include_live;
@@ -318,11 +417,12 @@ pub async fn scan_cmd(
     .map_err(|e| format!("scan task failed: {e}"))?
     .map_err(|e| format!("scan failed: {}", e))?;
 
-    release_cancel_slot(&state.scan_cancel, &cancel_flag);
+    drop(cancel_guard);
 
     let summary = SessionSummaryDto {
         session_dir,
         source_path: header.source.path,
+        source_kind: source_kind_str(header.source.kind).to_string(),
         source_size: header.source.size,
         source_size_human: relift_core::util::human_bytes(header.source.size),
         status: format!("{:?}", header.status).to_lowercase(),
@@ -361,9 +461,7 @@ pub async fn scan_cmd(
 
 #[tauri::command]
 pub async fn cancel_scan_cmd(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(flag) = state.scan_cancel.lock().unwrap().take() {
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    request_cancellation(&state.scan_cancel);
     Ok(())
 }
 
@@ -420,19 +518,80 @@ pub async fn candidate_count_cmd(session_dir: String) -> Result<u64, String> {
     Ok(header.summary.candidates)
 }
 
+fn candidate_preview_with_source(
+    src: &dyn ReadOnlySource,
+    session_dir: &std::path::Path,
+    candidate_id: u64,
+    max_bytes: u64,
+) -> Result<relift_core::preview::Preview, String> {
+    if max_bytes == 0 || max_bytes > relift_core::content::MAX_RANGE_READ {
+        return Err(format!(
+            "preview max_bytes must be between 1 and {}",
+            relift_core::content::MAX_RANGE_READ
+        ));
+    }
+    let mut reader = relift_core::session::CandidateReader::open(session_dir)
+        .map_err(|e| format!("could not read candidates: {e}"))?;
+    let mut found = None;
+    while let Some(candidate) = reader.next_candidate() {
+        let candidate = candidate.map_err(|e| format!("could not read candidate: {e}"))?;
+        if candidate.id == candidate_id {
+            found = Some(candidate);
+            break;
+        }
+    }
+    let candidate = found.ok_or_else(|| format!("candidate {candidate_id} was not found"))?;
+    let length = candidate.size.min(max_bytes);
+    let bytes = if length == 0 {
+        Vec::new()
+    } else {
+        relift_core::content::read_candidate_range(src, session_dir, &candidate, 0, length)
+            .map_err(|e| format!("could not read candidate content: {e}"))?
+    };
+    relift_core::preview::preview_bytes(&candidate.name, &bytes, candidate.size, max_bytes)
+        .map_err(|e| format!("could not generate candidate preview: {e}"))
+}
+
+#[tauri::command]
+pub async fn candidate_preview_cmd(
+    request: CandidatePreviewRequestDto,
+) -> Result<relift_core::preview::Preview, String> {
+    tokio::task::spawn_blocking(move || {
+        let session_dir = std::path::PathBuf::from(request.session_dir);
+        let header =
+            load_header(&session_dir).map_err(|e| format!("could not read session: {e}"))?;
+        let src =
+            open_source(&header.source.path).map_err(|e| format!("could not open source: {e}"))?;
+        let identity = src.identity();
+        relift_core::source::ensure_same_source(&header.source, &identity)
+            .map_err(|e| format!("source does not match the session: {e}"))?;
+        ensure_raw_device_confirmed(&identity, request.allow_raw_device)?;
+        candidate_preview_with_source(
+            src.as_ref(),
+            &session_dir,
+            request.candidate_id,
+            request.max_bytes,
+        )
+    })
+    .await
+    .map_err(|e| format!("candidate preview task failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn recover_cmd(
     app: AppHandle,
     options: RecoverOptionsDto,
     state: State<'_, AppState>,
 ) -> Result<RecoverySummaryDto, String> {
-    let cancel_flag = claim_cancel_slot(&state.recover_cancel, "recovery")?;
+    let cancel_guard = CancelOperationGuard::claim(&state.recover_cancel, "recovery")?;
+    let cancel_flag = cancel_guard.flag();
 
     let header = load_header(std::path::PathBuf::from(&options.session_dir))
         .map_err(|e| format!("could not read session: {}", e))?;
 
     let source_path = std::path::PathBuf::from(&header.source.path);
     let src = open_source(&source_path).map_err(|e| format!("could not open source: {}", e))?;
+    ensure_raw_device_confirmed(&src.identity(), options.allow_raw_device)?;
 
     let dest = std::path::PathBuf::from(&options.dest);
     // Validate destination separation BEFORE anything is created on disk. The
@@ -460,6 +619,7 @@ pub async fn recover_cmd(
     recover_options.ids = options.ids.map(|v| v.into_iter().collect());
     recover_options.selection_rules = options.selection_rules;
     recover_options.excluded_ids = options.excluded_ids.into_iter().collect();
+    recover_options.dry_run = options.dry_run;
     // Wire the cancel flag the UI's Cancel button sets; recovery checks it
     // between candidates and mid-file while copying.
     recover_options.cancelled = cancel_flag.clone();
@@ -490,10 +650,11 @@ pub async fn recover_cmd(
     .map_err(|e| format!("recovery task failed: {e}"))?
     .map_err(|e| format!("recovery failed: {}", e))?;
 
-    release_cancel_slot(&state.recover_cancel, &cancel_flag);
+    drop(cancel_guard);
 
     Ok(RecoverySummaryDto {
         destination: summary.destination,
+        dry_run: summary.dry_run,
         considered: summary.considered,
         attempted: summary.attempted,
         succeeded: summary.succeeded,
@@ -502,15 +663,15 @@ pub async fn recover_cmd(
         skipped: summary.skipped,
         bytes_written: summary.bytes_written,
         bytes_written_human: relift_core::util::human_bytes(summary.bytes_written),
+        bytes_planned: summary.bytes_planned,
+        bytes_planned_human: relift_core::util::human_bytes(summary.bytes_planned),
         warnings: summary.warnings,
     })
 }
 
 #[tauri::command]
 pub async fn cancel_recover_cmd(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(flag) = state.recover_cancel.lock().unwrap().take() {
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    request_cancellation(&state.recover_cancel);
     Ok(())
 }
 
@@ -591,11 +752,12 @@ pub async fn get_sessions_dir() -> Result<String, String> {
 #[cfg(test)]
 mod dto_contract_tests {
     use super::{
-        claim_cancel_slot, release_cancel_slot, validate_recovery_destination,
-        CandidatePageRequestDto, CandidateSelectionSummaryRequestDto, DeviceInfoDto,
-        ScanOptionsDto,
+        candidate_preview_with_source, claim_cancel_slot, ensure_raw_device_confirmed,
+        release_cancel_slot, request_cancellation, source_kind_str, validate_recovery_destination,
+        CancelOperationGuard, CandidatePageRequestDto, CandidatePreviewRequestDto,
+        CandidateSelectionSummaryRequestDto, DeviceInfoDto, RecoverOptionsDto, ScanOptionsDto,
     };
-    use relift_core::source::FileSource;
+    use relift_core::source::{BufferSource, FileSource, SourceIdentity, SourceKind};
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -713,5 +875,140 @@ mod dto_contract_tests {
         assert!(value.get("sizeHuman").is_none());
         assert!(value.get("health").is_none());
         assert!(value.get("is_system_drive").is_none());
+    }
+
+    #[test]
+    fn cancel_operation_guard_releases_slot_on_drop_but_cancellation_does_not() {
+        let slot: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>> =
+            Arc::new(Mutex::new(None));
+        let guard = CancelOperationGuard::claim(&slot, "scan").unwrap();
+        // A second operation of the same type is rejected while one runs.
+        assert!(CancelOperationGuard::claim(&slot, "scan").is_err());
+        let flag = guard.flag();
+        request_cancellation(&slot);
+        assert!(flag.load(Ordering::Relaxed));
+        // Cancelling must not free the slot: the worker is still running and
+        // owns it until it returns.
+        assert!(slot.lock().unwrap().is_some());
+        assert!(CancelOperationGuard::claim(&slot, "scan").is_err());
+        // Dropping the guard (any return path, including errors) frees it.
+        drop(guard);
+        assert!(slot.lock().unwrap().is_none());
+        assert!(CancelOperationGuard::claim(&slot, "scan").is_ok());
+    }
+
+    #[test]
+    fn raw_device_operations_require_explicit_confirmation() {
+        let device = SourceIdentity {
+            kind: SourceKind::RawDevice,
+            path: r"\\.\PHYSICALDRIVE0".into(),
+            device_id: Some("disk0".into()),
+            storage_id: None,
+            backing_storage_ids: Vec::new(),
+            size: 1024,
+            fingerprint: "b".repeat(64),
+        };
+        assert!(ensure_raw_device_confirmed(&device, false).is_err());
+        assert!(ensure_raw_device_confirmed(&device, true).is_ok());
+        let image = SourceIdentity {
+            kind: SourceKind::Image,
+            ..device.clone()
+        };
+        assert!(ensure_raw_device_confirmed(&image, false).is_ok());
+        assert_eq!(source_kind_str(SourceKind::RawDevice), "raw_device");
+        assert_eq!(source_kind_str(SourceKind::Image), "image");
+    }
+
+    #[test]
+    fn scan_options_default_the_raw_device_confirmation_to_off() {
+        let options: ScanOptionsDto = serde_json::from_value(serde_json::json!({
+            "source": "image.dd",
+            "session_dir": "session",
+            "include_live": false,
+            "carve": false,
+            "volume_indices": [],
+            "max_candidates": 10
+        }))
+        .unwrap();
+        assert!(!options.allow_raw_device);
+    }
+
+    #[test]
+    fn recover_options_deserialize_dry_run_and_raw_confirmation() {
+        let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "s",
+            "dest": "d",
+            "verify": true
+        }))
+        .unwrap();
+        assert!(!options.dry_run);
+        assert!(!options.allow_raw_device);
+
+        let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "s",
+            "dest": "d",
+            "verify": true,
+            "dry_run": true,
+            "allow_raw_device": true
+        }))
+        .unwrap();
+        assert!(options.dry_run);
+        assert!(options.allow_raw_device);
+    }
+
+    #[test]
+    fn candidate_preview_request_defaults_max_bytes_and_raw_confirmation() {
+        let request: CandidatePreviewRequestDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "s",
+            "candidate_id": 7
+        }))
+        .unwrap();
+        assert_eq!(request.max_bytes, 1024 * 1024);
+        assert!(!request.allow_raw_device);
+    }
+
+    #[test]
+    fn candidate_preview_reads_bounded_content_from_the_source() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "relift-gui-preview-{}-{serial}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+
+        let candidate = relift_core::candidate::Candidate::new(
+            "note.txt",
+            11,
+            "txt",
+            relift_core::candidate::DataLocation::raw(4, 11),
+            relift_core::candidate::RecoveryMethod::Carved,
+            relift_core::candidate::Confidence::verified(90, "test"),
+            "test",
+        );
+        fs::write(
+            dir.join("candidates.jsonl"),
+            serde_json::to_string(&candidate).unwrap(),
+        )
+        .unwrap();
+
+        let src = BufferSource::new(b"XXXXhello worldYYYYY".to_vec());
+        let preview = candidate_preview_with_source(&src, &dir, candidate.id, 1024).unwrap();
+        assert_eq!(preview.kind, relift_core::preview::PreviewKind::Text);
+        assert_eq!(preview.data["content"], "hello world");
+        assert!(!preview.truncated);
+
+        // Unknown candidate ids and over-limit byte caps are errors, not panics.
+        assert!(candidate_preview_with_source(&src, &dir, 999, 1024).is_err());
+        assert!(candidate_preview_with_source(&src, &dir, candidate.id, 0).is_err());
+        assert!(candidate_preview_with_source(
+            &src,
+            &dir,
+            candidate.id,
+            relift_core::content::MAX_RANGE_READ + 1
+        )
+        .is_err());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -241,7 +241,17 @@ deliberate, and tracked.
   memory for large sets of manual exceptions have not been measured. See
   [`TEST_RESULTS.md`](../TEST_RESULTS.md) for the benchmark setup and limits.
 - The GUI exposes stop/cancel but not live pause/resume for scans; checkpoint
-  resume is CLI-only via `relift scan --resume`.
+  resume is CLI-only via `relift scan --resume`. Cancel releases the operation
+  slot only when the worker returns, so a second scan cannot start mid-cancel.
+- The GUI previews candidate content read-only straight from the source
+  extents (`candidate_preview_cmd`, 1 MiB default request, 16 MiB hard cap,
+  strict image-decoder limits); the CLI `relift preview` and `serve`
+  `/preview` endpoint only preview files already on disk.
+- The GUI always runs a dry-run recovery plan before writing and refuses raw
+  physical devices unless the user explicitly confirmed them
+  (`allow_raw_device`); the session folder is validated against the source
+  volume before a scan starts, so the temp-dir default fails fast and clearly
+  when it shares the image's volume.
 - The GUI does not export JSON/CSV/HTML reports; use `relift report` on the
   session directory, or `relift serve` to expose the session over a local
   read-only HTTP API. `relift serve` now includes an embedded single-file web UI

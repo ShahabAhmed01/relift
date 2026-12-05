@@ -7,9 +7,9 @@ This record separates local checks from product-release evidence. A successful s
 On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
 passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
 --locked -- -D warnings`, `cargo doc --workspace --no-deps --locked`, and
-`cargo test --workspace --all-targets --locked` with **399 tests** (325 core
+`cargo test --workspace --all-targets --locked` with **408 tests** (328 core
 tests including end-to-end fixtures, 25 CLI unit, 17 CLI contract, 3 MCP stdio,
-6 GUI, 6 testkit, and 17 benchmark). The core suite finished in 30.45 s.
+12 GUI, 6 testkit, and 17 benchmark). The core suite finished in ~30 s.
 Regression coverage added in this cycle includes the corrected Btrfs on-disk
 layout and checked arithmetic, carver all-zero-marker removal (UFS/E57 now use
 real signatures), an MPEG-TS dense-noise precheck, a zero-filled image carve
@@ -17,10 +17,18 @@ regression, benchmark scoring classes (partial/unusable/metadata-only), moved
 image paths, raw-device identity mismatches, refusal to create image, report, or
 recovery outputs on the source volume, single-pass shared-signature carving
 (DOCX vs ZIP, WAVE/WebP/AVI, HEIC vs MP4), carve-format selection, mid-file
-recovery cancellation, and the GUI cancel-slot guard. These checks use synthetic
-fixtures and do not measure real-media recovery accuracy. This is a local run;
-the current tree has not been pushed, so it does not yet have a new GitHub
-Actions run.
+recovery cancellation, the GUI cancel-slot guard (now RAII: the slot is
+released on every return path, while cancellation deliberately keeps it
+claimed until the worker exits), a GUI raw-device confirmation gate
+(`allow_raw_device` is required for scanning, previewing, or recovering from
+a physical disk), a GUI session-directory preflight that rejects a session on
+the evidence volume before scanning starts, GUI dry-run recovery plans
+(`dry_run` plus `bytes_planned` in the summary DTO), and bounded in-GUI
+candidate content preview that reads source extents directly (16 MiB hard cap,
+strict image-decoder dimension/allocation limits, truncated images shown as
+hex instead of being decoded). These checks use synthetic fixtures and do not
+measure real-media recovery accuracy. This is a local run; the current tree
+has not been pushed, so it does not yet have a new GitHub Actions run.
 
 The core crate also cross-compiles for `x86_64-unknown-linux-gnu`; a whole-
 workspace Linux cross-check requires the Tauri `libdbus` sysroot, which is not

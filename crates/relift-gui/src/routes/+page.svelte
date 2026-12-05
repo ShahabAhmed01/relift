@@ -35,6 +35,9 @@
   let showImagePicker = $state(false);
   // Comma-separated carve format names for deep scans; empty means all formats.
   let carveFormats = $state('');
+  // Base folder for scan sessions. Must be on a different volume than the
+  // source image; the backend rejects a session dir that shares it.
+  let sessionBase = $state('');
 
   // Computed
   let scanDisabled = $derived(!selectedDevice && !selectedImage);
@@ -75,10 +78,22 @@
 
   async function startScan() {
     if (!selectedDevice && !selectedImage) return;
-    
+
+    const source = selectedImage || selectedDevice!.path;
+    const isRawDevice = !selectedImage && selectedDevice!.kind === 'disk';
+    let allowRawDevice = false;
+    if (isRawDevice) {
+      allowRawDevice = confirm(
+        `"${source}" is a physical disk.\n\n` +
+        'Relift opens it strictly READ-ONLY and never writes to it, but you should ' +
+        'stop using the drive now to avoid overwriting deleted data.\n\n' +
+        'Confirm that this is the correct device and that you want to scan it read-only?'
+      );
+      if (!allowRawDevice) return;
+    }
+
     loading = true;
     try {
-      const source = selectedImage || selectedDevice!.path;
       const sessionDir = await getSessionDir(source);
 
       const formats = carveFormats
@@ -92,7 +107,8 @@
         carve: scanMode === 'deep',
         volume_indices: [],
         max_candidates: 1000000,
-        carve_formats: formats.length > 0 ? formats : null
+        carve_formats: formats.length > 0 ? formats : null,
+        allow_raw_device: allowRawDevice
       }));
       sessionStorage.removeItem('relift_session');
       goto('/scan');
@@ -105,9 +121,20 @@
   }
 
   async function getSessionDir(source: string): Promise<string> {
-    const base = await invoke<string>('get_sessions_dir') || '.';
+    if (!sessionBase) {
+      sessionBase = (await invoke<string>('get_sessions_dir')) || '.';
+    }
     const name = source.replace(/[\\/:*?"<>|]/g, '_');
-    return `${base}/relift_session_${name}_${Date.now()}`;
+    return `${sessionBase.replace(/[\\/]+$/, '')}/relift_session_${name}_${Date.now()}`;
+  }
+
+  async function browseSessionBase() {
+    try {
+      const path = await invoke<string>('select_directory');
+      if (path) sessionBase = path;
+    } catch (e) {
+      console.error('Session folder selection failed:', e);
+    }
   }
 
   function formatBytes(bytes: number): string {
@@ -268,6 +295,23 @@
               <p class="text-xs text-text-muted mt-1">Comma-separated format names; invalid names are rejected at scan start.</p>
             </div>
           {/if}
+          <div class="sm:col-span-2">
+            <label class="label" for="session-base">Session folder (output — different volume than the source)</label>
+            <div class="flex gap-2">
+              <input
+                id="session-base"
+                type="text"
+                bind:value={sessionBase}
+                placeholder="Default: system temp folder"
+                class="input flex-1"
+              />
+              <button class="btn-secondary" onclick={browseSessionBase}>Browse…</button>
+            </div>
+            <p class="text-xs text-text-muted mt-1">
+              Scan results are written here. Relift refuses a session folder on the same
+              volume as the source image.
+            </p>
+          </div>
         </div>
       </section>
     {/if}

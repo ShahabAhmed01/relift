@@ -34,6 +34,7 @@ pub fn run() {
             commands::list_candidates_page_cmd,
             commands::candidate_selection_summary_cmd,
             commands::candidate_count_cmd,
+            commands::candidate_preview_cmd,
             commands::recover_cmd,
             commands::cancel_recover_cmd,
             commands::create_image_cmd,

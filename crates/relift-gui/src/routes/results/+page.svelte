@@ -9,6 +9,7 @@
     Filter, 
     ChevronRight, 
     ChevronDown,
+    AlertTriangle,
     Check, 
     CheckCheck,
     CheckCircle,
@@ -52,8 +53,15 @@
     validation: string[];
   }
 
+  interface SessionInfo {
+    session_dir: string;
+    source_path: string;
+    source_kind: string;
+  }
+
   interface RecoverySummary {
     destination: string;
+    dry_run: boolean;
     considered: number;
     attempted: number;
     succeeded: number;
@@ -62,7 +70,16 @@
     skipped: number;
     bytes_written: number;
     bytes_written_human: string;
+    bytes_planned: number;
+    bytes_planned_human: string;
     warnings: string[];
+  }
+
+  interface CandidatePreview {
+    kind: string;
+    data: Record<string, any>;
+    size_hint?: number;
+    truncated: boolean;
   }
 
   interface RecoveryProgress {
@@ -121,12 +138,20 @@
   let sortDirection = $state<'asc' | 'desc'>('asc');
   let showPreview = $state(false);
   let previewCandidate: Candidate | null = $state(null);
+  let previewData: CandidatePreview | null = $state(null);
+  let previewLoading = $state(false);
+  let previewError = $state('');
   let destination = $state('');
   let recovering = $state(false);
+  let planning = $state(false);
   let cancelRequested = $state(false);
   let recoveryProgress = $state<RecoveryProgress>({ index: 0, total: 0, percent: 0 });
   let recoverySummary: RecoverySummary | null = $state(null);
+  let dryRunSummary: RecoverySummary | null = $state(null);
   let loading = $state(true);
+  // Set once the user has explicitly confirmed touching the raw source device
+  // in this page; required by the backend for preview and recovery.
+  let rawConfirmed = $state(false);
 
   // File type categories
   const typeCategories = [
@@ -377,29 +402,120 @@
     }
   }
 
-  async function previewFile(candidate: Candidate) {
-    previewCandidate = candidate;
-    showPreview = true;
+  function sessionInfo(): SessionInfo {
+    const session = JSON.parse(sessionStorage.getItem('relift_session') || '{}');
+    if (!session.session_dir) throw new Error('Session not found');
+    return session as SessionInfo;
   }
 
-  async function startRecovery() {
-    if (selectionBusy || loading || recovering) return;
+  // Raw physical devices are only touched after an explicit per-page
+  // confirmation; the backend refuses the operation without this flag.
+  async function ensureRawConfirmed(): Promise<boolean> {
+    const session = sessionInfo();
+    if (session.source_kind !== 'raw_device') return true;
+    if (rawConfirmed) return true;
+    rawConfirmed = confirm(
+      `"${session.source_path}" is a physical disk.\n\n` +
+      'Relift opens it strictly READ-ONLY. Confirm this is the correct device ' +
+      'and that you want to read from it again for this operation?'
+    );
+    return rawConfirmed;
+  }
+
+  async function previewFile(candidate: Candidate) {
+    previewCandidate = candidate;
+    previewData = null;
+    previewError = '';
+    showPreview = true;
+    previewLoading = true;
+    try {
+      const session = sessionInfo();
+      if (!(await ensureRawConfirmed())) {
+        previewError = 'Raw device access was not confirmed; preview cancelled.';
+        return;
+      }
+      previewData = await invoke<CandidatePreview>('candidate_preview_cmd', {
+        request: {
+          session_dir: session.session_dir,
+          candidate_id: candidate.id,
+          max_bytes: 1024 * 1024,
+          allow_raw_device: rawConfirmed
+        }
+      });
+    } catch (e) {
+      console.error('Preview failed:', e);
+      previewError = String(e);
+    } finally {
+      previewLoading = false;
+    }
+  }
+
+  async function runRecovery(dryRun: boolean): Promise<RecoverySummary> {
+    const session = sessionInfo();
+    if (!(await ensureRawConfirmed())) {
+      throw new Error('Raw device access was not confirmed; recovery cancelled.');
+    }
+    return await invoke<RecoverySummary>('recover_cmd', {
+      options: {
+        session_dir: session.session_dir,
+        dest: destination,
+        ids: Array.from(selectedIds),
+        selection_rules: selectionRules,
+        excluded_ids: Array.from(excludedIds),
+        verify: true,
+        dry_run: dryRun,
+        allow_raw_device: rawConfirmed
+      }
+    });
+  }
+
+  function recoveryGuards(): boolean {
+    if (selectionBusy || loading || recovering || planning) return false;
     if (totalSelected === 0) {
       alert('No files selected');
-      return;
+      return false;
     }
-    
     if (!destination) {
       alert('Please select a destination folder');
-      return;
+      return false;
     }
-    
-    const sessionDir = JSON.parse(sessionStorage.getItem('relift_session') || '{}').session_dir;
-    if (!sessionDir) {
-      alert('Session not found');
-      return;
+    return true;
+  }
+
+  // Always plan first: the Recover button runs a dry run and shows the plan;
+  // only the plan modal's "Start recovery" writes anything.
+  async function startRecovery() {
+    if (!recoveryGuards()) return;
+    planning = true;
+    dryRunSummary = null;
+    try {
+      dryRunSummary = await runRecovery(true);
+    } catch (e) {
+      console.error('Dry run failed:', e);
+      alert(`Dry run failed: ${e}`);
+    } finally {
+      planning = false;
     }
-    
+  }
+
+  async function startDryRun() {
+    if (!recoveryGuards()) return;
+    planning = true;
+    dryRunSummary = null;
+    try {
+      dryRunSummary = await runRecovery(true);
+    } catch (e) {
+      console.error('Dry run failed:', e);
+      alert(`Dry run failed: ${e}`);
+    } finally {
+      planning = false;
+    }
+  }
+
+  async function confirmAndRecover() {
+    if (!dryRunSummary || recovering || planning) return;
+    const plan = dryRunSummary;
+    dryRunSummary = null;
     recovering = true;
     cancelRequested = false;
     recoverySummary = null;
@@ -408,19 +524,8 @@
       stopListening = await listen<RecoveryProgress>('recover-progress', (event) => {
         recoveryProgress = event.payload;
       });
-      
-      const summary = await invoke<RecoverySummary>('recover_cmd', {
-        options: {
-          session_dir: sessionDir,
-          dest: destination,
-          ids: Array.from(selectedIds),
-          selection_rules: selectionRules,
-          excluded_ids: Array.from(excludedIds),
-          verify: true
-        }
-      });
-      
-      recoverySummary = summary;
+      recoverySummary = await runRecovery(false);
+      void plan;
     } catch (e) {
       console.error('Recovery failed:', e);
       alert(`Recovery failed: ${e}`);
@@ -695,16 +800,27 @@
             <button class="btn-secondary min-w-[110px]" onclick={cancelRecovery} disabled={cancelRequested}>
               <Square class="w-4 h-4" /> {cancelRequested ? 'Cancelling…' : 'Cancel'}
             </button>
+          {:else}
+            <button
+              class="btn-secondary min-w-[110px]"
+              onclick={startDryRun}
+              disabled={selectionBusy || loading || planning || totalSelected === 0 || !destination}
+            >
+              {#if planning}<Loader2 class="animate-spin w-4 h-4" />{:else}<Eye class="w-4 h-4" />{/if}
+              Dry run
+            </button>
           {/if}
           <button
             class="btn-primary min-w-[160px]"
             onclick={startRecovery}
-            disabled={selectionBusy || loading || recovering || totalSelected === 0 || !destination}
+            disabled={selectionBusy || loading || recovering || planning || totalSelected === 0 || !destination}
           >
             {#if recovering}
               <Loader2 class="animate-spin w-4 h-4" /> Recovering…
+            {:else if planning}
+              <Loader2 class="animate-spin w-4 h-4" /> Planning…
             {:else}
-              <Download class="w-4 h-4" /> Recover {totalSelected} files
+              <Download class="w-4 h-4" /> Review & recover {totalSelected} files
             {/if}
           </button>
         </div>
@@ -778,7 +894,96 @@
                 </ul>
               </div>
             {/if}
+            <div class="card p-3">
+              <h4 class="text-sm font-medium text-text-muted mb-2">Content preview (read-only, from source)</h4>
+              {#if previewLoading}
+                <div class="flex items-center gap-2 text-sm text-text-muted">
+                  <Loader2 class="w-4 h-4 animate-spin" /> Reading a bounded range from the read-only source…
+                </div>
+              {:else if previewError}
+                <p class="text-sm text-error break-all">{previewError}</p>
+              {:else if previewData}
+                {#if previewData.kind === 'image' && previewData.data.data_base64}
+                  <img
+                    src={`data:image/png;base64,${previewData.data.data_base64}`}
+                    alt={previewCandidate.name}
+                    class="max-h-96 rounded border border-border mx-auto"
+                  />
+                  <p class="text-xs text-text-muted mt-2 text-center">
+                    {previewData.data.source_width}×{previewData.data.source_height} source →
+                    {previewData.data.width}×{previewData.data.height} thumbnail
+                  </p>
+                {:else if previewData.kind === 'text'}
+                  <pre class="text-xs whitespace-pre-wrap break-all max-h-96 overflow-auto bg-bg p-2 rounded">{previewData.data.content}</pre>
+                {:else if previewData.data.hex}
+                  <pre class="text-xs font-mono whitespace-pre-wrap break-all max-h-96 overflow-auto bg-bg p-2 rounded">{previewData.data.hex}</pre>
+                  {#if previewData.data.note}
+                    <p class="text-xs text-warning mt-1">{previewData.data.note}</p>
+                  {/if}
+                {:else}
+                  <p class="text-sm text-text-muted">
+                    {previewData.kind} · head {previewData.data.head_bytes ?? '?'} bytes
+                    {#if previewData.data.duration_seconds != null}
+                      · ~{Number(previewData.data.duration_seconds).toFixed(1)}s
+                    {/if}
+                  </p>
+                  {#if previewData.data.data_base64}
+                    <p class="text-xs text-text-subtle mt-1 break-all font-mono">{String(previewData.data.data_base64).slice(0, 120)}…</p>
+                  {/if}
+                {/if}
+                {#if previewData.truncated}
+                  <p class="text-xs text-warning mt-2">Preview is truncated to the first 1 MiB of the file.</p>
+                {/if}
+              {:else}
+                <p class="text-sm text-text-muted">No preview available.</p>
+              {/if}
+            </div>
           </div>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Dry-Run Plan Modal -->
+  {#if dryRunSummary && !recovering && !planning}
+    <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm">
+      <div class="bg-surface border border-border rounded-lg shadow-lg w-full max-w-md p-6">
+        <div class="text-center mb-4">
+          <div class="w-16 h-16 rounded-full bg-accent-muted flex items-center justify-center mx-auto mb-3">
+            <Eye class="w-8 h-8 text-accent" />
+          </div>
+          <h2 class="text-lg font-semibold text-text">Recovery plan (dry run)</h2>
+          <p class="text-sm text-text-muted mt-1">Nothing was written. Review the plan, then start the real recovery.</p>
+        </div>
+        <dl class="grid grid-cols-2 gap-2 text-sm mb-4">
+          <dt class="text-text-muted">Destination</dt>
+          <dd class="text-text font-medium truncate" title={dryRunSummary.destination}>{dryRunSummary.destination}</dd>
+          <dt class="text-text-muted">Files considered</dt>
+          <dd class="text-text font-medium">{dryRunSummary.considered}</dd>
+          <dt class="text-text-muted">Planned to write</dt>
+          <dd class="text-text font-medium">{dryRunSummary.attempted}</dd>
+          <dt class="text-text-muted">Planned bytes</dt>
+          <dd class="text-text font-medium monospace">{dryRunSummary.bytes_planned_human}</dd>
+        </dl>
+        {#if dryRunSummary.warnings.length}
+          <div class="card p-3 border-border/50 bg-warning-muted/30 mb-4">
+            <ul class="text-sm text-text-muted space-y-1">
+              {#each dryRunSummary.warnings as warning}
+                <li class="flex items-start gap-2">
+                  <AlertTriangle class="w-4 h-4 flex-shrink-0 mt-0.5 text-warning" />
+                  <span>{warning}</span>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+        <div class="flex gap-2">
+          <button class="btn-secondary flex-1" onclick={() => { dryRunSummary = null; }}>
+            Close
+          </button>
+          <button class="btn-primary flex-1" onclick={confirmAndRecover}>
+            <Download class="w-4 h-4" /> Start recovery
+          </button>
         </div>
       </div>
     </div>

@@ -12,12 +12,20 @@
     RotateCcw,
     HardDrive,
     FileText,
+    Eye,
     Loader2
   } from '@lucide/svelte';
 
   // Types
+  interface SessionInfo {
+    session_dir: string;
+    source_path: string;
+    source_kind: string;
+  }
+
   interface RecoverySummary {
     destination: string;
+    dry_run: boolean;
     considered: number;
     attempted: number;
     succeeded: number;
@@ -26,6 +34,8 @@
     skipped: number;
     bytes_written: number;
     bytes_written_human: string;
+    bytes_planned: number;
+    bytes_planned_human: string;
     warnings: string[];
   }
 
@@ -37,9 +47,12 @@
 
   // State
   let summary = $state<RecoverySummary | null>(null);
+  let dryRun = $state<RecoverySummary | null>(null);
   let recovering = $state(false);
+  let planning = $state(false);
   let progress = $state<RecoveryProgress>({ index: 0, total: 0, percent: 0 });
   let results: Array<{name: string; status: string; path?: string; note?: string}> = $state([]);
+  let rawConfirmed = $state(false);
 
   // Computed
   let hasFailures = $derived(summary !== null && (summary.failed > 0 || summary.partial > 0));
@@ -57,35 +70,98 @@
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
   }
 
+  function sessionInfo(): SessionInfo {
+    const session = JSON.parse(sessionStorage.getItem('relift_session') || '{}');
+    if (!session.session_dir) throw new Error('Session not found');
+    return session as SessionInfo;
+  }
+
+  async function ensureRawConfirmed(): Promise<boolean> {
+    const session = sessionInfo();
+    if (session.source_kind !== 'raw_device') return true;
+    if (rawConfirmed) return true;
+    rawConfirmed = confirm(
+      `"${session.source_path}" is a physical disk.\n\n` +
+      'Relift opens it strictly READ-ONLY. Confirm this is the correct device ' +
+      'and that you want to read from it again for recovery?'
+    );
+    return rawConfirmed;
+  }
+
+  async function pickDestination(): Promise<string | null> {
+    return await invoke<string>('select_directory');
+  }
+
+  async function runRecovery(dest: string, dryRunMode: boolean): Promise<RecoverySummary> {
+    const session = sessionInfo();
+    if (!(await ensureRawConfirmed())) {
+      throw new Error('Raw device access was not confirmed; recovery cancelled.');
+    }
+    return await invoke<RecoverySummary>('recover_cmd', {
+      options: {
+        session_dir: session.session_dir,
+        dest,
+        verify: true,
+        dry_run: dryRunMode,
+        allow_raw_device: rawConfirmed
+      }
+    });
+  }
+
+  async function startDryRun() {
+    if (planning || recovering) return;
+    planning = true;
+    dryRun = null;
+    try {
+      const dest = await pickDestination();
+      if (!dest) return;
+      dryRun = await runRecovery(dest, true);
+    } catch (e) {
+      console.error('Dry run failed:', e);
+      alert(`Dry run failed: ${e}`);
+    } finally {
+      planning = false;
+    }
+  }
+
   async function startRecovery() {
+    if (planning || recovering) return;
+    // Always show a dry-run plan before writing anything.
+    planning = true;
+    dryRun = null;
+    let dest: string | null = null;
+    try {
+      dest = await pickDestination();
+      if (!dest) return;
+      dryRun = await runRecovery(dest, true);
+    } catch (e) {
+      console.error('Dry run failed:', e);
+      alert(`Dry run failed: ${e}`);
+      return;
+    } finally {
+      planning = false;
+    }
+
+    const plan = dryRun;
+    if (!plan) return;
+    const proceed = confirm(
+      `Dry run plan: write ${plan.attempted} file(s), about ${plan.bytes_planned_human}, ` +
+      `to:\n${plan.destination}\n\nStart the real recovery now?`
+    );
+    if (!proceed) return;
+
     recovering = true;
     results = [];
-    
+    dryRun = null;
+
     try {
-      const sessionDir = JSON.parse(sessionStorage.getItem('relift_session') || '{}').session_dir;
-      if (!sessionDir) {
-        throw new Error('Session not found');
-      }
-      
-      const dest = await invoke<string>('select_directory');
-      if (!dest) {
-        throw new Error('No destination selected');
-      }
-      
       const unlisten = await listen<RecoveryProgress>('recover-progress', (event) => {
         progress = event.payload;
       });
-      
-      const result = await invoke<RecoverySummary>('recover_cmd', {
-        options: {
-          session_dir: sessionDir,
-          dest,
-          verify: true
-        }
-      });
-      
+
+      summary = await runRecovery(dest, false);
+
       unlisten();
-      summary = result;
       recovering = false;
     } catch (e) {
       console.error('Recovery failed:', e);
@@ -260,8 +336,39 @@
           </div>
         </div>
 
-        <div class="pt-4">
-          <button class="btn-primary w-full min-h-[48px] text-base" onclick={startRecovery}>
+        {#if dryRun}
+          <div class="card p-4 border-border/50 bg-accent-muted/30 mt-4">
+            <h3 class="text-sm font-medium text-text mb-2 flex items-center gap-2">
+              <Eye class="w-4 h-4 text-accent" />
+              Dry-run plan — nothing was written yet
+            </h3>
+            <dl class="grid grid-cols-2 gap-2 text-sm">
+              <dt class="text-text-muted">Destination</dt>
+              <dd class="text-text truncate" title={dryRun.destination}>{dryRun.destination}</dd>
+              <dt class="text-text-muted">Files to write</dt>
+              <dd class="text-text">{dryRun.attempted}</dd>
+              <dt class="text-text-muted">Planned bytes</dt>
+              <dd class="text-text monospace">{dryRun.bytes_planned_human}</dd>
+            </dl>
+            {#if dryRun.warnings.length}
+              <ul class="text-sm text-text-muted space-y-1 mt-2">
+                {#each dryRun.warnings as warning}
+                  <li class="flex items-start gap-2">
+                    <AlertTriangle class="w-4 h-4 flex-shrink-0 mt-0.5 text-warning" />
+                    <span>{warning}</span>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="pt-4 flex gap-3">
+          <button class="btn-secondary flex-1 min-h-[48px]" onclick={startDryRun} disabled={planning || recovering}>
+            {#if planning}<Loader2 class="w-4 h-4 animate-spin" />{:else}<Eye class="w-4 h-4" />{/if}
+            Preview plan (dry run)
+          </button>
+          <button class="btn-primary flex-1 min-h-[48px] text-base" onclick={startRecovery} disabled={planning || recovering}>
             <Download class="w-5 h-5" />
             Start recovery
           </button>

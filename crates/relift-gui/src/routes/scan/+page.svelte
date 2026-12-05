@@ -24,6 +24,7 @@
   interface SessionSummary {
     session_dir: string;
     source_path: string;
+    source_kind: string;
     source_size: number;
     source_size_human: string;
     status: string;
@@ -44,6 +45,7 @@
     volume_indices: number[];
     max_candidates: number;
     carve_formats?: string[] | null;
+    allow_raw_device?: boolean;
   }
 
   interface FilesystemSummary {
@@ -105,6 +107,7 @@
       session = {
         session_dir: request.session_dir,
         source_path: request.source,
+        source_kind: 'image',
         source_size: 0,
         source_size_human: 'Unknown',
         status: 'scanning',

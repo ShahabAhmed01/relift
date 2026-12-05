@@ -9,7 +9,7 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Read;
+use std::io::{BufRead, Read, Seek};
 use std::path::Path;
 
 use crate::error::{Error, Result};
@@ -25,7 +25,7 @@ pub struct Preview {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewKind {
     Image,
@@ -37,35 +37,16 @@ pub enum PreviewKind {
     Unknown,
 }
 
-/// Generate a preview for a file at `path`. Reads only as many bytes as needed
-/// for the requested kind, capped by `max_bytes`.
+/// Generate a preview for a file at `path`. Text and binary previews are capped
+/// by `max_bytes`; image decoders additionally enforce strict dimensions and a
+/// bounded allocation budget.
 pub fn preview_file(path: &Path, max_bytes: u64) -> Result<Preview> {
     let metadata = std::fs::metadata(path).map_err(|e| Error::Io {
         offset: 0,
         source: e,
     })?;
     let size = metadata.len();
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let kind = match ext.as_str() {
-        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "ico" | "qoi" | "tga"
-        | "hdr" => PreviewKind::Image,
-        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "webm" | "avi" | "flv" | "wmv" => {
-            PreviewKind::Video
-        }
-        "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "wma" | "amr" | "mid" | "opus" => {
-            PreviewKind::Audio
-        }
-        "txt" | "csv" | "json" | "log" | "xml" | "html" | "htm" | "md" | "rtf" | "ini" => {
-            PreviewKind::Text
-        }
-        "pdf" => PreviewKind::Pdf,
-        _ => PreviewKind::Unknown,
-    };
+    let kind = preview_kind_for_name(&path.to_string_lossy());
 
     let data = match kind {
         PreviewKind::Image => preview_image(path, max_bytes)?,
@@ -84,15 +65,104 @@ pub fn preview_file(path: &Path, max_bytes: u64) -> Result<Preview> {
     })
 }
 
-/// Image preview: decode and downscale to a bounded thumbnail, emit as PNG.
+/// Generate a preview from a bounded candidate-byte read.
+///
+/// Unlike [`preview_file`], this function never opens a host path. It is used
+/// for files that still exist only as extents in a read-only evidence source.
+/// A truncated image is deliberately shown as hex rather than passed to a
+/// decoder as though it were a complete file.
+pub fn preview_bytes(name: &str, bytes: &[u8], size_hint: u64, max_bytes: u64) -> Result<Preview> {
+    let truncated = size_hint > bytes.len() as u64;
+    let detected = preview_kind_for_name(name);
+    let kind = if truncated && detected == PreviewKind::Image {
+        PreviewKind::Hex
+    } else {
+        detected
+    };
+    let data = match kind {
+        PreviewKind::Image => preview_image_bytes(bytes, max_bytes)?,
+        PreviewKind::Video => video_data(bytes),
+        PreviewKind::Audio => audio_data(bytes),
+        PreviewKind::Text => text_data(bytes, truncated),
+        PreviewKind::Pdf => pdf_data(bytes),
+        PreviewKind::Hex | PreviewKind::Unknown => {
+            let note = (detected == PreviewKind::Image && truncated)
+                .then_some("image is truncated by the preview byte cap; showing hex instead");
+            hex_data(bytes, note)
+        }
+    };
+    Ok(Preview {
+        kind,
+        data,
+        size_hint: Some(size_hint),
+        truncated,
+    })
+}
+
+fn preview_kind_for_name(name: &str) -> PreviewKind {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "webp" | "ico" | "qoi"
+        | "tga" | "hdr" => PreviewKind::Image,
+        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "webm" | "avi" | "flv" | "wmv" => {
+            PreviewKind::Video
+        }
+        "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "wma" | "amr" | "mid" | "opus" => {
+            PreviewKind::Audio
+        }
+        "txt" | "csv" | "json" | "log" | "xml" | "html" | "htm" | "md" | "rtf" | "ini" => {
+            PreviewKind::Text
+        }
+        "pdf" => PreviewKind::Pdf,
+        _ => PreviewKind::Unknown,
+    }
+}
+
+const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_PREVIEW_IMAGE_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// Image preview: decode with resource limits and downscale to a bounded PNG.
 fn preview_image(path: &Path, max_bytes: u64) -> Result<Value> {
-    let img = image::ImageReader::open(path)
+    let reader = image::ImageReader::open(path).map_err(|e| Error::Io {
+        offset: 0,
+        source: e,
+    })?;
+    let img = decode_image(reader)?;
+    thumbnail_data(&img, max_bytes)
+}
+
+fn preview_image_bytes(bytes: &[u8], max_bytes: u64) -> Result<Value> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
         .map_err(|e| Error::Io {
             offset: 0,
             source: e,
-        })?
-        .decode()
-        .map_err(|e| Error::Other(format!("image decode failed: {e}")))?;
+        })?;
+    let img = decode_image(reader)?;
+    thumbnail_data(&img, max_bytes)
+}
+
+fn decode_image<R>(mut reader: image::ImageReader<R>) -> Result<image::DynamicImage>
+where
+    R: BufRead + Seek,
+{
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PREVIEW_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_PREVIEW_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_PREVIEW_IMAGE_ALLOC);
+    reader.limits(limits);
+    reader.decode().map_err(|e| {
+        Error::Other(format!(
+            "image decode failed or exceeded preview limits: {e}"
+        ))
+    })
+}
+
+fn thumbnail_data(img: &image::DynamicImage, max_bytes: u64) -> Result<Value> {
     let thumb = img.thumbnail(256, 256);
     let mut out = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut out);
@@ -106,6 +176,8 @@ fn preview_image(path: &Path, max_bytes: u64) -> Result<Value> {
         "format": "png",
         "width": thumb.width(),
         "height": thumb.height(),
+        "source_width": img.width(),
+        "source_height": img.height(),
         "bytes": out.len(),
         "data_base64": base64::engine::general_purpose::STANDARD.encode(&out),
     }))
@@ -114,57 +186,77 @@ fn preview_image(path: &Path, max_bytes: u64) -> Result<Value> {
 /// Video preview: probe container for duration, emit capped head.
 fn preview_video(path: &Path, max_bytes: u64) -> Result<Value> {
     let head = read_head(path, 4096.min(max_bytes))?;
-    let duration = probe_mp4_duration(&head);
-    Ok(serde_json::json!({
+    Ok(video_data(&head))
+}
+
+fn video_data(head: &[u8]) -> Value {
+    let duration = probe_mp4_duration(head);
+    serde_json::json!({
         "format": "video",
         "head_bytes": head.len(),
         "duration_seconds": duration,
         "preview": "hex_head",
-        "data_base64": base64::engine::general_purpose::STANDARD.encode(&head),
-    }))
+        "data_base64": base64::engine::general_purpose::STANDARD.encode(head),
+    })
 }
 
 /// Audio preview: report capped head.
 fn preview_audio(path: &Path, max_bytes: u64) -> Result<Value> {
     let head = read_head(path, 4096.min(max_bytes))?;
-    Ok(serde_json::json!({
+    Ok(audio_data(&head))
+}
+
+fn audio_data(head: &[u8]) -> Value {
+    serde_json::json!({
         "format": "audio",
         "head_bytes": head.len(),
         "preview": "hex_head",
-        "data_base64": base64::engine::general_purpose::STANDARD.encode(&head),
-    }))
+        "data_base64": base64::engine::general_purpose::STANDARD.encode(head),
+    })
 }
 
 /// Text preview: read up to `max_bytes` bytes as UTF-8 (lossy), truncated.
 fn preview_text(path: &Path, max_bytes: u64) -> Result<Value> {
     let bytes = read_head(path, max_bytes)?;
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    Ok(serde_json::json!({
+    Ok(text_data(&bytes, bytes.len() as u64 == max_bytes))
+}
+
+fn text_data(bytes: &[u8], truncated: bool) -> Value {
+    let text = String::from_utf8_lossy(bytes).to_string();
+    serde_json::json!({
         "format": "text",
         "bytes": bytes.len(),
-        "truncated": bytes.len() as u64 == max_bytes,
+        "truncated": truncated,
         "content": text,
-    }))
+    })
 }
 
 /// PDF preview: report PDF header version and object count hints.
 fn preview_pdf(path: &Path, max_bytes: u64) -> Result<Value> {
     let head = read_head(path, 4096.min(max_bytes))?;
-    let version = extract_pdf_version(&head);
-    let obj_count = count_pdf_objects(&head);
-    Ok(serde_json::json!({
+    Ok(pdf_data(&head))
+}
+
+fn pdf_data(head: &[u8]) -> Value {
+    let version = extract_pdf_version(head);
+    let obj_count = count_pdf_objects(head);
+    serde_json::json!({
         "format": "pdf",
         "version": version,
         "object_hint": obj_count,
         "head_bytes": head.len(),
         "preview": "hex_head",
-        "data_base64": base64::engine::general_purpose::STANDARD.encode(&head),
-    }))
+        "data_base64": base64::engine::general_purpose::STANDARD.encode(head),
+    })
 }
 
 /// Generic binary preview: capped hex dump with ASCII sidecar.
 fn preview_hex(path: &Path, max_bytes: u64) -> Result<Value> {
     let bytes = read_head(path, max_bytes)?;
+    Ok(hex_data(&bytes, None))
+}
+
+fn hex_data(bytes: &[u8], note: Option<&str>) -> Value {
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let ascii: String = bytes
         .iter()
@@ -176,12 +268,13 @@ fn preview_hex(path: &Path, max_bytes: u64) -> Result<Value> {
             }
         })
         .collect();
-    Ok(serde_json::json!({
+    serde_json::json!({
         "format": "hex",
         "bytes": bytes.len(),
         "hex": hex,
         "ascii": ascii,
-    }))
+        "note": note,
+    })
 }
 
 fn read_head(path: &Path, max: u64) -> Result<Vec<u8>> {
@@ -261,5 +354,51 @@ mod tests {
     #[test]
     fn pdf_version_absent() {
         assert_eq!(extract_pdf_version(b"not a pdf"), None);
+    }
+
+    #[test]
+    fn candidate_bytes_preview_text_and_truncated_images() {
+        let text = preview_bytes("note.txt", b"hello", 12, 5).unwrap();
+        assert_eq!(text.kind, PreviewKind::Text);
+        assert!(text.truncated);
+        assert_eq!(text.data["content"], "hello");
+
+        let image = preview_bytes("broken.png", b"\x89PNG\r\n\x1a\n", 4096, 8).unwrap();
+        assert_eq!(image.kind, PreviewKind::Hex);
+        assert!(image.data["note"].as_str().unwrap().contains("truncated"));
+    }
+
+    #[test]
+    fn candidate_bytes_decode_a_complete_image_with_limits() {
+        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let preview = preview_bytes("tiny.png", &png, png.len() as u64, 1024 * 1024).unwrap();
+        assert_eq!(preview.kind, PreviewKind::Image);
+        assert!(!preview.truncated);
+        assert_eq!(preview.data["source_width"], 2);
+        assert_eq!(preview.data["source_height"], 1);
+        assert!(!preview.data["data_base64"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversized_image_dimensions_are_rejected_before_allocation() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&20_000u32.to_be_bytes());
+        payload.extend_from_slice(&20_000u32.to_be_bytes());
+        payload.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&payload);
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(b"IHDR");
+        crc.update(&payload);
+        png.extend_from_slice(&crc.finalize().to_be_bytes());
+
+        let error = preview_bytes("huge.png", &png, png.len() as u64, 1024 * 1024).unwrap_err();
+        assert!(error.to_string().contains("preview limits"), "{error}");
     }
 }
