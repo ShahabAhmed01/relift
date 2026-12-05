@@ -1978,9 +1978,9 @@ forensic evidence acquisition; see <a href="forensic-use.html"><code>forensic-us
 <h2 id="current-local-audit-run-2026-12-05"><a class="header" href="#current-local-audit-run-2026-12-05">Current local audit run (2026-12-05)</a></h2>
 <p>On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
 passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, <code>cargo doc --workspace --no-deps --locked</code>, and
-<code>cargo test --workspace --all-targets --locked</code> with <strong>433 tests</strong> (353 core
+<code>cargo test --workspace --all-targets --locked</code> with <strong>434 tests</strong> (364 core
 tests including end-to-end fixtures, 25 CLI unit, 17 CLI contract, 3 MCP stdio,
-12 GUI, 6 testkit, and 17 benchmark). The core suite finished in ~37 s.
+12 GUI, 6 testkit, and 17 benchmark). The core suite finished in ~23 s.
 Regression coverage added in this cycle includes the corrected Btrfs on-disk
 layout and checked arithmetic, carver all-zero-marker removal (UFS/E57 now use
 real signatures), an MPEG-TS dense-noise precheck, a zero-filled image carve
@@ -1995,7 +1995,10 @@ path reconstruction from root inode, orphan inode reporting — 9 unit tests, no
 real-volume validation yet), APFS deleted-file metadata recovery (container
 superblock parse, volume superblock scan, Fletcher-64-checked old tree-node
 scanning, deleted inode/directory-record recovery from old nodes, directory-tree
-path reconstruction — 13 unit tests, no real-volume validation yet), a GUI raw-device confirmation gate
+path reconstruction — 13 unit tests, no real-volume validation yet), ZFS
+deleted-file metadata recovery (uberblock parsing, dnode scanning for deleted
+and freed dnodes, ZAP leaf directory entry parsing — 11 unit tests, no
+real-volume validation yet), a GUI raw-device confirmation gate
 (<code>allow_raw_device</code> is required for scanning, previewing, or recovering from
 a physical disk), a GUI session-directory preflight that rejects a session on
 the evidence volume before scanning starts, GUI dry-run recovery plans
@@ -2366,6 +2369,13 @@ reported with their original paths. Extent physical addresses may have been
 reused, so recovery is partial-by-design (reported as Partial confidence).
 Encrypted volumes (FileVault) are skipped. 13 unit tests; no real-volume
 validation yet.</li>
+<li><strong>ZFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/zfs.rs</code>):
+uberblock parsing (magic 0xBABEAC00 at label offsets), dnode scanning for
+deleted/freed dnodes with remaining block pointers, and ZAP leaf directory
+entry parsing. Copy-on-write means physical blocks may have been reused, so
+recovery is partial-by-design (reported as Partial confidence). Paths fall
+back to object numbers without MOS tree traversal. 11 unit tests; no
+real-volume validation yet.</li>
 <li><strong>XFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/xfs.rs</code>):
 superblock parsing, allocation-group inode scanning, deleted-inode
 (nlink=0) detection, freed-inode-with-extents detection (older-kernel
