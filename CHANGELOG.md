@@ -192,8 +192,11 @@ Notable changes to Relift are recorded here.
   invoked with one canonical scripted command string. Deleted ext inodes whose
   size and extent tree were cleared now restore both from a usable jbd2 copy;
   without that evidence they are skipped as metadata-only instead of producing
-  verified empty files, including in legacy sessions. Authoritative empty files
-  on other filesystems remain recoverable.
+  verified empty files, including in legacy sessions. Journal copies must match
+  the live inode generation and any retained nonzero size; malformed newer maps
+  fall back to older transactions. Null indirect pointers remain sparse holes
+  rather than block zero, and invalid pointers no longer become zero-filled
+  content. Authoritative empty files on other filesystems remain recoverable.
 - Report and recovery-list source safety checks now reopen E01 and virtual-disk
   sources through the container-aware decoder instead of treating every source
   as a raw file. A fixed-VHD regression verifies the decoded media identity.

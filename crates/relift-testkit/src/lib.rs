@@ -1524,6 +1524,7 @@ struct Ext4Inode {
     size: u64,
     links: u16,
     sectors: u32,
+    generation: u32,
     flags: u32,
     i_block: [u8; 60],
     dtime: u32,
@@ -1536,6 +1537,7 @@ impl Ext4Inode {
             size: 0,
             links: 0,
             sectors: 0,
+            generation: 0,
             flags: 0,
             i_block: [0u8; 60],
             dtime: 0,
@@ -1679,6 +1681,7 @@ fn write_ext4_inode(raw: &mut [u8], inode: &Ext4Inode) {
     raw[28..32].copy_from_slice(&inode.sectors.to_le_bytes());
     raw[32..36].copy_from_slice(&inode.flags.to_le_bytes());
     raw[40..100].copy_from_slice(&inode.i_block);
+    raw[100..104].copy_from_slice(&inode.generation.to_le_bytes());
     raw[128..130].copy_from_slice(&32u16.to_le_bytes()); // extra_isize
     raw[144..148].copy_from_slice(&EXT4_TIMESTAMP.to_le_bytes()); // crtime
 }
@@ -1838,6 +1841,7 @@ pub fn ext4_image() -> Ext4Fixture {
         size,
         links: 2,
         sectors: 2,
+        generation: 1,
         flags: 0x0008_0000,
         i_block: ext4_extent_tree(&[(0, 1, block as u64)]),
         dtime: 0,
@@ -1847,6 +1851,7 @@ pub fn ext4_image() -> Ext4Fixture {
         size,
         links: 1,
         sectors,
+        generation: 1,
         flags: 0x0008_0000,
         i_block,
         dtime: 0,
@@ -2014,6 +2019,7 @@ pub fn ext4_journal_image() -> Ext4Fixture {
         size,
         links: 2,
         sectors: 2,
+        generation: 1,
         flags: 0x0008_0000,
         i_block: ext4_extent_tree(&[(0, 1, block as u64)]),
         dtime: 0,
@@ -2027,6 +2033,7 @@ pub fn ext4_journal_image() -> Ext4Fixture {
             size: journal_blocks as u64 * EXT4_BLOCK_SIZE as u64,
             links: 1,
             sectors: journal_blocks * 2,
+            generation: 1,
             flags: 0x0008_0000,
             i_block: ext4_extent_tree(&[(0, journal_blocks as u16, journal_start as u64)]),
             dtime: 0,
@@ -2040,6 +2047,7 @@ pub fn ext4_journal_image() -> Ext4Fixture {
         size: 0,
         links: 0,
         sectors: 0,
+        generation: 2,
         flags: 0x0008_0000,
         i_block: [0u8; 60],
         dtime: EXT4_TIMESTAMP,
@@ -2095,6 +2103,7 @@ pub fn ext4_journal_image() -> Ext4Fixture {
             size: content.len() as u64,
             links: 1,
             sectors: 2,
+            generation: 2,
             flags: 0x0008_0000,
             i_block: ext4_extent_tree(&[(0, 1, data_block as u64)]),
             dtime: 0,

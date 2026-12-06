@@ -324,6 +324,7 @@ struct Inode {
     dtime_raw: u32,
     links: u16,
     blocks: u64,
+    generation: u32,
     flags: u32,
     i_block: [u8; 60],
     extra_isize: u16,
@@ -402,6 +403,7 @@ fn parse_inode(number: u32, raw: Vec<u8>, inode_size: u32) -> Option<Inode> {
         } else {
             u32_le(&raw, 28).unwrap_or(0) as u64
         },
+        generation: u32_le(&raw, 100)?,
         flags,
         i_block,
         extra_isize,
@@ -919,9 +921,9 @@ impl<'a> ExtScan<'a> {
     fn indirect_pointer(&mut self, inode: &Inode, logical: u64) -> Result<Option<u64>> {
         let per = self.boot.block_size / 4;
         if logical < 12 {
-            return Ok(Some(
-                u32_le(&inode.i_block, logical as usize * 4).unwrap_or(0) as u64,
-            ));
+            let block = u32_le(&inode.i_block, logical as usize * 4).unwrap_or(0) as u64;
+            // A null direct pointer is a sparse hole, never filesystem block 0.
+            return Ok((block != 0).then_some(block));
         }
         let mut n = logical - 12;
         let single = u32_le(&inode.i_block, 12 * 4).unwrap_or(0) as u64;
@@ -999,6 +1001,27 @@ impl<'a> ExtScan<'a> {
             ));
         }
         let block_size = self.boot.block_size;
+        let per = block_size / 4;
+        let double = per
+            .checked_mul(per)
+            .ok_or_else(|| Error::Corrupt("ext double-indirect capacity overflow".into()))?;
+        let triple = double
+            .checked_mul(per)
+            .ok_or_else(|| Error::Corrupt("ext triple-indirect capacity overflow".into()))?;
+        let addressable = 12u64
+            .checked_add(per)
+            .and_then(|n| n.checked_add(double))
+            .and_then(|n| n.checked_add(triple))
+            .ok_or_else(|| Error::Corrupt("ext indirect capacity overflow".into()))?;
+        if needed > addressable {
+            return Ok((
+                Vec::new(),
+                false,
+                Some(format!(
+                    "file needs {needed} blocks, beyond the indirect addressing capacity {addressable}"
+                )),
+            ));
+        }
         let mut segments = Vec::new();
         let mut logical_run_start = 0u64;
         let mut run_data_start: Option<u64> = None;
@@ -1017,14 +1040,24 @@ impl<'a> ExtScan<'a> {
         };
         for logical in 0..needed {
             let pointer = self.indirect_pointer(inode, logical)?;
-            let abs = pointer.and_then(|p| {
-                if p >= self.boot.blocks_count {
-                    None
-                } else {
-                    p.checked_mul(self.boot.block_size)
-                        .and_then(|rel| self.volume.offset.checked_add(rel))
+            let abs = match pointer {
+                Some(block) => {
+                    if block >= self.boot.blocks_count {
+                        return Err(Error::Corrupt(format!(
+                            "ext inode {} indirect block {block} points outside the filesystem",
+                            inode.number
+                        )));
+                    }
+                    let relative = block.checked_mul(block_size).ok_or_else(|| {
+                        Error::Corrupt("ext indirect block offset overflow".into())
+                    })?;
+                    Some(self.volume.offset.checked_add(relative).ok_or_else(|| {
+                        Error::Corrupt("ext indirect absolute offset overflow".into())
+                    })?)
                 }
-            });
+                // Null pointers in a valid indirect map are sparse holes.
+                None => None,
+            };
             let zero = abs.is_none();
             if run_len > 0 && zero == run_zero {
                 if zero {
@@ -1046,8 +1079,10 @@ impl<'a> ExtScan<'a> {
         }
         flush(&mut segments, run_len, run_data_start, run_zero);
         let _ = logical_run_start;
-        let complete = needed * self.boot.block_size >= size;
-        Ok((segments, complete, None))
+        // Every requested logical block was examined. Null pointers are valid
+        // sparse holes; invalid pointers and unsupported capacities returned
+        // above instead of being silently converted into zero-filled output.
+        Ok((segments, true, None))
     }
 
     // ===== jbd2 journal recovery =====
@@ -1329,8 +1364,12 @@ impl<'a> ExtScan<'a> {
             // historical size is part of the recovery: Linux can clear i_size
             // together with the extent tree when the last link is removed.
             let usable = jinode.file_type() == inode.file_type()
+                && jinode.generation == inode.generation
                 && jinode.dtime_raw == 0
                 && jinode.size > 0
+                // A nonzero live size is retained evidence. Only a zeroed
+                // live size may be restored from the historical inode.
+                && (inode.size == 0 || jinode.size == inode.size)
                 && if jinode.flags & EXT4_EXTENTS_FL != 0 {
                     jinode.i_block.iter().any(|b| *b != 0)
                 } else {
@@ -1342,11 +1381,21 @@ impl<'a> ExtScan<'a> {
             let mapped = if jinode.flags & EXT4_EXTENTS_FL != 0 {
                 let mut runs = Vec::new();
                 let depth = u16_le(&jinode.i_block, 6).unwrap_or(0);
-                self.collect_extents(&jinode.i_block, depth, &mut runs, 8)
-                    .ok()?;
-                self.runs_to_segments(&jinode, runs, jinode.size).ok()?
+                if self
+                    .collect_extents(&jinode.i_block, depth, &mut runs, 8)
+                    .is_err()
+                {
+                    continue;
+                }
+                match self.runs_to_segments(&jinode, runs, jinode.size) {
+                    Ok(mapped) => mapped,
+                    Err(_) => continue,
+                }
             } else {
-                self.indirect_segments(&jinode, jinode.size).ok()?
+                match self.indirect_segments(&jinode, jinode.size) {
+                    Ok(mapped) => mapped,
+                    Err(_) => continue,
+                }
             };
             if mapped.0.is_empty() {
                 continue;
@@ -1807,6 +1856,110 @@ mod tests {
         assert!(complete);
         assert!(note.contains("jbd2 journal"), "provenance note: {note}");
         assert_eq!(segments.len(), 1);
+    }
+
+    #[test]
+    fn journal_rejects_a_stale_inode_generation() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_image();
+        let mut bytes = fixture.image().to_vec();
+        let live = 7 * relift_testkit::EXT4_BLOCK_SIZE as usize + 512;
+        bytes[live + 100..live + 104].copy_from_slice(&3u32.to_le_bytes());
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        scanner.build_journal();
+        let inode = scanner.read_inode(11).unwrap();
+        assert_eq!(inode.generation, 3);
+        assert!(scanner.journal_inode_segments(&inode).is_none());
+    }
+
+    #[test]
+    fn journal_does_not_replace_a_retained_live_size() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_image();
+        let mut bytes = fixture.image().to_vec();
+        let live = 7 * relift_testkit::EXT4_BLOCK_SIZE as usize + 512;
+        let retained_size = fixture.files[0].data.len() as u32 + 1;
+        bytes[live + 4..live + 8].copy_from_slice(&retained_size.to_le_bytes());
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        scanner.build_journal();
+        let inode = scanner.read_inode(11).unwrap();
+        assert_eq!(inode.size, retained_size as u64);
+        assert!(scanner.journal_inode_segments(&inode).is_none());
+    }
+
+    #[test]
+    fn indirect_null_and_invalid_pointers_are_not_data_blocks() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_image();
+        let src = BufferSource::new(fixture.image().to_vec());
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        let mut inode = scanner.read_inode(19).unwrap();
+        inode.i_block[0..4].fill(0);
+        assert_eq!(scanner.indirect_pointer(&inode, 0).unwrap(), None);
+        let (segments, complete, _) = scanner.indirect_segments(&inode, 1024).unwrap();
+        assert!(complete);
+        assert_eq!(
+            segments.first(),
+            Some(&Segment::zero(relift_testkit::EXT4_BLOCK_SIZE as u64))
+        );
+        inode.i_block[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(scanner.indirect_segments(&inode, 1024).is_err());
+    }
+
+    #[test]
+    fn journal_falls_back_when_newer_inode_map_is_malformed() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_image();
+        let mut bytes = fixture.image().to_vec();
+        let block = relift_testkit::EXT4_BLOCK_SIZE as usize;
+        // Add transaction 101 after the valid transaction 100. Its inode copy
+        // has a nonzero but malformed extent root, so transaction 100 must win.
+        let desc100 = 24 * block;
+        let desc101 = 27 * block;
+        let (left, right) = bytes.split_at_mut(desc101);
+        right[..block].copy_from_slice(&left[desc100..desc100 + block]);
+        bytes[desc101 + 8..desc101 + 12].copy_from_slice(&101u32.to_be_bytes());
+        let valid_copy = 25 * block;
+        let invalid_copy = 28 * block;
+        let (left, right) = bytes.split_at_mut(invalid_copy);
+        right[..block].copy_from_slice(&left[valid_copy..valid_copy + block]);
+        let extent_root = invalid_copy + 512 + 40;
+        bytes[extent_root..extent_root + 60].fill(0);
+        bytes[extent_root] = 1;
+        let commit100 = 26 * block;
+        let commit101 = 29 * block;
+        let (left, right) = bytes.split_at_mut(commit101);
+        right[..block].copy_from_slice(&left[commit100..commit100 + block]);
+        bytes[commit101 + 8..commit101 + 12].copy_from_slice(&101u32.to_be_bytes());
+
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        scanner.build_journal();
+        let inode = scanner.read_inode(11).unwrap();
+        let (_, segments, complete, note) = scanner
+            .journal_inode_segments(&inode)
+            .expect("older valid journal transaction");
+        assert!(complete);
+        assert_eq!(segments.len(), 1);
+        assert!(note.contains("transaction 100"), "note: {note}");
     }
 
     #[test]

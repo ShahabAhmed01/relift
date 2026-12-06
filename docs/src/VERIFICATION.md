@@ -6,7 +6,7 @@ This record separates local checks from product-release evidence. A successful s
 
 On Windows 11 x86_64, the updated working tree passed `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --all-targets --locked` with **509 tests**: 421 core,
+`cargo test --workspace --all-targets --locked` with **513 tests**: 425 core,
 25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 18 benchmark.
 `npm run check` completed with zero errors/warnings and `npm run build` produced
 the production frontend. `npm audit --audit-level=low` reported zero known
@@ -45,8 +45,12 @@ Follow-up regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF
 validation, and hostile XFS geometry multiplication overflow. An OS-shaped ext4
 fixture now clears the live inode's size and extent tree: journal-enabled
 recovery restores the historical size and exact bytes, while journal-disabled
-and legacy metadata-only cases skip without creating verified empty outputs.
-A separate FAT regression preserves authoritative zero-length recovery.
+and legacy metadata-only cases skip without creating verified empty outputs or
+dry-run side effects. Journal regressions reject stale generations and retained-
+size mismatches and fall back from a malformed newer transaction to an older
+valid copy. Indirect tests distinguish sparse null pointers from invalid blocks.
+Separate FAT and live-ext4 regressions preserve authoritative zero-length plans
+and recovery.
 
 A fresh `relift-benchmark full --seeds 1` run generated nine byte-built images
 with 33 ground-truth records. Relift produced 30 SHA-256-exact recoveries, one

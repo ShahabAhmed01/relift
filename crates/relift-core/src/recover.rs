@@ -854,7 +854,7 @@ mod tests {
     use super::*;
     use crate::candidate::{Confidence, RecoveryMethod};
     use crate::fs::CandidateSink;
-    use crate::session::{load_candidates, Session, SessionOptions};
+    use crate::session::{load_candidates, Session, SessionOptions, SESSION_FILE};
     use crate::source::{FileSource, SourceIdentity, SourceKind, SyntheticVolumeSource};
     use std::fs;
 
@@ -979,7 +979,12 @@ mod tests {
 
         for dry_run in [true, false] {
             let dest = base.join(if dry_run { "dry-out" } else { "out" });
-            fs::create_dir_all(&dest).unwrap();
+            let header_before = fs::read(session.join(SESSION_FILE)).unwrap();
+            if dry_run {
+                assert!(!dest.exists());
+            } else {
+                fs::create_dir_all(&dest).unwrap();
+            }
             let mut options = RecoverOptions::new(&dest);
             options.dry_run = dry_run;
             let mut progress = |_p: RecoveryProgress| {};
@@ -997,45 +1002,69 @@ mod tests {
             assert!(record.output_path.is_none());
             assert!(record.sha256.is_none());
             assert!(!record.verified);
-            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+            if dry_run {
+                assert!(!dest.exists());
+                assert!(!session.join(RECOVERED_FILE).exists());
+                assert_eq!(fs::read(session.join(SESSION_FILE)).unwrap(), header_before);
+            } else {
+                assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+            }
         }
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn authoritative_zero_length_file_is_recovered_as_empty() {
-        let mut candidate = Candidate::new(
-            "empty.txt",
-            0,
-            "txt",
-            DataLocation::resident(Vec::new()),
-            RecoveryMethod::FatDirectory,
-            Confidence::verified(98, "zero-length directory entry"),
-            "fat32",
-        );
-        candidate.state = EntryState::Deleted;
-        candidate.complete = true;
-        let (base, session) = setup_with_candidate(candidate);
-        let image = base.join("src.img");
-        let src = open_test_source(&image);
-        let mut header = load_header(&session).unwrap();
-        header.source = src.identity();
-        save_header_to(&session, &header).unwrap();
-        let dest = base.join("out");
-        fs::create_dir_all(&dest).unwrap();
-        let options = RecoverOptions::new(&dest);
-        let mut progress = |_p: RecoveryProgress| {};
-        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
-        assert_eq!(summary.attempted, 1);
-        assert_eq!(summary.succeeded, 1);
-        assert_eq!(summary.skipped, 0);
-        assert_eq!(summary.results[0].status, RecoveryStatus::Recovered);
-        assert!(summary.results[0].verified);
-        assert_eq!(
-            fs::read(summary.results[0].output_path.as_ref().unwrap()).unwrap(),
-            b""
-        );
-        let _ = fs::remove_dir_all(&base);
+    fn authoritative_zero_length_files_are_planned_and_recovered() {
+        for (method, state, filesystem) in [
+            (RecoveryMethod::FatDirectory, EntryState::Deleted, "fat32"),
+            (RecoveryMethod::ExtInode, EntryState::Live, "ext4"),
+        ] {
+            let mut candidate = Candidate::new(
+                "empty.txt",
+                0,
+                "txt",
+                DataLocation::resident(Vec::new()),
+                method,
+                Confidence::verified(98, "authoritative zero-length metadata"),
+                filesystem,
+            );
+            candidate.state = state;
+            candidate.complete = true;
+            let (base, session) = setup_with_candidate(candidate);
+            let image = base.join("src.img");
+            let src = open_test_source(&image);
+            let mut header = load_header(&session).unwrap();
+            header.source = src.identity();
+            save_header_to(&session, &header).unwrap();
+
+            for dry_run in [true, false] {
+                let dest = base.join(if dry_run { "dry-out" } else { "out" });
+                if !dry_run {
+                    fs::create_dir_all(&dest).unwrap();
+                }
+                let mut options = RecoverOptions::new(&dest);
+                options.dry_run = dry_run;
+                let mut progress = |_p: RecoveryProgress| {};
+                let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+                assert_eq!(summary.attempted, 1);
+                assert_eq!(summary.skipped, 0);
+                assert_eq!(summary.bytes_planned, 0);
+                let record = &summary.results[0];
+                if dry_run {
+                    assert_eq!(summary.succeeded, 0);
+                    assert_eq!(record.status, RecoveryStatus::Planned);
+                    assert!(!record.verified);
+                    assert!(!dest.exists());
+                    assert!(!session.join(RECOVERED_FILE).exists());
+                } else {
+                    assert_eq!(summary.succeeded, 1);
+                    assert_eq!(record.status, RecoveryStatus::Recovered);
+                    assert!(record.verified);
+                    assert_eq!(fs::read(record.output_path.as_ref().unwrap()).unwrap(), b"");
+                }
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 
     /// A source that flips a shared cancel flag once reads pass a threshold,
