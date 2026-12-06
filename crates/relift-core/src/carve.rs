@@ -290,6 +290,7 @@ const MAX_JXR: u64 = 512 * 1024 * 1024;
 const MAX_FLIF: u64 = 512 * 1024 * 1024;
 const MAX_IFF: u64 = 1024 * 1024 * 1024;
 const MAX_SGI: u64 = 1024 * 1024 * 1024;
+const MAX_SGI_TABLE: u64 = 1024 * 1024;
 // ===== 2026-12 expansion: documents =====
 const MAX_EPUB: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ODF: u64 = 2 * 1024 * 1024 * 1024;
@@ -9441,13 +9442,119 @@ fn validate_iff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     Some(Validated::new(end - start, 90).note("IFF/AIFF FORM container validated"))
 }
 
+fn validate_sgi_rle_row(data: &[u8], bpc: u8, xsize: u64) -> bool {
+    let unit = bpc as usize;
+    let mut cursor = 0usize;
+    let mut pixels = 0u64;
+    while cursor < data.len() {
+        let (control, control_bytes) = if bpc == 1 {
+            (data[cursor] as u16, 1usize)
+        } else {
+            if cursor + 2 > data.len() {
+                return false;
+            }
+            (u16_be(data, cursor).unwrap_or(0), 2usize)
+        };
+        cursor += control_bytes;
+        let count = (control & 0x7f) as u64;
+        if count == 0 {
+            return pixels == xsize && cursor == data.len();
+        }
+        pixels += count;
+        if pixels > xsize {
+            return false;
+        }
+        let payload = if control & 0x80 != 0 {
+            count as usize * unit
+        } else {
+            unit
+        };
+        if payload > data.len() - cursor {
+            return false;
+        }
+        cursor += payload;
+    }
+    false
+}
+
 fn validate_sgi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    // SGI RGB: magic 0x01DA.
-    let h = read_bounded(src, start, 2, limit)?;
-    if h != [0x01, 0xDA] {
+    // SGI RGB: 512-byte header, big-endian geometry, then verbatim pixels or
+    // start/length tables for RLE scanlines. Magic alone is not enough.
+    let h = read_bounded(src, start, 512, limit)?;
+    if h[0..2] != [0x01, 0xDA] || !matches!(h[2], 0 | 1) || !matches!(h[3], 1 | 2) {
         return None;
     }
-    Some(Validated::new(512, 88).note("SGI image magic validated"))
+    let storage = h[2];
+    let bpc = h[3];
+    let dimension = u16_be(&h, 4)? as u64;
+    let xsize = u16_be(&h, 6)? as u64;
+    let ysize = u16_be(&h, 8)? as u64;
+    let zsize = u16_be(&h, 10)? as u64;
+    let pixmin = u32_be(&h, 12)? as u64;
+    let pixmax = u32_be(&h, 16)? as u64;
+    let colormap = u32_be(&h, 104)?;
+    if !matches!(dimension, 1..=3)
+        || xsize == 0
+        || ysize == 0
+        || zsize == 0
+        || (dimension == 1 && (ysize != 1 || zsize != 1))
+        || (dimension == 2 && zsize != 1)
+        || pixmin > pixmax
+        || pixmax > if bpc == 1 { 255 } else { 65_535 }
+        || colormap > 3
+        || (matches!(colormap, 1 | 2) && zsize != 1)
+        || h[20..24].iter().any(|byte| *byte != 0)
+        || h[108..512].iter().any(|byte| *byte != 0)
+    {
+        return None;
+    }
+    let available = limit.checked_sub(start)?;
+    if storage == 0 {
+        let length = xsize
+            .checked_mul(ysize)?
+            .checked_mul(zsize)?
+            .checked_mul(bpc as u64)?
+            .checked_add(512)?;
+        if length > MAX_SGI || length > available {
+            return None;
+        }
+        return Some(
+            Validated::new(length, 94)
+                .note("SGI header and complete verbatim pixel data validated"),
+        );
+    }
+
+    let table_bytes = ysize.checked_mul(zsize)?.checked_mul(4)?;
+    if table_bytes > MAX_SGI_TABLE {
+        return None;
+    }
+    let data_offset = table_bytes.checked_mul(2)?.checked_add(512)?;
+    if data_offset > available || data_offset > MAX_SGI {
+        return None;
+    }
+    let table_start = start.checked_add(512)?;
+    let lengths_start = table_start.checked_add(table_bytes)?;
+    let starts = read_bounded(src, table_start, table_bytes, limit)?;
+    let lengths = read_bounded(src, lengths_start, table_bytes, limit)?;
+    let mut max_end = data_offset;
+    for row in 0..(table_bytes / 4) as usize {
+        let offset = u32_be(&starts, row * 4)? as u64;
+        let length = u32_be(&lengths, row * 4)? as u64;
+        if offset < data_offset || length == 0 {
+            return None;
+        }
+        let end = offset.checked_add(length)?;
+        if end > available || end > MAX_SGI {
+            return None;
+        }
+        let row_start = start.checked_add(offset)?;
+        let row_data = read_bounded(src, row_start, length, limit)?;
+        if !validate_sgi_rle_row(&row_data, bpc, xsize) {
+            return None;
+        }
+        max_end = max_end.max(end);
+    }
+    Some(Validated::new(max_end, 94).note("SGI header, RLE tables, and every scanline validated"))
 }
 
 // ===== 2026-12 expansion: document validators =====
@@ -11245,6 +11352,53 @@ mod tests {
         assert!(validate_cdr(&src, 0, 12).is_none());
         let src = crate::source::BufferSource::new(b"\x00\x00\x00\x00\xFF\xFF\xFF\xFF".to_vec());
         assert!(validate_cdr(&src, 0, 8).is_none());
+    }
+
+    #[test]
+    fn sgi_requires_complete_geometry_and_scanlines() {
+        fn header(storage: u8, bpc: u8, dimension: u16, x: u16, y: u16, z: u16) -> Vec<u8> {
+            let mut bytes = vec![0u8; 512];
+            bytes[0..2].copy_from_slice(&[0x01, 0xDA]);
+            bytes[2] = storage;
+            bytes[3] = bpc;
+            bytes[4..6].copy_from_slice(&dimension.to_be_bytes());
+            bytes[6..8].copy_from_slice(&x.to_be_bytes());
+            bytes[8..10].copy_from_slice(&y.to_be_bytes());
+            bytes[10..12].copy_from_slice(&z.to_be_bytes());
+            let max: u32 = if bpc == 1 { 255 } else { 65_535 };
+            bytes[16..20].copy_from_slice(&max.to_be_bytes());
+            bytes
+        }
+
+        let mut verbatim = header(0, 1, 3, 2, 2, 3);
+        verbatim.extend((0..12).collect::<Vec<u8>>());
+        let src = crate::source::BufferSource::new(verbatim.clone());
+        let valid = validate_sgi(&src, 0, verbatim.len() as u64).expect("verbatim SGI");
+        assert_eq!(valid.length, verbatim.len() as u64);
+        let src = crate::source::BufferSource::new(verbatim[..verbatim.len() - 1].to_vec());
+        assert!(validate_sgi(&src, 0, (verbatim.len() - 1) as u64).is_none());
+        let mut reserved = verbatim.clone();
+        reserved[108] = 1;
+        let src = crate::source::BufferSource::new(reserved);
+        assert!(validate_sgi(&src, 0, verbatim.len() as u64).is_none());
+
+        let mut rle = header(1, 1, 2, 3, 1, 1);
+        rle.extend_from_slice(&520u32.to_be_bytes());
+        rle.extend_from_slice(&3u32.to_be_bytes());
+        rle.extend_from_slice(&[3, 0xAA, 0]);
+        let src = crate::source::BufferSource::new(rle.clone());
+        let valid = validate_sgi(&src, 0, rle.len() as u64).expect("RLE SGI");
+        assert_eq!(valid.length, rle.len() as u64);
+        rle[520] = 4; // Expands beyond the declared three-pixel scanline.
+        let src = crate::source::BufferSource::new(rle.clone());
+        assert!(validate_sgi(&src, 0, rle.len() as u64).is_none());
+
+        let mut rle16 = header(1, 2, 2, 2, 1, 1);
+        rle16.extend_from_slice(&520u32.to_be_bytes());
+        rle16.extend_from_slice(&8u32.to_be_bytes());
+        rle16.extend_from_slice(&[0, 0x82, 1, 2, 3, 4, 0, 0]);
+        let src = crate::source::BufferSource::new(rle16.clone());
+        assert!(validate_sgi(&src, 0, rle16.len() as u64).is_some());
     }
 
     #[test]

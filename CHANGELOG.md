@@ -188,7 +188,9 @@ Notable changes to Relift are recorded here.
   discovery preserves extension case on case-sensitive hosts, and ReFS rejects
   oversized block-size shifts. Forced small-volume FAT32 layouts are recognized
   from BPB structure, CDR carving requires a valid CorelDRAW RIFF form and
-  declared length, and XFS geometry uses checked multiplication. PhotoRec is
+  declared length, SGI carving checks complete geometry plus verbatim or
+  per-scanline RLE payloads instead of its two-byte magic alone, and XFS geometry
+  uses checked multiplication. PhotoRec is
   invoked with one canonical scripted command string. Deleted ext inodes whose
   size and extent tree were cleared now restore both from a usable jbd2 copy;
   without that evidence they are skipped as metadata-only instead of producing

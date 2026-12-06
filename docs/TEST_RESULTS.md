@@ -6,7 +6,7 @@ Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64)
 
 | Crate | Target | Result | Count |
 |-------|--------|--------|-------|
-| relift-core | lib tests, including end-to-end fixtures | PASS | 425 |
+| relift-core | lib tests, including end-to-end fixtures | PASS | 426 |
 | relift-cli | lib unit tests | PASS | 25 |
 | relift-cli | contract integration | PASS | 18 |
 | relift-cli | MCP stdio integration | PASS | 3 |
@@ -14,7 +14,7 @@ Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64)
 | relift-testkit | lib unit tests | PASS | 6 |
 | relift-benchmark | lib unit tests | PASS | 19 |
 
-**Total: 514 tests passed, 0 failed, 0 ignored.** Formatting and
+**Total: 515 tests passed, 0 failed, 0 ignored.** Formatting and
 `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
 `npm run check` completed with zero diagnostics and `npm run build` passed.
 `npm audit --audit-level=low` found zero vulnerabilities. `cargo deny check`
@@ -35,7 +35,8 @@ independent scoring behavior. Platform-specific CI fixes
 for Linux directory sync, macOS `dev_t`, nightly fuzzing, and coverage installation
 are included in this tree and await verification on their real runners. Additional
 regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF validation,
-XFS geometry overflow, and ext4 deletion with cleared size/extents. The ext4
+SGI verbatim/RLE geometry and scanlines, XFS geometry overflow, and ext4 deletion
+with cleared size/extents. The ext4
 cases prove journal-based size/content restoration, generation and retained-size
 identity checks, malformed-newer-transaction fallback, indirect null/invalid
 pointer handling, metadata-only skipping without dry-run side effects, legacy-
