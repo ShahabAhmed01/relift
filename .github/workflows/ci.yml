@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      fuzz_seed:
+        description: "Optional libFuzzer seed for reproducing a prior sequence"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -162,10 +167,28 @@ jobs:
         run: cargo install cargo-fuzz --locked
       - name: Fuzz the signature carver
         working-directory: fuzz
-        run: cargo +nightly fuzz run fuzz_carver -- -max_total_time=60
+        env:
+          FUZZ_SEED: ${{ inputs.fuzz_seed }}
+        run: |
+          args=()
+          if [[ -n "$FUZZ_SEED" ]]; then args+=("-seed=$FUZZ_SEED"); fi
+          cargo +nightly fuzz run fuzz_carver -- "${args[@]}" -max_total_time=60 -timeout=10
       - name: Fuzz filesystem probes
         working-directory: fuzz
-        run: cargo +nightly fuzz run fuzz_filesystem -- -max_total_time=60
+        env:
+          FUZZ_SEED: ${{ inputs.fuzz_seed }}
+        run: |
+          args=()
+          if [[ -n "$FUZZ_SEED" ]]; then args+=("-seed=$FUZZ_SEED"); fi
+          cargo +nightly fuzz run fuzz_filesystem -- "${args[@]}" -max_total_time=60 -timeout=10
+      - name: Upload fuzz failure artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 30
 
   coverage:
     name: Code coverage
