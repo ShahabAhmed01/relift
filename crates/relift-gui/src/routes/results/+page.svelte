@@ -57,6 +57,7 @@
     session_dir: string;
     source_path: string;
     source_kind: string;
+    status?: string;
   }
 
   interface RecoverySummary {
@@ -152,6 +153,9 @@
   // Set once the user has explicitly confirmed touching the raw source device
   // in this page; required by the backend for preview and recovery.
   let rawConfirmed = $state(false);
+  let sessionStatus = $state('');
+  let reportFormat = $state<'html' | 'json' | 'csv' | 'dfxml'>('html');
+  let exportingReport = $state(false);
 
   // File type categories
   const typeCategories = [
@@ -422,6 +426,54 @@
     return rawConfirmed;
   }
 
+  async function resumeInterruptedScan() {
+    try {
+      const session = sessionInfo();
+      if (!(await ensureRawConfirmed())) return;
+      sessionStorage.setItem('relift_scan_request', JSON.stringify({
+        source: session.source_path,
+        session_dir: session.session_dir,
+        include_live: false,
+        carve: false,
+        volume_indices: [],
+        max_candidates: 1000000,
+        carve_formats: null,
+        allow_raw_device: rawConfirmed,
+        resume: true
+      }));
+      sessionStorage.removeItem('relift_session');
+      goto('/scan');
+    } catch (e) {
+      alert(`Could not resume the scan: ${e}`);
+    }
+  }
+
+  async function exportReport() {
+    if (exportingReport) return;
+    exportingReport = true;
+    try {
+      const session = sessionInfo();
+      const directory = await invoke<string>('select_directory');
+      if (!directory) return;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const out = `${directory.replace(/[\\/]+$/, '')}/relift-report-${stamp}.${reportFormat}`;
+      const report = await invoke<{ path: string; candidates_listed: number; truncated: boolean }>('export_report_cmd', {
+        request: {
+          session_dir: session.session_dir,
+          out,
+          format: reportFormat,
+          limit: 0
+        }
+      });
+      alert(`Report exported to ${report.path}\n${report.candidates_listed} candidate(s) included.`);
+    } catch (e) {
+      console.error('Report export failed:', e);
+      alert(`Report export failed: ${e}`);
+    } finally {
+      exportingReport = false;
+    }
+  }
+
   async function previewFile(candidate: Candidate) {
     previewCandidate = candidate;
     previewData = null;
@@ -557,6 +609,11 @@
   }
 
   onMount(() => {
+    try {
+      sessionStatus = sessionInfo().status || '';
+    } catch {
+      sessionStatus = '';
+    }
     void loadCandidates();
     return () => {
       if (queryTimer) clearTimeout(queryTimer);
@@ -580,7 +637,23 @@
         </p>
       </div>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex items-center gap-2 flex-wrap justify-end">
+      {#if ['cancelled', 'failed', 'scanning'].includes(sessionStatus)}
+        <button class="btn-secondary text-xs" onclick={resumeInterruptedScan}>
+          <RotateCcw class="w-4 h-4" /> Resume scan
+        </button>
+      {/if}
+      <label class="sr-only" for="report-format">Report format</label>
+      <select id="report-format" bind:value={reportFormat} class="input text-xs w-24" disabled={exportingReport}>
+        <option value="html">HTML</option>
+        <option value="json">JSON</option>
+        <option value="csv">CSV</option>
+        <option value="dfxml">DFXML</option>
+      </select>
+      <button class="btn-ghost text-xs" onclick={exportReport} disabled={exportingReport}>
+        {#if exportingReport}<Loader2 class="animate-spin w-4 h-4" />{:else}<Download class="w-4 h-4" />{/if}
+        Export report
+      </button>
       <span class="text-xs text-text-muted monospace">
         {totalSelected} selected · {formatBytes(totalSelectedSize)}
       </span>

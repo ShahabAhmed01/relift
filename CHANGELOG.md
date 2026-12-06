@@ -6,6 +6,23 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Portable recovery lists**: `relift list --selection-out FILE` exports the
+  full filtered selection, and `relift recover --selection-file FILE` imports
+  it. Imports are size-bounded and revalidate session ID, source identity,
+  candidate existence, and per-file metadata; duplicate, stale, and wrong-source
+  lists are refused. This supports editable/reviewable selection workflows
+  without making a JSON file a recovery-safety bypass.
+- **GUI continuity and reporting**: cancelled, failed, or crashed scans can now
+  resume from the shared durable volume checkpoint without leaving the desktop
+  app. The results screen exports JSON, CSV, HTML, and DFXML reports through the
+  same streaming, destination-validated engine as the CLI.
+- **Stronger boot-sector diagnostics**: `fs-check` now validates all three FAT32
+  FSInfo signatures at primary and backup locations, honors the BPB backup-boot
+  sector, verifies exFAT main/backup 12-sector boot-region checksums, resolves
+  NTFS `$MFTMirr` using actual cluster geometry, and checks its update-sequence
+  fixup. GUI boot-sector checks now use the correct command envelope and enforce
+  raw-device confirmation and strict volume/range selection.
+
 - **S-tier evidence platform**: Windows artifact parsing (EVTX, `.lnk`,
   `$Recycle.Bin $I`, `$UsnJrnl`, prefetch, Amcache, registry hive headers),
   YARA DFIR scanning, a bounded file-preview engine (image thumbnails, text,
@@ -105,7 +122,10 @@ Notable changes to Relift are recorded here.
   exFAT primary + backup boot region (sector 12), and NTFS `$MFTMirr` (from
   the boot sector's declared LCN). Supports `--volume INDEX` for partitioned
   sources and `--offset`/`--length` for manual volumes. JSON output supported.
-  Nothing is ever written to media.
+  Nothing is ever written to media. FAT32 FSInfo validation covers lead,
+  structure, and trail signatures; exFAT validation covers the complete boot
+  region checksum; NTFS mirror addressing uses bytes-per-sector ×
+  sectors-per-cluster rather than assuming 512-byte clusters.
 
 ### Added (lost-partition deep scan)
 
@@ -154,6 +174,9 @@ Notable changes to Relift are recorded here.
 
 ### Fixed
 
+- Report and recovery-list source safety checks now reopen E01 and virtual-disk
+  sources through the container-aware decoder instead of treating every source
+  as a raw file. A fixed-VHD regression verifies the decoded media identity.
 - GUI: scan, recovery, and imaging now run on `spawn_blocking` so the async
   command path is not blocked by disk I/O; a second concurrent scan/recovery
   is rejected instead of silently replacing its cancel flag; the cancel slot

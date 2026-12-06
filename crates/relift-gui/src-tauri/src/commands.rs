@@ -47,6 +47,9 @@ pub struct ScanOptionsDto {
     /// are refused without it.
     #[serde(default)]
     pub allow_raw_device: bool,
+    /// Continue an interrupted session from its durable volume checkpoint.
+    #[serde(default)]
+    pub resume: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -74,6 +77,10 @@ pub struct ImageOptionsDto {
     pub source: String,
     pub dest: String,
     pub verify: bool,
+    /// Physical-device imaging requires the same explicit confirmation as
+    /// scanning, previewing, and recovery.
+    #[serde(default)]
+    pub allow_raw_device: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -104,6 +111,19 @@ pub struct FsCheckRequestDto {
     pub length: Option<String>,
     #[serde(default)]
     pub volume: Option<u32>,
+    /// Must be set by the user after confirming a physical source device.
+    #[serde(default)]
+    pub allow_raw_device: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportRequestDto {
+    pub session_dir: String,
+    pub out: String,
+    pub format: String,
+    /// Maximum candidates in the report; zero exports the complete stream.
+    #[serde(default)]
+    pub limit: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -409,6 +429,7 @@ pub async fn scan_cmd(
     .map_err(|e| format!("unsafe session directory: {e}"))?;
 
     let mut request = ScanRequest::new(&options.session_dir);
+    request.resume = options.resume;
     request.include_live = options.include_live;
     request.carve = options.carve;
     request.volume_indices = options.volume_indices;
@@ -713,6 +734,7 @@ pub async fn create_image_cmd(
     options: ImageOptionsDto,
 ) -> Result<serde_json::Value, String> {
     let src = open_source(&options.source).map_err(|e| format!("could not open source: {}", e))?;
+    ensure_raw_device_confirmed(&src.identity(), options.allow_raw_device)?;
     let dest = std::path::PathBuf::from(&options.dest);
 
     let app_handle = app.clone();
@@ -758,35 +780,118 @@ pub async fn create_image_cmd(
     }))
 }
 
+fn parse_fs_check_number(value: &str, field: &str) -> Result<u64, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(format!("fs-check {field} cannot be empty"));
+    }
+    let parsed = if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        value.parse::<u64>()
+    };
+    parsed.map_err(|_| {
+        format!("invalid fs-check {field} {value:?}; expected a decimal or 0x-prefixed byte value")
+    })
+}
+
+fn resolve_fs_check_volume(
+    src: &dyn ReadOnlySource,
+    options: &FsCheckRequestDto,
+) -> Result<VolumeRef, String> {
+    let has_offset = options.offset.is_some();
+    let has_length = options.length.is_some();
+    if options.volume.is_some() && (has_offset || has_length) {
+        return Err("fs-check --volume cannot be combined with a manual offset or length".into());
+    }
+    if let Some(index) = options.volume {
+        let table = relift_core::partitions::read_partition_table(src)
+            .map_err(|e| format!("could not read partition table: {e}"))?;
+        let volume = table
+            .volumes
+            .iter()
+            .find(|volume| volume.index == index)
+            .ok_or_else(|| format!("fs-check volume {index} does not exist"))?;
+        return Ok(VolumeRef::new(volume.offset, volume.length));
+    }
+    if has_offset != has_length {
+        return Err("fs-check manual offset and length must be supplied together".into());
+    }
+    if !has_offset {
+        return Ok(VolumeRef::new(0, src.len()));
+    }
+
+    let offset = parse_fs_check_number(options.offset.as_deref().unwrap_or_default(), "offset")?;
+    let length = parse_fs_check_number(options.length.as_deref().unwrap_or_default(), "length")?;
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| "fs-check volume range overflows the source offset space".to_string())?;
+    if length < 512 {
+        return Err("fs-check volume length must be at least 512 bytes".into());
+    }
+    if offset >= src.len() || end > src.len() {
+        return Err(format!(
+            "fs-check volume range {offset:#x}..{end:#x} lies outside the {}-byte source",
+            src.len()
+        ));
+    }
+    Ok(VolumeRef::new(offset, length))
+}
+
 #[tauri::command]
-pub async fn fs_check_cmd(
-    options: FsCheckRequestDto,
-) -> Result<FsCheckDto, String> {
-    let src = open_source(&options.source)
-        .map_err(|e| format!("could not open source: {}", e))?;
+pub async fn fs_check_cmd(options: FsCheckRequestDto) -> Result<FsCheckDto, String> {
+    let src = open_source(&options.source).map_err(|e| format!("could not open source: {}", e))?;
+    ensure_raw_device_confirmed(&src.identity(), options.allow_raw_device)?;
+    let volume = resolve_fs_check_volume(src.as_ref(), &options)?;
 
-    let volume = VolumeRef::new(
-        options.offset.as_deref().and_then(|o| o.parse::<u64>().ok()).unwrap_or(0),
-        options.length.as_deref().and_then(|o| o.parse::<u64>().ok()).unwrap_or(0),
-    );
-
-    let report = check_volume(src.as_ref(), &volume)
-        .map_err(|e| format!("fs-check failed: {e}"))?;
+    let report =
+        check_volume(src.as_ref(), &volume).map_err(|e| format!("fs-check failed: {e}"))?;
 
     Ok(FsCheckDto {
         kind: report.kind,
         volume_offset: report.volume_offset,
         volume_length: report.volume_length,
-        copies: report.copies.into_iter().map(|c| FsckCopyDto {
-            offset: c.offset,
-            label: c.label,
-            intact: c.intact,
-            failure: c.failure,
-            summary: c.summary,
-        }).collect(),
+        copies: report
+            .copies
+            .into_iter()
+            .map(|c| FsckCopyDto {
+                offset: c.offset,
+                label: c.label,
+                intact: c.intact,
+                failure: c.failure,
+                summary: c.summary,
+            })
+            .collect(),
         verdict: report.verdict,
         any_intact: report.any_intact,
     })
+}
+
+#[tauri::command]
+pub async fn export_report_cmd(
+    request: ReportRequestDto,
+) -> Result<relift_core::report::ReportInfo, String> {
+    tokio::task::spawn_blocking(move || {
+        let format =
+            relift_core::report::ReportFormat::parse(&request.format).ok_or_else(|| {
+                format!(
+                    "unsupported report format {:?}; use json, csv, html, or dfxml",
+                    request.format
+                )
+            })?;
+        relift_core::report::write_report(
+            std::path::Path::new(&request.session_dir),
+            format,
+            std::path::Path::new(&request.out),
+            request.limit,
+        )
+        .map_err(|e| format!("could not export report: {e}"))
+    })
+    .await
+    .map_err(|e| format!("report export task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -816,9 +921,10 @@ pub async fn get_sessions_dir() -> Result<String, String> {
 mod dto_contract_tests {
     use super::{
         candidate_preview_with_source, claim_cancel_slot, ensure_raw_device_confirmed,
-        release_cancel_slot, request_cancellation, source_kind_str, validate_recovery_destination,
-        CancelOperationGuard, CandidatePageRequestDto, CandidatePreviewRequestDto,
-        CandidateSelectionSummaryRequestDto, DeviceInfoDto, RecoverOptionsDto, ScanOptionsDto,
+        release_cancel_slot, request_cancellation, resolve_fs_check_volume, source_kind_str,
+        validate_recovery_destination, CancelOperationGuard, CandidatePageRequestDto,
+        CandidatePreviewRequestDto, CandidateSelectionSummaryRequestDto, DeviceInfoDto,
+        FsCheckRequestDto, ImageOptionsDto, RecoverOptionsDto, ReportRequestDto, ScanOptionsDto,
     };
     use relift_core::source::{BufferSource, FileSource, SourceIdentity, SourceKind};
     use std::fs;
@@ -994,6 +1100,18 @@ mod dto_contract_tests {
         }))
         .unwrap();
         assert!(!options.allow_raw_device);
+        assert!(!options.resume);
+    }
+
+    #[test]
+    fn report_request_defaults_to_a_complete_export() {
+        let request: ReportRequestDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "session",
+            "out": "report.html",
+            "format": "html"
+        }))
+        .unwrap();
+        assert_eq!(request.limit, 0);
     }
 
     #[test]
@@ -1073,5 +1191,78 @@ mod dto_contract_tests {
         .is_err());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn empty_fs_check_request() -> FsCheckRequestDto {
+        FsCheckRequestDto {
+            source: String::new(),
+            offset: None,
+            length: None,
+            volume: None,
+            allow_raw_device: false,
+        }
+    }
+
+    #[test]
+    fn fs_check_and_image_requests_default_raw_confirmation_to_off() {
+        let check: FsCheckRequestDto = serde_json::from_value(serde_json::json!({
+            "source": "image.dd"
+        }))
+        .unwrap();
+        assert!(!check.allow_raw_device);
+
+        let image: ImageOptionsDto = serde_json::from_value(serde_json::json!({
+            "source": "image.dd",
+            "dest": "copy.dd",
+            "verify": true
+        }))
+        .unwrap();
+        assert!(!image.allow_raw_device);
+    }
+
+    #[test]
+    fn fs_check_volume_resolution_rejects_invalid_or_ambiguous_ranges() {
+        let src = BufferSource::new(vec![0u8; 4096]);
+        let mut request = empty_fs_check_request();
+        assert_eq!(
+            resolve_fs_check_volume(&src, &request).unwrap().length,
+            4096
+        );
+
+        request.offset = Some("0x200".into());
+        request.length = Some("512".into());
+        let volume = resolve_fs_check_volume(&src, &request).unwrap();
+        assert_eq!((volume.offset, volume.length), (512, 512));
+
+        request.offset = Some("not-a-number".into());
+        assert!(resolve_fs_check_volume(&src, &request).is_err());
+        request.offset = Some("512".into());
+        request.length = None;
+        assert!(resolve_fs_check_volume(&src, &request).is_err());
+        request.length = Some("0".into());
+        assert!(resolve_fs_check_volume(&src, &request).is_err());
+        request.length = Some(u64::MAX.to_string());
+        assert!(resolve_fs_check_volume(&src, &request).is_err());
+        request.length = Some("4096".into());
+        assert!(resolve_fs_check_volume(&src, &request).is_err());
+        request.volume = Some(0);
+        assert!(resolve_fs_check_volume(&src, &request).is_err());
+    }
+
+    #[test]
+    fn fs_check_volume_selector_uses_the_partition_table() {
+        let mut bytes = vec![0u8; 4096];
+        bytes[510] = 0x55;
+        bytes[511] = 0xAA;
+        bytes[446 + 4] = 0x0C;
+        bytes[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[446 + 12..446 + 16].copy_from_slice(&1u32.to_le_bytes());
+        let src = BufferSource::new(bytes);
+        let mut request = empty_fs_check_request();
+        request.volume = Some(0);
+        let volume = resolve_fs_check_volume(&src, &request).unwrap();
+        assert_eq!((volume.offset, volume.length), (512, 512));
+        request.volume = Some(99);
+        assert!(resolve_fs_check_volume(&src, &request).is_err());
     }
 }

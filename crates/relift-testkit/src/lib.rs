@@ -388,11 +388,13 @@ fn write_boot(bytes: &mut [u8]) {
     bytes[fsinfo + 492..fsinfo + 496].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     bytes[fsinfo + 508..fsinfo + 512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
 
-    // Backup boot sector at sector 6 and backup FSInfo at sector 7.
+    // Backup boot sector at sector 6 and a complete, valid backup FSInfo at
+    // sector 7. Keeping all three signatures makes the fixture useful for
+    // detecting validators that accidentally check reserved bytes instead.
     let boot = bytes[..512].to_vec();
+    let primary_fsinfo = bytes[512..1024].to_vec();
     bytes[6 * 512..7 * 512].copy_from_slice(&boot);
-    bytes[7 * 512 + 484..7 * 512 + 488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
-    bytes[7 * 512 + 508..7 * 512 + 512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+    bytes[7 * 512..8 * 512].copy_from_slice(&primary_fsinfo);
 }
 
 fn dirent(name: &[u8; 11], attr: u8, cluster: u32, size: u32) -> [u8; 32] {
@@ -895,7 +897,12 @@ fn write_exfat_boot(bytes: &mut [u8]) {
 
     let mut checksum = 0u32;
     for i in 0..11 {
-        for b in &bytes[i * 512..(i + 1) * 512] {
+        for (offset, b) in bytes[i * 512..(i + 1) * 512].iter().enumerate() {
+            let index = i * 512 + offset;
+            // VolumeFlags and PercentInUse are excluded by the exFAT spec.
+            if matches!(index, 106 | 107 | 112) {
+                continue;
+            }
             checksum = checksum.rotate_right(1).wrapping_add(*b as u32);
         }
     }

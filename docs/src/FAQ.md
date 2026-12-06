@@ -14,8 +14,10 @@ The main workflows are documented in [`CLI.md`](CLI.md).
 FAT12/16/32, exFAT, NTFS, and ext2/3/4 have deterministic synthetic fixture
 coverage, as does HFS+ catalog-slack recovery. Btrfs has deterministic synthetic
 tree-layout parser fixtures but no extent/chunk mapping, so non-empty deleted
-content is not recoverable. APFS and XFS are probe-only. No real volume has been
-validated. See the [support matrix](support-matrix.md).
+content is not recoverable. APFS and XFS have experimental parser-tested partial
+deleted-file metadata recovery. ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF also
+have experimental parser fixtures. No real volume has been validated. See the
+[support matrix](support-matrix.md).
 
 ### What file types can it carve?
 
@@ -78,7 +80,8 @@ Relift cannot pause a running scan. If a scan is cancelled or the process
 crashes, `relift scan <source> --session <dir> --resume` continues it after
 revalidating the source. Completed volumes are skipped and the interrupted
 volume is rescanned from its start, so that volume's candidates are regenerated
-rather than duplicated. The GUI can stop a scan but does not expose resume.
+rather than duplicated. The GUI exposes **Resume scan** for cancelled, failed,
+or crashed sessions using the same checkpoints.
 
 ## Using Relift
 
@@ -145,8 +148,8 @@ behalf of someone else without confirming first.
 ### Is there a GUI?
 
 Yes. The desktop app uses Tauri 2 and Svelte 5. It covers source selection,
-scanning, result review, preview, and recovery. Imaging and report format
-selection are currently CLI-only. See [`GUI.md`](GUI.md).
+scanning, checkpoint resume, result review, preview, JSON/CSV/HTML/DFXML report
+export, and recovery. Imaging is currently CLI-only. See [`GUI.md`](GUI.md).
 
 ### Is there a TUI or self-update command?
 

@@ -140,6 +140,7 @@ relift list <SESSION> [OPTIONS]
 | `--filter <EXPR>` | Filter candidates (repeatable): `ext:jpg,png`, `format:pdf`, `name:IMG_`, `path:DCIM` |
 | `--min-confidence <LABEL>` | Hide candidates below this confidence (`verified`, `likely`, `partial`, `unverified`) |
 | `--limit <N>` | Maximum rows to print (0 means all) (default: 100) |
+| `--selection-out <FILE>` | Export every candidate matching the active filters as a recovery-selection JSON file, independent of `--limit`; existing files are never overwritten |
 | `--json` | Machine-readable JSON output |
 
 **Filter expressions:**
@@ -175,6 +176,10 @@ relift list ./session --filter 'ext:jpg,png' --min-confidence verified
 
 # JSON output
 relift list ./session --json
+
+# Export the filtered selection for review or later recovery
+relift list ./session --filter 'ext:jpg,png' --min-confidence likely \
+  --selection-out ./photos-selection.json
 ```
 
 ### `relift recover`
@@ -200,6 +205,7 @@ relift recover <SESSION> --dest <DIR> [OPTIONS]
 | `--verify` | Re-read each output file, overriding a config setting that disables verification |
 | `--min-confidence <LABEL>` | Skip candidates below this confidence (`verified`, `likely`, `partial`, `unverified`) |
 | `--id <N>` | Recover only these candidate IDs (repeatable) |
+| `--selection-file <FILE>` | Recover IDs from `list --selection-out`; revalidates session ID, source identity, and every candidate's metadata. Conflicts with `--id` |
 | `--json` | Machine-readable JSON output |
 
 **Examples:**
@@ -213,6 +219,10 @@ relift recover ./session --dest /mnt/recovery --filter 'ext:jpg' --min-confidenc
 
 # Recover specific IDs only
 relift recover ./session --dest /mnt/recovery --id 123 --id 456
+
+# Revalidate and recover a previously exported selection
+relift recover ./session --dest /mnt/recovery \
+  --selection-file ./photos-selection.json --dry-run
 
 # Without post-write hash verification
 relift recover ./session --dest /mnt/recovery --no-verify
@@ -436,9 +446,11 @@ Inspect every documented redundant boot-sector / superblock copy read-only and
 report which are intact. Nothing is ever written to media; repair planning
 remains out of scope (Relift recovers only to a separate destination).
 
-Currently checked: FAT32 primary + backup boot sector (sector 6) + backup
-FSInfo (sector 7); exFAT primary + backup boot region (sector 12); NTFS
-`$MFTMirr` (from the boot sector's declared LCN).
+Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
+signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
+primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
+`$MFTMirr` resolved from its declared LCN using the BPB cluster geometry and
+validated with its update-sequence fixup.
 
 ```sh
 relift fs-check image.dd

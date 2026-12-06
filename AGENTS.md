@@ -119,6 +119,10 @@ relift scan /dev/sdX --session ./session --carve --json > scan.json
 
 # Recover selected IDs
 relift recover ./session --dest /mnt/recovery --id 123 --id 456 --json
+
+# Or export/review a filtered selection, then revalidate it before recovery
+relift list ./session --filter 'ext:jpg,png' --selection-out ./selection.json
+relift recover ./session --dest /mnt/recovery --selection-file ./selection.json --dry-run
 ```
 
 ### 6. Carve only unallocated (free) space

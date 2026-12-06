@@ -37,6 +37,7 @@ pub mod partitions;
 pub mod preview;
 pub mod raid;
 pub mod recover;
+pub mod recovery_list;
 pub mod report;
 pub mod rescue;
 pub mod safety;

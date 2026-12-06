@@ -11,7 +11,7 @@
 //
 //! Strategy adapted from:
 //!   - Kokino `crates/kokino-mac/src/apfs.rs` (Apache-2.0; copyright Kokino
-//!     project contributors; https://github.com/kokino/kokino)
+//!     project contributors; <https://github.com/kokino/kokino>)
 //!
 //! Relift is GPL-3.0-or-later. Apache-2.0 code is compatible with GPL-3.0-or-later
 //! when combined under GPL terms; this file is therefore licensed under

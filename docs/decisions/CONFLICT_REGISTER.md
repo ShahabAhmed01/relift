@@ -26,10 +26,10 @@ current safety instructions take precedence over aspirational alternatives.
 | Capability | Selected status | Evidence and limitation |
 |---|---|---|
 | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Implemented and deterministic-fixture tested | Fixture/end-to-end evidence; no real-volume accuracy corpus |
-| HFS+, APFS, Btrfs, XFS | HFS+ fixture-validated; Btrfs tree-layout parser-tested; APFS/XFS probe-only | HFS+: end-to-end catalog-slack recovery test. Btrfs: synthetic headers/items/inodes/directories, no extent/chunk mapping. APFS/XFS: identification only |
-| Other filesystems | Detection only or unsupported | See `docs/src/support-matrix.md` and `docs/src/GAP_REPORT.md` |
+| HFS+, APFS, Btrfs, XFS | HFS+ fixture-validated; Btrfs tree-layout parser-tested without content extents; APFS/XFS experimental partial recovery | HFS+: end-to-end catalog-slack recovery test. Btrfs: synthetic headers/items/inodes/directories, no extent/chunk mapping. APFS/XFS: parser/path/extent fixtures, no real-volume validation |
+| Other filesystems | Experimental partial recovery, detection only, or unsupported depending on parser | See `docs/src/support-matrix.md` and `docs/src/GAP_REPORT.md` |
 | Carving | Emit only formats with structural validators | Validated formats and unimplemented formats are listed in `docs/src/support-matrix.md` |
-| Container images | Scanning accepts raw images, raw devices, E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, and VDI | AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS remain unsupported; convert them to raw before scanning |
+| Container images | Scanning accepts raw images, raw devices, E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, VDI, AFF4, DMG/UDIF, and Parallels HDD/HDS | Ex01/L01 remain unsupported; convert them to raw before scanning |
 | In-progress resume | Implemented for scans and CLI imaging; no live pause | `relift scan --resume` uses volume checkpoints. `relift image --resume` verifies the checkpointed output against the current source before continuing. Bad-sector retries, retry passes, mapfile import/export, and the copy → trim → sweep → scrape → retry state machine are implemented |
 
 ## Decision records

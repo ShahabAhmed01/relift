@@ -8,7 +8,7 @@
 //! Deleted-file strategy adapted from:
 //!   - xfs_undelete (older-kernel freed-inode extent recovery)
 //!   - Kokino `crates/kokino-xfs/` (Apache-2.0; copyright Kokino project
-//!     contributors; https://github.com/kokino/kokino)
+//!     contributors; <https://github.com/kokino/kokino>)
 //!
 //! Relift is GPL-3.0-or-later. Apache-2.0 code is compatible with GPL-3.0-or-later
 //! when combined under GPL terms; this file is therefore licensed under

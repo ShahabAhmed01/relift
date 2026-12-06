@@ -77,7 +77,7 @@ the safety of the evidence over the speed of the recovery.
 |---|---|---|
 | Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Fixture-validated end to end with SHA-256 |
 | Filesystem metadata recovery (experimental) | HFS+ | Fixture-validated end to end with SHA-256 (catalog B-tree slack recovery) |
-| Filesystem detection | APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | Btrfs has probe and synthetic tree-parser fixtures (metadata-only; no extent/chunk mapping); APFS/XFS have probe fixtures and no metadata recovery; others detection-only |
+| Filesystem detection and experimental recovery | APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | APFS/XFS and the other listed parsers have deterministic parser fixtures and partial experimental metadata recovery; Btrfs lacks extent/chunk mapping, and real volumes remain unvalidated |
 | Signature carving | 329 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Encrypted-media detection | BitLocker and LUKS1/LUKS2 signature detection | Detection only; credential unlock/decryption is not implemented. Unlock or convert a separate copy with a validated external tool |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
@@ -96,7 +96,7 @@ the safety of the evidence over the speed of the recovery.
 | Local HTTP API | `relift serve` — read-only JSON API over a session (session, candidates, preview, EVTX, YARA) | Unit-tested |
 | Session merge & diff | Merge sessions (dedup by content hash) and diff two sessions by path+offset | Unit-tested |
 
-HFS+ has fixture-validated metadata recovery via catalog B-tree leaf-node parsing and slack-recovered orphaned records. Btrfs has a synthetic on-disk-layout parser fixture for tree headers, items, inodes, and directory entries, but it does not map file extents or the chunk tree, so non-empty deleted-file content is not recoverable. APFS and XFS have probe fixtures; deleted-file metadata recovery is not implemented. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
+HFS+ has fixture-validated metadata recovery via catalog B-tree leaf-node parsing and slack-recovered orphaned records. Btrfs has a synthetic on-disk-layout parser fixture for tree headers, items, inodes, and directory entries, but it does not map file extents or the chunk tree, so non-empty deleted-file content is not recoverable. APFS and XFS have experimental, parser-tested deleted-file metadata recovery with documented path/extent limitations. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
 
 ## Install
 
@@ -231,7 +231,7 @@ powershell -File docs/assets/demo/scripts/run-demo.ps1 `
 
 ## GUI
 
-The desktop app uses Tauri 2 and Svelte 5. It supports source selection, quick and deep scans with real progress events, result filtering and preview, destination selection, and recovery with hash verification. Imaging, report export, and checkpoint resume remain CLI-only.
+The desktop app uses Tauri 2 and Svelte 5. It supports source selection, quick and deep scans with real progress events, checkpoint resume after interruption, result filtering and preview, JSON/CSV/HTML/DFXML report export, destination selection, and recovery with hash verification. Imaging remains CLI-only, and a running scan cannot be paused live.
 
 The GUI images in the repository have not been verified as captures of the
 application. Re-capture from the current build before using visuals to describe
@@ -239,7 +239,7 @@ product features.
 
 ## Evidence and limitations
 
-- **Validation boundary:** FAT32, exFAT, NTFS, ext4, and HFS+ recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. APFS/XFS detection is proven on probe fixtures and Btrfs on probe plus synthetic tree-parser fixtures (inode/directory metadata only; no extent or chunk mapping, so non-empty content is not recovered). No physical media has been validated.
+- **Validation boundary:** FAT32, exFAT, NTFS, ext4, and HFS+ recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. APFS/XFS have experimental parser fixtures for partial deleted-file metadata recovery; Btrfs has probe plus synthetic tree-parser fixtures (inode/directory metadata only; no extent or chunk mapping, so non-empty content is not recovered). No physical media has been validated.
 - **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 containers are not implemented; convert them to raw. All other major container formats (VHD/VHDX/VMDK/QCOW/VDI/AFF4/DMG/Parallels) are supported via `relift scan`.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.
@@ -275,6 +275,7 @@ The sweep result is below its 4 GB/s target and regressed against the previous l
 - [Architecture](docs/src/architecture.md)
 - [Support matrix](docs/src/support-matrix.md)
 - [Competitive analysis](docs/research/COMPETITIVE_ANALYSIS.md)
+- [Deep engineering audit and evidence-first roadmap](docs/research/S_TIER_AUDIT_2026-12-06.md)
 - [Threat model](docs/src/threat-model.md)
 - [Limitations](docs/src/limitations.md)
 - [Gap report](docs/src/GAP_REPORT.md)

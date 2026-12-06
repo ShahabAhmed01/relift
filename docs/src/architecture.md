@@ -88,10 +88,11 @@ overwrite an existing destination.
 ## Interfaces
 
 The CLI exposes the complete current command set and machine-readable JSON.
-The GUI covers source selection, scanning, result review, preview, and recovery.
-Imaging, report-format selection, and checkpoint resume remain CLI-only. The
-GUI can stop a scan and keep partial results; it does not pause a running scan.
-See [`CLI.md`](CLI.md) and [`GUI.md`](GUI.md) for user-facing behavior.
+The GUI covers source selection, scanning, checkpoint resume, result review,
+preview, JSON/CSV/HTML/DFXML report export, and recovery. Imaging remains
+CLI-only. The GUI can stop a scan and keep partial results; it does not pause a
+running scan. See [`CLI.md`](CLI.md) and [`GUI.md`](GUI.md) for user-facing
+behavior.
 
 ## Verification boundaries
 

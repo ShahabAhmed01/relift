@@ -150,7 +150,20 @@
   }
 
   async function startFsCheck() {
+    if (!selectedDevice && !selectedImage) return;
     const source = selectedImage || selectedDevice!.path;
+    const isRawDevice = !selectedImage && selectedDevice!.kind === 'disk';
+    let allowRawDevice = false;
+    if (isRawDevice) {
+      allowRawDevice = confirm(
+        `"${source}" is a physical disk.\n\n` +
+        'The boot-sector check opens it strictly READ-ONLY, but you should stop ' +
+        'using the drive now to avoid overwriting deleted data.\n\n' +
+        'Confirm that this is the correct device and inspect it read-only?'
+      );
+      if (!allowRawDevice) return;
+    }
+
     fsChecking = true;
     fsCheckResult = null;
     try {
@@ -162,7 +175,10 @@
         verdict: string;
         any_intact: boolean;
       }>('fs_check_cmd', {
-        source
+        options: {
+          source,
+          allow_raw_device: allowRawDevice
+        }
       });
       fsCheckResult = {
         kind: result.kind,

@@ -15,7 +15,7 @@ Relift is a Rust command-line and Tauri desktop application for scanning raw dis
 
 ## Supported scope
 
-The current support and verification boundaries are maintained in docs/support-matrix.md and docs/VERIFICATION.md. FAT, exFAT, NTFS, and ext2/3/4 have synthetic fixture coverage, as does HFS+ catalog-slack recovery. Btrfs has synthetic tree-layout parser fixtures but no extent/chunk mapping; APFS and XFS are probe-only. Signature carving emits only candidates accepted by registered validators. ZIP64 has a dedicated validator that requires ZIP64-specific structures, so an ordinary ZIP is left to the ZIP validator. The registry includes marker-only entries; validator coverage and maturity vary by format.
+The current support and verification boundaries are maintained in docs/src/support-matrix.md and docs/src/VERIFICATION.md. FAT, exFAT, NTFS, and ext2/3/4 have synthetic fixture coverage, as does HFS+ catalog-slack recovery. Btrfs has synthetic tree-layout parser fixtures but no extent/chunk mapping; APFS and XFS have experimental parser-tested partial deleted-file metadata recovery. Signature carving emits only candidates accepted by registered validators. ZIP64 has a dedicated validator that requires ZIP64-specific structures, so an ordinary ZIP is left to the ZIP validator. The registry includes marker-only entries; validator coverage and maturity vary by format.
 
 Only raw images, E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI images
 are supported directly. Imaging can resume from durable prefix checkpoints with
@@ -24,12 +24,13 @@ passes, imports/exports ddrescue-compatible mapfiles, and supports the full
 copy → trim → sweep → scrape → retry rescue state machine. Sessions use JSON and
 JSONL files; a cancelled or crashed scan can be continued with
 `relift scan --resume` (volume-level checkpoint). The GUI supports source
-selection, scan progress, result filtering and recovery; imaging, report export,
-and resume remain CLI-only.
+selection, scan progress, checkpoint resume, result filtering, JSON/CSV/HTML/
+DFXML report export, and recovery. Imaging remains CLI-only; live pause is not
+implemented.
 
 ## Verification
 
-The Rust workspace test suite passes (399 tests on 2026-12-05); the full workspace suite, Svelte and TypeScript checks, frontend production build, and Windows x64 Tauri MSI/NSIS bundle build passed on 2026-12-05. The installers were built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 329 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
+The Rust workspace test suite passes (499 tests on 2026-12-06); the full workspace suite, Clippy and rustdoc with warnings denied, optimized release build, Svelte and TypeScript checks, and frontend production build passed on 2026-12-06. A Windows x64 Tauri MSI/NSIS bundle was previously built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 329 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
 
 All recovery accuracy evidence is synthetic. No physical drive or representative real-media corpus has been validated. Open release gates are listed in docs/GAP_REPORT.md.
 

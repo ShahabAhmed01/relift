@@ -607,3 +607,31 @@ fn artifacts_help_exposes_histogram_and_wordlist() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("unknown artifact kind"), "stderr was:\n{err}");
 }
+
+#[test]
+fn recovery_selection_list_flags_are_exposed_and_conflicts_are_rejected() {
+    let output = run_cli(&["list", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--selection-out"), "list help was:\n{help}");
+
+    let output = run_cli(&["recover", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("--selection-file"),
+        "recover help was:\n{help}"
+    );
+
+    let output = run_cli(&[
+        "recover",
+        "session",
+        "--dest",
+        "out",
+        "--id",
+        "1",
+        "--selection-file",
+        "selection.json",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+}

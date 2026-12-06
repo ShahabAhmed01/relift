@@ -47,11 +47,12 @@ tracked work list.
 - Journal replay and hardlink/alias resolution not implemented.
 
 ### APFS, Btrfs, XFS
-- Parsers are implemented and probe fixtures exist. Btrfs additionally has
-  deterministic synthetic tree fixtures for headers, items, inodes, and
-  directory entries, but its extent and chunk trees are not mapped, so non-empty
-  content is not recoverable. APFS/XFS metadata-based deleted-file recovery is
-  not implemented; only probe detection is validated.
+- Experimental parsers and deterministic on-disk-layout fixtures exist. Btrfs
+  has synthetic tree fixtures for headers, items, inodes, and directory entries,
+  but its extent and chunk trees are not mapped, so non-empty content is not
+  recoverable. APFS recovers deleted records from old check-summed nodes and
+  XFS recovers deleted/freed inodes with extent lists; neither is validated on
+  real volumes, and XFS B+tree-mapped content remains metadata-only.
 - APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.
 - APFS clone extents are not decoded. BitLocker, LUKS, and FileVault credential
   unlock/decryption is not implemented; use a validated external tool on a
@@ -60,8 +61,10 @@ tracked work list.
 - XFS inode numbers from B+tree leaves are approximate.
 
 ### ReFS / F2FS / ZFS / ReiserFS / ISO 9660 / UDF
-- Detection only. Metadata recovery is not implemented; raw carving may still
-  find content on the underlying bytes.
+- Experimental parser fixtures exist for partial metadata recovery, but no real
+  volumes are validated. Copy-on-write physical addresses may have been reused;
+  paths can fall back to object/inode numbers, and ISO/UDF extraction is not
+  deleted-file recovery. Raw carving may still find content on underlying bytes.
 
 ## Carving
 

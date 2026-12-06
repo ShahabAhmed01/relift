@@ -14,11 +14,11 @@ The parser reads directory entry sets and uses allocation metadata and the NoFat
 
 ### NTFS
 
-The parser reads MFT records, resident and non-resident unnamed data, runlists, and sparse runs. It does not follow ATTRIBUTE_LIST continuation records, recover named alternate data streams, decompress LZNT1, decrypt EFS, replay the USN journal or LogFile, or parse Recycle Bin metadata as a separate source.
+The parser reads MFT records, resident and non-resident data, runlists, sparse runs, ATTRIBUTE_LIST continuation records, named alternate data streams, $I30 slack, and LZNT1-compressed data. It does not decrypt EFS or replay the USN journal or LogFile. Recycle Bin and USN artifacts are available through separate triage commands.
 
 ### ext2, ext3, ext4
 
-The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It does not replay the journal, recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.
+The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.
 
 ## Experimental parsers
 
@@ -29,14 +29,16 @@ Deterministic probe fixtures and end-to-end detection tests exist
 `probe_identifies_xfs`). Btrfs additionally has synthetic tree-layout parser
 fixtures for headers, items, inodes, and directory entries, but no extent or
 chunk mapping, so non-empty deleted-file content is not recoverable. APFS/XFS
-metadata-based deleted-file recovery is not implemented. Treat these paths as
-experimental. Snapshot enumeration, encryption, compression, hardlink
-resolution, and other filesystem-specific cases are incomplete; see
-[limitations](limitations.md).
+have experimental parser-tested partial deleted-file metadata recovery with the
+limits described in the support matrix. Treat these paths as experimental.
+Snapshot enumeration, encryption, hardlink resolution, and other
+filesystem-specific cases are incomplete; see [limitations](limitations.md).
 
-## Detection without metadata recovery
+## Experimental recovery in additional parsers
 
-ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF may be identified by probing, but metadata recovery is not implemented.
+ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF have parser fixtures for partial
+metadata recovery. They have no real-volume validation; paths and content
+locations can be incomplete, and ISO/UDF extraction is not deleted-file recovery.
 
 ## Scan mode
 

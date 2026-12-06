@@ -46,7 +46,7 @@ session with `relift scan <source> --session <dir> --resume`; the source must be
 unchanged. Resume skips volumes already completed and rescans the interrupted
 volume from its start, discarding candidates written after the last completed
 volume. The GUI's stop action cancels scanning and keeps the results already
-recorded; it has no resume control.
+recorded; **Resume scan** continues the same checkpointed session.
 
 ### The source changes before recovery
 

@@ -131,12 +131,13 @@ encryption, and it never modifies the encrypted source.
 | Deep scan (carve) | ✓ | ✓ | `--mode deep` / `--carve` |
 | Unallocated-space carving | ✓ | ✗ | `--unallocated`; FAT/exFAT/NTFS/ext only |
 | Keep partial results after stopping a scan | ✓ | ✓ | Scan cancellation preserves candidates already written to the session |
-| Resume an interrupted scan from a checkpoint | ✓ | ✗ | CLI `--resume`; volume-level checkpoint. Completed volumes are skipped and the interrupted volume is rescanned from its start. Source kind, size, sampled fingerprint, and raw-device ID must match |
+| Resume an interrupted scan from a checkpoint | ✓ | ✓ | CLI `--resume` or GUI **Resume scan** on cancelled/failed sessions; volume-level checkpoint. Completed volumes are skipped and the interrupted volume is rescanned from its start. Source kind, size, sampled fingerprint, and raw-device ID must match |
 | Resume interrupted imaging | ✓ | ✗ | CLI `relift image --resume` validates source identity and the saved prefix; checkpoints are 256 MiB by default |
 | Live file listing | ✓ | ✓ | `--live` |
 | Filter by extension/confidence | ✓ | ✓ | Filter expressions |
 | Advanced filters (size, entropy, state, method, dates) | ✓ | ✗ | `size:>=1M`, `entropy:7.0-8.0`, `state:carved`, `method:fat-directory`, `modified-after:2026-01-01` |
-| Preview (text/hex/metadata) | ✗ | ✓ | Results pane |
+| Portable recovery-selection lists | ✓ | ✗ | `list --selection-out` + `recover --selection-file`; session/source/candidate revalidation |
+| Preview (text/hex/metadata) | ✓ | ✓ | CLI previews files on disk; GUI reads bounded candidate extents directly from the source |
 | SHA-256 verification | ✓ | ✓ | Default on |
 | Destination safety | ✓ | ✓ | Raw-device same-disk session/recovery destinations are blocked; image-file session, report, image, and recovery output must use a different storage volume |
 | Disk imaging | ✓ | ✗ | CLI only |
@@ -146,8 +147,8 @@ encryption, and it never modifies the encrypted source.
 | ddrescue mapfile import | ✓ | ✗ | `relift mapfile --summary|--validate|--json`; `--rescue-mapfile` on `relift image` |
 | TOML config defaults | ✓ | ✗ | `--config` applies to scan, list, and recover; CLI values override config |
 | JSON output | ✓ | ✗ | `--json` |
-| JSON/CSV/HTML reports | ✓ | ✗ | `relift report` |
-| DFXML forensic report | ✓ | ✗ | `relift report --format dfxml` byte-run provenance |
+| JSON/CSV/HTML reports | ✓ | ✓ | `relift report` or the GUI report-format picker |
+| DFXML forensic report | ✓ | ✓ | `relift report --format dfxml` or GUI DFXML export; byte-run provenance |
 | Shell completions | ✓ | ✗ | `relift completions` |
 | Self-tests (`doctor`) | ✓ | ✓ | Permission and device checks |
 | `relift info` (source/session inspection) | ✓ | ✗ | `--json` supported |
@@ -163,7 +164,7 @@ encryption, and it never modifies the encrypted source.
 | `relift lvm` (LVM2 detect/assemble/scan) | ✓ | ✗ | `--pv`, `--vg`, `--lv`, `--session`, JSON |
 | Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
 | Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf without touching any source |
-| `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✗ | Read-only; FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS $MFTMirr |
+| `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✓ | Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS $MFTMirr with cluster geometry + update-sequence validation |
 | Partition repair plan (`partitions --repair-plan`) | ✓ | ✗ | Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range; nothing written to source |
 | Embedded web UI (`serve` at `GET /`) | ✓ | ✗ | Single-file offline UI; no network assets; no telemetry |
 | HTTP Range requests (`candidates/:id/content`, `raw?path=`) | ✓ | ✗ | `Range: bytes=` header supported; `HEAD` on all routes |

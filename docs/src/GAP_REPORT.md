@@ -48,10 +48,12 @@ deliberate, and tracked.
   deleted file records are recovered with CNID-based path resolution via thread
   records. End-to-end byte-verified recovery tests exist
   (`recovers_hfsplus_catalog_slack_files`).
-- APFS/XFS: parsers are implemented and wired into scan. Deterministic probe
-  fixtures exist and are covered by end-to-end detection tests
-  (`probe_identifies_apfs`, `probe_identifies_xfs`). Metadata-based deleted-file
-  recovery is not implemented; output is experimental and identified-only.
+- APFS/XFS: experimental parsers are implemented and wired into scan.
+  Deterministic probe and on-disk-layout tests cover partial deleted-inode and
+  directory-record recovery. APFS reconstructs paths from old check-summed tree
+  nodes and supports decmpfs methods 3/4 and 7/8; encrypted volumes are skipped.
+  XFS recovers extent-list files and zombie directory names, while B+tree-mapped
+  files remain metadata-only. Neither has real-volume validation.
 - Btrfs: probe and tree-layout parsers are implemented. Deterministic synthetic
   fixtures cover the probe and 101-byte headers, 25-byte items, 33-byte key
   pointers, inode items, and directory items. Extent and chunk-tree mapping are
@@ -240,8 +242,9 @@ deliberate, and tracked.
   still scans the full JSONL session; process RSS, full GUI response time, and
   memory for large sets of manual exceptions have not been measured. See
   [`TEST_RESULTS.md`](../TEST_RESULTS.md) for the benchmark setup and limits.
-- The GUI exposes stop/cancel but not live pause/resume for scans; checkpoint
-  resume is CLI-only via `relift scan --resume`. Cancel releases the operation
+- The GUI exposes stop/cancel but not live pause for a running scan. Cancelled,
+  failed, or crashed sessions can resume through **Resume scan**, using the same
+  volume checkpoints as `relift scan --resume`. Cancel releases the operation
   slot only when the worker returns, so a second scan cannot start mid-cancel.
 - The GUI previews candidate content read-only straight from the source
   extents (`candidate_preview_cmd`, 1 MiB default request, 16 MiB hard cap,
@@ -252,9 +255,9 @@ deliberate, and tracked.
   (`allow_raw_device`); the session folder is validated against the source
   volume before a scan starts, so the temp-dir default fails fast and clearly
   when it shares the image's volume.
-- The GUI does not export JSON/CSV/HTML reports; use `relift report` on the
-  session directory, or `relift serve` to expose the session over a local
-  read-only HTTP API. `relift serve` now includes an embedded single-file web UI
+- The GUI exports JSON/CSV/HTML/DFXML reports through the same streaming,
+  destination-validated engine as `relift report`. `relift serve` exposes the
+  session over a local read-only HTTP API and includes an embedded single-file web UI
   at `GET /` (no network assets, no telemetry), HTTP `Range` request support on
   `GET /candidates/:id/content` and `GET /raw?path=`, `HEAD` method support,
   per-connection threading, and `Content-Type` sniffing that serves recovered
@@ -270,6 +273,17 @@ deliberate, and tracked.
 The following capabilities were added since the last gap report and are
 unit/fixture tested:
 
+- **Specification-correct `fs-check`**: all FAT32 FSInfo signatures at primary
+  and BPB-selected backup locations, exFAT main/backup boot-region checksums,
+  NTFS `$MFTMirr` cluster geometry and update-sequence fixups, and strict range
+  validation. GUI boot checks now use the correct request envelope and raw-device
+  confirmation.
+- **GUI checkpoint resume and reports**: cancelled/failed/crashed sessions resume
+  through the shared volume checkpoint; JSON/CSV/HTML/DFXML reports export through
+  the streaming destination-validated engine.
+- **Portable recovery lists**: filtered `list --selection-out` export and
+  `recover --selection-file` import with bounded input and session/source/
+  candidate revalidation. Stale, duplicate, and wrong-source lists are refused.
 - **Windows artifact parsing** (`relift win-artifacts`, `relift evtx`):
   EVTX event logs, `.lnk` shortcuts, `$Recycle.Bin $I`, `$UsnJrnl`,
   prefetch, Amcache, registry hive headers.

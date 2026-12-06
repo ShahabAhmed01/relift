@@ -26,7 +26,7 @@ avoids inferring absence from a feature page that does not discuss it.
 
 | Product | Cost and platforms | Metadata and original paths | Signature carving | Imaging / failing-media workflow | Comparative quality evidence |
 |---|---|---|---|---|---|
-| **Relift** | Free, GPL-3.0-or-later; Windows, macOS, Linux releases | Partial: deterministic fixtures for FAT, exFAT, NTFS, ext2/3/4 and HFS+ catalog slack; Btrfs tree-layout parser fixtures without extent mapping; APFS/XFS probes only | Validator-gated candidates; 329 registry identifiers, including marker-only entries | Partial: raw imaging, durable prefix resume, bounded retries, retry passes, ddrescue mapfile import/export, and a copy → trim → sweep → scrape → retry rescue state machine | Synthetic fixtures only; no real-media accuracy study; GUI uses bounded candidate pages; a local 500k-row backend query measured 585 ms, while full GUI response and memory remain unmeasured |
+| **Relift** | Free, GPL-3.0-or-later; Windows, macOS, Linux releases | Partial: deterministic fixtures for FAT, exFAT, NTFS, ext2/3/4 and HFS+ catalog slack; experimental APFS/XFS partial recovery; Btrfs tree-layout parser fixtures without extent mapping | Validator-gated candidates; 329 registry identifiers, including marker-only entries | Partial: raw imaging, durable prefix resume, bounded retries, retry passes, ddrescue mapfile import/export, and a copy → trim → sweep → scrape → retry rescue state machine | Synthetic fixtures only; no real-media accuracy study; GUI uses bounded candidate pages; a local 500k-row backend query measured 585 ms, while full GUI response and memory remain unmeasured |
 | **TestDisk / PhotoRec** | Free, open source; Windows, macOS, Linux | TestDisk supports filesystem-oriented undelete/copy workflows. PhotoRec carving does not preserve original filenames or directory structure. | PhotoRec documents more than 480 extensions across about 300 file families, format selection, and resume | Not the primary bad-media imaging workflow | Long-established upstream project; not run against Relift's fixtures |
 | **RecovMe** | Free, GPL-3.0 project; GUI and CLI | Quick metadata-oriented workflow through established tools | Deep workflow coordinates PhotoRec | Adds other device-specific workflows; not compared as an imager | No shared corpus or independent run in this review |
 | **Windows File Recovery** | Free Microsoft Store app; Windows 10/11 CLI | Regular/Extensive modes with path/name filters; non-NTFS requires Extensive | Extensive mode is documented for broader recovery; no validator comparison performed | Not a disk-imaging tool | No shared corpus or independent run in this review |
@@ -121,7 +121,8 @@ No speed, accuracy, or safety ranking is implied by this table.
 - Metadata recovery has deterministic end-to-end fixture coverage for FAT,
   exFAT, NTFS, ext2/3/4, and HFS+ catalog slack. Btrfs has synthetic tree-layout
   parser fixtures but no extent/chunk mapping, so non-empty content is not
-  recoverable. APFS/XFS are probe-only. No real-volume recovery is established.
+  recoverable. APFS/XFS have experimental parser-tested partial deleted-file
+  recovery. No real-volume recovery is established.
 - The carver registry has 329 format identifiers. This includes marker-only
   entries; it is not a count of mature or independently tested formats.
   Candidates are emitted only where a format validator accepts them.
@@ -132,8 +133,8 @@ No speed, accuracy, or safety ranking is implied by this table.
 - Recovery verifies output bytes by default. `relift verify` independently
   streams SHA-256 checks and confines paths to the session's recorded output.
 - Scanning accepts raw images, raw devices, E01/S01, VHD/VHDX, VMDK,
-  QCOW/QCOW2, and VDI. AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS still
-  require conversion to raw.
+  QCOW/QCOW2, VDI, AFF4, DMG/UDIF, and Parallels HDD/HDS. Ex01/L01 still require
+  conversion to raw.
 
 See the [support matrix](../src/support-matrix.md),
 [verification record](../src/VERIFICATION.md), and

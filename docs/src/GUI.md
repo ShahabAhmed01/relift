@@ -2,8 +2,7 @@
 
 Relift's desktop interface uses Tauri 2 and Svelte 5. It calls the shared
 `relift-core` library through Tauri commands. The GUI is a subset of the CLI;
-see [`CLI.md`](CLI.md) for imaging, report export, shell completions, and other
-commands.
+see [`CLI.md`](CLI.md) for imaging, shell completions, and other commands.
 
 ## Choose a source
 
@@ -11,8 +10,8 @@ The first screen lists devices visible to the operating system and lets the
 user select a raw image file. It shows the device path, type, size, filesystem
 label when available, accessibility status, and any OS-provided note. It does
 not inspect SMART health or reliably determine SSD TRIM status. Raw images,
-E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, and VDI images are supported directly;
-AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS must be converted to raw first.
+E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, VDI, AFF4, DMG/UDIF, and Parallels HDD/HDS
+are supported directly; Ex01/L01 must be converted to raw first.
 
 The safety notice recommends stopping use of the source and recovering to a
 different volume. Raw-device output separation is checked against physical
@@ -25,11 +24,13 @@ professional recovery or image it before scanning.
 Advanced options currently include:
 
 - Quick scan: filesystem metadata.
-- Deep scan: metadata plus validated signature carving.
+- Deep scan: metadata plus validated signature carving, with optional format selection.
 - Include files that are still allocated.
+- Choose a session output folder on a separate volume.
+- Run a read-only FAT32/exFAT/NTFS boot-sector redundancy check.
 
 Formatted-partition recovery, lost-partition recovery, and worker-thread
-controls are not implemented.
+controls are not implemented in the GUI.
 
 ## Scan
 
@@ -37,8 +38,10 @@ The scan screen receives progress events from the running scan and displays
 phase, bytes processed, elapsed time, estimated throughput, ETA, and the number
 of candidates saved in the session. ETA and throughput are estimates, not
 promises. The user can stop the scan and keep results already written to the
-session. Live pause is not implemented, and the GUI does not expose the CLI's
-checkpoint-resume workflow.
+session. Live pause is not implemented. A cancelled, failed, or crashed scan
+can be reopened with **Resume scan**; the shared engine revalidates the source,
+skips completed volumes, and regenerates the interrupted volume from its last
+durable checkpoint.
 
 Candidates are reviewed after the scan finishes or is stopped. The GUI does
 not preview or recover candidates while scanning.
@@ -55,8 +58,9 @@ candidate file. A generated 500,000-row local benchmark measured 585 ms for a
 global page query and 542 ms for a selection summary. These timings do not
 measure full Tauri screen response, process memory, or memory for manual
 selection exceptions.
-The preview shows candidate metadata and validator notes; it does not render the
-recovered file contents.
+The preview shows candidate metadata and validator notes plus bounded content
+read directly from the source: image thumbnails, text, PDF/media information,
+or a hex fallback. Strict byte and decoder limits apply.
 
 The user selects a destination folder and starts recovery. The shared recovery
 engine validates the destination and verifies output hashes by default. The GUI
@@ -64,13 +68,16 @@ shows recovered, partial, failed, and byte counts when the operation finishes.
 Recovery destination safety is still subject to the platform limits in
 [`support-matrix.md`](support-matrix.md).
 
+The results screen also exports the streamed session as JSON, CSV, HTML, or
+DFXML. Reports are new files on a validated separate volume; existing files are
+never overwritten.
+
 ## Current exclusions
 
 - No imaging workflow in the GUI; use `relift image` from the CLI.
-- No report format picker in the GUI; use `relift report` from the CLI.
-- No content viewer or folder-tree view.
-- No pause/resume for a running scan, and no resume control in the GUI; the
-  backend supports `relift scan --resume` from the CLI.
+- No folder-tree view.
+- No live pause control for a running scan; checkpoint resume is available after
+  cancellation, failure, or a crash.
 - No device-health, SMART, or TRIM diagnosis.
 - The older screenshots in `docs/assets/screenshots/` remain unverified and are not product evidence. A separate real-app capture set is recorded in [GUI_CAPTURE.md](../GUI_CAPTURE.md) and [its provenance](../assets/demo/verified-2026-11-28/PROVENANCE.md). Those captures use generated synthetic data; they do not establish recovery accuracy on real media.
 

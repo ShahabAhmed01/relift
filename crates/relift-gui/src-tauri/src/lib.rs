@@ -39,6 +39,7 @@ pub fn run() {
             commands::cancel_recover_cmd,
             commands::create_image_cmd,
             commands::doctor_cmd,
+            commands::export_report_cmd,
             commands::fs_check_cmd,
             commands::select_directory,
             commands::get_sessions_dir,

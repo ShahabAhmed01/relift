@@ -15,7 +15,7 @@ use crate::candidate::DataLocation;
 use crate::error::{Error, Result};
 use crate::safety::{ensure_destination_directory, DestinationDirectory};
 use crate::session::{load_header, now_iso, CandidateReader, SessionHeader};
-use crate::source::{ensure_same_source, FileSource, ReadOnlySource, SourceIdentity, SourceKind};
+use crate::source::{ensure_same_source, open_source, SourceIdentity, SourceKind};
 use crate::util::human_bytes;
 use crate::VERSION;
 
@@ -72,12 +72,12 @@ fn resolve_safety_source(header: &SessionHeader) -> Result<SourceIdentity> {
         return Ok(header.source.clone());
     }
     // Test-only sources use this URI to model a separately mounted evidence
-    // volume; it is not accepted by FileSource in release builds.
+    // volume; it is not accepted by the source opener in release builds.
     #[cfg(test)]
     if header.source.path.starts_with("test-volume://") {
         return Ok(header.source.clone());
     }
-    let opened = FileSource::open(&header.source.path).map_err(|error| {
+    let opened = open_source(&header.source.path).map_err(|error| {
         Error::UnsafeDestination(format!(
             "could not reopen the recorded image source {} to check output storage: {error}",
             header.source.path
@@ -661,7 +661,7 @@ mod tests {
     use crate::candidate::{Candidate, Confidence, RecoveryMethod};
     use crate::fs::CandidateSink;
     use crate::session::{Session, SessionOptions, SessionStatus};
-    use crate::source::{SourceIdentity, SourceKind};
+    use crate::source::{FileSource, ReadOnlySource, SourceIdentity, SourceKind};
 
     #[test]
     fn html_escapes_names_and_all_formats_are_written() {
@@ -763,6 +763,67 @@ mod tests {
         assert!(matches!(error, Error::UnsafeDestination(_)));
         assert!(error.to_string().contains("same storage volume"));
         assert!(!output.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_source_identity_uses_decoded_virtual_disk_media() {
+        let base =
+            std::env::temp_dir().join(format!("relift-report-vhd-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // A fixed VHD contains the decoded FAT32 bytes followed by a 512-byte
+        // footer. Its container fingerprint differs from the media fingerprint
+        // recorded during a scan, so reopening it as a raw file would mismatch.
+        let mut bytes = relift_testkit::fat32_image().image().to_vec();
+        let virtual_size = bytes.len() as u64;
+        let mut footer = [0u8; 512];
+        footer[0..8].copy_from_slice(b"conectix");
+        footer[12..16].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        footer[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+        footer[28..32].copy_from_slice(b"test");
+        footer[36..40].copy_from_slice(b"Wi2k");
+        footer[40..48].copy_from_slice(&virtual_size.to_be_bytes());
+        footer[48..56].copy_from_slice(&virtual_size.to_be_bytes());
+        footer[60..64].copy_from_slice(&2u32.to_be_bytes());
+        for (index, byte) in (1u8..=16).enumerate() {
+            footer[68 + index] = byte;
+        }
+        let checksum = footer
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !(64..68).contains(index))
+            .fold(0u32, |sum, (_, byte)| sum.wrapping_add(*byte as u32));
+        footer[64..68].copy_from_slice(&(!checksum).to_be_bytes());
+        bytes.extend_from_slice(&footer);
+        let image = base.join("evidence.vhd");
+        std::fs::write(&image, bytes).unwrap();
+
+        let expected = open_source(&image).unwrap().identity();
+        let session = base.join("session");
+        let mut session_writer = Session::create(
+            &session,
+            SourceIdentity {
+                kind: SourceKind::Image,
+                path: "test-volume://report-vhd.img".into(),
+                device_id: None,
+                storage_id: None,
+                backing_storage_ids: Vec::new(),
+                size: expected.size,
+                fingerprint: "c".repeat(64),
+            },
+            SessionOptions::default(),
+        )
+        .unwrap();
+        session_writer.finish(SessionStatus::Complete).unwrap();
+        let mut header = load_header(&session).unwrap();
+        header.source = expected.clone();
+        crate::session::save_header_to(&session, &header).unwrap();
+
+        let resolved = session_source_identity(&session).unwrap();
+        assert_eq!(resolved.fingerprint, expected.fingerprint);
+        assert_eq!(resolved.size, virtual_size);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

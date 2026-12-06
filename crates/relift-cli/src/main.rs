@@ -336,6 +336,11 @@ struct ListArgs {
     /// Maximum rows to print (0 means all).
     #[arg(long, default_value_t = 100, value_name = "N")]
     limit: usize,
+
+    /// Export every candidate matching the active filters as a revalidating
+    /// recovery-selection JSON file (independent of --limit).
+    #[arg(long, value_name = "FILE")]
+    selection_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -374,6 +379,11 @@ struct RecoverArgs {
     /// Recover only these candidate ids (repeatable).
     #[arg(long = "id", value_name = "N")]
     id: Vec<u64>,
+
+    /// Recover IDs from a selection JSON exported by `relift list
+    /// --selection-out`. The session, source, and every entry are revalidated.
+    #[arg(long, value_name = "FILE", conflicts_with = "id")]
+    selection_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1478,7 +1488,28 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
             .map(parse_confidence)
             .transpose()?,
     };
-    let ids = if args.id.is_empty() {
+    let ids = if let Some(selection_file) = &args.selection_file {
+        let candidates = load_candidates(&args.session).with_context(|| {
+            format!(
+                "could not load candidates from {} to validate the recovery list",
+                args.session.display()
+            )
+        })?;
+        Some(
+            relift_core::recovery_list::load_recovery_list(
+                selection_file,
+                &header,
+                &src.identity(),
+                &candidates,
+            )
+            .with_context(|| {
+                format!(
+                    "could not validate recovery list {}",
+                    selection_file.display()
+                )
+            })?,
+        )
+    } else if args.id.is_empty() {
         None
     } else {
         Some(args.id.iter().copied().collect())
@@ -3145,11 +3176,26 @@ fn cmd_list(args: ListArgs, json: bool, config: &config::Config) -> anyhow::Resu
     let shown = listed.len().min(limit);
     let total = listed.len();
 
+    let selection_path = if let Some(path) = &args.selection_out {
+        let header = load_header(&args.session)?;
+        let safety_source = relift_core::report::session_source_identity(&args.session)?;
+        let selection =
+            relift_core::recovery_list::RecoveryList::new(&header, listed.iter().copied());
+        let mut output = relift_core::safety::create_auxiliary_file(&safety_source, path)?;
+        serde_json::to_writer_pretty(&mut output.file, &selection)?;
+        output.file.write_all(b"\n")?;
+        output.file.sync_all()?;
+        Some(output.path)
+    } else {
+        None
+    };
+
     if json {
         print_json(&serde_json::json!({
             "session": args.session,
             "total": total,
             "shown": shown,
+            "selection_out": selection_path,
             "candidates": &listed[..shown],
         }))?;
     } else {
@@ -3170,6 +3216,9 @@ fn cmd_list(args: ListArgs, json: bool, config: &config::Config) -> anyhow::Resu
         }
         if total > shown {
             println!("... ({} more candidates not shown)", total - shown);
+        }
+        if let Some(path) = &selection_path {
+            println!("recovery selection: {}", path.display());
         }
     }
     Ok(EXIT_OK)

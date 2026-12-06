@@ -1,34 +1,31 @@
 # Roadmap
 
-This roadmap lists open work only. The authoritative support and release gaps are in docs/GAP_REPORT.md and docs/VERIFICATION.md. No dates are promises.
+This roadmap lists open work only. The authoritative support and release gaps are in `docs/src/GAP_REPORT.md` and `docs/src/VERIFICATION.md`. The detailed source-linked engineering review is in [`docs/research/S_TIER_AUDIT_2026-12-06.md`](docs/research/S_TIER_AUDIT_2026-12-06.md). No dates are promises.
 
-## Priority 1: Evidence and safety
+## Priority 1: Independent evidence and safety
 
-- Validate read-only source behavior and destination separation on real devices using an approved, controlled test setup.
-- Build a labeled corpus for filesystem metadata and carving precision/recall.
-- Add parser fuzz targets and run sustained fuzzing.
-- Measure release performance on documented hardware, including large images and large result sets.
-- Exercise macOS raw-device behavior and Windows/Linux destination edge cases.
+- Publish a successful operating-system-created loopback recovery-lab report with raw hashes, commands, exact/partial/missing outcomes, and verified multi-run fragmentation.
+- Build a legally redistributable public corpus from CFReDS, DFRWS, and Digital Corpora sources with independently documented ground truth; compare Relift, PhotoRec, and TSK under one protocol.
+- Differential-test real ddrescue mapfiles and interrupted output in both directions with injected read failures.
+- Audit every experimental filesystem parser against OS-created images, beginning with APFS/XFS content extents and Btrfs extent/chunk mapping.
+- Run sustained parser fuzzing, retain minimized crash/hang corpora, and measure full-app memory and responsiveness on large sessions.
+- Validate physical-device behavior only in an approved, controlled setup; autonomous tests remain limited to synthetic images.
 
-## Priority 2: Release engineering
+## Priority 2: Recovery depth and product scope
 
-- Resolve or explicitly accept the development-only deepmerge advisory when upstream guidance changes.
-- Configure Windows code signing and Apple Developer ID signing/notarization.
-- Generate and publish checksums and provenance for release assets.
-- Validate installation and upgrade paths for each supported bundle.
-- Submit package-manager manifests only after a stable release has verified assets.
+- Build an evidence-aware fragmented-file reconstruction engine with block coverage, alternative layouts, and independently generated fragment ground truth. Start with one format rather than adding more marker-only registrations.
+- Extend ext3/ext4 JBD2 recovery to directory history and deletion-time windows, validated against ext4magic/extundelete workflows.
+- Implement Btrfs content extents and APFS snapshot-aware recovery only with independent fixtures. Credential-based encryption requires valid and invalid OS-produced key-metadata tests.
+- Validate degraded/missing-member RAID behavior and ambiguous blind geometry; report alternatives rather than guesses.
+- Add Ex01/L01 readers only with format-specific validation and independent fixtures. Other major image containers already have readers.
+- Add localization/RTL, keyboard and screen-reader accessibility, reduced motion, GUI imaging/rescue, and GUI recovery-list workflows.
+- Reassess a TUI only when there is a concrete supported use case.
 
-## Priority 3: Product scope
+## Priority 3: Trustworthy distribution
 
-- Validate ddrescue mapfile import/export and the rescue state machine against
-  real ddrescue maps and failing-media behavior.
-- Add AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS image readers with
-  format-specific validation and fixtures.
-- Add metadata recovery for ReFS, F2FS, ZFS, and ReiserFS only with native
-  parsers, deterministic fixtures, and support-matrix evidence.
-- Add additional carvers only with structural validation and deterministic fixtures.
-- Consider GUI report export, pause/resume, accessibility review, and large-result testing.
-- MCP is implemented over stdio (`relift mcp`). Reassess a TUI only when there
-  is a concrete supported use case.
+- Configure Windows code signing and Apple Developer ID signing/notarization; add reproducible build/provenance evidence alongside the existing checksum manifests and SBOMs.
+- Validate clean install, upgrade, portable, and uninstall paths for every published bundle.
+- Address package-manager reviewer feedback and obtain actual acceptance; manifest presence is not distribution evidence.
+- Refresh verified GUI captures and publish benchmark results with raw data and methodology rather than superiority claims.
 
 Do not represent a roadmap item as implemented until its tests and evidence are added to the support matrix and verification record.

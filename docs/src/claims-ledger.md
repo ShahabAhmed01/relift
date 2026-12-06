@@ -70,7 +70,7 @@ retracted or corrected when the code or tests no longer support it.
 | F2 | APFS probe identifies 'NXSB' at offset 0 | Unit test: `probe_identifies_apfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F3 | Btrfs probe identifies `_BHRfS_M` | Unit test: `probe_identifies_btrfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F4 | XFS probe identifies 'XFSB' | Unit test: `probe_identifies_xfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
-| F5 | HFS+ metadata recovery implemented (catalog B-tree + slack); Btrfs has tree-layout parser fixtures but no extent/chunk mapping; APFS/XFS metadata recovery not implemented | HFS+: end-to-end fixture test `recovers_hfsplus_catalog_slack_files`; Btrfs: `parses_leaf_item_and_directory_layout` and `follows_internal_key_pointer_stride`; APFS/XFS: probe only | fixture-validated (HFS+) / parser-tested (Btrfs) / probe-tested (APFS, XFS) | `crates/relift-core/src/fs/hfs.rs`, `crates/relift-core/src/fs/btrfs.rs`, `crates/relift-core/src/fs/mod.rs` | Yes |
+| F5 | HFS+ metadata recovery implemented (catalog B-tree + slack); Btrfs has tree-layout parser fixtures but no extent/chunk mapping; APFS/XFS have experimental partial deleted-file metadata recovery | HFS+: end-to-end fixture test `recovers_hfsplus_catalog_slack_files`; Btrfs: `parses_leaf_item_and_directory_layout` and `follows_internal_key_pointer_stride`; APFS/XFS: deterministic parser and path/extent tests | fixture-validated (HFS+) / parser-tested and experimental (Btrfs, APFS, XFS) | `crates/relift-core/src/fs/hfs.rs`, `crates/relift-core/src/fs/btrfs.rs`, `crates/relift-core/src/fs/apfs.rs`, `crates/relift-core/src/fs/xfs.rs` | Yes |
 
 ## CLI claims
 

@@ -1,6 +1,46 @@
 # Test Results — Relift
 
-## Current audit run (2026-12-05)
+## Current audit run (2026-12-06)
+
+Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64)
+
+| Crate | Target | Result | Count |
+|-------|--------|--------|-------|
+| relift-core | lib tests, including end-to-end fixtures | PASS | 414 |
+| relift-cli | lib unit tests | PASS | 25 |
+| relift-cli | contract integration | PASS | 18 |
+| relift-cli | MCP stdio integration | PASS | 3 |
+| relift-gui | lib unit tests | PASS | 16 |
+| relift-testkit | lib unit tests | PASS | 6 |
+| relift-benchmark | lib unit tests | PASS | 17 |
+
+**Total: 499 tests passed, 0 failed, 0 ignored.** Formatting and
+`cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
+`npm run check` completed with zero diagnostics and `npm run build` passed.
+`npm audit --audit-level=low` found zero vulnerabilities. `cargo deny check`
+passed advisories, bans, licenses, and sources with non-blocking duplicate-
+version and unused-allowance warnings. `cargo build --release --workspace
+--locked` completed; the release CLI passed version and exFAT `fs-check` smoke
+tests. Rustdoc passed with warnings denied.
+
+This run adds five specification-focused `fs-check` regressions, four recovery-
+list regressions, one VHD report-identity regression, and four GUI contract
+regressions. The tests now require valid FAT32 FSInfo lead/structure/
+trail signatures at primary and backup copies, complete exFAT main/backup boot
+region checksums, NTFS `$MFTMirr` addressing from actual cluster geometry, and
+a valid NTFS update-sequence fixup. GUI range parsing rejects ambiguous,
+malformed, overflowing, and out-of-source requests; partition selection and
+raw-device confirmation defaults are covered. Checkpoint resume and
+JSON/CSV/HTML/DFXML report export are wired into the GUI.
+
+A fresh nine-image, 33-record byte-built benchmark completed with 30 exact
+SHA-256 recoveries, one partial, one metadata-only record, and one deliberately
+unusable output, with zero false positives in that run. It is a reproducibility
+and regression check, not a real-media or comparative accuracy study. Actual
+CLI boot-sector checks on the regenerated FAT32/exFAT images reported all copies
+intact. No physical device was accessed.
+
+## Earlier audit run (2026-12-05)
 
 Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64, Rust stable 1.100.0 MSVC; working tree with the Btrfs on-disk layout and bounds fixes, the carver quadratic-scan fix, and the benchmark scoring fixes)
 
