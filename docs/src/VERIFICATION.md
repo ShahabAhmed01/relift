@@ -6,7 +6,7 @@ This record separates local checks from product-release evidence. A successful s
 
 On Windows 11 x86_64, the updated working tree passed `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --all-targets --locked` with **515 tests**: 426 core,
+`cargo test --workspace --all-targets --locked` with **516 tests**: 427 core,
 25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 19 benchmark.
 `npm run check` completed with zero errors/warnings and `npm run build` produced
 the production frontend. `npm audit --audit-level=low` reported zero known
@@ -44,8 +44,8 @@ validated. [CI run 47634749819](https://github.com/ShahabAhmed01/relift/actions/
 subsequently passed on Linux, macOS, Windows, and Linux MSRV 1.95, including
 both bounded fuzz targets, coverage, documentation, and release CLI builds.
 Follow-up regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF
-validation, SGI verbatim/RLE geometry and scanlines, and hostile XFS geometry
-multiplication overflow. An OS-shaped ext4
+validation, SGI verbatim/RLE geometry and scanlines, sustained M2TS packet/PID
+checks, and hostile XFS geometry multiplication overflow. An OS-shaped ext4
 fixture now clears the live inode's size and extent tree: journal-enabled
 recovery restores the historical size and exact bytes, while journal-disabled
 and legacy metadata-only cases skip without creating verified empty outputs or
@@ -63,6 +63,16 @@ positives in this small run. Raw results and reports were written outside Git
 under the approved temporary workspace. These are deterministic synthetic
 results, not a statistically representative or real-media accuracy claim. No
 physical device was accessed.
+
+At commit `b18a1a2`, [OS-created recovery-lab run 47679537983](https://github.com/ShahabAhmed01/relift/actions/runs/47679537983)
+completed all 12 cases with source hashes unchanged and a complete raw JSON
+artifact. Relift quick scans recovered 10/10 baseline files on every filesystem
+and 11/11 fragmented-case files on ext4, exFAT, and NTFS; FAT32 fragmented was
+10/11, missing only the large fragmented PNG. FAT32, exFAT, and NTFS preserved
+all original paths. PhotoRec recovered 4–6 exact files per non-empty case with
+hundreds to thousands of separately counted unexpected outputs. Deep-scan
+precision and the FAT32 fragmented miss remain open. These are disposable
+loopback images, not physical-media or statistical accuracy evidence.
 
 ## Earlier local audit run (2026-12-05)
 
@@ -129,7 +139,7 @@ unverified.
 | Gate | Requirement | Status | Evidence or remaining work |
 |---|---|---|---|
 | G1 | Linux, macOS, and Windows CI | PASS | [GitHub Actions run 47634749819](https://github.com/ShahabAhmed01/relift/actions/runs/47634749819) passed on Linux, macOS, and Windows with stable Rust and on Linux with MSRV 1.95 at commit `8b5faa7`, including frontend, documentation, dependency, coverage, fuzz, and release CLI gates. |
-| G2 | Metadata recall and precision targets | PARTIAL | Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification, HFS+ catalog-slack recovery, experimental APFS/XFS partial recovery tests, and Btrfs synthetic tree-layout parser tests. A nine-image/33-record benchmark ran with exact/partial/unusable outcomes recorded; no representative real-media corpus or comparative accuracy study exists. |
+| G2 | Metadata recall and precision targets | PARTIAL | Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification, HFS+ catalog-slack recovery, experimental APFS/XFS partial recovery tests, and Btrfs synthetic tree-layout parser tests. [OS-created run 47679537983](https://github.com/ShahabAhmed01/relift/actions/runs/47679537983) completed all 12 cases with strong quick-scan recall but a FAT32 fragmented miss and deep-scan precision work remaining. No representative real-media corpus or comparative accuracy study exists. |
 | G3 | Carving recall and precision targets | PARTIAL | 329 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks; no physical-device before/after test |
 | G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change |

@@ -9267,22 +9267,30 @@ fn validate_mpeg_ps(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<
 }
 
 fn validate_m2ts(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    // M2TS / MTS: MPEG-2 transport stream at fixed 192-byte packets.
+    // M2TS / MTS: MPEG-2 transport stream at fixed 192-byte packets. Three
+    // sync bytes are not structural evidence in arbitrary disk data; require a
+    // sustained run with valid transport flags and distinct program IDs.
     const PACKET: u64 = 192;
-    let mut pos = start;
-    let mut packets = 0u32;
-    while pos + PACKET <= limit {
-        let sync = read_bounded(src, pos, 1, limit)?;
-        if sync[0] != 0x47 {
-            break;
+    let probe = read_bounded(src, start, PACKET * u64::from(MPEGTS_MIN_PACKETS), limit)?;
+    let mut pids: smallvec::SmallVec<[u16; 8]> = smallvec::SmallVec::new();
+    for index in 0..MPEGTS_MIN_PACKETS as usize {
+        let offset = index * PACKET as usize;
+        let packet = probe.get(offset..offset + 4)?;
+        if packet[0] != 0x47 || packet[1] & 0x80 != 0 || (packet[3] >> 4) & 0x03 == 0 {
+            return None;
         }
-        pos = pos.checked_add(PACKET)?;
-        packets += 1;
-        if packets >= 3 {
-            return Some(Validated::new(pos - start, 90).note("M2TS: MPEG-TS packets validated"));
+        let pid = ((packet[1] as u16 & 0x1F) << 8) | packet[2] as u16;
+        if !pids.contains(&pid) {
+            pids.push(pid);
         }
     }
-    None
+    if pids.len() < MPEGTS_MIN_DISTINCT_PIDS {
+        return None;
+    }
+    Some(
+        Validated::new(PACKET * u64::from(MPEGTS_MIN_PACKETS), 90)
+            .note("M2TS: eight packet headers and distinct PIDs validated"),
+    )
 }
 
 fn validate_rm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -10672,6 +10680,30 @@ mod tests {
             validate_mpegts(&src, 0, src.len()).is_none(),
             "isolated sync bytes must not validate as a transport stream"
         );
+    }
+
+    #[test]
+    fn m2ts_requires_sustained_packets_and_distinct_pids() {
+        let mut data = vec![0u8; 192 * MPEGTS_MIN_PACKETS as usize];
+        for index in 0..MPEGTS_MIN_PACKETS as usize {
+            let at = index * 192;
+            data[at] = 0x47;
+            data[at + 1] = if index % 2 == 0 { 0x01 } else { 0x00 };
+            data[at + 2] = if index % 2 == 0 { 0x00 } else { 0x01 };
+            data[at + 3] = 0x10;
+        }
+        let src = crate::source::BufferSource::new(data.clone());
+        let valid = validate_m2ts(&src, 0, src.len()).expect("valid M2TS packets");
+        assert_eq!(valid.length, data.len() as u64);
+
+        for index in 0..MPEGTS_MIN_PACKETS as usize {
+            data[index * 192 + 1] = 0x01;
+            data[index * 192 + 2] = 0x00;
+        }
+        let src = crate::source::BufferSource::new(data.clone());
+        assert!(validate_m2ts(&src, 0, src.len()).is_none());
+        let src = crate::source::BufferSource::new(data[..192 * 3].to_vec());
+        assert!(validate_m2ts(&src, 0, 192 * 3).is_none());
     }
 
     /// A zero-filled image must not produce any signature hits. All-zero markers

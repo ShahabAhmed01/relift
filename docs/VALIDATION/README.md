@@ -102,6 +102,17 @@ siblings, and recovered outputs are removed after scoring unless `--keep` is
 set. Fifteen root-free tests cover these harness behaviors. No recovery-accuracy
 result is claimed from failed preparation or timed-out runs.
 
+At commit `b18a1a2`, [run 47679537983](https://github.com/ShahabAhmed01/relift/actions/runs/47679537983)
+completed all 12 cases and uploaded `matrix_complete: true` evidence. Relift
+quick scans recovered every baseline deleted file byte-exactly (10/10) and every
+fragmented-case file (11/11) on ext4, exFAT, and NTFS; FAT32 fragmented was
+10/11, missing only the deliberately fragmented 7 MiB PNG. FAT32, exFAT, and
+NTFS quick scans preserved all original paths. PhotoRec recovered 4–6 exact
+files per non-empty case but also emitted hundreds to thousands of unexpected
+outputs, which remain separate from exact matches. Deep-scan precision remains
+a work item. This is one deterministic small-image run, not a comparative rate
+or real-device claim.
+
 ## Scoring and publication requirements
 
 - Record tool versions, commands, image hashes, original hashes, expected
