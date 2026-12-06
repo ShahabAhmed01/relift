@@ -455,7 +455,9 @@ through the shared volume checkpoint; JSON/CSV/HTML/DFXML reports export through
 the streaming destination-validated engine.</li>
 <li><strong>Portable recovery lists</strong>: filtered <code>list --selection-out</code> export and
 <code>recover --selection-file</code> import with bounded input and session/source/
-candidate revalidation. Stale, duplicate, and wrong-source lists are refused.</li>
+candidate revalidation. GUI <strong>Export selection</strong> preserves global rules and
+manual exceptions; <strong>Import list</strong> restores them as explicit IDs. Stale,
+duplicate, and wrong-source lists are refused.</li>
 <li><strong>Windows artifact parsing</strong> (<code>relift win-artifacts</code>, <code>relift evtx</code>):
 EVTX event logs, <code>.lnk</code> shortcuts, <code>$Recycle.Bin $I</code>, <code>$UsnJrnl</code>,
 prefetch, Amcache, registry hive headers.</li>

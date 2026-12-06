@@ -1037,7 +1037,10 @@ Recovery destination safety is still subject to the platform limits in
 <a href="support-matrix.html"><code>support-matrix.md</code></a>.</p>
 <p>The results screen also exports the streamed session as JSON, CSV, HTML, or
 DFXML. Reports are new files on a validated separate volume; existing files are
-never overwritten.</p>
+never overwritten. <strong>Export selection</strong> writes the current global/manual
+selection as a recovery list, and <strong>Import list</strong> restores it after revalidating
+the session, source, and every candidate. Imported entries become explicit
+selection IDs, so the original filter rules are not presumed to be stable.</p>
 <h2 id="current-exclusions"><a class="header" href="#current-exclusions">Current exclusions</a></h2>
 <ul>
 <li>No imaging workflow in the GUI; use <code>relift image</code> from the CLI.</li>
@@ -2004,8 +2007,8 @@ forensic evidence acquisition; see <a href="forensic-use.html"><code>forensic-us
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
 <h2 id="current-local-audit-run-2026-12-06"><a class="header" href="#current-local-audit-run-2026-12-06">Current local audit run (2026-12-06)</a></h2>
 <p>On Windows 11 x86_64, the updated working tree passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
-<code>cargo test --workspace --all-targets --locked</code> with <strong>499 tests</strong>: 414 core,
-25 CLI unit, 18 CLI contract, 3 MCP stdio, 16 GUI, 6 testkit, and 17 benchmark.
+<code>cargo test --workspace --all-targets --locked</code> with <strong>501 tests</strong>: 414 core,
+25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 17 benchmark.
 <code>npm run check</code> completed with zero errors/warnings and <code>npm run build</code> produced
 the production frontend. <code>npm audit --audit-level=low</code> reported zero known
 vulnerabilities. <code>cargo build --release --workspace --locked</code> completed, and the
@@ -2023,7 +2026,15 @@ strict volume/range selection, raw-device confirmation defaults, report request
 defaults, and resume DTO compatibility. Four recovery-list tests cover valid
 round trips, duplicate/zero IDs, stale source/session/candidate metadata, and
 file loading; a CLI process contract covers both flags and their conflict. A VHD
-report regression verifies container-aware decoded-media identity.</p>
+report regression verifies container-aware decoded-media identity. Two additional
+GUI tests cover selection import defaults and global/manual export semantics.
+Seven root-free recovery-lab tests reproduce the failed corpus path, exFAT
+cluster-size, and TSK version-flag issues found by run 47617447690.</p>
+<p>Platform-specific follow-up fixes address Linux <code>O_PATH</code> directory sync, macOS
+<code>dev_t</code>, nightly-only fuzzing, and the removed coverage-install action. Local
+Linux/macOS cross-checks stopped at the native <code>wasmtime</code> build script because
+this host lacks target C toolchains; those fixes require successful verification
+on the actual CI runners and are not claimed as locally validated.</p>
 <p>A fresh <code>relift-benchmark full --seeds 1</code> run generated nine byte-built images
 with 33 ground-truth records. Relift produced 30 SHA-256-exact recoveries, one
 correctly classified partial recovery, one metadata-only record, and one
@@ -2421,7 +2432,9 @@ through the shared volume checkpoint; JSON/CSV/HTML/DFXML reports export through
 the streaming destination-validated engine.</li>
 <li><strong>Portable recovery lists</strong>: filtered <code>list --selection-out</code> export and
 <code>recover --selection-file</code> import with bounded input and session/source/
-candidate revalidation. Stale, duplicate, and wrong-source lists are refused.</li>
+candidate revalidation. GUI <strong>Export selection</strong> preserves global rules and
+manual exceptions; <strong>Import list</strong> restores them as explicit IDs. Stale,
+duplicate, and wrong-source lists are refused.</li>
 <li><strong>Windows artifact parsing</strong> (<code>relift win-artifacts</code>, <code>relift evtx</code>):
 EVTX event logs, <code>.lnk</code> shortcuts, <code>$Recycle.Bin $I</code>, <code>$UsnJrnl</code>,
 prefetch, Amcache, registry hive headers.</li>

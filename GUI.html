@@ -231,7 +231,10 @@ Recovery destination safety is still subject to the platform limits in
 <a href="support-matrix.html"><code>support-matrix.md</code></a>.</p>
 <p>The results screen also exports the streamed session as JSON, CSV, HTML, or
 DFXML. Reports are new files on a validated separate volume; existing files are
-never overwritten.</p>
+never overwritten. <strong>Export selection</strong> writes the current global/manual
+selection as a recovery list, and <strong>Import list</strong> restores it after revalidating
+the session, source, and every candidate. Imported entries become explicit
+selection IDs, so the original filter rules are not presumed to be stable.</p>
 <h2 id="current-exclusions"><a class="header" href="#current-exclusions">Current exclusions</a></h2>
 <ul>
 <li>No imaging workflow in the GUI; use <code>relift image</code> from the CLI.</li>
