@@ -175,7 +175,7 @@
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
 <h2 id="current-local-audit-run-2026-12-06"><a class="header" href="#current-local-audit-run-2026-12-06">Current local audit run (2026-12-06)</a></h2>
 <p>On Windows 11 x86_64, the updated working tree passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
-<code>cargo test --workspace --all-targets --locked</code> with <strong>515 tests</strong>: 426 core,
+<code>cargo test --workspace --all-targets --locked</code> with <strong>516 tests</strong>: 427 core,
 25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 19 benchmark.
 <code>npm run check</code> completed with zero errors/warnings and <code>npm run build</code> produced
 the production frontend. <code>npm audit --audit-level=low</code> reported zero known
@@ -210,8 +210,8 @@ validated. <a href="https://github.com/ShahabAhmed01/relift/actions/runs/4763474
 subsequently passed on Linux, macOS, Windows, and Linux MSRV 1.95, including
 both bounded fuzz targets, coverage, documentation, and release CLI builds.
 Follow-up regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF
-validation, SGI verbatim/RLE geometry and scanlines, and hostile XFS geometry
-multiplication overflow. An OS-shaped ext4
+validation, SGI verbatim/RLE geometry and scanlines, sustained M2TS packet/PID
+checks, and hostile XFS geometry multiplication overflow. An OS-shaped ext4
 fixture now clears the live inode's size and extent tree: journal-enabled
 recovery restores the historical size and exact bytes, while journal-disabled
 and legacy metadata-only cases skip without creating verified empty outputs or
@@ -228,6 +228,15 @@ positives in this small run. Raw results and reports were written outside Git
 under the approved temporary workspace. These are deterministic synthetic
 results, not a statistically representative or real-media accuracy claim. No
 physical device was accessed.</p>
+<p>At commit <code>b18a1a2</code>, <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47679537983">OS-created recovery-lab run 47679537983</a>
+completed all 12 cases with source hashes unchanged and a complete raw JSON
+artifact. Relift quick scans recovered 10/10 baseline files on every filesystem
+and 11/11 fragmented-case files on ext4, exFAT, and NTFS; FAT32 fragmented was
+10/11, missing only the large fragmented PNG. FAT32, exFAT, and NTFS preserved
+all original paths. PhotoRec recovered 4–6 exact files per non-empty case with
+hundreds to thousands of separately counted unexpected outputs. Deep-scan
+precision and the FAT32 fragmented miss remain open. These are disposable
+loopback images, not physical-media or statistical accuracy evidence.</p>
 <h2 id="earlier-local-audit-run-2026-12-05"><a class="header" href="#earlier-local-audit-run-2026-12-05">Earlier local audit run (2026-12-05)</a></h2>
 <p>On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
 passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, <code>cargo doc --workspace --no-deps --locked</code>, and
@@ -285,7 +294,7 @@ unverified.</p>
 <h2 id="gate-status"><a class="header" href="#gate-status">Gate status</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>Requirement</th><th>Status</th><th>Evidence or remaining work</th></tr></thead><tbody>
 <tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>PASS</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/47634749819">GitHub Actions run 47634749819</a> passed on Linux, macOS, and Windows with stable Rust and on Linux with MSRV 1.95 at commit <code>8b5faa7</code>, including frontend, documentation, dependency, coverage, fuzz, and release CLI gates.</td></tr>
-<tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification, HFS+ catalog-slack recovery, experimental APFS/XFS partial recovery tests, and Btrfs synthetic tree-layout parser tests. A nine-image/33-record benchmark ran with exact/partial/unusable outcomes recorded; no representative real-media corpus or comparative accuracy study exists.</td></tr>
+<tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification, HFS+ catalog-slack recovery, experimental APFS/XFS partial recovery tests, and Btrfs synthetic tree-layout parser tests. <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47679537983">OS-created run 47679537983</a> completed all 12 cases with strong quick-scan recall but a FAT32 fragmented miss and deep-scan precision work remaining. No representative real-media corpus or comparative accuracy study exists.</td></tr>
 <tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>329 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet.</td></tr>
 <tr><td>G4</td><td>No source writes</td><td>PARTIAL</td><td>Read-only source abstraction and synthetic image hash checks; no physical-device before/after test</td></tr>
 <tr><td>G5</td><td>Refuse destination on source device</td><td>PARTIAL</td><td>Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change</td></tr>
