@@ -182,8 +182,10 @@ The main workflows are documented in <a href="CLI.html"><code>CLI.md</code></a>.
 <p>FAT12/16/32, exFAT, NTFS, and ext2/3/4 have deterministic synthetic fixture
 coverage, as does HFS+ catalog-slack recovery. Btrfs has deterministic synthetic
 tree-layout parser fixtures but no extent/chunk mapping, so non-empty deleted
-content is not recoverable. APFS and XFS are probe-only. No real volume has been
-validated. See the <a href="support-matrix.html">support matrix</a>.</p>
+content is not recoverable. APFS and XFS have experimental parser-tested partial
+deleted-file metadata recovery. ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF also
+have experimental parser fixtures. No real volume has been validated. See the
+<a href="support-matrix.html">support matrix</a>.</p>
 <h3 id="what-file-types-can-it-carve"><a class="header" href="#what-file-types-can-it-carve">What file types can it carve?</a></h3>
 <p>Relift emits only formats with structural validators. The current list and
 known omissions are in <a href="support-matrix.html"><code>support-matrix.md</code></a>. A recognized
@@ -229,7 +231,8 @@ before scanning when the device is stable enough to read.</p>
 crashes, <code>relift scan &lt;source&gt; --session &lt;dir&gt; --resume</code> continues it after
 revalidating the source. Completed volumes are skipped and the interrupted
 volume is rescanned from its start, so that volume's candidates are regenerated
-rather than duplicated. The GUI can stop a scan but does not expose resume.</p>
+rather than duplicated. The GUI exposes <strong>Resume scan</strong> for cancelled, failed,
+or crashed sessions using the same checkpoints.</p>
 <h2 id="using-relift"><a class="header" href="#using-relift">Using Relift</a></h2>
 <h3 id="how-do-i-start-with-an-image"><a class="header" href="#how-do-i-start-with-an-image">How do I start with an image?</a></h3>
 <pre><code class="language-sh">relift scan image.dd --session ./session --mode quick
@@ -273,8 +276,8 @@ behalf of someone else without confirming first.</p>
 <h2 id="interfaces-and-distribution"><a class="header" href="#interfaces-and-distribution">Interfaces and distribution</a></h2>
 <h3 id="is-there-a-gui"><a class="header" href="#is-there-a-gui">Is there a GUI?</a></h3>
 <p>Yes. The desktop app uses Tauri 2 and Svelte 5. It covers source selection,
-scanning, result review, preview, and recovery. Imaging and report format
-selection are currently CLI-only. See <a href="GUI.html"><code>GUI.md</code></a>.</p>
+scanning, checkpoint resume, result review, preview, JSON/CSV/HTML/DFXML report
+export, and recovery. Imaging is currently CLI-only. See <a href="GUI.html"><code>GUI.md</code></a>.</p>
 <h3 id="is-there-a-tui-or-self-update-command"><a class="header" href="#is-there-a-tui-or-self-update-command">Is there a TUI or self-update command?</a></h3>
 <p>No. The supported interfaces are the CLI and desktop GUI. <code>relift self-update</code>
 is not implemented.</p>

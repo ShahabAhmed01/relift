@@ -179,9 +179,9 @@
 <h3 id="exfat"><a class="header" href="#exfat">exFAT</a></h3>
 <p>The parser reads directory entry sets and uses allocation metadata and the NoFatChain flag. Recovery can be incomplete when the expected FAT chain is unavailable or the file data has been overwritten.</p>
 <h3 id="ntfs"><a class="header" href="#ntfs">NTFS</a></h3>
-<p>The parser reads MFT records, resident and non-resident unnamed data, runlists, and sparse runs. It does not follow ATTRIBUTE_LIST continuation records, recover named alternate data streams, decompress LZNT1, decrypt EFS, replay the USN journal or LogFile, or parse Recycle Bin metadata as a separate source.</p>
+<p>The parser reads MFT records, resident and non-resident data, runlists, sparse runs, ATTRIBUTE_LIST continuation records, named alternate data streams, $I30 slack, and LZNT1-compressed data. It does not decrypt EFS or replay the USN journal or LogFile. Recycle Bin and USN artifacts are available through separate triage commands.</p>
 <h3 id="ext2-ext3-ext4"><a class="header" href="#ext2-ext3-ext4">ext2, ext3, ext4</a></h3>
-<p>The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It does not replay the journal, recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.</p>
+<p>The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.</p>
 <h2 id="experimental-parsers"><a class="header" href="#experimental-parsers">Experimental parsers</a></h2>
 <p>HFS+ has fixture-validated catalog B-tree recovery, including slack-recovered
 orphaned records. APFS, Btrfs, and XFS parsers are wired into scanning.
@@ -190,12 +190,14 @@ Deterministic probe fixtures and end-to-end detection tests exist
 <code>probe_identifies_xfs</code>). Btrfs additionally has synthetic tree-layout parser
 fixtures for headers, items, inodes, and directory entries, but no extent or
 chunk mapping, so non-empty deleted-file content is not recoverable. APFS/XFS
-metadata-based deleted-file recovery is not implemented. Treat these paths as
-experimental. Snapshot enumeration, encryption, compression, hardlink
-resolution, and other filesystem-specific cases are incomplete; see
-<a href="limitations.html">limitations</a>.</p>
-<h2 id="detection-without-metadata-recovery"><a class="header" href="#detection-without-metadata-recovery">Detection without metadata recovery</a></h2>
-<p>ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF may be identified by probing, but metadata recovery is not implemented.</p>
+have experimental parser-tested partial deleted-file metadata recovery with the
+limits described in the support matrix. Treat these paths as experimental.
+Snapshot enumeration, encryption, hardlink resolution, and other
+filesystem-specific cases are incomplete; see <a href="limitations.html">limitations</a>.</p>
+<h2 id="experimental-recovery-in-additional-parsers"><a class="header" href="#experimental-recovery-in-additional-parsers">Experimental recovery in additional parsers</a></h2>
+<p>ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF have parser fixtures for partial
+metadata recovery. They have no real-volume validation; paths and content
+locations can be incomplete, and ISO/UDF extraction is not deleted-file recovery.</p>
 <h2 id="scan-mode"><a class="header" href="#scan-mode">Scan mode</a></h2>
 <p>Quick mode scans supported filesystem metadata. Deep mode also runs the registered signature validators. The separate <code>partitions-scan</code> command searches for lost partition boot-sector signatures and stores its results in a catalog-only session; it does not reconstruct partition tables or recover files directly. See <a href="CLI.html">CLI</a> for exact options.</p>
 <h2 id="evidence-boundary"><a class="header" href="#evidence-boundary">Evidence boundary</a></h2>

@@ -287,6 +287,7 @@ resume does not re-run those passes.</p>
 <tr><td><code>--filter &lt;EXPR&gt;</code></td><td>Filter candidates (repeatable): <code>ext:jpg,png</code>, <code>format:pdf</code>, <code>name:IMG_</code>, <code>path:DCIM</code></td></tr>
 <tr><td><code>--min-confidence &lt;LABEL&gt;</code></td><td>Hide candidates below this confidence (<code>verified</code>, <code>likely</code>, <code>partial</code>, <code>unverified</code>)</td></tr>
 <tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum rows to print (0 means all) (default: 100)</td></tr>
+<tr><td><code>--selection-out &lt;FILE&gt;</code></td><td>Export every candidate matching the active filters as a recovery-selection JSON file, independent of <code>--limit</code>; existing files are never overwritten</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
@@ -317,6 +318,10 @@ relift list ./session --filter 'ext:jpg,png' --min-confidence verified
 
 # JSON output
 relift list ./session --json
+
+# Export the filtered selection for review or later recovery
+relift list ./session --filter 'ext:jpg,png' --min-confidence likely \
+  --selection-out ./photos-selection.json
 </code></pre>
 <h3 id="relift-recover"><a class="header" href="#relift-recover"><code>relift recover</code></a></h3>
 <p>Recover candidates from a session into a destination directory. The source's
@@ -336,6 +341,7 @@ image volume and fails closed if it cannot identify either volume.</p>
 <tr><td><code>--verify</code></td><td>Re-read each output file, overriding a config setting that disables verification</td></tr>
 <tr><td><code>--min-confidence &lt;LABEL&gt;</code></td><td>Skip candidates below this confidence (<code>verified</code>, <code>likely</code>, <code>partial</code>, <code>unverified</code>)</td></tr>
 <tr><td><code>--id &lt;N&gt;</code></td><td>Recover only these candidate IDs (repeatable)</td></tr>
+<tr><td><code>--selection-file &lt;FILE&gt;</code></td><td>Recover IDs from <code>list --selection-out</code>; revalidates session ID, source identity, and every candidate's metadata. Conflicts with <code>--id</code></td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
@@ -348,6 +354,10 @@ relift recover ./session --dest /mnt/recovery --filter 'ext:jpg' --min-confidenc
 
 # Recover specific IDs only
 relift recover ./session --dest /mnt/recovery --id 123 --id 456
+
+# Revalidate and recover a previously exported selection
+relift recover ./session --dest /mnt/recovery \
+  --selection-file ./photos-selection.json --dry-run
 
 # Without post-write hash verification
 relift recover ./session --dest /mnt/recovery --no-verify
@@ -510,9 +520,11 @@ to 250,000 so the histogram covers the whole volume rather than just the first
 <p>Inspect every documented redundant boot-sector / superblock copy read-only and
 report which are intact. Nothing is ever written to media; repair planning
 remains out of scope (Relift recovers only to a separate destination).</p>
-<p>Currently checked: FAT32 primary + backup boot sector (sector 6) + backup
-FSInfo (sector 7); exFAT primary + backup boot region (sector 12); NTFS
-<code>$MFTMirr</code> (from the boot sector's declared LCN).</p>
+<p>Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
+signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
+primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
+<code>$MFTMirr</code> resolved from its declared LCN using the BPB cluster geometry and
+validated with its update-sequence fixup.</p>
 <pre><code class="language-sh">relift fs-check image.dd
 relift fs-check /dev/sdX1 --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
