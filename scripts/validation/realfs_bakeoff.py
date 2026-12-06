@@ -467,11 +467,20 @@ def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Pa
         success = False
         error = str(caught)
         score = score_recovery(records, [])
+    engine_log = ""
+    if tool == "photorec":
+        try:
+            engine_log = (root / "photorec.log").read_bytes()[-16_384:].decode(
+                "utf-8", "replace"
+            )
+        except OSError:
+            pass
     return {
         "tool": tool, "success": success, "error": error,
         "duration_seconds": time.monotonic() - started,
         "commands": [[part.replace(str(image), "$IMAGE").replace(str(root), "$WORK").replace(str(relift), "$RELIFT") for part in command] for command in commands],
-        "stdout_tail": stdout[-16_384:], "stderr_tail": stderr[-16_384:], **score,
+        "stdout_tail": stdout[-16_384:], "stderr_tail": stderr[-16_384:],
+        "engine_log_tail": engine_log, **score,
     }
 
 

@@ -128,6 +128,20 @@ class FragmentationAndToolTests(unittest.TestCase):
             self.assertEqual(result["stdout_tail"], "partial stdout")
             self.assertEqual(result["stderr_tail"], "interactive prompt")
 
+    def test_photorec_engine_log_is_preserved(self):
+        completed = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        def write_engine_log(command, **kwargs):
+            Path(kwargs["cwd"], "photorec.log").write_bytes(b"scan diagnostics")
+            return completed
+
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(lab.subprocess, "run", side_effect=write_engine_log):
+                result = lab.run_tool("photorec", Path("relift"), Path("case.img"), [],
+                                      Path(directory) / "work", "exfat")
+            self.assertTrue(result["success"])
+            self.assertEqual(result["engine_log_tail"], "scan diagnostics")
+
     def test_partial_report_is_atomic_and_explicitly_incomplete(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "evidence/report.json"
