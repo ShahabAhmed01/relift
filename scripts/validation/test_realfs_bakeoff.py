@@ -58,6 +58,41 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(runner.call_args.args[0], ["tsk_recover", "-V"])
 
 
+class FragmentationAndToolTests(unittest.TestCase):
+    def test_fragmentation_verification_rejects_contiguous_and_accepts_gap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "originals/media").mkdir(parents=True)
+            data = bytes(range(256)) * 32
+            (root / "originals/media/fragmented.png").write_bytes(data)
+            contiguous = root / "contiguous.img"
+            contiguous.write_bytes(data)
+            with self.assertRaisesRegex(RuntimeError, "contiguous payload"):
+                lab.verify_fragmentation(contiguous, root / "originals")
+            split = root / "split.img"
+            split.write_bytes(data[:4096] + bytes(4096) + data[4096:])
+            self.assertEqual(lab.verify_fragmentation(split, root / "originals"), 2)
+
+    def test_tsk_receives_the_known_filesystem_type(self):
+        with tempfile.TemporaryDirectory() as directory:
+            completed = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+            with mock.patch.object(lab.subprocess, "run", return_value=completed) as runner:
+                result = lab.run_tool("tsk", Path("relift"), Path("case.img"), [],
+                                      Path(directory) / "work", "fat32")
+            self.assertTrue(result["success"])
+            command = runner.call_args.args[0]
+            self.assertEqual(command[:3], ["tsk_recover", "-f", "fat"])
+
+    def test_external_tool_error_keeps_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            completed = mock.Mock(returncode=1, stdout=b"", stderr=b"bad option")
+            with mock.patch.object(lab.subprocess, "run", return_value=completed):
+                result = lab.run_tool("photorec", Path("relift"), Path("case.img"), [],
+                                      Path(directory) / "work", "ntfs")
+            self.assertFalse(result["success"])
+            self.assertIn("bad option", result["error"])
+
+
 class ScoreTests(unittest.TestCase):
     def setUp(self):
         self.records = [

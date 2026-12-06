@@ -110,7 +110,7 @@ fn parse_boot_block(buf: &[u8]) -> Option<RefsBootBlock> {
     }
     // Block size at offset 16 (log2 of block size in bytes).
     let block_size_log2 = u32_le(buf, 16)? as u32;
-    let block_size = 1u32 << block_size_log2;
+    let block_size = 1u32.checked_shl(block_size_log2)?;
     // Block count at offset 24.
     let block_count = u64_le(buf, 24)?;
     // Object table block at offset 40.
@@ -433,6 +433,14 @@ mod tests {
     fn parse_boot_block_rejects_wrong_magic() {
         let mut buf = [0u8; 512];
         buf[3..7].copy_from_slice(b"XXXX");
+        assert!(parse_boot_block(&buf).is_none());
+    }
+
+    #[test]
+    fn parse_boot_block_rejects_oversized_shift() {
+        let mut buf = [0u8; 512];
+        buf[3..7].copy_from_slice(REFS_MAGIC);
+        buf[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse_boot_block(&buf).is_none());
     }
 

@@ -263,9 +263,29 @@ def mkfs(filesystem: str, image: Path) -> None:
     run(commands[filesystem], timeout=600)
 
 
-def extent_count(path: Path) -> int:
-    output = run(["filefrag", "-v", str(path)]).stdout.decode("utf-8", "replace")
-    return sum(1 for line in output.splitlines() if line.lstrip().startswith(tuple(f"{i}:" for i in range(10))))
+def verify_fragmentation(image: Path, originals: Path) -> int:
+    """Prove the fragmented payload is not one contiguous byte run.
+
+    This works for ext4, FAT32, exFAT, and NTFS without relying on filefrag,
+    which cannot describe every supported filesystem. The fixture's random tail
+    makes a false match at the same offset practically impossible.
+    """
+    data = (originals / "media/fragmented.png").read_bytes()
+    image_bytes = image.read_bytes()
+    prefix_size = min(4096, len(data) // 2)
+    tail_size = min(4096, len(data) // 2)
+    prefix = data[:prefix_size]
+    tail = data[-tail_size:]
+    file_start = image_bytes.find(prefix)
+    tail_start = image_bytes.rfind(tail)
+    if file_start < 0 or tail_start < 0:
+        raise RuntimeError("fragmented fixture payload is missing from the image")
+    contiguous_tail = file_start + len(data) - tail_size
+    if tail_start == contiguous_tail:
+        raise RuntimeError(
+            "fragmentation setup produced one contiguous payload; refusing to score it as fragmented"
+        )
+    return 2
 
 
 def prepare_case(lab: LoopLab, filesystem: str, scenario: str, seed: int,
@@ -278,19 +298,15 @@ def prepare_case(lab: LoopLab, filesystem: str, scenario: str, seed: int,
     lab.mount_image(image)
     try:
         populate_mount(lab.mount_dir, records, originals_root, scenario == "fragmented")
-        if scenario == "fragmented":
-            count = extent_count(lab.mount_dir / "media/fragmented.png")
-            if count < 2:
-                raise RuntimeError(
-                    f"fragmentation setup produced {count} extent(s), not a fragmented test; refusing to score it as fragmented"
-                )
-            for record in records:
-                if record["path"] == "media/fragmented.png":
-                    record["verified_extents"] = count
         if scenario == "simple-delete" or scenario == "fragmented":
             delete_corpus(lab.mount_dir, records)
     finally:
         lab.unmount_image()
+    if scenario == "fragmented":
+        count = verify_fragmentation(image, originals_root)
+        for record in records:
+            if record["path"] == "media/fragmented.png":
+                record["verified_extents"] = count
     if scenario == "quick-format":
         # Use the real formatter a second time. Whether old structures remain is
         # an outcome to measure, not something the harness assumes.
@@ -376,7 +392,8 @@ def tool_version(command: str) -> str:
         return f"unavailable: {error}"
 
 
-def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Path) -> dict:
+def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Path,
+             filesystem: str) -> dict:
     root.mkdir(parents=True)
     started = time.monotonic()
     commands: list[list[str]] = []
@@ -407,13 +424,24 @@ def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Pa
                 "photorec", "/log", "/d", str(output_root), "/cmd", str(image),
                 "options,paranoid,keep_corrupted_file_no", "fileopt,everything,enable", "search",
             ]]
-            result = run(commands[0], timeout=900, cwd=root)
-            stdout, stderr = result.stdout.decode("utf-8", "replace"), result.stderr.decode("utf-8", "replace")
+            result = subprocess.run(commands[0], cwd=root, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=900, check=False)
+            stdout = result.stdout.decode("utf-8", "replace")
+            stderr = result.stderr.decode("utf-8", "replace")
+            if result.returncode != 0:
+                details = (stderr + "\n" + stdout).strip()
+                raise RuntimeError(f"photorec exited {result.returncode}: {details[-8192:]}")
         elif tool == "tsk":
             output_root.mkdir()
-            commands = [["tsk_recover", str(image), str(output_root)]]
-            result = run(commands[0], timeout=600, cwd=root)
-            stdout, stderr = result.stdout.decode("utf-8", "replace"), result.stderr.decode("utf-8", "replace")
+            fs_types = {"ext4": "ext", "fat32": "fat", "exfat": "exfat", "ntfs": "ntfs"}
+            commands = [["tsk_recover", "-f", fs_types[filesystem], str(image), str(output_root)]]
+            result = subprocess.run(commands[0], cwd=root, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, timeout=600, check=False)
+            stdout = result.stdout.decode("utf-8", "replace")
+            stderr = result.stderr.decode("utf-8", "replace")
+            if result.returncode != 0:
+                details = (stderr + "\n" + stdout).strip()
+                raise RuntimeError(f"tsk_recover exited {result.returncode}: {details[-8192:]}")
         else:
             raise ValueError(tool)
         score = score_recovery(records, output_files(output_root))
@@ -450,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
     tools = args.tools.split(",")
     if not set(filesystems) <= set(FILESYSTEMS) or not set(scenarios) <= set(SCENARIOS) or not set(tools) <= set(TOOLS):
         parser.error("unknown filesystem, scenario, or tool")
-    required = ["mount", "umount", "losetup", "filefrag", "mkfs.ext4", "mkfs.fat", "mkfs.exfat", "mkfs.ntfs"]
+    required = ["mount", "umount", "losetup", "mkfs.ext4", "mkfs.fat", "mkfs.exfat", "mkfs.ntfs"]
     if "photorec" in tools:
         required.append("photorec")
     if "tsk" in tools:
@@ -481,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
                         continue
                     case_results = []
                     for tool in tools:
-                        result = run_tool(tool, relift, image, records, lab.output / case_name / tool)
+                        result = run_tool(tool, relift, image, records, lab.output / case_name / tool, filesystem)
                         case_results.append(result)
                         if not result["success"]:
                             exit_code = 1

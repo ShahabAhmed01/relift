@@ -1307,7 +1307,7 @@ mod raw {
     pub fn unix_device_id(meta: &fs::Metadata) -> Option<String> {
         let ft = meta.file_type();
         if ft.is_block_device() || ft.is_char_device() {
-            let rdev: libc::dev_t = meta.rdev();
+            let rdev = meta.rdev() as libc::dev_t;
             let major = libc::major(rdev) as u64;
             let minor = libc::minor(rdev) as u64;
             let kind = if ft.is_block_device() { "blk" } else { "chr" };

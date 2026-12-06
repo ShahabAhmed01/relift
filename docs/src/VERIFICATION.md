@@ -6,7 +6,7 @@ This record separates local checks from product-release evidence. A successful s
 
 On Windows 11 x86_64, the updated working tree passed `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --all-targets --locked` with **501 tests**: 414 core,
+`cargo test --workspace --all-targets --locked` with **503 tests**: 416 core,
 25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 17 benchmark.
 `npm run check` completed with zero errors/warnings and `npm run build` produced
 the production frontend. `npm audit --audit-level=low` reported zero known
@@ -29,8 +29,9 @@ round trips, duplicate/zero IDs, stale source/session/candidate metadata, and
 file loading; a CLI process contract covers both flags and their conflict. A VHD
 report regression verifies container-aware decoded-media identity. Two additional
 GUI tests cover selection import defaults and global/manual export semantics.
-Seven root-free recovery-lab tests reproduce the failed corpus path, exFAT
-cluster-size, and TSK version-flag issues found by run 47617447690.
+Ten root-free recovery-lab tests reproduce the failed corpus path, exFAT
+cluster-size, TSK version-flag, cross-filesystem fragmentation, and external-tool
+error-capture issues found by runs 47617447690 and 47626214274.
 
 Platform-specific follow-up fixes address Linux `O_PATH` directory sync, macOS
 `dev_t`, nightly-only fuzzing, and the removed coverage-install action. Local

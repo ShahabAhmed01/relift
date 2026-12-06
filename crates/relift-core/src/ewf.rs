@@ -557,7 +557,9 @@ fn segment_paths(first: &Path) -> Result<Vec<PathBuf>> {
         )));
     }
     let prefix = match (bytes[0], bytes[1], bytes[2]) {
-        (b'e' | b's', d1, d2) if d1.is_ascii_digit() && d2.is_ascii_digit() => bytes[0],
+        (b'e' | b's', d1, d2) if d1.is_ascii_digit() && d2.is_ascii_digit() => {
+            extension.as_bytes()[0]
+        }
         _ => {
             return Err(Error::invalid(format!(
                 "unsupported forensic image extension {extension:?}: only .E01/.S01 segment sets are supported"
@@ -1206,6 +1208,17 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         let error = EwfReader::open(&path).unwrap_err();
         assert!(error.to_string().contains("Ex01/EWF2"), "{error}");
+    }
+
+    #[test]
+    fn segment_discovery_preserves_numbered_extension_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("evidence.E01");
+        let second = dir.path().join("evidence.E02");
+        fs::write(&first, []).unwrap();
+        fs::write(&second, []).unwrap();
+        let paths = segment_paths(&first).unwrap();
+        assert_eq!(paths, vec![first, second]);
     }
 
     #[test]
