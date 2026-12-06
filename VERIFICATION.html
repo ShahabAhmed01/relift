@@ -196,10 +196,11 @@ round trips, duplicate/zero IDs, stale source/session/candidate metadata, and
 file loading; a CLI process contract covers both flags and their conflict. A VHD
 report regression verifies container-aware decoded-media identity. Two additional
 GUI tests cover selection import defaults and global/manual export semantics.
-Eleven root-free recovery-lab tests reproduce the failed corpus path, exFAT
-cluster-size, TSK version/type flags, canonical PhotoRec scripting,
-cross-filesystem fragmentation, and external-tool error-capture issues found by
-runs 47617447690, 47626214274, and 47629305954.</p>
+Thirteen root-free recovery-lab tests reproduce the failed corpus path, exFAT
+cluster-size, TSK version/type flags, canonical whole-filesystem PhotoRec
+scripting, bounded timeout output, atomic partial reports, cross-filesystem
+fragmentation, and external-tool error-capture issues found by runs 47617447690,
+47626214274, 47629305954, and 47634827204.</p>
 <p>Platform-specific follow-up fixes address Linux <code>O_PATH</code> directory sync, macOS
 <code>dev_t</code>, nightly-only fuzzing, and the removed coverage-install action. Local
 Linux/macOS cross-checks stopped at the native <code>wasmtime</code> build script because
