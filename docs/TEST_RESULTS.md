@@ -12,9 +12,9 @@ Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64)
 | relift-cli | MCP stdio integration | PASS | 3 |
 | relift-gui | lib unit tests | PASS | 18 |
 | relift-testkit | lib unit tests | PASS | 6 |
-| relift-benchmark | lib unit tests | PASS | 18 |
+| relift-benchmark | lib unit tests | PASS | 19 |
 
-**Total: 513 tests passed, 0 failed, 0 ignored.** Formatting and
+**Total: 514 tests passed, 0 failed, 0 ignored.** Formatting and
 `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
 `npm run check` completed with zero diagnostics and `npm run build` passed.
 `npm audit --audit-level=low` found zero vulnerabilities. `cargo deny check`
@@ -26,10 +26,10 @@ tests. Rustdoc passed with warnings denied.
 This run adds five specification-focused `fs-check` regressions, four recovery-
 list regressions, one VHD report-identity regression, and four GUI contract
 regressions, plus two GUI selection-import/export tests. The recovery-lab helper
-suite has fourteen tests covering the corpus path mismatch, exFAT byte cluster
+suite has fifteen tests covering the corpus path mismatch, exFAT byte cluster
 size, TSK version and explicit FAT32 type flags, canonical whole-filesystem
-PhotoRec scripting, bounded timeout output, engine-log capture, atomic partial
-reports,
+PhotoRec scripting, bounded timeout output, engine-log capture, numeric output-
+sibling harvesting, atomic partial reports,
 cross-filesystem fragmentation verification, external-tool error capture, and
 independent scoring behavior. Platform-specific CI fixes
 for Linux directory sync, macOS `dev_t`, nightly fuzzing, and coverage installation

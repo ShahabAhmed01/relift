@@ -142,6 +142,36 @@ class FragmentationAndToolTests(unittest.TestCase):
             self.assertTrue(result["success"])
             self.assertEqual(result["engine_log_tail"], "scan diagnostics")
 
+    def test_photorec_numeric_output_siblings_are_scored(self):
+        completed = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+        expected = b"known recovered payload"
+        records = [{
+            "path": "deleted/a.bin", "sha256": hashlib.sha256(expected).hexdigest(),
+            "size": len(expected), "deleted": True,
+        }]
+
+        def create_outputs(command, **kwargs):
+            base = Path(command[3])
+            first = base.with_name(base.name + ".1")
+            second = base.with_name(base.name + ".2")
+            unrelated = base.with_name(base.name + "-old")
+            first.mkdir()
+            second.mkdir()
+            unrelated.mkdir()
+            (first / "a.bin").write_bytes(expected)
+            (second / "noise.bin").write_bytes(b"noise")
+            (unrelated / "ignored.bin").write_bytes(b"ignored")
+            return completed
+
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(lab.subprocess, "run", side_effect=create_outputs):
+                result = lab.run_tool("photorec", Path("relift"), Path("case.img"), records,
+                                      Path(directory) / "work", "exfat")
+            self.assertTrue(result["success"])
+            self.assertEqual(result["byte_exact"], 1)
+            self.assertEqual(result["unexpected_outputs"], 1)
+            self.assertEqual(result["matches"][0]["output"], "recovered.1/a.bin")
+
     def test_partial_report_is_atomic_and_explicitly_incomplete(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "evidence/report.json"

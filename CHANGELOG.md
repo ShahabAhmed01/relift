@@ -199,7 +199,10 @@ Notable changes to Relift are recorded here.
   content. Authoritative empty files on other filesystems remain recoverable.
   The OS lab forces PhotoRec `partition_none`, bounds each run at 120 seconds
   with partial-output and engine-log capture, atomically saves evidence after
-  every case, and supports targeted workflow-dispatch case selection.
+  every case, and supports targeted workflow-dispatch case selection. Both
+  external-tool harnesses harvest PhotoRec's numeric output siblings instead of
+  scoring an empty base directory, and per-case outputs are reclaimed after
+  scoring unless `--keep` is set to prevent shared-tmpfs exhaustion.
 - Report and recovery-list source safety checks now reopen E01 and virtual-disk
   sources through the container-aware decoder instead of treating every source
   as a raw file. A fixed-VHD regression verifies the decoded media identity.

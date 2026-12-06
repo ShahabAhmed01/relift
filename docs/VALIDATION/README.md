@@ -95,9 +95,12 @@ its 900-second timeout repeatedly and that writing only a final report lost all
 evidence when the job timed out. The lab now uses explicit `partition_none`, a
 120-second PhotoRec bound with partial-output capture, atomic reports after
 every case, PhotoRec engine-log capture, and workflow-dispatch
-filesystem/scenario/tool selectors. Fourteen root-free tests cover these harness
-behaviors. No recovery-accuracy result is
-claimed from failed preparation or timed-out runs.
+filesystem/scenario/tool selectors. Run 47654191332 additionally exposed
+PhotoRec's numeric sibling output directories and tmpfs exhaustion from earlier
+cases. Both harnesses now harvest only `recovered` and numeric `recovered.N`
+siblings, and recovered outputs are removed after scoring unless `--keep` is
+set. Fifteen root-free tests cover these harness behaviors. No recovery-accuracy
+result is claimed from failed preparation or timed-out runs.
 
 ## Scoring and publication requirements
 

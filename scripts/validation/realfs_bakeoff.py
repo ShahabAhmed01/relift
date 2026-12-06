@@ -343,6 +343,31 @@ def output_files(root: Path) -> list[dict]:
     return files
 
 
+def photorec_output_files(output_root: Path) -> list[dict]:
+    """Harvest PhotoRec's numeric output siblings, not unrelated directories."""
+    parent = output_root.parent
+    roots = [output_root]
+    prefix = output_root.name + "."
+    siblings = []
+    if parent.exists():
+        for path in parent.iterdir():
+            if (path != output_root and path.is_dir() and not path.is_symlink()
+                    and path.name.startswith(prefix)
+                    and path.name[len(prefix):].isdigit()):
+                siblings.append(path)
+    roots.extend(sorted(siblings, key=lambda path: int(path.name[len(prefix):])))
+    outputs = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for output in output_files(root):
+            output["path"] = root.name + "/" + output["path"]
+            outputs.append(output)
+        if len(outputs) > 100_000:
+            raise RuntimeError("PhotoRec output exceeds 100,000-file scoring cap")
+    return outputs
+
+
 def score_recovery(records: list[dict], outputs: list[dict]) -> dict:
     expected = [record for record in records if record["deleted"]]
     unused = list(range(len(outputs)))
@@ -462,7 +487,9 @@ def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Pa
                 raise RuntimeError(f"tsk_recover exited {result.returncode}: {details[-8192:]}")
         else:
             raise ValueError(tool)
-        score = score_recovery(records, output_files(output_root))
+        outputs = (photorec_output_files(output_root) if tool == "photorec"
+                   else output_files(output_root))
+        score = score_recovery(records, outputs)
     except Exception as caught:
         success = False
         error = str(caught)
@@ -590,6 +617,11 @@ def main(argv: list[str] | None = None) -> int:
                     print(case_name + ": " + "; ".join(
                         f"{r['tool']}={r['byte_exact']}/{r['deleted_ground_truth']}" for r in case_results
                     ), flush=True)
+                    if not args.keep:
+                        # Scores and hashes are durable in the report. Reclaim
+                        # this case's outputs so false-positive floods cannot
+                        # exhaust the shared tmpfs before later cases run.
+                        shutil.rmtree(lab.output / case_name, ignore_errors=True)
         write_report(report_path, cases, relift, tools, matrix_complete=True)
         print(f"Report: {report_path}")
     finally:

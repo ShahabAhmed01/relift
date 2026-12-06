@@ -6,8 +6,8 @@ This record separates local checks from product-release evidence. A successful s
 
 On Windows 11 x86_64, the updated working tree passed `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --all-targets --locked` with **513 tests**: 425 core,
-25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 18 benchmark.
+`cargo test --workspace --all-targets --locked` with **514 tests**: 425 core,
+25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 19 benchmark.
 `npm run check` completed with zero errors/warnings and `npm run build` produced
 the production frontend. `npm audit --audit-level=low` reported zero known
 vulnerabilities. `cargo build --release --workspace --locked` completed, and the
@@ -29,10 +29,10 @@ round trips, duplicate/zero IDs, stale source/session/candidate metadata, and
 file loading; a CLI process contract covers both flags and their conflict. A VHD
 report regression verifies container-aware decoded-media identity. Two additional
 GUI tests cover selection import defaults and global/manual export semantics.
-Fourteen root-free recovery-lab tests reproduce the failed corpus path, exFAT
+Fifteen root-free recovery-lab tests reproduce the failed corpus path, exFAT
 cluster-size, TSK version/type flags, canonical whole-filesystem PhotoRec
-scripting, bounded timeout output, engine-log capture, atomic partial reports,
-cross-filesystem
+scripting, bounded timeout output, engine-log capture, numeric output-sibling
+harvesting, atomic partial reports, cross-filesystem
 fragmentation, and external-tool error-capture issues found by runs 47617447690,
 47626214274, 47629305954, and 47634827204.
 

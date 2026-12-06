@@ -407,7 +407,11 @@ impl BenchmarkRunner {
                 format!("external tool exited with {status}"),
             ));
         }
-        let outputs = harvest_outputs(output_dir)?;
+        let outputs = if tool_name == "photorec" {
+            harvest_photorec_outputs(output_dir)?
+        } else {
+            harvest_outputs(output_dir)?
+        };
         let candidates_found = outputs.len();
         let file_results = match_recovery_results(corpus, outputs)?;
         Ok(make_tool_result(
@@ -520,16 +524,25 @@ fn make_tool_result(
 }
 
 fn harvest_outputs(root: &Path) -> Result<Vec<OutputFile>> {
+    harvest_outputs_with_budget(root, "", &mut 0, &mut 0)
+}
+
+fn harvest_outputs_with_budget(
+    root: &Path,
+    prefix: &str,
+    total_files: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<Vec<OutputFile>> {
     let mut outputs = Vec::new();
-    let mut total_bytes = 0u64;
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry?;
         if !entry.file_type().is_file() {
             continue;
         }
-        if outputs.len() >= MAX_OUTPUT_FILES {
+        if *total_files >= MAX_OUTPUT_FILES {
             bail!("recovery output exceeds the {MAX_OUTPUT_FILES}-file scoring cap");
         }
+        *total_files += 1;
         let metadata = entry.metadata()?;
         if metadata.len() > MAX_RANGE_READ {
             bail!(
@@ -538,8 +551,8 @@ fn harvest_outputs(root: &Path) -> Result<Vec<OutputFile>> {
                 MAX_RANGE_READ
             );
         }
-        total_bytes = total_bytes.saturating_add(metadata.len());
-        if total_bytes > MAX_TOTAL_OUTPUT_BYTES {
+        *total_bytes = total_bytes.saturating_add(metadata.len());
+        if *total_bytes > MAX_TOTAL_OUTPUT_BYTES {
             bail!("recovery output exceeds the aggregate scoring cap");
         }
         let bytes = fs::read(entry.path())?;
@@ -549,7 +562,58 @@ fn harvest_outputs(root: &Path) -> Result<Vec<OutputFile>> {
             .unwrap_or(entry.path())
             .to_string_lossy()
             .replace('\\', "/");
+        let relative = if prefix.is_empty() {
+            relative
+        } else {
+            format!("{prefix}/{relative}")
+        };
         outputs.push(OutputFile::new(relative, bytes, metadata.len() > 0));
+    }
+    Ok(outputs)
+}
+
+fn harvest_photorec_outputs(root: &Path) -> Result<Vec<OutputFile>> {
+    let base_name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("PhotoRec output directory has no UTF-8 name")?;
+    let prefix = format!("{base_name}.");
+    let parent = root.parent().unwrap_or_else(|| Path::new("."));
+    let mut siblings = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !suffix.is_empty()
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            && entry.file_type()?.is_dir()
+        {
+            siblings.push(entry.path());
+        }
+    }
+    siblings.sort();
+    let mut roots = vec![root.to_path_buf()];
+    roots.extend(siblings);
+
+    let mut outputs = Vec::new();
+    let mut total_files = 0;
+    let mut total_bytes = 0;
+    for directory in roots {
+        if !directory.exists() {
+            continue;
+        }
+        let prefix = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("PhotoRec output directory has no UTF-8 name")?;
+        outputs.extend(harvest_outputs_with_budget(
+            &directory,
+            prefix,
+            &mut total_files,
+            &mut total_bytes,
+        )?);
     }
     Ok(outputs)
 }
@@ -885,6 +949,35 @@ mod tests {
                 "partition_none,options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
             ]
         );
+    }
+
+    #[test]
+    fn photorec_numeric_output_siblings_are_harvested() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("recovered");
+        fs::create_dir(&root).unwrap();
+        let first = temp.path().join("recovered.1");
+        let second = temp.path().join("recovered.2");
+        let unrelated = temp.path().join("recovered-old");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        fs::write(first.join("a.bin"), b"original-content-0").unwrap();
+        fs::write(second.join("noise.bin"), b"noise").unwrap();
+        fs::write(unrelated.join("ignored.bin"), b"ignored").unwrap();
+
+        let outputs = harvest_photorec_outputs(&root).unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs
+            .iter()
+            .any(|output| output.path == "recovered.1/a.bin"));
+        assert!(outputs
+            .iter()
+            .any(|output| output.path == "recovered.2/noise.bin"));
+        assert!(!outputs.iter().any(|output| output.path.contains("ignored")));
+        let corpus = corpus_with(&[RecoveryState::Exact]);
+        let results = match_recovery_results(&corpus, outputs).unwrap();
+        assert_eq!(results[0].match_type, MatchType::Exact);
     }
 
     #[test]
