@@ -1253,8 +1253,11 @@ mod raw {
     use std::fs::{self, File};
     use std::io::{self, Seek, SeekFrom};
     use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+    #[cfg(target_os = "linux")]
     use std::os::unix::io::AsRawFd;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    #[cfg(target_os = "linux")]
+    use std::path::PathBuf;
 
     #[derive(Debug)]
     pub struct RawInner {
@@ -1304,7 +1307,7 @@ mod raw {
     pub fn unix_device_id(meta: &fs::Metadata) -> Option<String> {
         let ft = meta.file_type();
         if ft.is_block_device() || ft.is_char_device() {
-            let rdev = meta.rdev();
+            let rdev: libc::dev_t = meta.rdev();
             let major = libc::major(rdev) as u64;
             let minor = libc::minor(rdev) as u64;
             let kind = if ft.is_block_device() { "blk" } else { "chr" };

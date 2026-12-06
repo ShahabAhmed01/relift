@@ -28,7 +28,7 @@ The frontend type check currently passes with no errors or warnings. The Windows
 
 ## Current interface
 
-The supported flow is source selection, scan progress, results review, and recovery. The results screen includes destination selection and recovery. Interrupted scans can resume from their durable volume checkpoint, and reports can be exported as JSON, CSV, HTML, or DFXML. Imaging is CLI-only. The separate recover route remains in the source tree but is not linked from the main results flow.
+The supported flow is source selection, scan progress, results review, and recovery. The results screen includes destination selection and recovery. Interrupted scans can resume from their durable volume checkpoint, reports can be exported as JSON, CSV, HTML, or DFXML, and recovery-selection lists can be exported/imported with source and candidate revalidation. Imaging is CLI-only. The separate recover route remains in the source tree but is not linked from the main results flow.
 
 The GUI does not provide live pause, a folder-tree view, SMART or TRIM diagnosis, or an imaging workflow. See ../../docs/src/GUI.md and ../../docs/src/GAP_REPORT.md for details.
 

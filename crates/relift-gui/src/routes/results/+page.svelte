@@ -3,6 +3,7 @@
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { goto } from '$app/navigation';
   import { invoke } from '@tauri-apps/api/core';
+  import { open } from '@tauri-apps/plugin-dialog';
   import { listen } from '@tauri-apps/api/event';
   import { 
     Search, 
@@ -474,6 +475,69 @@
     }
   }
 
+  async function exportSelectionList() {
+    if (selectionBusy || totalSelected === 0) return;
+    selectionBusy = true;
+    try {
+      const session = sessionInfo();
+      const directory = await invoke<string>('select_directory');
+      if (!directory) return;
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const out = `${directory.replace(/[\\/]+$/, '')}/relift-selection-${stamp}.json`;
+      const result = await invoke<{ path: string; candidates: number }>('export_selection_cmd', {
+        request: {
+          session_dir: session.session_dir,
+          out,
+          rules: selectionRules,
+          ids: Array.from(selectedIds),
+          excluded_ids: Array.from(excludedIds)
+        }
+      });
+      alert(`Recovery selection exported to ${result.path}\n${result.candidates} candidate(s) included.`);
+    } catch (e) {
+      console.error('Selection export failed:', e);
+      alert(`Selection export failed: ${e}`);
+    } finally {
+      selectionBusy = false;
+    }
+  }
+
+  async function importSelectionList() {
+    if (selectionBusy) return;
+    selectionBusy = true;
+    try {
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'Relift recovery selection', extensions: ['json'] }]
+      });
+      if (!selected || Array.isArray(selected)) return;
+      if (totalSelected > 0 && !confirm('Replace the current selection with the imported recovery list?')) return;
+      if (!(await ensureRawConfirmed())) return;
+      const session = sessionInfo();
+      const result = await invoke<{ ids: number[]; summary: CandidateSelectionSummary }>('import_selection_cmd', {
+        request: {
+          session_dir: session.session_dir,
+          selection_file: selected,
+          allow_raw_device: rawConfirmed
+        }
+      });
+      selectedIds.clear();
+      for (const id of result.ids) selectedIds.add(id);
+      selectionRules = [];
+      excludedIds.clear();
+      excludedSizes.clear();
+      selectionCount = result.summary.count;
+      selectionBytes = result.summary.bytes;
+      alert(`Imported ${result.summary.count} revalidated candidate(s).`);
+    } catch (e) {
+      console.error('Selection import failed:', e);
+      alert(`Selection import failed: ${e}`);
+    } finally {
+      selectionBusy = false;
+    }
+  }
+
   async function previewFile(candidate: Candidate) {
     previewCandidate = candidate;
     previewData = null;
@@ -643,6 +707,12 @@
           <RotateCcw class="w-4 h-4" /> Resume scan
         </button>
       {/if}
+      <button class="btn-ghost text-xs" onclick={importSelectionList} disabled={selectionBusy}>
+        <FileText class="w-4 h-4" /> Import list
+      </button>
+      <button class="btn-ghost text-xs" onclick={exportSelectionList} disabled={selectionBusy || totalSelected === 0}>
+        <Download class="w-4 h-4" /> Export selection
+      </button>
       <label class="sr-only" for="report-format">Report format</label>
       <select id="report-format" bind:value={reportFormat} class="input text-xs w-24" disabled={exportingReport}>
         <option value="html">HTML</option>

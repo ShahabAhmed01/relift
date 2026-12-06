@@ -11,7 +11,8 @@ Notable changes to Relift are recorded here.
   it. Imports are size-bounded and revalidate session ID, source identity,
   candidate existence, and per-file metadata; duplicate, stale, and wrong-source
   lists are refused. This supports editable/reviewable selection workflows
-  without making a JSON file a recovery-safety bypass.
+  without making a JSON file a recovery-safety bypass. The GUI also exports the
+  current global/manual selection and imports it after the same validation.
 - **GUI continuity and reporting**: cancelled, failed, or crashed scans can now
   resume from the shared durable volume checkpoint without leaving the desktop
   app. The results screen exports JSON, CSV, HTML, and DFXML reports through the
@@ -174,6 +175,12 @@ Notable changes to Relift are recorded here.
 
 ### Fixed
 
+- Platform and lab reliability: Linux session directory synchronization now
+  reopens the pinned capability directory through `/proc/self/fd` instead of
+  calling `fsync` on an `O_PATH` descriptor; macOS raw-device identity uses the
+  platform `dev_t`; CI fuzzing explicitly selects nightly and coverage installation
+  no longer depends on a removed action. The OS-created lab now uses consistent
+  corpus paths, a 4096-byte exFAT cluster size, and TSK's `-V` version flag.
 - Report and recovery-list source safety checks now reopen E01 and virtual-disk
   sources through the container-aware decoder instead of treating every source
   as a raw file. A fixed-VHD regression verifies the decoded media identity.

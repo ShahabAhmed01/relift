@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 MODULE_PATH = Path(__file__).with_name("realfs_bakeoff.py")
@@ -21,13 +22,40 @@ class CorpusTests(unittest.TestCase):
             self.assertGreater(len(records), 8)
             self.assertEqual(sum(1 for record in records if not record["deleted"]), 1)
             for record in records:
-                payload = (Path(directory) / "originals" / record["path"]).read_bytes()
+                payload = (Path(directory) / record["path"]).read_bytes()
                 self.assertEqual(len(payload), record["size"])
                 self.assertEqual(hashlib.sha256(payload).hexdigest(), record["sha256"])
-            with zipfile.ZipFile(Path(directory) / "originals/archives/package.zip") as archive:
+            with zipfile.ZipFile(Path(directory) / "archives/package.zip") as archive:
                 self.assertIsNone(archive.testzip())
-            self.assertTrue((Path(directory) / "originals/media/pixel.png").read_bytes().startswith(b"\x89PNG"))
-            self.assertTrue((Path(directory) / "originals/documents/report.pdf").read_bytes().startswith(b"%PDF-"))
+            self.assertTrue((Path(directory) / "media/pixel.png").read_bytes().startswith(b"\x89PNG"))
+            self.assertTrue((Path(directory) / "documents/report.pdf").read_bytes().startswith(b"%PDF-"))
+
+    def test_populate_mount_reads_the_same_case_specific_originals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            originals = root / "case-originals"
+            records = lab.make_corpus(originals, False, 42)
+            mount = root / "mount"
+            mount.mkdir()
+            # Avoid requiring the Unix sync command in this root-free test.
+            with mock.patch.object(lab, "run", return_value=None):
+                lab.populate_mount(mount, records, originals, False)
+            for record in records:
+                expected = (originals / record["path"]).read_bytes()
+                self.assertEqual((mount / record["path"]).read_bytes(), expected)
+
+    def test_exfat_cluster_size_is_bytes_not_sectors(self):
+        with mock.patch.object(lab, "run", return_value=None) as runner:
+            lab.mkfs("exfat", Path("case.img"))
+        command = runner.call_args.args[0]
+        self.assertEqual(command[command.index("-c") + 1], "4096")
+
+    def test_tsk_uses_its_short_version_flag(self):
+        completed = mock.Mock()
+        completed.stdout = b"TSK 4.14.0"
+        with mock.patch.object(lab.subprocess, "run", return_value=completed) as runner:
+            self.assertEqual(lab.tool_version("tsk_recover"), "TSK 4.14.0")
+        self.assertEqual(runner.call_args.args[0], ["tsk_recover", "-V"])
 
 
 class ScoreTests(unittest.TestCase):

@@ -137,7 +137,8 @@ candidate existence, and per-file metadata. This implements the useful part of
 R-Studio's editable recovery-list workflow without allowing a stale JSON file to
 choose unrelated source bytes. Report and list safety resolution now also uses
 the container-aware source opener, with a fixed-VHD regression proving that the
-decoded media identity is preserved.
+decoded media identity is preserved. The GUI also exports the current global/
+manual selection and imports it as explicit IDs after revalidation.
 
 ### Verification performed
 

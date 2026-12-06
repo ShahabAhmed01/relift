@@ -126,6 +126,38 @@ pub struct ReportRequestDto {
     pub limit: usize,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SelectionExportRequestDto {
+    pub session_dir: String,
+    pub out: String,
+    #[serde(default)]
+    pub rules: Vec<relift_core::session::CandidateSelectionRule>,
+    #[serde(default)]
+    pub ids: Vec<u64>,
+    #[serde(default)]
+    pub excluded_ids: Vec<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SelectionExportDto {
+    pub path: String,
+    pub candidates: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SelectionImportRequestDto {
+    pub session_dir: String,
+    pub selection_file: String,
+    #[serde(default)]
+    pub allow_raw_device: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SelectionImportDto {
+    pub ids: Vec<u64>,
+    pub summary: relift_core::session::CandidateSelectionSummary,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ScanProgressDto {
     pub phase: String,
@@ -870,6 +902,110 @@ pub async fn fs_check_cmd(options: FsCheckRequestDto) -> Result<FsCheckDto, Stri
     })
 }
 
+fn selected_candidates(
+    session_dir: &std::path::Path,
+    rules: &[relift_core::session::CandidateSelectionRule],
+    ids: &std::collections::HashSet<u64>,
+    excluded_ids: &std::collections::HashSet<u64>,
+) -> Result<Vec<relift_core::candidate::Candidate>, String> {
+    let compiled = relift_core::session::compile_selection_rules(rules)
+        .map_err(|e| format!("invalid candidate selection: {e}"))?;
+    let mut reader = relift_core::session::CandidateReader::open(session_dir)
+        .map_err(|e| format!("could not read candidates: {e}"))?;
+    let mut selected = Vec::new();
+    while let Some(candidate) = reader.next_candidate() {
+        let candidate = candidate.map_err(|e| format!("could not read candidate: {e}"))?;
+        let included = if rules.is_empty() {
+            ids.contains(&candidate.id)
+        } else {
+            !excluded_ids.contains(&candidate.id)
+                && (ids.contains(&candidate.id)
+                    || relift_core::session::candidate_matches_selection_rules(
+                        &candidate, &compiled,
+                    ))
+        };
+        if included {
+            selected.push(candidate);
+        }
+    }
+    Ok(selected)
+}
+
+fn export_selection_file(request: SelectionExportRequestDto) -> Result<SelectionExportDto, String> {
+    let session_dir = std::path::PathBuf::from(request.session_dir);
+    let header = load_header(&session_dir).map_err(|e| format!("could not read session: {e}"))?;
+    let ids = request.ids.into_iter().collect();
+    let excluded_ids = request.excluded_ids.into_iter().collect();
+    let selected = selected_candidates(&session_dir, &request.rules, &ids, &excluded_ids)?;
+    let selection = relift_core::recovery_list::RecoveryList::new(&header, selected.iter());
+    let count = selection.candidates.len();
+    let safety_source = relift_core::report::session_source_identity(&session_dir)
+        .map_err(|e| format!("could not validate selection output safety: {e}"))?;
+    let out = std::path::Path::new(&request.out);
+    let mut output = relift_core::safety::create_auxiliary_file(&safety_source, out)
+        .map_err(|e| format!("unsafe selection-list destination: {e}"))?;
+    serde_json::to_writer_pretty(&mut output.file, &selection)
+        .map_err(|e| format!("could not write selection list: {e}"))?;
+    use std::io::Write;
+    output
+        .file
+        .write_all(b"\n")
+        .and_then(|_| output.file.sync_all())
+        .map_err(|e| format!("could not finish selection list: {e}"))?;
+    Ok(SelectionExportDto {
+        path: output.path.to_string_lossy().into_owned(),
+        candidates: count,
+    })
+}
+
+#[tauri::command]
+pub async fn export_selection_cmd(
+    request: SelectionExportRequestDto,
+) -> Result<SelectionExportDto, String> {
+    tokio::task::spawn_blocking(move || export_selection_file(request))
+        .await
+        .map_err(|e| format!("selection export task failed: {e}"))?
+}
+
+fn import_selection_file(request: SelectionImportRequestDto) -> Result<SelectionImportDto, String> {
+    let session_dir = std::path::PathBuf::from(request.session_dir);
+    let header = load_header(&session_dir).map_err(|e| format!("could not read session: {e}"))?;
+    let src =
+        open_source(&header.source.path).map_err(|e| format!("could not open source: {e}"))?;
+    let identity = src.identity();
+    ensure_raw_device_confirmed(&identity, request.allow_raw_device)?;
+    relift_core::source::ensure_same_source(&header.source, &identity)
+        .map_err(|e| format!("source does not match the session: {e}"))?;
+    let candidates = relift_core::session::load_candidates(&session_dir)
+        .map_err(|e| format!("could not load candidates: {e}"))?;
+    let selected = relift_core::recovery_list::load_recovery_list(
+        std::path::Path::new(&request.selection_file),
+        &header,
+        &identity,
+        &candidates,
+    )
+    .map_err(|e| format!("could not validate selection list: {e}"))?;
+    let summary = relift_core::session::candidate_selection_summary(
+        &session_dir,
+        &[],
+        &selected,
+        &std::collections::HashSet::new(),
+    )
+    .map_err(|e| format!("could not summarize selection: {e}"))?;
+    let mut ids = selected.into_iter().collect::<Vec<_>>();
+    ids.sort_unstable();
+    Ok(SelectionImportDto { ids, summary })
+}
+
+#[tauri::command]
+pub async fn import_selection_cmd(
+    request: SelectionImportRequestDto,
+) -> Result<SelectionImportDto, String> {
+    tokio::task::spawn_blocking(move || import_selection_file(request))
+        .await
+        .map_err(|e| format!("selection import task failed: {e}"))?
+}
+
 #[tauri::command]
 pub async fn export_report_cmd(
     request: ReportRequestDto,
@@ -921,10 +1057,11 @@ pub async fn get_sessions_dir() -> Result<String, String> {
 mod dto_contract_tests {
     use super::{
         candidate_preview_with_source, claim_cancel_slot, ensure_raw_device_confirmed,
-        release_cancel_slot, request_cancellation, resolve_fs_check_volume, source_kind_str,
-        validate_recovery_destination, CancelOperationGuard, CandidatePageRequestDto,
-        CandidatePreviewRequestDto, CandidateSelectionSummaryRequestDto, DeviceInfoDto,
-        FsCheckRequestDto, ImageOptionsDto, RecoverOptionsDto, ReportRequestDto, ScanOptionsDto,
+        release_cancel_slot, request_cancellation, resolve_fs_check_volume, selected_candidates,
+        source_kind_str, validate_recovery_destination, CancelOperationGuard,
+        CandidatePageRequestDto, CandidatePreviewRequestDto, CandidateSelectionSummaryRequestDto,
+        DeviceInfoDto, FsCheckRequestDto, ImageOptionsDto, RecoverOptionsDto, ReportRequestDto,
+        ScanOptionsDto, SelectionImportRequestDto,
     };
     use relift_core::source::{BufferSource, FileSource, SourceIdentity, SourceKind};
     use std::fs;
@@ -1264,5 +1401,76 @@ mod dto_contract_tests {
         assert_eq!((volume.offset, volume.length), (512, 512));
         request.volume = Some(99);
         assert!(resolve_fs_check_volume(&src, &request).is_err());
+    }
+
+    #[test]
+    fn selection_import_defaults_raw_confirmation_to_off() {
+        let request: SelectionImportRequestDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "session",
+            "selection_file": "selection.json"
+        }))
+        .unwrap();
+        assert!(!request.allow_raw_device);
+    }
+
+    #[test]
+    fn selection_export_preserves_global_rules_and_manual_exceptions() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "relift-gui-selection-export-{}-{serial}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let session_dir = base.join("session");
+        fs::create_dir(&session_dir).unwrap();
+        let mut candidates_jsonl = String::new();
+        for (index, (name, label)) in [
+            (
+                "verified.txt",
+                relift_core::candidate::ConfidenceLabel::Verified,
+            ),
+            (
+                "likely.txt",
+                relift_core::candidate::ConfidenceLabel::Likely,
+            ),
+            (
+                "manual.txt",
+                relift_core::candidate::ConfidenceLabel::Unverified,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut candidate = relift_core::candidate::Candidate::new(
+                name,
+                11,
+                "txt",
+                relift_core::candidate::DataLocation::resident(b"hello world".to_vec()),
+                relift_core::candidate::RecoveryMethod::FatDirectory,
+                relift_core::candidate::Confidence::new(label, 90, Vec::new()),
+                "fat32",
+            );
+            candidate.id = index as u64 + 1;
+            candidates_jsonl.push_str(&serde_json::to_string(&candidate).unwrap());
+            candidates_jsonl.push('\n');
+        }
+        fs::write(session_dir.join("candidates.jsonl"), candidates_jsonl).unwrap();
+
+        let selected = selected_candidates(
+            &session_dir,
+            &[relift_core::session::CandidateSelectionRule::high_confidence()],
+            &[1, 3].into_iter().collect(),
+            &[1].into_iter().collect(),
+        )
+        .unwrap();
+        let mut selected = selected
+            .into_iter()
+            .map(|candidate| candidate.id)
+            .collect::<Vec<_>>();
+        selected.sort_unstable();
+        assert_eq!(selected, vec![2, 3]);
+        let _ = fs::remove_dir_all(&base);
     }
 }

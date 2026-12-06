@@ -70,7 +70,10 @@ Recovery destination safety is still subject to the platform limits in
 
 The results screen also exports the streamed session as JSON, CSV, HTML, or
 DFXML. Reports are new files on a validated separate volume; existing files are
-never overwritten.
+never overwritten. **Export selection** writes the current global/manual
+selection as a recovery list, and **Import list** restores it after revalidating
+the session, source, and every candidate. Imported entries become explicit
+selection IDs, so the original filter rules are not presumed to be stable.
 
 ## Current exclusions
 

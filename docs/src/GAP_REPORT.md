@@ -283,7 +283,9 @@ unit/fixture tested:
   the streaming destination-validated engine.
 - **Portable recovery lists**: filtered `list --selection-out` export and
   `recover --selection-file` import with bounded input and session/source/
-  candidate revalidation. Stale, duplicate, and wrong-source lists are refused.
+  candidate revalidation. GUI **Export selection** preserves global rules and
+  manual exceptions; **Import list** restores them as explicit IDs. Stale,
+  duplicate, and wrong-source lists are refused.
 - **Windows artifact parsing** (`relift win-artifacts`, `relift evtx`):
   EVTX event logs, `.lnk` shortcuts, `$Recycle.Bin $I`, `$UsnJrnl`,
   prefetch, Amcache, registry hive headers.

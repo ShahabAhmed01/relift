@@ -84,7 +84,10 @@ python -m py_compile \
 
 `.github/workflows/recovery-lab.yml` runs the helper tests on changes and the
 full bake-off on demand/weekly, uploading the raw JSON report. A workflow file
-is not evidence that the job has run successfully.
+is not evidence that the job has run successfully. The first manual run
+(47617447690) exposed harness-only corpus path, exFAT cluster-unit, and TSK
+version-flag defects; those are fixed and covered by seven root-free tests. No
+recovery-accuracy result is claimed from that failed preparation run.
 
 ## Scoring and publication requirements
 

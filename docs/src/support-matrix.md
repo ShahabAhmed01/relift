@@ -136,7 +136,7 @@ encryption, and it never modifies the encrypted source.
 | Live file listing | ✓ | ✓ | `--live` |
 | Filter by extension/confidence | ✓ | ✓ | Filter expressions |
 | Advanced filters (size, entropy, state, method, dates) | ✓ | ✗ | `size:>=1M`, `entropy:7.0-8.0`, `state:carved`, `method:fat-directory`, `modified-after:2026-01-01` |
-| Portable recovery-selection lists | ✓ | ✗ | `list --selection-out` + `recover --selection-file`; session/source/candidate revalidation |
+| Portable recovery-selection lists | ✓ | ✓ | CLI `list --selection-out` + `recover --selection-file`, or GUI **Export selection** / **Import list**; session/source/candidate revalidation |
 | Preview (text/hex/metadata) | ✓ | ✓ | CLI previews files on disk; GUI reads bounded candidate extents directly from the source |
 | SHA-256 verification | ✓ | ✓ | Default on |
 | Destination safety | ✓ | ✓ | Raw-device same-disk session/recovery destinations are blocked; image-file session, report, image, and recovery output must use a different storage volume |

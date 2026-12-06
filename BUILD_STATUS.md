@@ -8,7 +8,7 @@
 | Check | Result |
 |---|---|
 | Rust formatting | PASS: `cargo fmt --all -- --check` |
-| Workspace tests | PASS: 499 tests, `cargo test --workspace --all-targets --locked` |
+| Workspace tests | PASS: 501 tests, `cargo test --workspace --all-targets --locked` |
 | Rust lints | PASS: `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | Rust documentation | PASS: `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` |
 | Optimized workspace build | PASS: `cargo build --release --workspace --locked` |
@@ -18,7 +18,7 @@
 | Windows Tauri bundle build | PASS: `npm run tauri build` produced x64 MSI and NSIS installers; not installed |
 | Full npm dependency audit | PASS: `npm audit --audit-level=low`, 0 known vulnerabilities |
 | Rust dependency/license policy | PASS: `cargo deny check` advisories/bans/licenses/sources ok; non-blocking duplicate-crate and unmatched-license-allowance warnings remain |
-| Linux core cross-compilation | PASS: `cargo check -p relift-core --all-targets --target x86_64-unknown-linux-gnu`; full workspace cross-check is unavailable without the Tauri `libdbus` sysroot |
+| Linux/macOS cross-check | BLOCKED LOCALLY: target C toolchain unavailable for `wasmtime`; platform fixes require verification on the real CI runners |
 | Markdown links | PASS: `node scripts/check-links.mjs` |
 | Text encoding | PASS: `node scripts/check-encoding.mjs` |
 | Documentation consistency | PASS: `node scripts/check-docs-consistency.mjs`, 329 registered carve identifiers |

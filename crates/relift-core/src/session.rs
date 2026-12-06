@@ -667,6 +667,23 @@ fn save_header_in(dir_handle: &Dir, dir: &Path, header: &SessionHeader) -> Resul
     replace_file(dir_handle, dir, SESSION_TEMP_FILE, SESSION_FILE)
 }
 
+/// Sync the directory entry without giving up the anchored capability handle.
+/// cap-std opens Linux directories with `O_PATH`, and `fsync` rejects those
+/// descriptors with EBADF. Reopening `/proc/self/fd/<fd>` refers to that same
+/// pinned directory, not a path that could have been replaced, and produces a
+/// normal directory descriptor that Linux can sync. If procfs is unavailable we
+/// fail closed rather than claiming the header was made durable.
+#[cfg(target_os = "linux")]
+fn sync_session_directory(dir_handle: &Dir) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    fs::File::open(format!("/proc/self/fd/{}", dir_handle.as_raw_fd()))?.sync_all()
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn sync_session_directory(dir_handle: &Dir) -> std::io::Result<()> {
+    dir_handle.try_clone()?.into_std_file().sync_all()
+}
+
 /// Atomically replace the header and sync the directory entry. There is no
 /// remove-then-rename fallback: a failed rename always leaves the old header.
 #[cfg(not(windows))]
@@ -678,11 +695,7 @@ fn replace_file(dir_handle: &Dir, dir: &Path, tmp: &str, path: &str) -> Result<(
             dir.join(path).display()
         ))
     })?;
-    dir_handle
-        .try_clone()
-        .map_err(|e| Error::Session(format!("clone session directory {}: {e}", dir.display())))?
-        .into_std_file()
-        .sync_all()
+    sync_session_directory(dir_handle)
         .map_err(|e| Error::Session(format!("sync session directory {}: {e}", dir.display())))
 }
 
@@ -1122,14 +1135,16 @@ fn validate_selection_rule(rule: &CandidateSelectionRule) -> Result<()> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CompiledCandidateSelectionRule {
+pub struct CompiledCandidateSelectionRule {
     search: String,
     category: String,
     confidence: String,
     high_confidence: bool,
 }
 
-pub(crate) fn compile_selection_rules(
+/// Validate and compile global selection rules for use by CLI, GUI, and other
+/// frontends. Keeping compilation shared prevents selection semantics drifting.
+pub fn compile_selection_rules(
     rules: &[CandidateSelectionRule],
 ) -> Result<Vec<CompiledCandidateSelectionRule>> {
     if rules.len() > MAX_CANDIDATE_SELECTION_RULES {
@@ -1183,7 +1198,8 @@ fn candidate_matches_query(
         || candidate.format.to_lowercase().contains(search)
 }
 
-pub(crate) fn candidate_matches_selection_rules(
+/// Return whether a candidate matches at least one compiled global rule.
+pub fn candidate_matches_selection_rules(
     candidate: &Candidate,
     rules: &[CompiledCandidateSelectionRule],
 ) -> bool {

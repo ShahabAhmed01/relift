@@ -162,10 +162,10 @@ jobs:
         run: cargo install cargo-fuzz --locked
       - name: Fuzz the signature carver
         working-directory: fuzz
-        run: cargo fuzz run fuzz_carver -- -max_total_time=60
+        run: cargo +nightly fuzz run fuzz_carver -- -max_total_time=60
       - name: Fuzz filesystem probes
         working-directory: fuzz
-        run: cargo fuzz run fuzz_filesystem -- -max_total_time=60
+        run: cargo +nightly fuzz run fuzz_filesystem -- -max_total_time=60
 
   coverage:
     name: Code coverage
@@ -192,9 +192,7 @@ jobs:
           npm ci
           npm run build
       - name: Install cargo-tarpaulin
-        uses: actions-rs/cargo-install@v1
-        with:
-          crate: cargo-tarpaulin
+        run: cargo install cargo-tarpaulin --locked
       - name: Generate coverage report
         run: cargo tarpaulin --workspace --all-targets --locked --out Xml
       - name: Upload coverage to Codecov

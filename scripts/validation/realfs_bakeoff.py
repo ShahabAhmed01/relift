@@ -102,8 +102,11 @@ def wav_bytes() -> bytes:
 
 def make_corpus(root: Path, fragmented: bool, seed: int) -> list[dict]:
     rng = random.Random(seed)
-    originals = root / "originals"
-    originals.mkdir(parents=True)
+    # `root` is already the case-specific originals directory. Creating another
+    # nested originals/ directory here would make populate_mount read a path
+    # that does not exist.
+    originals = root
+    originals.mkdir(parents=True, exist_ok=True)
     records: list[dict] = []
 
     def put(relative: str, data: bytes, deleted: bool = True, fragmented_file: bool = False) -> None:
@@ -254,7 +257,7 @@ def mkfs(filesystem: str, image: Path) -> None:
     commands = {
         "ext4": ["mkfs.ext4", "-q", "-F", "-b", "1024", "-I", "256", str(image)],
         "fat32": ["mkfs.fat", "-F", "32", "-S", "512", "-s", "4", str(image)],
-        "exfat": ["mkfs.exfat", "-c", "4", str(image)],
+        "exfat": ["mkfs.exfat", "-c", "4096", str(image)],
         "ntfs": ["mkfs.ntfs", "-F", "-c", "4096", str(image)],
     }
     run(commands[filesystem], timeout=600)
@@ -365,7 +368,8 @@ def score_recovery(records: list[dict], outputs: list[dict]) -> dict:
 
 def tool_version(command: str) -> str:
     try:
-        result = subprocess.run([command, "--version"], stdout=subprocess.PIPE,
+        version_flag = "-V" if Path(command).name == "tsk_recover" else "--version"
+        result = subprocess.run([command, version_flag], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=15, check=False)
         return result.stdout.decode("utf-8", "replace")[:4096].strip()
     except (OSError, subprocess.TimeoutExpired) as error:

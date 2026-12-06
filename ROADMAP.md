@@ -18,7 +18,7 @@ This roadmap lists open work only. The authoritative support and release gaps ar
 - Implement Btrfs content extents and APFS snapshot-aware recovery only with independent fixtures. Credential-based encryption requires valid and invalid OS-produced key-metadata tests.
 - Validate degraded/missing-member RAID behavior and ambiguous blind geometry; report alternatives rather than guesses.
 - Add Ex01/L01 readers only with format-specific validation and independent fixtures. Other major image containers already have readers.
-- Add localization/RTL, keyboard and screen-reader accessibility, reduced motion, GUI imaging/rescue, and GUI recovery-list workflows.
+- Add localization/RTL, keyboard and screen-reader accessibility, reduced motion, and GUI imaging/rescue.
 - Reassess a TUI only when there is a concrete supported use case.
 
 ## Priority 3: Trustworthy distribution
