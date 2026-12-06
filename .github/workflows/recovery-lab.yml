@@ -15,6 +15,19 @@ on:
       - "crates/relift-cli/**"
       - ".github/workflows/recovery-lab.yml"
   workflow_dispatch:
+    inputs:
+      filesystems:
+        description: "Comma-separated filesystem cases"
+        default: "ext4,fat32,exfat,ntfs"
+        required: true
+      scenarios:
+        description: "Comma-separated scenarios"
+        default: "simple-delete,quick-format,fragmented"
+        required: true
+      tools:
+        description: "Comma-separated tools"
+        default: "relift-quick,relift-deep,photorec,tsk"
+        required: true
   schedule:
     - cron: "17 3 * * 1"
 
@@ -56,10 +69,17 @@ jobs:
       - name: Build the production CLI
         run: cargo build --release --locked -p relift-cli
       - name: Run disposable loopback recovery lab
+        env:
+          LAB_FILESYSTEMS: ${{ inputs.filesystems || 'ext4,fat32,exfat,ntfs' }}
+          LAB_SCENARIOS: ${{ inputs.scenarios || 'simple-delete,quick-format,fragmented' }}
+          LAB_TOOLS: ${{ inputs.tools || 'relift-quick,relift-deep,photorec,tsk' }}
         run: |
-          sudo --preserve-env=PATH,HOME,CARGO_HOME,RUSTUP_HOME \
+          sudo --preserve-env=PATH,HOME,CARGO_HOME,RUSTUP_HOME,LAB_FILESYSTEMS,LAB_SCENARIOS,LAB_TOOLS \
             python3 scripts/validation/realfs_bakeoff.py \
             --relift "$GITHUB_WORKSPACE/target/release/relift" \
+            --filesystems "$LAB_FILESYSTEMS" \
+            --scenarios "$LAB_SCENARIOS" \
+            --tools "$LAB_TOOLS" \
             --work-dir "$RUNNER_TEMP/relift-realfs-work" \
             --report "$RUNNER_TEMP/realfs-report.json" \
             --allow-loop-mounts

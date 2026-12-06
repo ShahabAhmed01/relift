@@ -26,8 +26,9 @@ tests. Rustdoc passed with warnings denied.
 This run adds five specification-focused `fs-check` regressions, four recovery-
 list regressions, one VHD report-identity regression, and four GUI contract
 regressions, plus two GUI selection-import/export tests. The recovery-lab helper
-suite has eleven tests covering the corpus path mismatch, exFAT byte cluster size,
-TSK version and explicit FAT32 type flags, canonical PhotoRec scripting,
+suite has thirteen tests covering the corpus path mismatch, exFAT byte cluster
+size, TSK version and explicit FAT32 type flags, canonical whole-filesystem
+PhotoRec scripting, bounded timeout output, atomic partial reports,
 cross-filesystem fragmentation verification, external-tool error capture, and
 independent scoring behavior. Platform-specific CI fixes
 for Linux directory sync, macOS `dev_t`, nightly fuzzing, and coverage installation

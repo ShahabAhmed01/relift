@@ -32,6 +32,7 @@ IMAGE_BYTES = 96 * 1024 * 1024
 FILESYSTEMS = ("ext4", "fat32", "exfat", "ntfs")
 SCENARIOS = ("simple-delete", "quick-format", "fragmented")
 TOOLS = ("relift-quick", "relift-deep", "photorec", "tsk")
+PHOTOREC_TIMEOUT_SECONDS = 120
 
 
 def digest(path: Path) -> str:
@@ -428,10 +429,21 @@ def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Pa
             output_root.mkdir()
             commands = [[
                 "photorec", "/log", "/d", str(output_root), "/cmd", str(image),
-                "options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
+                "partition_none,options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
             ]]
-            result = subprocess.run(commands[0], cwd=root, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, timeout=900, check=False)
+            try:
+                result = subprocess.run(
+                    commands[0], cwd=root, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=PHOTOREC_TIMEOUT_SECONDS, check=False,
+                )
+            except subprocess.TimeoutExpired as caught:
+                stdout = (caught.stdout or b"").decode("utf-8", "replace")
+                stderr = (caught.stderr or b"").decode("utf-8", "replace")
+                details = (stderr + "\n" + stdout).strip()
+                raise RuntimeError(
+                    f"photorec timed out after {PHOTOREC_TIMEOUT_SECONDS} seconds: "
+                    f"{details[-8192:]}"
+                ) from caught
             stdout = result.stdout.decode("utf-8", "replace")
             stderr = result.stderr.decode("utf-8", "replace")
             if result.returncode != 0:
@@ -461,6 +473,38 @@ def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Pa
         "commands": [[part.replace(str(image), "$IMAGE").replace(str(root), "$WORK").replace(str(relift), "$RELIFT") for part in command] for command in commands],
         "stdout_tail": stdout[-16_384:], "stderr_tail": stderr[-16_384:], **score,
     }
+
+
+def write_report(report_path: Path, cases: list[dict], relift: Path, tools: list[str],
+                 matrix_complete: bool = False) -> None:
+    """Atomically preserve partial evidence after every attempted case."""
+    report = {
+        "schema": "relift-realfs-v1",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "matrix_complete": matrix_complete,
+        "host": {
+            "os": platform.platform(), "python": platform.python_version(),
+            "machine": platform.machine(),
+        },
+        "tool_versions": {"relift": tool_version(str(relift))}
+        | {
+            name: tool_version(name)
+            for name in ("photorec", "tsk_recover")
+            if name in tools or (name == "tsk_recover" and "tsk" in tools)
+        },
+        "cases": cases,
+        "limitations": [
+            "Small disposable loopback images; no physical media tested.",
+            "One deterministic run per selected case, not a statistical recovery-rate estimate.",
+            "Exact SHA-256 recovery, path preservation, duplicates, live files, and unexpected outputs are reported separately.",
+            "No superiority claim is supported without repeating this protocol across tools, versions, and corpora.",
+            "matrix_complete is false while selected cases remain; it does not assert recovery success.",
+        ],
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = report_path.with_name(report_path.name + ".tmp")
+    temporary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, report_path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -499,6 +543,9 @@ def main(argv: list[str] | None = None) -> int:
     report_path = args.report.resolve()
     cases = []
     exit_code = 0
+    # Create a valid empty report immediately so even a first-case timeout
+    # leaves machine-readable evidence for the artifact uploader.
+    write_report(report_path, cases, relift, tools)
     try:
         with LoopLab(work) as lab:
             for fs_index, filesystem in enumerate(filesystems):
@@ -510,8 +557,12 @@ def main(argv: list[str] | None = None) -> int:
                             lab, filesystem, scenario, 10_000 + fs_index * 100 + sc_index, originals,
                         )
                     except Exception as error:
-                        cases.append({"case": case_name, "preparation_error": str(error), "tools": []})
+                        cases.append({
+                            "case": case_name, "filesystem": filesystem, "scenario": scenario,
+                            "preparation_error": str(error), "tools": [],
+                        })
                         exit_code = 1
+                        write_report(report_path, cases, relift, tools)
                         continue
                     case_results = []
                     for tool in tools:
@@ -526,24 +577,11 @@ def main(argv: list[str] | None = None) -> int:
                         "image_sha256": image_hash, "image_size": image.stat().st_size,
                         "ground_truth": records, "tools": case_results,
                     })
+                    write_report(report_path, cases, relift, tools)
                     print(case_name + ": " + "; ".join(
                         f"{r['tool']}={r['byte_exact']}/{r['deleted_ground_truth']}" for r in case_results
                     ), flush=True)
-        report = {
-            "schema": "relift-realfs-v1", "generated_at": datetime.now(timezone.utc).isoformat(),
-            "host": {"os": platform.platform(), "python": platform.python_version(), "machine": platform.machine()},
-            "tool_versions": {"relift": tool_version(str(relift))}
-                | {name: tool_version(name) for name in ("photorec", "tsk_recover") if name in tools or (name == "tsk_recover" and "tsk" in tools)},
-            "cases": cases,
-            "limitations": [
-                "Small disposable loopback images; no physical media tested.",
-                "One deterministic run per selected case, not a statistical recovery-rate estimate.",
-                "Exact SHA-256 recovery, path preservation, duplicates, live files, and unexpected outputs are reported separately.",
-                "No superiority claim is supported without repeating this protocol across tools, versions, and corpora.",
-            ],
-        }
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        write_report(report_path, cases, relift, tools, matrix_complete=True)
         print(f"Report: {report_path}")
     finally:
         if not args.keep:

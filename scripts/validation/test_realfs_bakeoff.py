@@ -3,7 +3,9 @@
 
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -96,8 +98,11 @@ class FragmentationAndToolTests(unittest.TestCase):
                 "/cmd", "case.img",
             ])
             self.assertEqual(command[6:], [
-                "options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
+                "partition_none,options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
             ])
+            self.assertEqual(
+                runner.call_args.kwargs["timeout"], lab.PHOTOREC_TIMEOUT_SECONDS
+            )
 
     def test_external_tool_error_keeps_stderr(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -107,6 +112,33 @@ class FragmentationAndToolTests(unittest.TestCase):
                                       Path(directory) / "work", "ntfs")
             self.assertFalse(result["success"])
             self.assertIn("bad option", result["error"])
+
+    def test_photorec_timeout_preserves_partial_output(self):
+        expired = subprocess.TimeoutExpired(
+            cmd=["photorec"], timeout=lab.PHOTOREC_TIMEOUT_SECONDS,
+            output=b"partial stdout", stderr=b"interactive prompt",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(lab.subprocess, "run", side_effect=expired):
+                result = lab.run_tool("photorec", Path("relift"), Path("case.img"), [],
+                                      Path(directory) / "work", "exfat")
+            self.assertFalse(result["success"])
+            self.assertIn("timed out after 120 seconds", result["error"])
+            self.assertIn("interactive prompt", result["error"])
+            self.assertEqual(result["stdout_tail"], "partial stdout")
+            self.assertEqual(result["stderr_tail"], "interactive prompt")
+
+    def test_partial_report_is_atomic_and_explicitly_incomplete(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence/report.json"
+            cases = [{"case": "completed-case", "tools": []}]
+            with mock.patch.object(lab, "tool_version", return_value="test-version"):
+                lab.write_report(path, cases, Path("relift"), ["photorec"])
+            document = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(document["matrix_complete"])
+            self.assertEqual(document["cases"], cases)
+            self.assertEqual(document["tool_versions"]["photorec"], "test-version")
+            self.assertFalse(path.with_name(path.name + ".tmp").exists())
 
 
 class ScoreTests(unittest.TestCase):

@@ -197,6 +197,9 @@ Notable changes to Relift are recorded here.
   fall back to older transactions. Null indirect pointers remain sparse holes
   rather than block zero, and invalid pointers no longer become zero-filled
   content. Authoritative empty files on other filesystems remain recoverable.
+  The OS lab forces PhotoRec `partition_none`, bounds each run at 120 seconds
+  with partial-output capture, atomically saves evidence after every case, and
+  supports targeted workflow-dispatch case selection.
 - Report and recovery-list source safety checks now reopen E01 and virtual-disk
   sources through the container-aware decoder instead of treating every source
   as a raw file. A fixed-VHD regression verifies the decoded media identity.

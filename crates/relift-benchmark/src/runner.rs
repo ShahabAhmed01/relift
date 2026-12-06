@@ -30,7 +30,7 @@ fn photorec_command(executable: &Path, image: &Path, output_dir: &Path) -> Comma
         .arg(image)
         // PhotoRec parses everything after the source as one comma-separated
         // command sequence; separate arguments are treated as device paths.
-        .arg("options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search");
+        .arg("partition_none,options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search");
     command
 }
 
@@ -882,7 +882,7 @@ mod tests {
                 "recovered",
                 "/cmd",
                 "case.img",
-                "options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
+                "partition_none,options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
             ]
         );
     }

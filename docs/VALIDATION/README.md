@@ -68,10 +68,11 @@ sudo python3 scripts/validation/realfs_bakeoff.py \
 ```
 
 Install the platform packages first: `e2fsprogs`, `dosfstools`, `exfatprogs`,
-`ntfs-3g`, `testdisk`, and `sleuthkit`. The lab verifies two-run fragmentation
-with `filefrag`; if the driver does not produce fragmentation, that case is
-rejected rather than scored as fragmented. Quick-format cases use the real
-formatter again and do not assume which old structures survive.
+`ntfs-3g`, `testdisk`, and `sleuthkit`. The lab verifies fragmentation from
+non-contiguous payload bytes in the raw image; if the driver produces one
+contiguous payload, that case is rejected rather than scored as fragmented.
+Quick-format cases use the real formatter again and do not assume which old
+structures survive.
 
 Root-free helper tests run on any supported Python 3 platform:
 
@@ -89,9 +90,13 @@ is not evidence that the job has run successfully. The first manual run
 version-flag defects; those are fixed and covered by root-free tests. A second
 run exposed filesystem-dependent fragmentation checks and incomplete external-
 tool errors, now replaced by raw-image fragmentation proof, explicit TSK typing,
-and preserved stderr. Eleven root-free tests cover these harness behaviors,
-including explicit TSK FAT32 typing and canonical PhotoRec scripting. No
-recovery-accuracy result is claimed from failed preparation runs.
+and preserved stderr. Run 47634827204 then showed that PhotoRec could consume
+its 900-second timeout repeatedly and that writing only a final report lost all
+evidence when the job timed out. The lab now uses explicit `partition_none`, a
+120-second PhotoRec bound with partial-output capture, atomic reports after
+every case, and workflow-dispatch filesystem/scenario/tool selectors. Thirteen
+root-free tests cover these harness behaviors. No recovery-accuracy result is
+claimed from failed preparation or timed-out runs.
 
 ## Scoring and publication requirements
 
