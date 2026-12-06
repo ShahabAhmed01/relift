@@ -1280,9 +1280,12 @@ impl<'a> ExtScan<'a> {
     }
 
     /// Rebuild a deleted inode's data map from the newest journaled copy of
-    /// the inode-table block that contains it. Returns segments plus a
-    /// provenance note when a usable older inode was found.
-    fn journal_inode_segments(&mut self, inode: &Inode) -> Option<(Vec<Segment>, bool, String)> {
+    /// the inode-table block that contains it. Returns the historical size,
+    /// segments, and a provenance note when a usable older inode was found.
+    fn journal_inode_segments(
+        &mut self,
+        inode: &Inode,
+    ) -> Option<(u64, Vec<Segment>, bool, String)> {
         let index = inode.number.checked_sub(1)?;
         let group = index / self.boot.inodes_per_group;
         let local = index % self.boot.inodes_per_group;
@@ -1321,13 +1324,18 @@ impl<'a> ExtScan<'a> {
             let Some(jinode) = parse_inode(inode.number, raw, self.boot.inode_size) else {
                 continue;
             };
-            // A journaled copy is useful when it still carries a block map the
-            // live inode lost (zeroed extents or indirect pointers).
-            let usable = if jinode.flags & EXT4_EXTENTS_FL != 0 {
-                jinode.i_block.iter().any(|b| *b != 0)
-            } else {
-                jinode.i_block.iter().any(|b| *b != 0) && jinode.blocks > 0
-            };
+            // A journaled copy is useful when it describes the same kind of
+            // object and still carries a block map the live inode lost. The
+            // historical size is part of the recovery: Linux can clear i_size
+            // together with the extent tree when the last link is removed.
+            let usable = jinode.file_type() == inode.file_type()
+                && jinode.dtime_raw == 0
+                && jinode.size > 0
+                && if jinode.flags & EXT4_EXTENTS_FL != 0 {
+                    jinode.i_block.iter().any(|b| *b != 0)
+                } else {
+                    jinode.i_block.iter().any(|b| *b != 0) && jinode.blocks > 0
+                };
             if !usable {
                 continue;
             }
@@ -1336,18 +1344,19 @@ impl<'a> ExtScan<'a> {
                 let depth = u16_le(&jinode.i_block, 6).unwrap_or(0);
                 self.collect_extents(&jinode.i_block, depth, &mut runs, 8)
                     .ok()?;
-                self.runs_to_segments(&jinode, runs, inode.size).ok()?
+                self.runs_to_segments(&jinode, runs, jinode.size).ok()?
             } else {
-                self.indirect_segments(&jinode, inode.size).ok()?
+                self.indirect_segments(&jinode, jinode.size).ok()?
             };
             if mapped.0.is_empty() {
                 continue;
             }
             return Some((
+                jinode.size,
                 mapped.0,
                 mapped.1,
                 format!(
-                    "extent map rebuilt from jbd2 journal transaction {seq} (live extent tree was zeroed)"
+                    "size and extent map rebuilt from jbd2 journal transaction {seq} (live inode metadata was cleared)"
                 ),
             ));
         }
@@ -1427,6 +1436,7 @@ impl<'a> ExtScan<'a> {
         };
         let mut score: u8 = if deleted { 80 } else { 95 };
         let mut complete = true;
+        let mut recovered_size = inode.size;
         let mut journal_provenance: Option<String> = None;
         let data;
         let name;
@@ -1470,11 +1480,15 @@ impl<'a> ExtScan<'a> {
             reasons.push(format!("inode has {} hard links", inode.links));
         }
 
-        if inode.size == 0 {
+        if inode.size == 0 && !deleted {
             data = DataLocation::resident(Vec::new());
             complete = true;
-            reasons.push("zero-length inode".into());
-        } else if inode.is_symlink() && inode.blocks == 0 && inode.size <= 60 {
+            reasons.push("zero-length live inode".into());
+        } else if inode.is_symlink()
+            && inode.blocks == 0
+            && inode.size <= 60
+            && (!deleted || inode.size > 0)
+        {
             let bytes = inode.i_block[..inode.size as usize].to_vec();
             data = DataLocation::resident(bytes);
             reasons.push("fast symlink target is stored inside the inode".into());
@@ -1496,13 +1510,20 @@ impl<'a> ExtScan<'a> {
             score = 30;
             reasons.push("inode is a directory, not a recoverable file".into());
         } else {
+            if inode.size == 0 && deleted {
+                reasons.push(
+                    "deleted inode has zero size; the original length is unknown unless a journaled copy restores it"
+                        .into(),
+                );
+            }
             let mut mapped = self.map_inode(inode, inode.size);
             let live_empty = matches!(&mapped, Ok((segments, _, _)) if segments.is_empty());
             if (live_empty || mapped.is_err()) && deleted {
                 // ext4 zeroes the extent tree on deletion; the jbd2 journal may
                 // still hold the pre-deletion inode-table block.
                 self.build_journal();
-                if let Some((segments, complete, note)) = self.journal_inode_segments(inode) {
+                if let Some((size, segments, complete, note)) = self.journal_inode_segments(inode) {
+                    recovered_size = size;
                     journal_provenance = Some(note.clone());
                     mapped = Ok((segments, complete, Some(note)));
                 }
@@ -1552,7 +1573,7 @@ impl<'a> ExtScan<'a> {
         let format = format_from_name(&name);
         let mut candidate = Candidate::new(
             name,
-            inode.size,
+            recovered_size,
             format,
             data,
             RecoveryMethod::ExtInode,
@@ -1778,9 +1799,11 @@ mod tests {
         );
         let inode = scanner.read_inode(11).unwrap();
         assert!(inode.i_block.iter().all(|b| *b == 0), "live extents zeroed");
-        let (segments, complete, note) = scanner
+        assert_eq!(inode.size, 0, "live size was cleared on deletion");
+        let (size, segments, complete, note) = scanner
             .journal_inode_segments(&inode)
             .expect("journal rebuild works");
+        assert_eq!(size, fixture.files[0].data.len() as u64);
         assert!(complete);
         assert!(note.contains("jbd2 journal"), "provenance note: {note}");
         assert_eq!(segments.len(), 1);

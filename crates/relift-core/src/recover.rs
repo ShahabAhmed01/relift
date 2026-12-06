@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::candidate::{Candidate, ConfidenceLabel, DataLocation};
+use crate::candidate::{Candidate, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod};
 use crate::content::open_extracted_file;
 use crate::error::{Error, Result};
 use crate::filter::CandidateFilter;
@@ -231,7 +231,20 @@ pub fn run_recovery(
                 continue;
             }
         }
-        if candidate.size > 0 && !candidate.has_content() {
+        // A zero-length resident value is authoritative for filesystems whose
+        // metadata proves an empty file. It is not authoritative for a deleted
+        // ext inode: Linux may clear both i_size and the extent tree, and older
+        // sessions represented that ambiguous state as Resident([]). Never turn
+        // such metadata-only records into apparently verified empty recoveries.
+        let ambiguous_deleted_ext_empty = candidate.size == 0
+            && candidate.state == EntryState::Deleted
+            && candidate.method == RecoveryMethod::ExtInode;
+        if !candidate.has_content()
+            && (candidate.size > 0
+                || candidate.data.is_none()
+                || !candidate.complete
+                || ambiguous_deleted_ext_empty)
+        {
             summary.skipped += 1;
             let record = RecoveredFile {
                 id: candidate.id,
@@ -865,7 +878,7 @@ mod tests {
         }
     }
 
-    fn setup() -> (PathBuf, PathBuf) {
+    fn setup_with_candidate(candidate: Candidate) -> (PathBuf, PathBuf) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -900,7 +913,13 @@ mod tests {
             },
         )
         .unwrap();
-        let mut c = Candidate::new(
+        CandidateSink::emit(&mut s, candidate).unwrap();
+        s.finish(SessionStatus::Complete).unwrap();
+        (base, session)
+    }
+
+    fn setup() -> (PathBuf, PathBuf) {
+        let mut candidate = Candidate::new(
             "greeting.txt",
             11,
             "txt",
@@ -909,10 +928,8 @@ mod tests {
             Confidence::verified(98, "test"),
             "fat32",
         );
-        c.complete = true;
-        CandidateSink::emit(&mut s, c).unwrap();
-        s.finish(SessionStatus::Complete).unwrap();
-        (base, session)
+        candidate.complete = true;
+        setup_with_candidate(candidate)
     }
 
     #[test]
@@ -935,6 +952,89 @@ mod tests {
         assert_eq!(load_candidates(&session).unwrap().len(), 1);
         let log = fs::read_to_string(session.join(RECOVERED_FILE)).unwrap();
         assert!(log.contains("greeting.txt"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zero_size_deleted_ext_metadata_is_skipped_without_output() {
+        let mut candidate = Candidate::new(
+            "inode_14",
+            0,
+            "unknown",
+            // This is the legacy session representation emitted for OS-created
+            // ext4 deletions before the scanner distinguished cleared metadata.
+            DataLocation::resident(Vec::new()),
+            RecoveryMethod::ExtInode,
+            Confidence::new(ConfidenceLabel::Partial, 55, vec!["test".into()]),
+            "ext4",
+        );
+        candidate.state = EntryState::Deleted;
+        candidate.complete = true;
+        let (base, session) = setup_with_candidate(candidate);
+        let image = base.join("src.img");
+        let src = open_test_source(&image);
+        let mut header = load_header(&session).unwrap();
+        header.source = src.identity();
+        save_header_to(&session, &header).unwrap();
+
+        for dry_run in [true, false] {
+            let dest = base.join(if dry_run { "dry-out" } else { "out" });
+            fs::create_dir_all(&dest).unwrap();
+            let mut options = RecoverOptions::new(&dest);
+            options.dry_run = dry_run;
+            let mut progress = |_p: RecoveryProgress| {};
+            let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+            assert_eq!(summary.considered, 1);
+            assert_eq!(summary.attempted, 0);
+            assert_eq!(summary.succeeded, 0);
+            assert_eq!(summary.failed, 0);
+            assert_eq!(summary.skipped, 1);
+            assert_eq!(summary.bytes_written, 0);
+            assert_eq!(summary.bytes_planned, 0);
+            assert_eq!(summary.results.len(), 1);
+            let record = &summary.results[0];
+            assert_eq!(record.status, RecoveryStatus::Skipped);
+            assert!(record.output_path.is_none());
+            assert!(record.sha256.is_none());
+            assert!(!record.verified);
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn authoritative_zero_length_file_is_recovered_as_empty() {
+        let mut candidate = Candidate::new(
+            "empty.txt",
+            0,
+            "txt",
+            DataLocation::resident(Vec::new()),
+            RecoveryMethod::FatDirectory,
+            Confidence::verified(98, "zero-length directory entry"),
+            "fat32",
+        );
+        candidate.state = EntryState::Deleted;
+        candidate.complete = true;
+        let (base, session) = setup_with_candidate(candidate);
+        let image = base.join("src.img");
+        let src = open_test_source(&image);
+        let mut header = load_header(&session).unwrap();
+        header.source = src.identity();
+        save_header_to(&session, &header).unwrap();
+        let dest = base.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let options = RecoverOptions::new(&dest);
+        let mut progress = |_p: RecoveryProgress| {};
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(summary.results[0].status, RecoveryStatus::Recovered);
+        assert!(summary.results[0].verified);
+        assert_eq!(
+            fs::read(summary.results[0].output_path.as_ref().unwrap()).unwrap(),
+            b""
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

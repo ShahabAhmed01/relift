@@ -1749,7 +1749,8 @@ fn ext4_directory(entries: &[(&str, u32, u8)]) -> Vec<u8> {
 ///   contains nonzero garbage that must not be emitted
 /// - `/indirect.bin` — deleted, ext2-style direct + single-indirect mapping
 /// - `inode_20` — deleted orphan with no directory entry
-/// - `/zero.bin` — deleted empty file
+/// - `/zero.bin` — deleted empty file; without a journal copy its zero live
+///   `i_size` is intentionally treated as ambiguous, not as verified content
 /// - `/old dir/old.txt` — deleted file inside a deleted (stale) directory
 pub fn ext4_image() -> Ext4Fixture {
     let mut b = Ext4Builder::new();
@@ -1983,12 +1984,12 @@ pub fn ext4_image() -> Ext4Fixture {
 }
 
 /// Build a deterministic 1 MiB ext4 image with a jbd2 journal, for testing
-/// journal-based recovery of deleted inodes whose extent tree was zeroed on
-/// deletion (the ext4 default). It contains:
+/// journal-based recovery of deleted inodes whose size and extent tree were
+/// zeroed on deletion (the OS-created ext4 shape). It contains:
 ///
-/// - `/journal.txt` — deleted; the live inode keeps the extents flag but a
-///   zeroed extent tree, and only the journaled copy of the inode-table
-///   block still has the extent that points at the data block.
+/// - `/journal.txt` — deleted; the live inode keeps the extents flag but has
+///   zero size, sectors, links, and extent tree. Only the journaled copy of the
+///   inode-table block retains the original size and data-block extent.
 pub fn ext4_journal_image() -> Ext4Fixture {
     let mut b = Ext4Builder::new();
     // HAS_JOURNAL compat feature so the scanner looks for the journal.
@@ -2032,17 +2033,17 @@ pub fn ext4_journal_image() -> Ext4Fixture {
         },
         true,
     );
-    // Deleted file: extents flag retained, but the extent tree was zeroed.
-    let mut victim = Ext4Inode {
+    // Deleted file: the extents flag remains, but Linux-style deletion clears
+    // the original size, sector count, link count, and extent tree.
+    let victim = Ext4Inode {
         mode: 0o100644,
-        size: content.len() as u64,
-        links: 1,
-        sectors: 2,
+        size: 0,
+        links: 0,
+        sectors: 0,
         flags: 0x0008_0000,
         i_block: [0u8; 60],
         dtime: EXT4_TIMESTAMP,
     };
-    victim.dtime = EXT4_TIMESTAMP;
     b.set_inode(11, victim, false);
     b.flush_metadata();
 
@@ -2081,7 +2082,7 @@ pub fn ext4_journal_image() -> Ext4Fixture {
     b.write_block(desc_block, &desc);
 
     // Data block (journal logical 2): pre-deletion copy of the inode-table
-    // block, with inode 11's extent tree intact.
+    // block, with inode 11's original size and extent tree intact.
     let data_block_j = journal_start + 2;
     let mut old_table = vec![0u8; EXT4_BLOCK_SIZE as usize];
     let live_off = INODE_TABLE_BLOCK as usize * EXT4_BLOCK_SIZE as usize;

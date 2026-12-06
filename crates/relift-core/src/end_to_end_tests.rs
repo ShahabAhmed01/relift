@@ -95,6 +95,19 @@ fn recover_fixture(label: &str, image: &[u8], files: &[FixtureFile]) {
                         .collect::<Vec<_>>()
                 )
             });
+        if label == "ext4" && file.data.is_empty() {
+            // A deleted ext4 i_size of zero is ambiguous: deletion may have
+            // cleared a formerly non-empty inode. Without a journal copy, an
+            // empty output must not be presented as verified original content.
+            assert_eq!(
+                record.status,
+                RecoveryStatus::Skipped,
+                "{label}: ambiguous zero-size inode must be metadata-only: {record:?}"
+            );
+            assert!(record.output_path.is_none());
+            assert!(!record.verified);
+            continue;
+        }
         assert_eq!(
             record.status,
             RecoveryStatus::Recovered,
@@ -215,10 +228,10 @@ fn recovers_ext4_fixture_bytes() {
     recover_fixture("ext4", fixture.image(), &fixture.files);
 }
 
-/// A deleted ext4 file whose live extent tree was zeroed on deletion must be
-/// rebuilt from the jbd2 journal: scan, recover, and byte-compare.
+/// A deleted ext4 file whose live size and extent tree were zeroed on deletion
+/// must be rebuilt from the jbd2 journal: scan, recover, and byte-compare.
 #[test]
-fn recovers_ext4_zeroed_extents_from_jbd2_journal() {
+fn recovers_ext4_zeroed_size_and_extents_from_jbd2_journal() {
     use relift_testkit::ext4_journal_image;
 
     let fixture = ext4_journal_image();
@@ -247,6 +260,9 @@ fn recovers_ext4_zeroed_extents_from_jbd2_journal() {
             )
         });
     assert_eq!(candidate.state, EntryState::Deleted);
+    assert_eq!(candidate.size, fixture.files[0].data.len() as u64);
+    assert!(candidate.has_content());
+    assert!(candidate.complete);
     assert!(
         candidate
             .validation
@@ -284,7 +300,7 @@ fn recovers_ext4_zeroed_extents_from_jbd2_journal() {
 }
 
 /// With journal scanning disabled, the same fixture must NOT recover the
-/// zeroed-extent file's content (the live extent tree is gone).
+/// zeroed-size/extent file's content or claim an authoritative empty file.
 #[test]
 fn ext4_journal_disabled_reports_unmapped_data() {
     use relift_testkit::ext4_journal_image;
@@ -313,6 +329,25 @@ fn ext4_journal_disabled_reports_unmapped_data() {
         "journal recovery must be off: {:?}",
         candidate.validation
     );
+    assert_eq!(candidate.size, 0);
+    assert!(!candidate.has_content());
+    assert!(!candidate.complete);
+
+    let dest = base.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let options = RecoverOptions::new(&dest);
+    let mut recovery_progress = |_p| {};
+    let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
+    let record = summary
+        .results
+        .iter()
+        .find(|r| r.id == candidate.id)
+        .expect("recovery record for metadata-only journal.txt");
+    assert_eq!(record.status, RecoveryStatus::Skipped);
+    assert!(record.output_path.is_none());
+    assert!(record.sha256.is_none());
+    assert!(!record.verified);
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
     let _ = fs::remove_dir_all(&base);
 }
 

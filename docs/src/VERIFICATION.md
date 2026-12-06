@@ -6,7 +6,7 @@ This record separates local checks from product-release evidence. A successful s
 
 On Windows 11 x86_64, the updated working tree passed `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --all-targets --locked` with **507 tests**: 419 core,
+`cargo test --workspace --all-targets --locked` with **509 tests**: 421 core,
 25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 18 benchmark.
 `npm run check` completed with zero errors/warnings and `npm run build` produced
 the production frontend. `npm audit --audit-level=low` reported zero known
@@ -42,7 +42,11 @@ validated. [CI run 47634749819](https://github.com/ShahabAhmed01/relift/actions/
 subsequently passed on Linux, macOS, Windows, and Linux MSRV 1.95, including
 both bounded fuzz targets, coverage, documentation, and release CLI builds.
 Follow-up regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF
-validation, and hostile XFS geometry multiplication overflow.
+validation, and hostile XFS geometry multiplication overflow. An OS-shaped ext4
+fixture now clears the live inode's size and extent tree: journal-enabled
+recovery restores the historical size and exact bytes, while journal-disabled
+and legacy metadata-only cases skip without creating verified empty outputs.
+A separate FAT regression preserves authoritative zero-length recovery.
 
 A fresh `relift-benchmark full --seeds 1` run generated nine byte-built images
 with 33 ground-truth records. Relift produced 30 SHA-256-exact recoveries, one
