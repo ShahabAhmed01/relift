@@ -29,17 +29,20 @@ round trips, duplicate/zero IDs, stale source/session/candidate metadata, and
 file loading; a CLI process contract covers both flags and their conflict. A VHD
 report regression verifies container-aware decoded-media identity. Two additional
 GUI tests cover selection import defaults and global/manual export semantics.
-Ten root-free recovery-lab tests reproduce the failed corpus path, exFAT
-cluster-size, TSK version-flag, cross-filesystem fragmentation, and external-tool
-error-capture issues found by runs 47617447690 and 47626214274.
+Eleven root-free recovery-lab tests reproduce the failed corpus path, exFAT
+cluster-size, TSK version/type flags, canonical PhotoRec scripting,
+cross-filesystem fragmentation, and external-tool error-capture issues found by
+runs 47617447690, 47626214274, and 47629305954.
 
 Platform-specific follow-up fixes address Linux `O_PATH` directory sync, macOS
 `dev_t`, nightly-only fuzzing, and the removed coverage-install action. Local
 Linux/macOS cross-checks stopped at the native `wasmtime` build script because
-this host lacks target C toolchains; those fixes require successful verification
-on the actual CI runners and are not claimed as locally validated. Follow-up
-regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF validation,
-and hostile XFS geometry multiplication overflow.
+this host lacks target C toolchains; those fixes are not claimed as locally
+validated. [CI run 47634749819](https://github.com/ShahabAhmed01/relift/actions/runs/47634749819)
+subsequently passed on Linux, macOS, Windows, and Linux MSRV 1.95, including
+both bounded fuzz targets, coverage, documentation, and release CLI builds.
+Follow-up regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF
+validation, and hostile XFS geometry multiplication overflow.
 
 A fresh `relift-benchmark full --seeds 1` run generated nine byte-built images
 with 33 ground-truth records. Relift produced 30 SHA-256-exact recoveries, one
@@ -114,7 +117,7 @@ unverified.
 
 | Gate | Requirement | Status | Evidence or remaining work |
 |---|---|---|---|
-| G1 | Linux, macOS, and Windows CI | PARTIAL | [GitHub Actions run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160) passed on Linux, macOS, and Windows with stable and Rust 1.90 before the MSRV was raised to 1.95 and before the current uncommitted fixes; the current tree has not been pushed, so a new CI run is pending. The workflow now includes a Linux MSRV 1.95 job. |
+| G1 | Linux, macOS, and Windows CI | PASS | [GitHub Actions run 47634749819](https://github.com/ShahabAhmed01/relift/actions/runs/47634749819) passed on Linux, macOS, and Windows with stable Rust and on Linux with MSRV 1.95 at commit `8b5faa7`, including frontend, documentation, dependency, coverage, fuzz, and release CLI gates. |
 | G2 | Metadata recall and precision targets | PARTIAL | Deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification, HFS+ catalog-slack recovery, experimental APFS/XFS partial recovery tests, and Btrfs synthetic tree-layout parser tests. A nine-image/33-record benchmark ran with exact/partial/unusable outcomes recorded; no representative real-media corpus or comparative accuracy study exists. |
 | G3 | Carving recall and precision targets | PARTIAL | 329 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks; no physical-device before/after test |
@@ -124,7 +127,7 @@ unverified.
 | G8 | GUI cold start and large-result performance | PARTIAL | Generated JSONL Criterion run on Windows measured 500,000-row global page query at 585 ms median and global selection summary at 542 ms median (10 samples). UI pages cap at 100 and the backend heap at 250 candidates. Full Tauri response time, process RSS, cold start, and accessibility remain unmeasured |
 | G9 | CLI JSON and exit-code contracts | PASS | CLI process tests cover version JSON, help, usage/runtime/safety exit codes, and fail-closed image scans; Tauri DTO casing contract tests |
 | G10 | Resume interrupted scan after process termination | IMPLEMENTED | Volume-level checkpoint resume: `relift scan --resume` and GUI **Resume scan** revalidate source size/fingerprint, skip completed volumes, and rescan the interrupted volume from its start. Verified by unit tests (cancelled-carve, multi-volume skip, mismatch refusal, completed-session refusal), GUI DTO tests, and a real process-kill test whose resumed `candidates.jsonl` is byte-identical (SHA-256) to an uninterrupted scan. |
-| G11 | 24-hour parser fuzzing | PARTIAL | cargo-fuzz harnesses for the carver and filesystem probes are checked in under fuzz/ and compile on nightly; a CI fuzz job runs bounded executions on Linux (nightly + clang). A local 2026-12-05 bounded smoke run executed 20,000 randomized/magic-spliced buffers (up to 128 KiB) through the filesystem and full carver entry points in a release build without a panic. The native Windows libFuzzer binary could not run locally because LLVM's runtime DLL is unavailable to the MSVC binary, so no crash artifacts were produced locally. Sustained 24-hour run and crash-minimized corpus remain pending |
+| G11 | 24-hour parser fuzzing | PARTIAL | cargo-fuzz harnesses for the carver and filesystem probes are checked in under fuzz/ and compile on nightly; [CI run 47634749819](https://github.com/ShahabAhmed01/relift/actions/runs/47634749819) passed both bounded Linux targets after checked XFS geometry fixed the overflow found by run 47629208181. A local 2026-12-05 bounded smoke run executed 20,000 randomized/magic-spliced buffers (up to 128 KiB) through the filesystem and full carver entry points in a release build without a panic. The native Windows libFuzzer binary could not run locally because LLVM's runtime DLL is unavailable to the MSVC binary, so no crash artifacts were produced locally. Sustained 24-hour run and crash-minimized corpus remain pending |
 | G12 | Signed and notarized platform releases | PENDING | Release assets are unsigned; credentials are not configured |
 | G13 | Screenshots from the running GUI | PASS | Fresh 1280 × 800 captures of the Windows Tauri app against a generated FAT32 image are in `docs/assets/demo/verified-2026-11-28/`; legacy screenshots remain unverified and unused. |
 | G14 | Deployed, indexed documentation site | PARTIAL | [Docs site](https://shahabahmed01.github.io/relift/) returned HTTP 200 on 2026-11-28 with the Relift Documentation title; Google Search Console/Bing indexing and search visibility are unverified. |
@@ -159,7 +162,7 @@ lockfile's current dependency tree no longer reports it.
 
 ## CI evidence
 
-The release workflow source last passed [GitHub Actions run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160) and run 43701736196 before the MSRV 1.95 change and the current uncommitted fixes; those runs used stable and Rust 1.90. The release workflow built 12 binaries and attached a SHA256SUMS manifest whose 12 entries were checked against the GitHub-reported asset digests. The benchmark job was skipped because that CI run did not request benchmark execution.
+The release workflow source last passed [GitHub Actions run 43701255160](https://github.com/ShahabAhmed01/relift/actions/runs/43701255160) and run 43701736196 before the MSRV 1.95 change; those runs used stable and Rust 1.90. The release workflow has not been rerun for the current commit. The release workflow built 12 binaries and attached a SHA256SUMS manifest whose 12 entries were checked against the GitHub-reported asset digests. The benchmark job was skipped because that CI run did not request benchmark execution.
 
 ## Recovery evidence and limits
 

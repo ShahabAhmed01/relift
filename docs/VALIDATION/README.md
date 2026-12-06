@@ -89,7 +89,8 @@ is not evidence that the job has run successfully. The first manual run
 version-flag defects; those are fixed and covered by root-free tests. A second
 run exposed filesystem-dependent fragmentation checks and incomplete external-
 tool errors, now replaced by raw-image fragmentation proof, explicit TSK typing,
-and preserved stderr. Ten root-free tests cover these harness behaviors. No
+and preserved stderr. Eleven root-free tests cover these harness behaviors,
+including explicit TSK FAT32 typing and canonical PhotoRec scripting. No
 recovery-accuracy result is claimed from failed preparation runs.
 
 ## Scoring and publication requirements

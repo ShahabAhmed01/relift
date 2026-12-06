@@ -18,7 +18,7 @@
 | Windows Tauri bundle build | PASS: `npm run tauri build` produced x64 MSI and NSIS installers; not installed |
 | Full npm dependency audit | PASS: `npm audit --audit-level=low`, 0 known vulnerabilities |
 | Rust dependency/license policy | PASS: `cargo deny check` advisories/bans/licenses/sources ok; non-blocking duplicate-crate and unmatched-license-allowance warnings remain |
-| Linux/macOS cross-check | BLOCKED LOCALLY: target C toolchain unavailable for `wasmtime`; platform fixes require verification on the real CI runners |
+| Linux/macOS cross-check | BLOCKED LOCALLY: target C toolchain unavailable for `wasmtime`; CI run 47634749819 passed on both platforms and Linux MSRV 1.95 |
 | Markdown links | PASS: `node scripts/check-links.mjs` |
 | Text encoding | PASS: `node scripts/check-encoding.mjs` |
 | Documentation consistency | PASS: `node scripts/check-docs-consistency.mjs`, 329 registered carve identifiers |
@@ -29,6 +29,6 @@
 Carver regression note (2026-12-05): the UFS and E57 markers no longer use all-zero signatures (which matched every zero byte and made a 35 MiB full-format debug carve take ~160 s); they now use the real UFS superblock magic at offset `0x55C` and the E57 `ASTM-E57` header. MPEG-TS rejects isolated `0x47` bytes with a cheap precheck. After the fix the same debug carve runs in 2.38 s and a 1 MiB zero-filled image produces zero signature hits.
 
 The test suite uses deterministic synthetic fixtures. It does not establish
-recovery accuracy on real media. No physical device was accessed. This working
-tree has not been pushed, so these changes do not have a new GitHub Actions CI
-run.
+recovery accuracy on real media. No physical device was accessed. Commit
+`8b5faa7` was pushed and [CI run 47634749819](https://github.com/ShahabAhmed01/relift/actions/runs/47634749819)
+passed all test, fuzz, coverage, documentation, dependency, and release CLI gates.
