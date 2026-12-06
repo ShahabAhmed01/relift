@@ -20,6 +20,20 @@ use crate::corpus::{CorpusImage, GroundTruthFile, RecoveryState};
 const MAX_OUTPUT_FILES: usize = 100_000;
 const MAX_TOTAL_OUTPUT_BYTES: u64 = 1024 * 1024 * 1024;
 
+fn photorec_command(executable: &Path, image: &Path, output_dir: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .arg("/log")
+        .arg("/d")
+        .arg(output_dir)
+        .arg("/cmd")
+        .arg(image)
+        // PhotoRec parses everything after the source as one comma-separated
+        // command sequence; separate arguments are treated as device paths.
+        .arg("options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search");
+    command
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolConfig {
     pub name: String,
@@ -316,15 +330,7 @@ impl BenchmarkRunner {
         let output_dir = work_dir.join("output");
         fs::create_dir_all(&output_dir)?;
         let before_hash = hash_file(&corpus.image_path)?;
-        let output = Command::new(executable)
-            .arg("/log")
-            .arg("/d")
-            .arg(&output_dir)
-            .arg("/cmd")
-            .arg(&corpus.image_path)
-            .arg("options,paranoid,keep_corrupted_file_no")
-            .arg("fileopt,everything,enable")
-            .arg("search")
+        let output = photorec_command(executable, &corpus.image_path, &output_dir)
             .current_dir(&work_dir)
             .output()
             .context("run photorec")?;
@@ -854,6 +860,31 @@ mod tests {
             relift_version: "test".into(),
             generator_params: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn photorec_uses_one_canonical_scripted_command_sequence() {
+        let command = photorec_command(
+            Path::new("photorec"),
+            Path::new("case.img"),
+            Path::new("recovered"),
+        );
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>();
+        assert_eq!(command.get_program(), "photorec");
+        assert_eq!(
+            args,
+            [
+                "/log",
+                "/d",
+                "recovered",
+                "/cmd",
+                "case.img",
+                "options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
+            ]
+        );
     }
 
     #[test]

@@ -6,15 +6,15 @@ Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64)
 
 | Crate | Target | Result | Count |
 |-------|--------|--------|-------|
-| relift-core | lib tests, including end-to-end fixtures | PASS | 416 |
+| relift-core | lib tests, including end-to-end fixtures | PASS | 419 |
 | relift-cli | lib unit tests | PASS | 25 |
 | relift-cli | contract integration | PASS | 18 |
 | relift-cli | MCP stdio integration | PASS | 3 |
 | relift-gui | lib unit tests | PASS | 18 |
 | relift-testkit | lib unit tests | PASS | 6 |
-| relift-benchmark | lib unit tests | PASS | 17 |
+| relift-benchmark | lib unit tests | PASS | 18 |
 
-**Total: 503 tests passed, 0 failed, 0 ignored.** Formatting and
+**Total: 507 tests passed, 0 failed, 0 ignored.** Formatting and
 `cargo clippy --workspace --all-targets --locked -- -D warnings` passed.
 `npm run check` completed with zero diagnostics and `npm run build` passed.
 `npm audit --audit-level=low` found zero vulnerabilities. `cargo deny check`
@@ -26,11 +26,14 @@ tests. Rustdoc passed with warnings denied.
 This run adds five specification-focused `fs-check` regressions, four recovery-
 list regressions, one VHD report-identity regression, and four GUI contract
 regressions, plus two GUI selection-import/export tests. The recovery-lab helper
-suite has ten tests covering the corpus path mismatch, exFAT byte cluster size,
-TSK version flag, cross-filesystem fragmentation verification, external-tool error
-capture, and independent scoring behavior. Platform-specific CI fixes
+suite has eleven tests covering the corpus path mismatch, exFAT byte cluster size,
+TSK version and explicit FAT32 type flags, canonical PhotoRec scripting,
+cross-filesystem fragmentation verification, external-tool error capture, and
+independent scoring behavior. Platform-specific CI fixes
 for Linux directory sync, macOS `dev_t`, nightly fuzzing, and coverage installation
-are included in this tree and await verification on their real runners.
+are included in this tree and await verification on their real runners. Additional
+regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF validation,
+and XFS geometry overflow.
 
 The tests now require valid FAT32 FSInfo lead/structure/
 trail signatures at primary and backup copies, complete exFAT main/backup boot

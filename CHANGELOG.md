@@ -182,9 +182,14 @@ Notable changes to Relift are recorded here.
   no longer depends on a removed action. The OS-created lab now uses consistent
   corpus paths, a 4096-byte exFAT cluster size, and TSK's `-V` version flag.
   Fragmentation is now verified from non-contiguous payload bytes rather than
-  `filefrag`, TSK receives the known filesystem type, and external tool errors
-  retain stderr. EWF segment discovery preserves extension case on
-  case-sensitive hosts, and ReFS rejects oversized block-size shifts.
+  `filefrag`, and fragmented setup writes a small first extent before a large
+  separator allocation. TSK receives the known filesystem type (including
+  explicit `fat32`), and external tool errors retain stderr. EWF segment
+  discovery preserves extension case on case-sensitive hosts, and ReFS rejects
+  oversized block-size shifts. Forced small-volume FAT32 layouts are recognized
+  from BPB structure, CDR carving requires a valid CorelDRAW RIFF form and
+  declared length, and XFS geometry uses checked multiplication. PhotoRec is
+  invoked with one canonical scripted command string.
 - Report and recovery-list source safety checks now reopen E01 and virtual-disk
   sources through the container-aware decoder instead of treating every source
   as a raw file. A fixed-VHD regression verifies the decoded media identity.

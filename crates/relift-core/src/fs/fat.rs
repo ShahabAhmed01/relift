@@ -162,7 +162,14 @@ impl FatBoot {
         if cluster_count == 0 {
             return Err(Error::invalid("FAT volume has no data clusters"));
         }
-        let fat_type = if cluster_count < 4085 {
+        // Small volumes can be explicitly formatted as FAT32 even when their
+        // cluster count falls into the heuristic FAT12/16 ranges. FAT32 has a
+        // distinct BPB layout: FAT16 size is zero, FAT32 size is present, and
+        // the root is cluster-based rather than a fixed directory region.
+        let fat32_layout = fat_size16 == 0 && fat_size32 != 0 && root_entries == 0;
+        let fat_type = if fat32_layout {
+            FatType::Fat32
+        } else if cluster_count < 4085 {
             FatType::Fat12
         } else if cluster_count < 65_525 {
             FatType::Fat16
@@ -1077,6 +1084,18 @@ mod tests {
         assert!(lost);
         assert!(name.ends_with(".JPG"));
         assert!(name.starts_with('_'));
+    }
+
+    #[test]
+    fn small_forced_fat32_layout_is_not_downgraded_by_cluster_count() {
+        let mut bytes = relift_testkit::fat32_image().image().to_vec();
+        bytes[19..21].copy_from_slice(&0u16.to_le_bytes());
+        bytes[32..36].copy_from_slice(&1000u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&8u32.to_le_bytes());
+        let src = crate::source::BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let info = probe(&src, &volume).expect("forced FAT32 layout must be recognized");
+        assert_eq!(info.kind, FsKind::Fat32);
     }
 
     #[test]

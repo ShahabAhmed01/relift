@@ -81,7 +81,23 @@ class FragmentationAndToolTests(unittest.TestCase):
                                       Path(directory) / "work", "fat32")
             self.assertTrue(result["success"])
             command = runner.call_args.args[0]
-            self.assertEqual(command[:3], ["tsk_recover", "-f", "fat"])
+            self.assertEqual(command[:3], ["tsk_recover", "-f", "fat32"])
+
+    def test_photorec_uses_one_canonical_scripted_command_sequence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            completed = mock.Mock(returncode=0, stdout=b"", stderr=b"")
+            with mock.patch.object(lab.subprocess, "run", return_value=completed) as runner:
+                result = lab.run_tool("photorec", Path("relift"), Path("case.img"), [],
+                                      Path(directory) / "work", "ntfs")
+            self.assertTrue(result["success"])
+            command = runner.call_args.args[0]
+            self.assertEqual(command[:6], [
+                "photorec", "/log", "/d", str(Path(directory) / "work/recovered"),
+                "/cmd", "case.img",
+            ])
+            self.assertEqual(command[6:], [
+                "options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
+            ])
 
     def test_external_tool_error_keeps_stderr(self):
         with tempfile.TemporaryDirectory() as directory:

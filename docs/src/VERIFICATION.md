@@ -6,8 +6,8 @@ This record separates local checks from product-release evidence. A successful s
 
 On Windows 11 x86_64, the updated working tree passed `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --all-targets --locked` with **503 tests**: 416 core,
-25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 17 benchmark.
+`cargo test --workspace --all-targets --locked` with **507 tests**: 419 core,
+25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 18 benchmark.
 `npm run check` completed with zero errors/warnings and `npm run build` produced
 the production frontend. `npm audit --audit-level=low` reported zero known
 vulnerabilities. `cargo build --release --workspace --locked` completed, and the
@@ -37,7 +37,9 @@ Platform-specific follow-up fixes address Linux `O_PATH` directory sync, macOS
 `dev_t`, nightly-only fuzzing, and the removed coverage-install action. Local
 Linux/macOS cross-checks stopped at the native `wasmtime` build script because
 this host lacks target C toolchains; those fixes require successful verification
-on the actual CI runners and are not claimed as locally validated.
+on the actual CI runners and are not claimed as locally validated. Follow-up
+regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF validation,
+and hostile XFS geometry multiplication overflow.
 
 A fresh `relift-benchmark full --seeds 1` run generated nine byte-built images
 with 33 ground-truth records. Relift produced 30 SHA-256-exact recoveries, one

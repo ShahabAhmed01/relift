@@ -152,7 +152,7 @@ def make_corpus(root: Path, fragmented: bool, seed: int) -> list[dict]:
     if fragmented:
         large = png_bytes(1536, 1536, seed + 99)
         put("media/fragmented.png", large, fragmented_file=True)
-        put("live/filler.bin", rng.randbytes(3 * 1024 * 1024), deleted=False)
+        put("live/filler.bin", rng.randbytes(64 * 1024 * 1024), deleted=False)
     return records
 
 
@@ -163,7 +163,10 @@ def populate_mount(mount: Path, records: list[dict], originals: Path, fragmented
             data = (originals / relative).read_bytes()
             target = mount / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            split = len(data) // 2
+            # Keep the first fragment small and place a large allocation between
+            # it and the remainder. This forces real extent separation rather
+            # than relying on the allocator to fragment a large first write.
+            split = min(4096, len(data) // 2)
             with target.open("wb") as stream:
                 stream.write(data[:split])
                 stream.flush()
@@ -291,8 +294,11 @@ def verify_fragmentation(image: Path, originals: Path) -> int:
 def prepare_case(lab: LoopLab, filesystem: str, scenario: str, seed: int,
                  originals_root: Path) -> tuple[Path, list[dict], str]:
     image = lab.work / f"{filesystem}-{scenario}.img"
+    # A larger FAT32 image exercises standard layouts in TSK as well as Relift.
+    # Small forced-FAT32 layouts remain covered by a dedicated unit regression.
+    image_size = 256 * 1024 * 1024 if filesystem == "fat32" else IMAGE_BYTES
     with image.open("xb") as stream:
-        stream.truncate(IMAGE_BYTES)
+        stream.truncate(image_size)
     mkfs(filesystem, image)
     records = make_corpus(originals_root, scenario == "fragmented", seed)
     lab.mount_image(image)
@@ -422,7 +428,7 @@ def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Pa
             output_root.mkdir()
             commands = [[
                 "photorec", "/log", "/d", str(output_root), "/cmd", str(image),
-                "options,paranoid,keep_corrupted_file_no", "fileopt,everything,enable", "search",
+                "options,paranoid,keep_corrupted_file_no,fileopt,everything,enable,search",
             ]]
             result = subprocess.run(commands[0], cwd=root, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, timeout=900, check=False)
@@ -433,7 +439,7 @@ def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Pa
                 raise RuntimeError(f"photorec exited {result.returncode}: {details[-8192:]}")
         elif tool == "tsk":
             output_root.mkdir()
-            fs_types = {"ext4": "ext", "fat32": "fat", "exfat": "exfat", "ntfs": "ntfs"}
+            fs_types = {"ext4": "ext", "fat32": "fat32", "exfat": "exfat", "ntfs": "ntfs"}
             commands = [["tsk_recover", "-f", fs_types[filesystem], str(image), str(output_root)]]
             result = subprocess.run(commands[0], cwd=root, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, timeout=600, check=False)
@@ -517,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
                         raise RuntimeError(f"source image changed while testing {case_name}")
                     cases.append({
                         "case": case_name, "filesystem": filesystem, "scenario": scenario,
-                        "image_sha256": image_hash, "image_size": IMAGE_BYTES,
+                        "image_sha256": image_hash, "image_size": image.stat().st_size,
                         "ground_truth": records, "tools": case_results,
                     })
                     print(case_name + ": " + "; ".join(

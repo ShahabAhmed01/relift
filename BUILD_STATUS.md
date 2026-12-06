@@ -8,7 +8,7 @@
 | Check | Result |
 |---|---|
 | Rust formatting | PASS: `cargo fmt --all -- --check` |
-| Workspace tests | PASS: 503 tests, `cargo test --workspace --all-targets --locked` |
+| Workspace tests | PASS: 507 tests, `cargo test --workspace --all-targets --locked` |
 | Rust lints | PASS: `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | Rust documentation | PASS: `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` |
 | Optimized workspace build | PASS: `cargo build --release --workspace --locked` |

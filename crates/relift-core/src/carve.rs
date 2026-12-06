@@ -1082,7 +1082,7 @@ const MARKERS: &[Marker] = &[
     Marker {
         format: "cdr",
         ext: "cdr",
-        magic: b"\x00\x00\x00\x00\xFF\xFF\xFF\xFF",
+        magic: b"RIFF",
         adjust: 0,
     },
     Marker {
@@ -7456,11 +7456,15 @@ fn validate_wmf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 }
 
 fn validate_cdr(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 8, limit)?;
-    if h != b"\x00\x00\x00\x00\xFF\xFF\xFF\xFF" {
+    let h = read_bounded(src, start, 12, limit)?;
+    if &h[0..4] != b"RIFF" || &h[8..11] != b"CDR" || !h[11].is_ascii_alphanumeric() {
         return None;
     }
-    Some(Validated::new(512, 86).note("CDR: CorelDraw header validated"))
+    let length = u32::from_le_bytes(h[4..8].try_into().ok()?) as u64 + 8;
+    if length < 12 || length > MAX_CDR || length > limit.checked_sub(start)? {
+        return None;
+    }
+    Some(Validated::new(length, 90).note("CorelDRAW RIFF form type and declared length validated"))
 }
 
 fn validate_ai(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -11222,6 +11226,25 @@ mod tests {
             vec!["avi", "wav", "webp"],
             "RIFF subtypes must keep their own format: {summary:?} {formats:?}"
         );
+    }
+
+    #[test]
+    fn cdr_requires_coreldraw_form_type_and_declared_length() {
+        let mut cdr = Vec::new();
+        cdr.extend_from_slice(b"RIFF");
+        cdr.extend_from_slice(&14u32.to_le_bytes());
+        cdr.extend_from_slice(b"CDR9");
+        cdr.extend_from_slice(b"vrsn");
+        cdr.extend_from_slice(&2u32.to_le_bytes());
+        cdr.extend_from_slice(&900u16.to_le_bytes());
+        let src = crate::source::BufferSource::new(cdr.clone());
+        let valid = validate_cdr(&src, 0, cdr.len() as u64).expect("valid CDR");
+        assert_eq!(valid.length, cdr.len() as u64);
+
+        let src = crate::source::BufferSource::new(b"RIFFnot-corel".to_vec());
+        assert!(validate_cdr(&src, 0, 12).is_none());
+        let src = crate::source::BufferSource::new(b"\x00\x00\x00\x00\xFF\xFF\xFF\xFF".to_vec());
+        assert!(validate_cdr(&src, 0, 8).is_none());
     }
 
     #[test]

@@ -292,8 +292,8 @@ impl XfsContext {
         }
     }
 
-    fn ag_offset(&self, agno: u64) -> u64 {
-        agno * self.agblocks * self.blocksize
+    fn ag_offset(&self, agno: u64) -> Option<u64> {
+        agno.checked_mul(self.agblocks)?.checked_mul(self.blocksize)
     }
 
     /// Read the inode core from an inode buffer. Returns None if the buffer
@@ -307,17 +307,33 @@ impl XfsContext {
         // XFS inode number: AG number in high bits, inode-within-AG in low bits.
         // For simplicity (and because we synthesize fixtures), treat ino as a
         // linear index into the inode region of each AG.
+        if self.sb.inopblock == 0 || self.blocksize == 0 {
+            return Ok(None);
+        }
         let agno = ino / self.sb.inopblock as u64;
         let ino_in_ag = ino % self.sb.inopblock as u64;
         if agno >= self.agcount {
             return Ok(None);
         }
-        let ag_start = self.ag_offset(agno);
+        let Some(ag_start) = self.ag_offset(agno) else {
+            return Ok(None);
+        };
         // The inode chunk starts after the AG headers (superblock copy, AGF,
         // AGI). Use inode block 0 of the AG as an approximation.
-        let inode_block = 3 + ino_in_ag / self.sb.inopblock.max(1) as u64;
-        let off = ag_start + inode_block * self.blocksize;
-        if off + self.blocksize > volume.length {
+        let Some(inode_block) = 3u64.checked_add(ino_in_ag / self.sb.inopblock.max(1) as u64)
+        else {
+            return Ok(None);
+        };
+        let Some(off) = inode_block
+            .checked_mul(self.blocksize)
+            .and_then(|relative| ag_start.checked_add(relative))
+        else {
+            return Ok(None);
+        };
+        if off
+            .checked_add(self.blocksize)
+            .is_none_or(|end| end > volume.length)
+        {
             return Ok(None);
         }
         let buf = read_at_volume(src, volume, off, self.blocksize)?;
@@ -384,8 +400,13 @@ pub fn scan(
             return Ok(ctx.finish_summary());
         }
 
-        let ag_start = ctx.ag_offset(agno);
-        if ag_start + blocksize > volume.length {
+        let Some(ag_start) = ctx.ag_offset(agno) else {
+            continue;
+        };
+        if ag_start
+            .checked_add(blocksize)
+            .is_none_or(|end| end > volume.length)
+        {
             continue;
         }
 
@@ -403,8 +424,16 @@ pub fn scan(
             if options.is_cancelled() {
                 return Ok(ctx.finish_summary());
             }
-            let blk_off = ag_start + blk * blocksize;
-            if blk_off + blocksize > volume.length {
+            let Some(blk_off) = blk
+                .checked_mul(blocksize)
+                .and_then(|relative| ag_start.checked_add(relative))
+            else {
+                continue;
+            };
+            if blk_off
+                .checked_add(blocksize)
+                .is_none_or(|end| end > volume.length)
+            {
                 continue;
             }
             let buf = read_at_volume(src, volume, blk_off, blocksize)?;
@@ -894,6 +923,23 @@ mod tests {
         let sb = XfsSuperblock::parse(&src, &vol).unwrap();
         assert_eq!(sb.blocksize, 4096);
         assert_eq!(sb.agcount, 0);
+    }
+
+    #[test]
+    fn xfs_geometry_overflow_is_rejected_without_panicking() {
+        let mut bytes = vec![0u8; 512];
+        bytes[0..4].copy_from_slice(b"XFSB");
+        bytes[4..8].copy_from_slice(&4096u32.to_be_bytes());
+        let src = crate::source::BufferSource::new(bytes.clone());
+        let vol = VolumeRef::new(0, bytes.len() as u64);
+        let mut sb = XfsSuperblock::parse(&src, &vol).unwrap();
+        sb.blocksize = u32::MAX;
+        sb.agblocks = u32::MAX;
+        sb.agcount = 3;
+        sb.inopblock = 1;
+        let ctx = XfsContext::new(sb, 0);
+        assert!(ctx.ag_offset(2).is_none());
+        assert!(ctx.read_inode(&src, &vol, 2).unwrap().is_none());
     }
 
     #[test]
