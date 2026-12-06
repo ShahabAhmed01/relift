@@ -175,7 +175,7 @@
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
 <h2 id="current-local-audit-run-2026-12-06"><a class="header" href="#current-local-audit-run-2026-12-06">Current local audit run (2026-12-06)</a></h2>
 <p>On Windows 11 x86_64, the updated working tree passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
-<code>cargo test --workspace --all-targets --locked</code> with <strong>501 tests</strong>: 414 core,
+<code>cargo test --workspace --all-targets --locked</code> with <strong>503 tests</strong>: 416 core,
 25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 17 benchmark.
 <code>npm run check</code> completed with zero errors/warnings and <code>npm run build</code> produced
 the production frontend. <code>npm audit --audit-level=low</code> reported zero known
@@ -196,8 +196,9 @@ round trips, duplicate/zero IDs, stale source/session/candidate metadata, and
 file loading; a CLI process contract covers both flags and their conflict. A VHD
 report regression verifies container-aware decoded-media identity. Two additional
 GUI tests cover selection import defaults and global/manual export semantics.
-Seven root-free recovery-lab tests reproduce the failed corpus path, exFAT
-cluster-size, and TSK version-flag issues found by run 47617447690.</p>
+Ten root-free recovery-lab tests reproduce the failed corpus path, exFAT
+cluster-size, TSK version-flag, cross-filesystem fragmentation, and external-tool
+error-capture issues found by runs 47617447690 and 47626214274.</p>
 <p>Platform-specific follow-up fixes address Linux <code>O_PATH</code> directory sync, macOS
 <code>dev_t</code>, nightly-only fuzzing, and the removed coverage-install action. Local
 Linux/macOS cross-checks stopped at the native <code>wasmtime</code> build script because
