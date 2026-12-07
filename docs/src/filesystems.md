@@ -20,25 +20,20 @@ The parser reads MFT records, resident and non-resident data, runlists, sparse r
 
 The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.
 
-## Experimental parsers
+## Quarantined experimental parsers
 
-HFS+ has fixture-validated catalog B-tree recovery, including slack-recovered
-orphaned records. APFS, Btrfs, and XFS parsers are wired into scanning.
-Deterministic probe fixtures and end-to-end detection tests exist
-(`probe_identifies_hfsplus`, `probe_identifies_apfs`, `probe_identifies_btrfs`,
-`probe_identifies_xfs`). Btrfs additionally has synthetic tree-layout parser
-fixtures for headers, items, inodes, and directory entries, but no extent or
-chunk mapping, so non-empty deleted-file content is not recoverable. APFS/XFS
-have experimental parser-tested partial deleted-file metadata recovery with the
-limits described in the support matrix. Treat these paths as experimental.
-Snapshot enumeration, encryption, hardlink resolution, and other
-filesystem-specific cases are incomplete; see [limitations](limitations.md).
+HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF are
+identified and reported, but their experimental metadata parsers do **not** run
+in normal scans. The audit found incompatible real-layout assumptions and
+unproven extent mappings in these paths. Isolated byte-built parser fixtures
+remain useful for robustness work, but they are not recovery-support evidence.
+Deep carving remains available. Each parser must pass independently produced
+real-format images with exact bytes, correct live/deleted semantics, and bounded
+malformed-input behavior before it can return to normal recovery.
 
-## Experimental recovery in additional parsers
-
-ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF have parser fixtures for partial
-metadata recovery. They have no real-volume validation; paths and content
-locations can be incomplete, and ISO/UDF extraction is not deleted-file recovery.
+LVM2 and Linux MD RAID detection/assembly research code is likewise not a safe
+recovery path yet: striped/parity layouts and composite-source destination
+identity need independent validation.
 
 ## Scan mode
 
@@ -46,9 +41,9 @@ Quick mode scans supported filesystem metadata. Deep mode also runs the register
 
 ## Evidence boundary
 
-Current metadata recovery evidence is from deterministic synthetic FAT32,
-exFAT, NTFS, ext4, and HFS+ fixtures. Btrfs has synthetic tree-layout parser
-tests but no content-extent mapping. No real physical volume or representative
-real-media corpus has been validated. For details, use the [support
-matrix](support-matrix.md), [limitations](limitations.md), and [gap
+Current normal-path metadata evidence is from deterministic synthetic FAT32,
+exFAT, NTFS, and ext4 fixtures. FAT12/16 and ext2/3 share those parsers but lack
+separate variant end-to-end fixtures. OS-created loopback runs provide additional
+narrow evidence, not a representative physical-media study. For details, use the
+[support matrix](support-matrix.md), [limitations](limitations.md), and [gap
 report](GAP_REPORT.md).

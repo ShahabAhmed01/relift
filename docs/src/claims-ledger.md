@@ -26,7 +26,7 @@ retracted or corrected when the code or tests no longer support it.
 | S5 | Traversal components rejected in output paths | `sanitize_relative` rejects `..`, `.`, absolute, prefix | unit-tested | `crates/relift-core/src/safety.rs` | Yes |
 | S6 | Recovery refuses a source whose kind, size, fingerprint, or raw-device ID differs from session | `run_recovery` and `ensure_same_source` share the comparison; unknown raw ID is refused | unit-tested | `crates/relift-core/src/recover.rs`, `source.rs` | Yes |
 | S7 | Scan creation/resume refuses an unverifiable raw source | New scans require a raw-device ID; resume compares kind, size, fingerprint, and raw ID | unit-tested | `crates/relift-core/src/scan.rs`, `source.rs` | Yes |
-| S8 | No telemetry or network calls | No network dependencies in Cargo workspace | implemented | `Cargo.toml`, `Cargo.lock` | Yes |
+| S8 | No telemetry or automatic outbound client; local loopback HTTP is explicit | No telemetry client in scan/recovery; `serve` binds locally only when requested | implemented | `Cargo.toml`, `crates/relift-cli/src/main.rs` | Yes |
 
 ## Recovery correctness claims
 
@@ -70,7 +70,7 @@ retracted or corrected when the code or tests no longer support it.
 | F2 | APFS probe identifies 'NXSB' at offset 0 | Unit test: `probe_identifies_apfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F3 | Btrfs probe identifies `_BHRfS_M` | Unit test: `probe_identifies_btrfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
 | F4 | XFS probe identifies 'XFSB' | Unit test: `probe_identifies_xfs` | fixture-validated | `crates/relift-core/src/end_to_end_tests.rs` | Yes |
-| F5 | HFS+ metadata recovery implemented (catalog B-tree + slack); Btrfs has tree-layout parser fixtures but no extent/chunk mapping; APFS/XFS have experimental partial deleted-file metadata recovery | HFS+: end-to-end fixture test `recovers_hfsplus_catalog_slack_files`; Btrfs: `parses_leaf_item_and_directory_layout` and `follows_internal_key_pointer_stride`; APFS/XFS: deterministic parser and path/extent tests | fixture-validated (HFS+) / parser-tested and experimental (Btrfs, APFS, XFS) | `crates/relift-core/src/fs/hfs.rs`, `crates/relift-core/src/fs/btrfs.rs`, `crates/relift-core/src/fs/apfs.rs`, `crates/relift-core/src/fs/xfs.rs` | Yes |
+| F5 | HFS+/APFS/Btrfs/XFS and other secondary experimental parsers are quarantined from normal metadata recovery | `FsKind::metadata_supported` admits only NTFS/FAT/exFAT/ext; isolated synthetic parser tests remain robustness evidence only | implemented | `crates/relift-core/src/fs/mod.rs`, `crates/relift-core/src/scan.rs` | Yes |
 
 ## CLI claims
 
@@ -114,10 +114,10 @@ retracted or corrected when the code or tests no longer support it.
 
 | ID | Claim | Status | Location |
 |---|---|---|---|
-| G1 | AFF4/Ex01/L01/DMG/Parallels container support | Fully implemented: AFF4, DMG/UDIF, and Parallels HDD/HDS are supported via `relift scan` through the virtual-disk source; Ex01 (EWF2) and L01 remain not implemented; convert to raw first. E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI are supported | `docs/src/GAP_REPORT.md` |
+| G1 | Virtual/forensic container support | E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested readers; VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 are quarantined or unimplemented and must be converted to raw | `crates/relift-core/src/virtual_disk.rs`, `docs/src/support-matrix.md` |
 | G2 | ddrescue mapfile import and full trim/scrape passes | Implemented: `relift image --rescue` and `--rescue-mapfile`; retries, retry passes, and mapfile export also implemented | `docs/src/GAP_REPORT.md` |
 | G3 | TUI (ratatui) | Not implemented | `docs/src/GAP_REPORT.md` |
-| G4 | RAID assembly | Implemented for Linux MD RAID linear/0/1/4/5/6/10 read-only, including single-member parity reconstruction; other layouts and encrypted members are not supported | `docs/src/GAP_REPORT.md` |
+| G4 | RAID/LVM recovery | Quarantined: detection and research assembly exist, but striped/parity mapping and composite-source destination identity are not validated for safe recovery output | `crates/relift-core/src/raid.rs`, `lvm2.rs`, `docs/src/support-matrix.md` |
 | G5 | Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault) | Not implemented; public unlock fails closed as unsupported. Detection-only signatures are tested; OS-produced known-answer media is required before enabling unlock | `crates/relift-core/src/encryption.rs`, `docs/src/support-matrix.md` |
 | G6 | Signed releases / notarization | Not implemented; releases are unsigned | `docs/src/GAP_REPORT.md` |
 | G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap) | None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted | `../RELEASE_READINESS.md`, `../../SUBMISSION_GUIDE.md` |

@@ -75,9 +75,8 @@ the safety of the evidence over the speed of the recovery.
 
 | Area | Implemented | Evidence status |
 |---|---|---|
-| Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Fixture-validated end to end with SHA-256 |
-| Filesystem metadata recovery (experimental) | HFS+ | Fixture-validated end to end with SHA-256 (catalog B-tree slack recovery) |
-| Filesystem detection and experimental recovery | APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | APFS/XFS and the other listed parsers have deterministic parser fixtures and partial experimental metadata recovery; Btrfs lacks extent/chunk mapping, and real volumes remain unvalidated |
+| Filesystem metadata recovery | FAT32, exFAT, NTFS, ext4 | Fixture-validated end to end with SHA-256; FAT12/16 and ext2/3 are implemented variants without separate variant fixtures |
+| Filesystem detection with quarantined experimental parsers | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | Identification and warnings only in normal scans; experimental metadata recovery is disabled pending independently produced real-format conformance media |
 | Signature carving | 329 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Encrypted-media detection | BitLocker and LUKS1/LUKS2 signature detection | Detection only; credential unlock/decryption is not implemented. Unlock or convert a separate copy with a validated external tool |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
@@ -96,7 +95,7 @@ the safety of the evidence over the speed of the recovery.
 | Local HTTP API | `relift serve` — read-only JSON API over a session (session, candidates, preview, EVTX, YARA) | Unit-tested |
 | Session merge & diff | Merge sessions (dedup by content hash) and diff two sessions by path+offset | Unit-tested |
 
-HFS+ has fixture-validated metadata recovery via catalog B-tree leaf-node parsing and slack-recovered orphaned records. Btrfs has a synthetic on-disk-layout parser fixture for tree headers, items, inodes, and directory entries, but it does not map file extents or the chunk tree, so non-empty deleted-file content is not recoverable. APFS and XFS have experimental, parser-tested deleted-file metadata recovery with documented path/extent limitations. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
+Experimental HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal metadata recovery after the source audit found real-layout and extent-mapping defects. Their isolated synthetic parser tests are retained for robustness work, not advertised as recovery support. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
 
 ## Install
 
@@ -174,6 +173,7 @@ relift exif recovered.jpg
 relift timeline ./session --format csv --out timeline.csv
 relift hash recovered/ --algorithm md5,sha1,sha256 --recursive
 relift partitions-scan image.dd --session ./partition-catalog
+relift rescue-domain ./session --out photos.map --filter 'ext:jpg,png'
 relift verify ./session --json
 relift report ./session --format html --out report.html
 
@@ -233,14 +233,14 @@ powershell -File docs/assets/demo/scripts/run-demo.ps1 `
 
 The desktop app uses Tauri 2 and Svelte 5. It supports source selection, quick and deep scans with real progress events, checkpoint resume after interruption, result filtering and preview, JSON/CSV/HTML/DFXML report export, destination selection, and recovery with hash verification. Imaging remains CLI-only, and a running scan cannot be paused live.
 
-The GUI images in the repository have not been verified as captures of the
-application. Re-capture from the current build before using visuals to describe
-product features.
+Legacy images under `docs/assets/screenshots/` have not been verified as captures
+of the application. The separate `verified-2026-11-28/` capture set is documented
+above, but it still needs refreshing after major UI changes.
 
 ## Evidence and limitations
 
-- **Validation boundary:** FAT32, exFAT, NTFS, ext4, and HFS+ recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison. APFS/XFS have experimental parser fixtures for partial deleted-file metadata recovery; Btrfs has probe plus synthetic tree-parser fixtures (inode/directory metadata only; no extent or chunk mapping, so non-empty content is not recovered). No physical media has been validated.
-- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 containers are not implemented; convert them to raw. All other major container formats (VHD/VHDX/VMDK/QCOW/VDI/AFF4/DMG/Parallels) are supported via `relift scan`.
+- **Validation boundary:** Normal FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison; FAT12/16 and ext2/3 lack separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. No physical media has been validated.
+- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 containers are not implemented; VMDK/AFF4/DMG/Parallels are quarantined and must be converted to raw. E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested readers.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.
 
@@ -248,7 +248,7 @@ Full detail: [verification record](docs/src/VERIFICATION.md), [support matrix](d
 
 ## Comparison
 
-No reproducible head-to-head recovery or performance comparison has been run. Relift's claims are limited to the evidence in the [support matrix](docs/src/support-matrix.md) and [verification record](docs/src/VERIFICATION.md). Choose a tool based on its tested support for your filesystem and recovery case. Relift performs read-only LVM2/MD RAID assembly but is not a replacement for in-place partition repair or a certified forensic suite.
+No representative statistical or physical-media comparative study has been run. Narrow OS-created loopback comparisons are documented separately and are not superiority evidence. Relift's claims are limited to the [support matrix](docs/src/support-matrix.md) and [verification record](docs/src/VERIFICATION.md). LVM2/MD RAID recovery is quarantined, and Relift is not a replacement for in-place partition repair or a certified forensic suite.
 
 ## Benchmarks
 

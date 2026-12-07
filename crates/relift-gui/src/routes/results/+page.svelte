@@ -116,6 +116,15 @@
     high_confidence: boolean;
   }
 
+  interface RecoveryRequestSnapshot {
+    readonly session_dir: string;
+    readonly dest: string;
+    readonly ids: readonly number[];
+    readonly selection_rules: readonly CandidateSelectionRule[];
+    readonly excluded_ids: readonly number[];
+    readonly verify: true;
+  }
+
   // State
   let candidates = $state<Candidate[]>([]);
   let selectedIds = new SvelteSet<number>();
@@ -143,6 +152,7 @@
   let previewData: CandidatePreview | null = $state(null);
   let previewLoading = $state(false);
   let previewError = $state('');
+  let previewGeneration = 0;
   let destination = $state('');
   let recovering = $state(false);
   let planning = $state(false);
@@ -150,6 +160,7 @@
   let recoveryProgress = $state<RecoveryProgress>({ index: 0, total: 0, percent: 0 });
   let recoverySummary: RecoverySummary | null = $state(null);
   let dryRunSummary: RecoverySummary | null = $state(null);
+  let pendingRecoveryRequest: RecoveryRequestSnapshot | null = $state(null);
   let loading = $state(true);
   // Set once the user has explicitly confirmed touching the raw source device
   // in this page; required by the backend for preview and recovery.
@@ -538,7 +549,22 @@
     }
   }
 
+  function isCurrentPreview(candidate: Candidate, generation: number): boolean {
+    return generation === previewGeneration && showPreview && previewCandidate?.id === candidate.id;
+  }
+
+  function closePreview() {
+    // Invalidate any response still in flight before hiding the panel.
+    previewGeneration += 1;
+    showPreview = false;
+    previewCandidate = null;
+    previewData = null;
+    previewError = '';
+    previewLoading = false;
+  }
+
   async function previewFile(candidate: Candidate) {
+    const generation = ++previewGeneration;
     previewCandidate = candidate;
     previewData = null;
     previewError = '';
@@ -546,11 +572,13 @@
     previewLoading = true;
     try {
       const session = sessionInfo();
-      if (!(await ensureRawConfirmed())) {
+      const confirmed = await ensureRawConfirmed();
+      if (!isCurrentPreview(candidate, generation)) return;
+      if (!confirmed) {
         previewError = 'Raw device access was not confirmed; preview cancelled.';
         return;
       }
-      previewData = await invoke<CandidatePreview>('candidate_preview_cmd', {
+      const data = await invoke<CandidatePreview>('candidate_preview_cmd', {
         request: {
           session_dir: session.session_dir,
           candidate_id: candidate.id,
@@ -558,28 +586,44 @@
           allow_raw_device: rawConfirmed
         }
       });
+      if (!isCurrentPreview(candidate, generation)) return;
+      previewData = data;
     } catch (e) {
+      if (!isCurrentPreview(candidate, generation)) return;
       console.error('Preview failed:', e);
       previewError = String(e);
     } finally {
-      previewLoading = false;
+      // A newer preview owns the loading indicator once generations differ.
+      if (generation === previewGeneration) previewLoading = false;
     }
   }
 
-  async function runRecovery(dryRun: boolean): Promise<RecoverySummary> {
+  function createRecoveryRequestSnapshot(): RecoveryRequestSnapshot {
     const session = sessionInfo();
+    // Clone and freeze every mutable collection so the reviewed plan and the
+    // eventual write cannot diverge if page state changes while the plan is open.
+    return Object.freeze({
+      session_dir: session.session_dir,
+      dest: destination,
+      ids: Object.freeze(Array.from(selectedIds)),
+      selection_rules: Object.freeze(selectionRules.map((rule) => Object.freeze({ ...rule }))),
+      excluded_ids: Object.freeze(Array.from(excludedIds)),
+      verify: true as const
+    });
+  }
+
+  async function runRecovery(
+    request: RecoveryRequestSnapshot,
+    dryRun: boolean
+  ): Promise<RecoverySummary> {
     if (!(await ensureRawConfirmed())) {
       throw new Error('Raw device access was not confirmed; recovery cancelled.');
     }
     return await invoke<RecoverySummary>('recover_cmd', {
       options: {
-        session_dir: session.session_dir,
-        dest: destination,
-        ids: Array.from(selectedIds),
-        selection_rules: selectionRules,
-        excluded_ids: Array.from(excludedIds),
-        verify: true,
+        ...request,
         dry_run: dryRun,
+        confirm: !dryRun,
         allow_raw_device: rawConfirmed
       }
     });
@@ -604,9 +648,12 @@
     if (!recoveryGuards()) return;
     planning = true;
     dryRunSummary = null;
+    const request = createRecoveryRequestSnapshot();
+    pendingRecoveryRequest = request;
     try {
-      dryRunSummary = await runRecovery(true);
+      dryRunSummary = await runRecovery(request, true);
     } catch (e) {
+      pendingRecoveryRequest = null;
       console.error('Dry run failed:', e);
       alert(`Dry run failed: ${e}`);
     } finally {
@@ -618,8 +665,9 @@
     if (!recoveryGuards()) return;
     planning = true;
     dryRunSummary = null;
+    const request = createRecoveryRequestSnapshot();
     try {
-      dryRunSummary = await runRecovery(true);
+      dryRunSummary = await runRecovery(request, true);
     } catch (e) {
       console.error('Dry run failed:', e);
       alert(`Dry run failed: ${e}`);
@@ -629,9 +677,10 @@
   }
 
   async function confirmAndRecover() {
-    if (!dryRunSummary || recovering || planning) return;
-    const plan = dryRunSummary;
+    if (!dryRunSummary || !pendingRecoveryRequest || recovering || planning) return;
+    const request = pendingRecoveryRequest;
     dryRunSummary = null;
+    pendingRecoveryRequest = null;
     recovering = true;
     cancelRequested = false;
     recoverySummary = null;
@@ -640,8 +689,7 @@
       stopListening = await listen<RecoveryProgress>('recover-progress', (event) => {
         recoveryProgress = event.payload;
       });
-      recoverySummary = await runRecovery(false);
-      void plan;
+      recoverySummary = await runRecovery(request, false);
     } catch (e) {
       console.error('Recovery failed:', e);
       alert(`Recovery failed: ${e}`);
@@ -1121,7 +1169,7 @@
           </div>
         {/if}
         <div class="flex gap-2">
-          <button class="btn-secondary flex-1" onclick={() => { dryRunSummary = null; }}>
+          <button class="btn-secondary flex-1" onclick={() => { dryRunSummary = null; pendingRecoveryRequest = null; }}>
             Close
           </button>
           <button class="btn-primary flex-1" onclick={confirmAndRecover}>

@@ -10,9 +10,7 @@ description = "Relift GUI: Tauri 2 + Svelte 5 frontend for the Relift recovery e
 
 [dependencies]
 tauri = { version = "2", features = ["default"] }
-tauri-plugin-fs = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-shell = "2"
 relift-core = { path = "../../relift-core" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

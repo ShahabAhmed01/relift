@@ -3,8 +3,9 @@
 //
 // Verifies that key implementation facts (test counts, registered carve format
 // count) agree across README.md, BUILD_STATUS.md, FINAL_REPORT.md,
-// PROJECT_SUMMARY.md, TEST_RESULTS.md, llms.txt, llms-full.txt, AGENTS.md, and
-// the carve.rs format stability test. Run this in CI to prevent claim drift.
+// PROJECT_SUMMARY.md, TEST_RESULTS.md, CHANGELOG.md, llms.txt, llms-full.txt,
+// AGENTS.md, docs/src support pages, and the carve.rs format stability test.
+// Run this in CI to prevent claim drift.
 //
 // Usage: node scripts/check-docs-consistency.mjs
 
@@ -86,6 +87,7 @@ const files = {
   "llms.txt": read("llms.txt"),
   "llms-full.txt": read("llms-full.txt"),
   "AGENTS.md": read("AGENTS.md"),
+  "CHANGELOG.md": read("CHANGELOG.md"),
 };
 
 for (const [name, text] of Object.entries(files)) {
@@ -98,7 +100,14 @@ for (const [name, text] of Object.entries(files)) {
 }
 
 // Also check docs/src copies for format counts
-for (const f of ["support-matrix.md", "VERIFICATION.md", "GAP_REPORT.md", "limitations.md"]) {
+const docsSrcFiles = [
+  "support-matrix.md",
+  "formats.md",
+  "VERIFICATION.md",
+  "GAP_REPORT.md",
+  "limitations.md",
+];
+for (const f of docsSrcFiles) {
   try {
     const text = read(`docs/src/${f}`);
     checkFormatCount(`docs/src/${f}`, text);
@@ -117,5 +126,5 @@ if (problems.length > 0) {
 }
 
 console.log(
-  `Documentation consistency OK: ${actualFormatCount} carve formats checked across ${Object.keys(files).length + 4} files; test totals are reported separately as dated evidence.`,
+  `Documentation consistency OK: ${actualFormatCount} carve formats checked across ${Object.keys(files).length + docsSrcFiles.length} files; test totals are reported separately as dated evidence.`,
 );

@@ -235,23 +235,18 @@ pub fn open_virtual_disk(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
         VirtualDiskFormat::Vhdx => {
             VhdxReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
-        VirtualDiskFormat::Vmdk => {
-            VmdkReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
-        }
+        VirtualDiskFormat::Vmdk
+        | VirtualDiskFormat::Aff4
+        | VirtualDiskFormat::Dmg
+        | VirtualDiskFormat::Parallels => Err(Error::Unsupported(format!(
+            "{format:?} reading is quarantined pending real-format conformance validation; convert a copy to raw with a validated external tool"
+        ))),
         VirtualDiskFormat::Qcow | VirtualDiskFormat::Qcow2 => {
             QcowReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
         VirtualDiskFormat::Vdi => {
             VdiReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
-        VirtualDiskFormat::Aff4 => {
-            crate::aff4::Aff4Reader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
-        }
-        VirtualDiskFormat::Dmg => {
-            crate::dmg::DmgReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
-        }
-        VirtualDiskFormat::Parallels => crate::parallels::ParallelsReader::open(path)
-            .map(|r| Box::new(r) as Box<dyn VirtualDiskReader>),
         VirtualDiskFormat::Ewf => {
             crate::ewf::EwfReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
@@ -1252,6 +1247,8 @@ impl VirtualDiskReader for VhdxReader {
 // VMDK (VMware Virtual Machine Disk)
 // ============================================================================
 
+// Quarantined research code is intentionally not constructed by the normal opener.
+#[allow(dead_code)]
 struct VmdkReader {
     file: FileSource,
     info: VirtualDiskInfo,
@@ -1264,6 +1261,7 @@ struct VmdkReader {
     is_sparse: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct VmdkDescriptor {
     version: u32,
@@ -1277,6 +1275,7 @@ struct VmdkDescriptor {
     geometry: VmdkGeometry,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct VmdkExtent {
     size_sectors: u64,
@@ -1284,6 +1283,7 @@ struct VmdkExtent {
     filename: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct VmdkGeometry {
     cylinders: u32,
@@ -1291,6 +1291,7 @@ struct VmdkGeometry {
     sectors: u32,
 }
 
+#[allow(dead_code)]
 impl VmdkReader {
     fn open(path: &Path) -> Result<Self> {
         let file = FileSource::open(path)?;
@@ -1615,6 +1616,7 @@ impl ReadOnlySource for VmdkReader {
     }
 }
 
+#[allow(dead_code)]
 impl VmdkReader {
     fn read_flat(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let _sector_size = self.descriptor.sector_size as u64;
@@ -1699,6 +1701,7 @@ impl VmdkReader {
     }
 }
 
+#[allow(dead_code)]
 impl VirtualDiskReader for VmdkReader {
     fn info(&self) -> &VirtualDiskInfo {
         &self.info

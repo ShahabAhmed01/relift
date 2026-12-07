@@ -49,12 +49,6 @@ toml = "1.2"
 yara-x = { version = "1.25", default-features = false, features = ["string-module"] }
 # Compact base64 encoding for preview data URIs. MIT.
 base64 = "0.23"
-# Cryptographic primitives for encrypted-volume unlock (BitLocker, LUKS, FileVault).
-# All are pure-Rust, audited crates. No key cracking — only credential-based decryption.
-aes = "0.9"
-cipher = "0.5"
-hybrid-array = "0.4"
-typenum = "1"
 # Benchmark dependencies
 csv = "1"
 prettytable-rs = "0.10"

@@ -11,7 +11,7 @@ relift [GLOBAL_OPTIONS] <COMMAND> [COMMAND_OPTIONS]
 | `--json` | Emit machine-readable JSON on stdout |
 | `--help` | Show help |
 | `--version` | Print version |
-| `--config <FILE>` | Use a TOML config file; otherwise search `./relift.toml` and the user config directory. Applies to `scan`, `list`, and `recover`. |
+| `--config <FILE>` | Use a TOML config file; otherwise search `./relift.toml` and the user config directory. Applies to `scan`, `list`, `recover`, and `rescue-domain`. |
 
 Config values are defaults. Explicit command-line values take precedence. Unknown
 keys and invalid modes/confidence labels are rejected. Supported settings:
@@ -84,7 +84,7 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 | `--carve-format <FORMAT>` | Restrict carving to this format (repeatable); see `relift formats`. Overrides config `scan.carve_formats`. Default: all registered formats |
 | `--custom-carver <JSON>` | Add a user-defined custom carver from a JSON spec (repeatable) |
 | `--signature-db <PATH>` | Import a foremost-style signature database (.conf) and carve with its formats (repeatable). Invalid lines are reported as warnings |
-| `--signature-db-export <PATH>` | Export all registered carve formats as a foremost-style signature database (.conf) and exit without touching any source |
+| `--signature-db-export <PATH>` | Export all registered carve formats as a foremost-style signature database (.conf) and exit. The source is opened read-only for identity checks; output is create-new, alias-rejecting, and destination-validated |
 | `--jobs <N>` | Worker threads for the signature scan (`1` is sequential). Default: config `scan.jobs` or `1`. |
 | `--recursive-depth <N>` | Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. `0` disables. Default: config `scan.recursive_depth` or `0`. |
 | `--json` | Machine-readable JSON output |
@@ -242,7 +242,12 @@ relift image <SOURCE> --dest <FILE> [OPTIONS]
 | `<SOURCE>` | Disk image or raw device path |
 | `--dest <FILE>` | New image file to create (never overwrites existing) |
 | `--resume` | Resume from the last durable checkpoint in the existing `.partial` image and `.relift-map.jsonl` file |
-| `--no-verify` | Do not re-read the finished image to verify its hash |
+| `--no-verify` | Do not re-read the finished image to verify its hash; known bad sectors still produce partial exit status |
+| `--retries <N>` | Retries per failed read before marking a sector bad (default 3) |
+| `--retry-passes <N>` | Additional passes over still-unreadable ranges (default 2) |
+| `--mapfile <FILE>` | Write a ddrescue-compatible good/bad mapfile |
+| `--rescue` | Run copy → trim → sweep → scrape → retry acquisition instead of simple imaging |
+| `--rescue-mapfile <FILE>` | Import an existing mapfile with `--rescue`; missing/malformed imports fail |
 | `--json` | Machine-readable JSON output |
 
 **Example:**
@@ -286,6 +291,45 @@ relift mapfile <MAPFILE> [OPTIONS]
 ```sh
 relift mapfile copy.map --summary --validate --size 500G
 ```
+
+### `relift rescue-domain`
+
+Build a GNU ddrescue `--domain-mapfile` from the source-backed extents of
+selected candidates in an existing session. This lets an operator image valuable
+file data before a later full-device pass. Relift reopens the source read-only,
+verifies its identity against the session, streams candidates, aligns physical
+ranges to source sectors, merges overlaps, and fails on out-of-source extents.
+
+```
+relift rescue-domain <SESSION> --out <FILE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SESSION>` | Session directory produced by `relift scan` |
+| `--out <FILE>` | New domain mapfile; existing files and source aliases are refused |
+| `--source <PATH>` | Reopen a moved source instead of the recorded path; content identity must still match |
+| `--filter <EXPR>` | Use the same repeatable candidate filters as `list`/`recover` |
+| `--min-confidence <LABEL>` | Exclude candidates below this confidence |
+| `--file-data-only` | Exclude source/GPT boot regions and each recorded volume's first 512 bytes |
+| `--json` | Machine-readable plan, source identity, warnings, and ddrescue option |
+
+By default, the map includes the first and last 1 MiB of the source and each
+recorded volume's first 512 bytes. These small regions do **not** constitute a
+complete filesystem-metadata rescue plan. Resident, metadata-only, zero-length,
+and extracted candidates without direct physical extents are counted and
+reported as uncovered. No range is invented from a declared file size.
+
+```sh
+relift rescue-domain ./session --out photos.map --filter 'ext:jpg,png'
+# After verifying the exact source and destination devices:
+ddrescue --domain-mapfile=photos.map /dev/sdX /mnt/recovery/partial.img /mnt/recovery/rescue.map
+# Continue later with a full pass using the same image and resume map.
+```
+
+The external-engine adapter also accepts `--domain-mapfile` for GNU ddrescue.
+An existing ddrescue destination is refused unless its resume mapfile is
+explicitly supplied. Nonzero engine exits are failures.
 
 ### `relift doctor`
 
@@ -760,7 +804,7 @@ relift preview <PATH> [--max-bytes <BYTES>] [--json]
 | Option | Description |
 |--------|-------------|
 | `<PATH>` | File to preview |
-| `--max-bytes <BYTES>` | Cap for bytes read (default: `1M`) |
+| `--max-bytes <BYTES>` | Cap for bytes read (default: `1M`; hard maximum 16 MiB) |
 | `--json` | Machine-readable JSON output |
 
 ### `relift evtx`
@@ -783,8 +827,9 @@ relift yara <SOURCE> [--rule-file <FILE>] [--max-matches <N>] [--json]
 
 ### `relift browser`
 
-Recover browser history, cookies and downloads from Chrome/Edge/Firefox
-SQLite databases found on a source (works on carved/recovered databases too).
+Best-effort extraction of HTTP/HTTPS URL strings from SQLite-looking data with
+absolute offsets. This is heuristic triage, not schema-aware Chrome/Firefox
+history, cookie, or download recovery.
 
 ```
 relift browser <SOURCE> [--max-hits <N>] [--json]
@@ -809,5 +854,5 @@ The following options and services are not part of the current CLI:
 - `--quiet`, `--dry-run` on `scan`
 - `--preserve-paths`, `--preserve-times`, `--on-conflict` on `recover`
 - `--map` and `--rate-limit` on `image`
-- Filter expressions: `mime:`, `size:`, `date:`, `conf:`, `hash:`
+- Filter expressions: `mime:`, `date:`, `conf:`, `hash:` (`size:` and named timestamp filters are implemented)
 - JSON Schema files (`docs/schemas/`)

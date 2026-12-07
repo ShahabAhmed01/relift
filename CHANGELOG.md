@@ -6,6 +6,23 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Priority rescue and safety consolidation**: `relift rescue-domain` exports
+  filtered candidate extents and optional boot regions as a GNU ddrescue domain
+  map, with source revalidation, sector alignment, overlap merging, and explicit
+  uncovered-entry reporting. Normal metadata recovery is now limited to the
+  reviewed FAT32/exFAT/NTFS/ext4 paths; secondary experimental parsers and
+  unreliable virtual formats are quarantined pending real-format conformance.
+- **Recovery safety and correctness**: GUI writes default to dry run and require
+  separate confirmation bound to the reviewed request snapshot; raw-device
+  consent precedes opening; session merge rejects different sources and rebuilds
+  streamed output safely; recursive extraction uses anchored no-follow writes
+  and verifies reused content; signature export can no longer truncate evidence.
+- **Damaged-media and interoperability hardening**: ddrescue argument order,
+  retries, domain maps, bounded map parsing/normalization, nonzero engine exits,
+  malformed-import errors, degraded raw-device identity, and partial-status
+  handling for incomplete images. `docs/research/LANDSCAPE_2026-12-07.md` adds a
+  new primary-source competitor and licensing review.
+
 - **Portable recovery lists**: `relift list --selection-out FILE` exports the
   full filtered selection, and `relift recover --selection-file FILE` imports
   it. Imports are size-bounded and revalidate session ID, source identity,
@@ -27,11 +44,11 @@ Notable changes to Relift are recorded here.
 - **S-tier evidence platform**: Windows artifact parsing (EVTX, `.lnk`,
   `$Recycle.Bin $I`, `$UsnJrnl`, prefetch, Amcache, registry hive headers),
   YARA DFIR scanning, a bounded file-preview engine (image thumbnails, text,
-  PDF info, video/audio head, hex), browser forensics (Chrome/Edge/Firefox
-  history/cookies/downloads from SQLite incl. carved), a read-only local HTTP
+  PDF info, video/audio head, hex), best-effort browser URL string triage with
+  absolute offsets (not schema-aware history/cookie/download recovery), a read-only local HTTP
   API (`relift serve`), and session merge/diff (`relift session-merge`,
   `relift session-diff`).
-- **Expanded carving**: 251 validator-gated formats (251 -> registered),
+- **Expanded carving**: 329 registered format identifiers (some marker-only),
   custom declarative carvers, foremost-style signature DB import/export, and
   recursive container carving (ZIP/gzip/tar).
 

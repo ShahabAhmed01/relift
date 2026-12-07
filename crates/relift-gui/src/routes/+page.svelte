@@ -92,7 +92,7 @@
     if (!selectedDevice && !selectedImage) return;
 
     const source = selectedImage || selectedDevice!.path;
-    const isRawDevice = !selectedImage && selectedDevice!.kind === 'disk';
+    const isRawDevice = !selectedImage && ['disk', 'volume'].includes(selectedDevice!.kind);
     let allowRawDevice = false;
     if (isRawDevice) {
       allowRawDevice = confirm(
@@ -152,7 +152,7 @@
   async function startFsCheck() {
     if (!selectedDevice && !selectedImage) return;
     const source = selectedImage || selectedDevice!.path;
-    const isRawDevice = !selectedImage && selectedDevice!.kind === 'disk';
+    const isRawDevice = !selectedImage && ['disk', 'volume'].includes(selectedDevice!.kind);
     let allowRawDevice = false;
     if (isRawDevice) {
       allowRawDevice = confirm(

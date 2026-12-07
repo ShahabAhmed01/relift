@@ -1,11 +1,11 @@
 # Forensic Use and Evidence Handling
 
 Relift is a data-recovery utility, not a certified forensic acquisition tool.
-It has no case-management mode, DFXML export, source-range hashing, investigator
-fields, hardware write-blocker control, or forensic-grade checkpointing. Scan
-resume is a crash-recovery convenience, not a chain-of-custody control. Do not
-describe its output as a validated forensic image or a complete chain-of-
-custody record.
+It has no case-management mode, full-source hash manifest, investigator fields,
+hardware write-blocker control, or trusted chain-of-custody log. DFXML byte-run
+export and SHA-256 read-back verification exist, but scan resume is a crash-
+recovery convenience, not a custody control. Do not describe its output as a
+validated forensic image or a complete chain-of-custody record.
 
 For legally or professionally consequential evidence, follow your
 organization's procedures and applicable standards. Use a hardware write
@@ -30,12 +30,12 @@ qualified examiner review the acquisition and analysis plan.
 Example for an already-created raw image:
 
 ```sh
-relift scan /evidence/source.img --session /evidence/session --mode quick
-relift list /evidence/session --json
-relift recover /evidence/session --dest /recovery --dry-run
+relift scan /evidence/source.img --session /work/session --mode quick
+relift list /work/session --json
+relift recover /work/session --dest /recovery --dry-run
 # After reviewing the plan and confirming /recovery is a separate physical volume:
-relift recover /evidence/session --dest /recovery
-relift report /evidence/session --format json --out /evidence/report.json
+relift recover /work/session --dest /recovery
+relift report /work/session --format dfxml --out /work/report.dfxml
 ```
 
 For metadata plus carving, use `--mode deep`. Raw device paths, permissions,
@@ -64,15 +64,17 @@ and compute any hashes required by your procedure independently.
   checks that sessions and recovery destinations use a different storage
   volume from the image and fails closed when volume identity is unknown. The
   check does not determine whether separate volumes share one physical disk.
-- Only raw disk images are supported directly; other containers must be
-  converted with an appropriate tool.
-- Filesystem recovery has deterministic synthetic-fixture evidence only.
-  Real-media accuracy and forensic validation have not been established.
-- Relift does not decrypt BitLocker, LUKS, or FileVault, reconstruct RAID, or
-  repair partition tables.
-- No `--forensic`, `--case-id`, `--investigator`, `--verify`, or DFXML export
-  option exists. SHA-256 recovery verification is on by default and can be
-  disabled with `--no-verify`.
+- E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested
+  readers. VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 must be converted to
+  raw with a validated external tool.
+- Normal metadata recovery has deterministic FAT32/exFAT/NTFS/ext4 fixture
+  evidence and narrow OS-created loopback runs, not representative physical-
+  media validation. Secondary parsers are quarantined.
+- Relift does not decrypt BitLocker, LUKS, or FileVault, and RAID/LVM recovery
+  is quarantined. Partition repair is planning-only; nothing is written to media.
+- There is no `--forensic`, `--case-id`, or `--investigator` mode. SHA-256
+  recovery verification is on by default and can be disabled with `--no-verify`;
+  JSON/CSV/HTML/DFXML reports are available.
 
 See [`limitations.md`](limitations.md), [`GAP_REPORT.md`](GAP_REPORT.md), and
 [`VERIFICATION.md`](VERIFICATION.md) for current support and evidence status.

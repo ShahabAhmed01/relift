@@ -52,16 +52,16 @@ full overwrite generally does not.
 
 Relift does not crack, bypass, or currently unlock encryption (BitLocker, LUKS,
 VeraCrypt, FileVault). Unlock or convert a separate copy with a validated
-external tool first. It does provide read-only LVM2 and Linux MD RAID assembly:
-`relift lvm detect|assemble|scan` and `relift raid` build a virtual read-only
-source for scanning, recovery, or imaging. Unsupported or encrypted members must
+external tool first. LVM2/Linux MD RAID detection and research assembly exist,
+but recovery output is quarantined until striped/parity mapping and composite-
+source destination identity are validated. Unsupported or encrypted members must
 be decrypted or assembled with authorized tools first.
 
 ### Can it read E01, VHD, VMDK, QCOW2, or DMG images?
 
-Yes for EnCase E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI: `relift
-scan evidence.E01` reads them directly. DMG/UDIF, Parallels HDD/HDS, AFF4, and
-EWF2/Ex01/L01 are not implemented; convert those to raw first.
+E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested
+readers. VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 are quarantined or
+unimplemented; convert a copy to raw with a validated external tool first.
 
 ### How do I handle a failing drive?
 

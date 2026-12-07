@@ -3,6 +3,34 @@
 Documented gaps in Relift's current implementation. Each gap is honest,
 deliberate, and tracked.
 
+## Current safety consolidation (2026-12-07)
+
+The [support matrix](support-matrix.md) is authoritative for normal support.
+Following a source audit, normal metadata recovery is limited to FAT32, exFAT,
+NTFS, and ext4. FAT12/16 and ext2/3 are implemented variants without separate
+end-to-end fixtures. HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660,
+and UDF are identified but quarantined from normal metadata recovery until
+independently produced real-format images prove their layout, extent mapping,
+and live/deleted semantics. LVM2/MD RAID recovery output is also quarantined
+pending striped/parity and composite-identity validation.
+
+VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
+E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
+readers. Ex01/L01 still require conversion. `relift rescue-domain` now exports
+filtered source-backed candidate extents and optional small boot regions as a
+ddrescue domain map. It does not yet provide a complete metadata-first phase
+planner, read-once cache, or map-aware recovery reads.
+
+Damaged-device identity sampling now falls back to a stable degraded raw-device
+identity so unreadable media can be imaged; raw matching still requires size and
+OS device identity. Regular/virtual images still fail on read errors. Imaging
+resume still compares checkpointed prefix bytes with the source: checkpoints
+containing zero-filled unreadable ranges can be refused when those sectors remain
+bad or later become readable. Preserving and retrying prior bad-range state across
+simple-image resume remains open; use the rescue map workflow for that case.
+Other historical entries below describe research code and must not be read as
+normal-support claims.
+
 ## Filesystem parsing gaps
 
 ### FAT12/16/32
@@ -152,9 +180,10 @@ deliberate, and tracked.
   `.FAA..ZZZ`) are supported directly; `relift scan evidence.E01` works without
   conversion. `.Ex01` (EWF2) and `.L01` (logical evidence) are rejected with an
   actionable message rather than scanned raw.
-- VHD/VHDX, VMDK, QCOW/QCOW2, VDI, E01/S01, AFF4, DMG/UDIF, and Parallels
-  HDD/HDS are integrated with `scan` through the virtual-disk source; Ex01
-  (EWF2) and L01 must still be converted to raw before scanning.
+- E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested
+  readers; real tool-produced corpus, backing-chain, and damaged-container
+  validation remains incomplete. VMDK, AFF4, DMG/UDIF, and Parallels are
+  quarantined by the normal source opener and must be converted to raw.
 - Imaging can resume from a versioned JSONL checkpoint map at durable prefix
   boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
   after interruption. Unreadable sectors are retried, still-bad ranges are

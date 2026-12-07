@@ -31,21 +31,28 @@ use relift_core::recover::{confidence_rank, run_recovery, RecoverOptions};
 use relift_core::salvage::{self, SalvageOptions};
 use relift_core::scan::{run_scan, ScanRequest};
 use relift_core::session::{load_header, CandidateReader, ManualVolume};
-use relift_core::source::{open_source, ReadOnlySource, SourceKind, WindowReader};
+use relift_core::source::{
+    looks_like_device, open_source, BufferSource, ReadOnlySource, SourceKind, WindowReader,
+};
 use relift_core::sqlite::{self, SqliteOptions};
 use relift_core::timeline::{build_timeline, TimelineOptions};
 use relift_core::triage::{
     histogram_from, scan_artifacts, scan_strings, scan_wordlist, ArtifactKind, ArtifactOptions,
     StringsOptions, WordlistOptions,
 };
+use relift_core::util::parse_size;
 use relift_core::winart::{self, WinArtifactOptions};
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde_json::{json, Value};
 
-use crate::{parse_bytes, parse_confidence};
+use crate::parse_confidence;
 
 const SUPPORTED_PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const LATEST_PROTOCOL: &str = "2025-06-18";
+/// Identification buffers at most 16 MiB per input, rather than allocating the
+/// full size of an arbitrary image or device. Larger inputs must be carved with
+/// a bounded source window through the dedicated carving tools instead.
+const MCP_IDENTIFY_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Serve MCP requests until stdin closes.
 pub(crate) fn serve(transport: &str, listen: &str) -> anyhow::Result<u8> {
@@ -265,7 +272,8 @@ fn capabilities() -> Value {
         "version": VERSION,
         "schema_version": SCHEMA_VERSION,
         "mcp_protocols": SUPPORTED_PROTOCOLS,
-        "filesystems": ["ntfs", "fat12/16/32", "exfat", "ext2/3/4", "hfs+", "apfs", "btrfs", "xfs"],
+        "filesystems": ["ntfs", "fat12/16/32", "exfat", "ext2/3/4"],
+        "quarantined_filesystems": ["hfs+", "apfs", "btrfs", "xfs", "refs", "f2fs", "zfs", "reiserfs", "iso9660", "udf"],
         "carve_formats": registered_format_count(),
         "safety": {
             "source_access": "read-only",
@@ -288,8 +296,7 @@ fn capabilities() -> Value {
 fn tool_scan(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
     let session = required_str(args, "session")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "scan")?;
+    let src = open_mcp_source(source, args, "scan")?;
 
     let mode = optional_str(args, "mode").unwrap_or("quick");
     if !mode.eq_ignore_ascii_case("quick") && !mode.eq_ignore_ascii_case("deep") {
@@ -403,8 +410,7 @@ fn tool_recover(args: &Value) -> anyhow::Result<Value> {
     let source_path = optional_str(args, "source")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&header.source.path));
-    let src = open_source(&source_path)?;
-    gate_raw_device(src.as_ref(), args, "recover")?;
+    let src = open_mcp_source(&source_path, args, "recover")?;
 
     let mut options = RecoverOptions::new(destination);
     options.dry_run = dry_run;
@@ -423,9 +429,8 @@ fn tool_recover(args: &Value) -> anyhow::Result<Value> {
 fn tool_image(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
     let destination = required_str(args, "dest")?;
-    let src = open_source(source)?;
+    let src = open_mcp_source(source, args, "image")?;
     let is_raw = src.identity().kind == SourceKind::RawDevice;
-    gate_raw_device(src.as_ref(), args, "image")?;
     if is_raw && !optional_bool(args, "confirm").unwrap_or(false) {
         bail!(
             "imaging a raw device requires confirm=true only after the human confirms the \
@@ -451,16 +456,14 @@ fn tool_image(args: &Value) -> anyhow::Result<Value> {
 
 fn tool_partitions(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "partitions")?;
+    let src = open_mcp_source(source, args, "partitions")?;
     let table = read_partition_table(src.as_ref())?;
     Ok(serde_json::to_value(table)?)
 }
 
 fn tool_strings(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "strings")?;
+    let src = open_mcp_source(source, args, "strings")?;
     let limit = optional_u64(args, "limit").unwrap_or(1000).min(10_000) as usize;
     let options = StringsOptions {
         offset: optional_str(args, "offset")
@@ -494,8 +497,7 @@ fn tool_strings(args: &Value) -> anyhow::Result<Value> {
 
 fn tool_artifacts(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "artifacts")?;
+    let src = open_mcp_source(source, args, "artifacts")?;
     let kinds = ArtifactKind::parse_list(&optional_str_array(args, "types")?)?;
     let histogram = optional_bool(args, "histogram").unwrap_or(false);
     let strings_options = StringsOptions {
@@ -551,8 +553,7 @@ fn tool_artifacts(args: &Value) -> anyhow::Result<Value> {
 
 fn tool_exif(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "exif")?;
+    let src = open_mcp_source(source, args, "exif")?;
     let offset = optional_str(args, "offset")
         .map(|value| parse_bytes(value, "offset"))
         .transpose()?
@@ -679,8 +680,7 @@ fn mcp_window(src: &dyn ReadOnlySource, args: &Value) -> anyhow::Result<(u64, u6
 
 fn tool_fuzzy(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "fuzzy")?;
+    let src = open_mcp_source(source, args, "fuzzy")?;
     let name = optional_str(args, "algorithm").unwrap_or("ssdeep");
     let algorithm = FuzzyAlgorithm::parse(name)
         .ok_or_else(|| anyhow::anyhow!("unknown fuzzy algorithm {name:?}"))?;
@@ -701,8 +701,7 @@ fn tool_fuzzy(args: &Value) -> anyhow::Result<Value> {
 
 fn tool_sqlite(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "sqlite")?;
+    let src = open_mcp_source(source, args, "sqlite")?;
     let (offset, length) = mcp_window(&*src, args)?;
     let options = SqliteOptions {
         include_live: optional_bool(args, "include_live").unwrap_or(false),
@@ -770,8 +769,7 @@ fn tool_sqlite(args: &Value) -> anyhow::Result<Value> {
 
 fn tool_salvage(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "salvage")?;
+    let src = open_mcp_source(source, args, "salvage")?;
     let (offset, length) = mcp_window(&*src, args)?;
     let options = SalvageOptions {
         max_entry_bytes: optional_str(args, "max_entry_bytes")
@@ -795,8 +793,7 @@ fn tool_salvage(args: &Value) -> anyhow::Result<Value> {
 
 fn tool_entropy(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "entropy")?;
+    let src = open_mcp_source(source, args, "entropy")?;
     let (offset, length) = mcp_window(&*src, args)?;
     let options = EntropyOptions {
         block_size: optional_u64(args, "block_size")
@@ -819,8 +816,7 @@ fn tool_entropy(args: &Value) -> anyhow::Result<Value> {
 
 fn tool_winartifacts(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let src = open_source(source)?;
-    gate_raw_device(src.as_ref(), args, "winartifacts")?;
+    let src = open_mcp_source(source, args, "winartifacts")?;
     let (offset, length) = mcp_window(&*src, args)?;
     let options = WinArtifactOptions {
         max_records: optional_u64(args, "max_records")
@@ -842,11 +838,17 @@ fn tool_identify(args: &Value) -> anyhow::Result<Value> {
     }
     let mut results = Vec::new();
     for path in paths {
-        let buf = std::fs::read(&path).with_context(|| format!("could not read {}", path))?;
-        let identified = identify_mcp_bytes(&buf);
+        let src = open_mcp_source(&path, args, "identify")?;
+        let inspected = src.len().min(MCP_IDENTIFY_MAX_BYTES);
+        let mut buf = vec![0u8; inspected as usize];
+        src.read_exact_at(0, &mut buf)
+            .with_context(|| format!("could not read {path}"))?;
+        let identified = identify_mcp_bytes(&buf)?;
         results.push(serde_json::json!({
             "path": path,
-            "size": buf.len(),
+            "size": src.len(),
+            "inspected_bytes": buf.len(),
+            "truncated": src.len() > inspected,
             "format": identified.format,
             "category": identified.category,
             "confidence": identified.confidence,
@@ -883,7 +885,7 @@ fn tool_triage(args: &Value) -> anyhow::Result<Value> {
             Ok(b) => b,
             Err(_) => continue,
         };
-        let identified = identify_mcp_bytes(&buf);
+        let identified = identify_mcp_bytes(&buf)?;
         *per_type.entry(identified.format.clone()).or_insert(0) += 1;
 
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -926,22 +928,16 @@ fn tool_triage(args: &Value) -> anyhow::Result<Value> {
     }))
 }
 
-/// Identify a file's format from its bytes using the carve validators.
-fn identify_mcp_bytes(buf: &[u8]) -> IdentifiedMcp {
+/// Identify a bounded in-memory buffer using the carve validators. No probe
+/// files are created and scanner failures are never converted into a false
+/// "unknown" result.
+fn identify_mcp_bytes(buf: &[u8]) -> anyhow::Result<IdentifiedMcp> {
     use relift_core::carve::{scan_volume, CarveOptions};
     use relift_core::fs::VolumeRef;
-    use relift_core::source::{FileSource, ReadOnlySource};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    let tmp = std::env::temp_dir().join(format!("relift-identify-mcp-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp);
-    let path = tmp.join("probe.bin");
-    let _ = std::fs::write(&path, buf);
-    let src = match FileSource::open(&path) {
-        Ok(s) => s,
-        Err(_) => return IdentifiedMcp::unknown(),
-    };
+    let src = BufferSource::new(buf);
     let volume = VolumeRef::new(0, src.len());
     let options = CarveOptions {
         min_size: 1,
@@ -960,10 +956,9 @@ fn identify_mcp_bytes(buf: &[u8]) -> IdentifiedMcp {
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};
-    let _ = scan_volume(&src, &volume, &options, &mut sink, &mut progress);
-    let _ = std::fs::remove_dir_all(&tmp);
+    scan_volume(&src, &volume, &options, &mut sink, &mut progress)?;
 
-    if let Some(best) = sink.items.first() {
+    Ok(if let Some(best) = sink.items.first() {
         IdentifiedMcp {
             format: best.format.clone(),
             category: category_from_format(&best.format),
@@ -971,7 +966,7 @@ fn identify_mcp_bytes(buf: &[u8]) -> IdentifiedMcp {
         }
     } else {
         IdentifiedMcp::unknown()
-    }
+    })
 }
 
 fn sha256_bytes(buf: &[u8]) -> String {
@@ -1032,6 +1027,40 @@ fn category_from_format(format: &str) -> String {
         | "md2" => "system".to_string(),
         _ => "unknown".to_string(),
     }
+}
+
+fn parse_bytes(value: &str, field: &str) -> anyhow::Result<u64> {
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16)
+            .map_err(|_| anyhow::anyhow!("invalid {field} hexadecimal byte size {value:?}"));
+    }
+    parse_size(value).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid {field} byte size {value:?}; use decimal, 0x hex, or K/KiB/M/MiB/G/GiB suffixes"
+        )
+    })
+}
+
+fn open_mcp_source(
+    path: impl AsRef<Path>,
+    args: &Value,
+    operation: &str,
+) -> anyhow::Result<Box<dyn ReadOnlySource>> {
+    let path = path.as_ref();
+    // RawDeviceSource::open fingerprints the device immediately. Consent must
+    // therefore be checked from the path before any device content is read.
+    if looks_like_device(path) && !optional_bool(args, "allow_raw_device").unwrap_or(false) {
+        bail!(
+            "{operation} source {} is a raw device; pass allow_raw_device=true only after the human confirms this exact path and that the device is not mounted",
+            path.display()
+        );
+    }
+    let src = open_source(path)?;
+    gate_raw_device(src.as_ref(), args, operation)?;
+    Ok(src)
 }
 
 fn gate_raw_device(src: &dyn ReadOnlySource, args: &Value, operation: &str) -> anyhow::Result<()> {
@@ -1666,6 +1695,59 @@ mod tests {
         .unwrap();
         let text = read["result"]["contents"][0]["text"].as_str().unwrap();
         assert!(text.contains("read-only"));
+    }
+
+    #[test]
+    fn advertised_size_suffixes_and_in_memory_identification_work() {
+        assert_eq!(parse_bytes("1MiB", "length").unwrap(), 1024 * 1024);
+        assert_eq!(parse_bytes("512MiB", "length").unwrap(), 512 * 1024 * 1024);
+        assert_eq!(parse_bytes("0x200", "offset").unwrap(), 512);
+        assert!(parse_bytes("not-a-size", "length").is_err());
+
+        let mut empty_zip = Vec::new();
+        empty_zip.extend_from_slice(b"PK\x03\x04");
+        empty_zip.extend_from_slice(&20u16.to_le_bytes());
+        empty_zip.extend_from_slice(&[0u8; 20]); // flags through sizes
+        empty_zip.extend_from_slice(&1u16.to_le_bytes());
+        empty_zip.extend_from_slice(&0u16.to_le_bytes()); // extra length
+        empty_zip.push(b'a');
+        let central_start = empty_zip.len() as u32;
+        empty_zip.extend_from_slice(b"PK\x01\x02");
+        empty_zip.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        empty_zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        empty_zip.extend_from_slice(&[0u8; 20]); // flags through sizes
+        empty_zip.extend_from_slice(&1u16.to_le_bytes());
+        empty_zip.extend_from_slice(&[0u8; 4]); // extra/comment lengths
+        empty_zip.extend_from_slice(&[0u8; 12]); // disk/attributes/local offset
+        empty_zip.push(b'a');
+        let central_size = empty_zip.len() as u32 - central_start;
+        empty_zip.extend_from_slice(b"PK\x05\x06");
+        empty_zip.extend_from_slice(&0u16.to_le_bytes());
+        empty_zip.extend_from_slice(&0u16.to_le_bytes());
+        empty_zip.extend_from_slice(&1u16.to_le_bytes());
+        empty_zip.extend_from_slice(&1u16.to_le_bytes());
+        empty_zip.extend_from_slice(&central_size.to_le_bytes());
+        empty_zip.extend_from_slice(&central_start.to_le_bytes());
+        empty_zip.extend_from_slice(&0u16.to_le_bytes());
+        let identified = identify_mcp_bytes(&empty_zip).unwrap();
+        assert_eq!(identified.format, "zip");
+    }
+
+    #[test]
+    fn raw_path_is_rejected_before_an_os_open_is_attempted() {
+        #[cfg(windows)]
+        let path = r"\\.\PhysicalDriveDefinitelyNotPresent";
+        #[cfg(not(windows))]
+        let path = "/dev/relift-definitely-not-present";
+        let error = match open_mcp_source(path, &json!({}), "identify") {
+            Ok(_) => panic!("unconfirmed raw path unexpectedly opened"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("raw device"), "{error}");
+        assert!(
+            error.to_string().contains("allow_raw_device=true"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -40,61 +40,9 @@ jobs:
         run: node scripts/check-release-target.mjs
 
   validate:
-    name: Validate release source
+    name: Validate release source with full CI
     needs: release-preflight
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Linux GUI dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libxdo-dev \
-            libssl-dev \
-            patchelf \
-            pkg-config \
-            build-essential
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-
-      - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: crates/relift-gui/package-lock.json
-
-      - name: Install frontend dependencies
-        working-directory: crates/relift-gui
-        run: npm ci
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Run workspace tests
-        run: cargo test --workspace --all-targets --locked
-
-      - name: Check and build frontend
-        working-directory: crates/relift-gui
-        run: |
-          npm run check
-          npm run build
-          npm audit --audit-level=low
+    uses: ./.github/workflows/ci.yml
 
   gui:
     name: GUI bundle (${{ matrix.platform }})
@@ -237,14 +185,15 @@ jobs:
         run: |
           mkdir -p dist
           tar -czf "dist/${{ matrix.archive }}" \
-            -C "target/${{ matrix.target }}/release" relift
+            -C "target/${{ matrix.target }}/release" relift \
+            -C "${GITHUB_WORKSPACE}" LICENSE README.md THIRD_PARTY_NOTICES.md licenses
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "target/${{ matrix.target }}/release/relift.exe" `
+          Compress-Archive -Path "target/${{ matrix.target }}/release/relift.exe", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "licenses" `
             -DestinationPath "dist/${{ matrix.archive }}"
 
       - name: Upload CLI archive to release

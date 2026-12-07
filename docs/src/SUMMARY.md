@@ -10,6 +10,7 @@
 - [MCP Server](mcp.md)
 - [GUI Usage](GUI.md)
 - [Filesystem Support](filesystems.md)
+- [Support Matrix](support-matrix.md)
 - [Supported Formats](formats.md)
 - [Forensic Use](forensic-use.md)
 - [Troubleshooting](troubleshooting.md)

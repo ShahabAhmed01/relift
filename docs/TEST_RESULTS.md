@@ -1,6 +1,36 @@
 # Test Results — Relift
 
-## Current audit run (2026-12-07)
+## Current safety-consolidation run (2026-12-07)
+
+Command: `cargo test --workspace --lib --bins --tests --examples` (Windows 11 x86_64).
+This target set runs the complete unit/integration suites without the long-running
+Criterion benchmark target.
+
+| Crate | Target | Result | Count |
+|-------|--------|--------|-------|
+| relift-core | lib tests, including end-to-end fixtures | PASS | 445 |
+| relift-cli | binary unit tests | PASS | 27 |
+| relift-cli | contract integration | PASS | 21 |
+| relift-cli | MCP stdio integration | PASS | 3 |
+| relift-gui | lib unit tests | PASS | 21 |
+| relift-testkit | lib unit tests | PASS | 6 |
+| relift-benchmark | lib unit tests | PASS | 19 |
+
+**Total: 542 tests passed, 0 failed, 0 ignored.** The suite covers priority
+rescue-domain planning, mapfile adversarial cases, safe signature export,
+source-mismatched merge refusal, raw-path consent, fail-closed GUI recovery,
+degraded raw identity, NTFS uninitialized tails, ext depth/cycles/empty inline
+files, XFS overflow, bounded previews/content reads, and safe recursive member
+persistence. Secondary experimental parsers are quarantined from normal scans;
+their isolated parser tests are not normal-support evidence.
+
+Formatting, Clippy with warnings denied, Rustdoc, `npm run check`, `npm run build`,
+`npm audit --audit-level=low`, documentation/release guards, Python recovery-lab
+helpers, and `cargo deny check` are also part of this audit. Exact command results
+are recorded in `docs/src/VERIFICATION.md`; the release build is reported
+separately from test success. No physical device was accessed.
+
+## Earlier audit run (2026-12-07)
 
 Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64)
 

@@ -1,5 +1,6 @@
 {
-  description = "Relift - read-only deleted-file recovery tool",
+  description = "Relift - read-only deleted-file recovery tool";
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
@@ -16,21 +17,17 @@
             owner = "ShahabAhmed01";
             repo = "relift";
             rev = "v${version}";
-            sha256 = "PLACEHOLDER_SHA256";
+            sha256 = "37403a06ac73235308124fae3dcbffeab35806f937202ec2521d1ec4c2d7d395";
           };
-          cargoHash = "PLACEHOLDER_CARGO_HASH";
-          nativeBuildInputs = [ pkgs.openssl pkgs.libiconv pkgs.cmake pkgs.pkg-config ];
+          cargoLock.lockFile = ../../Cargo.lock;
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.cmake ];
+          buildInputs = [ pkgs.openssl pkgs.libiconv ];
           doCheck = true;
-          postInstall = ''
-            mkdir -p $out/bin
-            cp target/release/relift $out/bin/relift
-          '';
         };
       in
       {
-        packages.${pname} = relift;
-        defaultPackage = relift;
-        checks.${pname} = relift;
+        packages.default = relift;
+        checks.default = relift;
         devShells.default = pkgs.mkShell {
           buildInputs = [ relift pkgs.openssl pkgs.libiconv pkgs.cmake pkgs.pkg-config ];
         };

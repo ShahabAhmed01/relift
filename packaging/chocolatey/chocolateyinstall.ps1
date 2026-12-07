@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop';
 $packageName = 'relift'
 $toolsDir   = "$(Split-Path -parent $MyInvocation.MyCommand.Definition)"
 $url64      = 'https://github.com/ShahabAhmed01/relift/releases/download/v1.0.0/relift-windows-x86_64.zip'
-$checksum64 = 'PLACEHOLDER_SHA256'
+$checksum64 = '13a65e4a5de5c1ba7dfdfa755c27de3ff396e1dfd6f5bcb53d15a37545431196'
 $checksumType64 = 'sha256'
 
 $packageArgs = @{

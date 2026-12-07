@@ -318,7 +318,7 @@ fn scan_inner(
                 }
             } else {
                 scan_summary.warnings.push(format!(
-                    "{} is identified but metadata recovery is not implemented",
+                    "{} is identified, but its experimental metadata parser is disabled pending real-format conformance validation",
                     info.kind.as_str()
                 ));
             }

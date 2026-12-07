@@ -13,7 +13,19 @@ use std::io::{BufRead, Read, Seek};
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::util::u32_be;
+use crate::util::{u32_be, u64_be};
+
+/// Hard cap for every preview input, including caller-provided buffers.
+pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+
+fn validate_limit(max_bytes: u64) -> Result<()> {
+    if max_bytes == 0 || max_bytes > MAX_PREVIEW_BYTES {
+        return Err(Error::invalid(format!(
+            "preview max_bytes must be between 1 and {MAX_PREVIEW_BYTES}"
+        )));
+    }
+    Ok(())
+}
 
 /// A preview of a file, generated read-only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +53,7 @@ pub enum PreviewKind {
 /// by `max_bytes`; image decoders additionally enforce strict dimensions and a
 /// bounded allocation budget.
 pub fn preview_file(path: &Path, max_bytes: u64) -> Result<Preview> {
+    validate_limit(max_bytes)?;
     let metadata = std::fs::metadata(path).map_err(|e| Error::Io {
         offset: 0,
         source: e,
@@ -72,7 +85,10 @@ pub fn preview_file(path: &Path, max_bytes: u64) -> Result<Preview> {
 /// A truncated image is deliberately shown as hex rather than passed to a
 /// decoder as though it were a complete file.
 pub fn preview_bytes(name: &str, bytes: &[u8], size_hint: u64, max_bytes: u64) -> Result<Preview> {
-    let truncated = size_hint > bytes.len() as u64;
+    validate_limit(max_bytes)?;
+    let capped = bytes.len().min(max_bytes as usize);
+    let bytes = &bytes[..capped];
+    let truncated = size_hint > bytes.len() as u64 || bytes.len() as u64 > max_bytes;
     let detected = preview_kind_for_name(name);
     let kind = if truncated && detected == PreviewKind::Image {
         PreviewKind::Hex
@@ -217,8 +233,11 @@ fn audio_data(head: &[u8]) -> Value {
 
 /// Text preview: read up to `max_bytes` bytes as UTF-8 (lossy), truncated.
 fn preview_text(path: &Path, max_bytes: u64) -> Result<Value> {
+    let size = std::fs::metadata(path)
+        .map_err(|source| Error::Io { offset: 0, source })?
+        .len();
     let bytes = read_head(path, max_bytes)?;
-    Ok(text_data(&bytes, bytes.len() as u64 == max_bytes))
+    Ok(text_data(&bytes, size > max_bytes))
 }
 
 fn text_data(bytes: &[u8], truncated: bool) -> Value {
@@ -278,6 +297,7 @@ fn hex_data(bytes: &[u8], note: Option<&str>) -> Value {
 }
 
 fn read_head(path: &Path, max: u64) -> Result<Vec<u8>> {
+    validate_limit(max)?;
     let f = std::fs::File::open(path).map_err(|e| Error::Io {
         offset: 0,
         source: e,
@@ -288,30 +308,59 @@ fn read_head(path: &Path, max: u64) -> Result<Vec<u8>> {
 }
 
 fn probe_mp4_duration(head: &[u8]) -> Option<f64> {
-    let mut i = 0usize;
-    while i + 8 <= head.len() {
-        let sz = u32_be(head, i)? as usize;
-        if sz < 8 || i + sz > head.len() {
+    probe_mp4_boxes(head, 0)
+}
+
+fn probe_mp4_boxes(bytes: &[u8], depth: u8) -> Option<f64> {
+    if depth > 4 {
+        return None;
+    }
+    let mut offset = 0usize;
+    while offset.checked_add(8)? <= bytes.len() {
+        let size32 = u32_be(bytes, offset)? as u64;
+        let (size, header) = if size32 == 1 {
+            (u64_be(bytes, offset + 8)?, 16usize)
+        } else {
+            (size32, 8usize)
+        };
+        if size < header as u64 {
             break;
         }
-        let typ = &head[i + 4..i + 8];
-        if typ == b"mvhd" {
-            let version = head.get(i + 8).copied().unwrap_or(0);
-            let timescale_off = if version == 1 { i + 20 } else { i + 12 };
-            let dur_off = if version == 1 { i + 28 } else { i + 16 };
-            let timescale = u32_be(head, timescale_off)? as f64;
-            let duration = u32_be(head, dur_off)? as f64;
-            if timescale > 0.0 {
-                return Some(duration / timescale);
+        let end = offset.checked_add(usize::try_from(size).ok()?)?;
+        if end > bytes.len() {
+            break;
+        }
+        let kind = bytes.get(offset + 4..offset + 8)?;
+        let payload = bytes.get(offset + header..end)?;
+        if kind == b"moov" {
+            if let Some(duration) = probe_mp4_boxes(payload, depth + 1) {
+                return Some(duration);
             }
-            return None;
+        } else if kind == b"mvhd" {
+            return mvhd_duration(payload);
         }
-        if sz == 0 {
-            break;
-        }
-        i += sz;
+        offset = end;
     }
     None
+}
+
+fn mvhd_duration(payload: &[u8]) -> Option<f64> {
+    let version = *payload.first()?;
+    let (timescale_offset, duration_offset, wide) = match version {
+        0 => (20usize, 24usize, false),
+        1 => (28usize, 32usize, true),
+        _ => return None,
+    };
+    let timescale = u32_be(payload, timescale_offset)? as f64;
+    if timescale <= 0.0 {
+        return None;
+    }
+    let duration = if wide {
+        u64_be(payload, duration_offset)? as f64
+    } else {
+        u32_be(payload, duration_offset)? as f64
+    };
+    Some(duration / timescale)
 }
 
 fn extract_pdf_version(head: &[u8]) -> Option<String> {
@@ -381,6 +430,55 @@ mod tests {
         assert_eq!(preview.data["source_width"], 2);
         assert_eq!(preview.data["source_height"], 1);
         assert!(!preview.data["data_base64"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn previews_are_hard_capped_and_exact_sizes_are_not_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("note.txt");
+        std::fs::write(&path, b"12345").unwrap();
+        let exact = preview_file(&path, 5).unwrap();
+        assert!(!exact.truncated);
+        assert_eq!(exact.data["truncated"], false);
+        let short = preview_file(&path, 4).unwrap();
+        assert!(short.truncated);
+        assert_eq!(short.data["content"], "1234");
+
+        let large = preview_bytes("movie.mp4", &[0xAA; 100], 100, 16).unwrap();
+        assert_eq!(large.data["head_bytes"], 16);
+        assert!(large.truncated);
+        assert!(preview_bytes("note.txt", b"x", 1, 0).is_err());
+        assert!(preview_bytes("note.txt", b"x", 1, MAX_PREVIEW_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn mp4_duration_reads_nested_version_zero_and_one_mvhd() {
+        fn container(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        for (version, timescale, duration, expected) in [
+            (0u8, 1000u32, 5000u64, 5.0),
+            (1u8, 90_000u32, 180_000u64, 2.0),
+        ] {
+            let mut payload = vec![0u8; 40];
+            payload[0] = version;
+            if version == 0 {
+                payload[20..24].copy_from_slice(&timescale.to_be_bytes());
+                payload[24..28].copy_from_slice(&(duration as u32).to_be_bytes());
+            } else {
+                payload[28..32].copy_from_slice(&timescale.to_be_bytes());
+                payload[32..40].copy_from_slice(&duration.to_be_bytes());
+            }
+            let mvhd = container(b"mvhd", &payload);
+            let mut bytes = container(b"ftyp", b"isom");
+            bytes.extend(container(b"moov", &mvhd));
+            bytes.extend(container(b"free", b"tail"));
+            assert_eq!(probe_mp4_duration(&bytes), Some(expected));
+        }
     }
 
     #[test]

@@ -20,7 +20,13 @@
 
 use crate::error::{Error, Result};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
+
+/// Maximum accepted mapfile size. Mapfiles are untrusted input; an enormous
+/// line-oriented file must not cause an unbounded allocation before parsing.
+pub const MAX_MAPFILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MAPFILE_RUNS: usize = 2_000_000;
 
 /// One contiguous run of a mapfile, with its status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,29 +94,24 @@ impl Mapfile {
 
     /// Bytes marked good.
     pub fn good_bytes(&self) -> u64 {
-        self.runs
-            .iter()
-            .filter(|r| r.status == MapRunStatus::Good)
-            .map(|r| r.size)
-            .sum()
+        self.bytes_with_status(MapRunStatus::Good)
     }
 
     /// Bytes marked bad.
     pub fn bad_bytes(&self) -> u64 {
-        self.runs
-            .iter()
-            .filter(|r| r.status == MapRunStatus::Bad)
-            .map(|r| r.size)
-            .sum()
+        self.bytes_with_status(MapRunStatus::Bad)
     }
 
     /// Bytes never attempted.
     pub fn unknown_bytes(&self) -> u64 {
+        self.bytes_with_status(MapRunStatus::Unknown)
+    }
+
+    fn bytes_with_status(&self, status: MapRunStatus) -> u64 {
         self.runs
             .iter()
-            .filter(|r| r.status == MapRunStatus::Unknown)
-            .map(|r| r.size)
-            .sum()
+            .filter(|run| run.status == status)
+            .fold(0u64, |total, run| total.saturating_add(run.size))
     }
 
     /// Number of runs.
@@ -199,6 +200,11 @@ pub fn parse_mapfile(text: &str) -> Result<Mapfile> {
                     let status = MapRunStatus::from_char(status_chars[0]).ok_or_else(|| {
                         Error::Corrupt(format!("unknown mapfile status {:?}", parts[2]))
                     })?;
+                    if runs.len() >= MAX_MAPFILE_RUNS {
+                        return Err(Error::Corrupt(format!(
+                            "mapfile exceeds the {MAX_MAPFILE_RUNS}-run limit"
+                        )));
+                    }
                     runs.push(MapRun { pos, size, status });
                 }
             }
@@ -206,6 +212,11 @@ pub fn parse_mapfile(text: &str) -> Result<Mapfile> {
                 // Some writers emit `pos size` without a status; treat as unknown.
                 let pos = parse_number(parts[0])?;
                 let size = parse_number(parts[1])?;
+                if runs.len() >= MAX_MAPFILE_RUNS {
+                    return Err(Error::Corrupt(format!(
+                        "mapfile exceeds the {MAX_MAPFILE_RUNS}-run limit"
+                    )));
+                }
                 runs.push(MapRun {
                     pos,
                     size,
@@ -227,59 +238,114 @@ pub fn parse_mapfile(text: &str) -> Result<Mapfile> {
     })
 }
 
-/// Load a mapfile from disk.
+/// Load a mapfile from disk with a hard input allocation limit.
 pub fn load_mapfile(path: &Path) -> Result<Mapfile> {
-    let text = std::fs::read_to_string(path).map_err(|source| Error::Io { offset: 0, source })?;
+    let file = std::fs::File::open(path).map_err(|source| Error::Io { offset: 0, source })?;
+    let length = file
+        .metadata()
+        .map_err(|source| Error::Io { offset: 0, source })?
+        .len();
+    if length > MAX_MAPFILE_BYTES {
+        return Err(Error::Corrupt(format!(
+            "mapfile is {length} bytes (limit {MAX_MAPFILE_BYTES})"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(MAX_MAPFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    if bytes.len() as u64 > MAX_MAPFILE_BYTES {
+        return Err(Error::Corrupt(format!(
+            "mapfile exceeds the {MAX_MAPFILE_BYTES}-byte limit"
+        )));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::Corrupt("mapfile is not valid UTF-8".into()))?;
     parse_mapfile(&text)
 }
 
-/// Merge overlapping/adjacent runs of the same status and sort by position.
-/// Also enforces contiguity: gaps between runs are filled with `Unknown`.
+/// Normalize arbitrary runs into contiguous, non-overlapping coverage of
+/// `[0, total)`. Runs are clipped to the domain and zero-length runs vanish.
+/// Where intervals overlap, `Good` wins over `Bad`, which wins over `Unknown`;
+/// gaps are `Unknown`. The sweep is O(n log n), never quadratic in run count.
 pub fn normalize_runs(runs: Vec<MapRun>, total: u64) -> Vec<MapRun> {
-    let mut by_pos: BTreeMap<u64, Vec<MapRun>> = BTreeMap::new();
-    for r in runs {
-        by_pos.entry(r.pos).or_default().push(r);
+    if total == 0 {
+        return Vec::new();
     }
-    let mut ordered: Vec<MapRun> = Vec::new();
-    let mut pos = 0u64;
-    for (start, mut same_start) in by_pos {
-        // Fill any gap before this start with Unknown.
-        if start > pos {
-            ordered.push(MapRun {
-                pos,
-                size: start - pos,
-                status: MapRunStatus::Unknown,
-            });
+
+    // Each endpoint adjusts the number of active intervals at each precedence.
+    // Array indices correspond to Unknown, Bad, Good (strongest evidence last).
+    let mut events: BTreeMap<u64, [i64; 3]> = BTreeMap::new();
+    for run in runs {
+        if run.size == 0 || run.pos >= total {
+            continue;
         }
-        // Prefer Good over Bad over Unknown when multiple runs share a start.
-        same_start.sort_by_key(|r| match r.status {
-            MapRunStatus::Good => 0,
+        let end = run.pos.saturating_add(run.size).min(total);
+        if end <= run.pos {
+            continue;
+        }
+        let rank = match run.status {
+            MapRunStatus::Unknown => 0,
             MapRunStatus::Bad => 1,
-            MapRunStatus::Unknown => 2,
-        });
-        let advance: u64 = same_start.iter().map(|r| r.size).sum();
-        ordered.append(&mut same_start);
-        pos = start.saturating_add(advance);
+            MapRunStatus::Good => 2,
+        };
+        events.entry(run.pos).or_default()[rank] += 1;
+        events.entry(end).or_default()[rank] -= 1;
     }
-    if pos < total {
-        ordered.push(MapRun {
-            pos,
-            size: total - pos,
-            status: MapRunStatus::Unknown,
-        });
-    }
-    // Merge adjacent runs of the same status.
-    let mut merged: Vec<MapRun> = Vec::new();
-    for r in ordered {
-        if let Some(last) = merged.last_mut() {
-            if last.status == r.status && last.pos.saturating_add(last.size) == r.pos {
-                last.size = last.size.saturating_add(r.size);
-                continue;
+
+    let mut normalized = Vec::new();
+    let mut active = [0i64; 3];
+    let mut cursor = 0u64;
+    for (position, deltas) in events {
+        if position > cursor {
+            let status = if active[2] > 0 {
+                Some(MapRunStatus::Good)
+            } else if active[1] > 0 {
+                Some(MapRunStatus::Bad)
+            } else if active[0] > 0 {
+                Some(MapRunStatus::Unknown)
+            } else {
+                None
             }
+            .unwrap_or(MapRunStatus::Unknown);
+            push_merged(
+                &mut normalized,
+                MapRun {
+                    pos: cursor,
+                    size: position - cursor,
+                    status,
+                },
+            );
         }
-        merged.push(r);
+        for (count, delta) in active.iter_mut().zip(deltas) {
+            *count += delta;
+        }
+        cursor = position;
     }
-    merged
+    if cursor < total {
+        push_merged(
+            &mut normalized,
+            MapRun {
+                pos: cursor,
+                size: total - cursor,
+                status: MapRunStatus::Unknown,
+            },
+        );
+    }
+    normalized
+}
+
+fn push_merged(runs: &mut Vec<MapRun>, run: MapRun) {
+    if run.size == 0 {
+        return;
+    }
+    if let Some(last) = runs.last_mut() {
+        if last.status == run.status && last.pos + last.size == run.pos {
+            last.size += run.size;
+            return;
+        }
+    }
+    runs.push(run);
 }
 
 /// Serialize a mapfile to ddrescue-compatible text, including a status line
@@ -310,7 +376,8 @@ pub fn render_mapfile(
     let mut pos = 0u64;
     for r in runs {
         if r.pos > pos {
-            out.push_str(&format!("0x{:08x} 0x{:08x} +\n", pos, r.pos - pos));
+            // Unrepresented ranges are unknown, never implicitly rescued.
+            out.push_str(&format!("0x{:08x} 0x{:08x} ?\n", pos, r.pos - pos));
         }
         out.push_str(&format!(
             "0x{:08x} 0x{:08x} {}\n",
@@ -321,7 +388,7 @@ pub fn render_mapfile(
         pos = r.pos.saturating_add(r.size);
     }
     if pos < total {
-        out.push_str(&format!("0x{:08x} 0x{:08x} +\n", pos, total - pos));
+        out.push_str(&format!("0x{:08x} 0x{:08x} ?\n", pos, total - pos));
     }
     out
 }
@@ -348,14 +415,24 @@ pub fn summarize(mapfile: &Mapfile) -> String {
 /// [0, total). Returns an error otherwise.
 pub fn validate_runs(runs: &[MapRun], total: u64) -> Result<()> {
     let mut pos = 0u64;
-    for r in runs {
-        if r.pos != pos {
+    for run in runs {
+        if run.pos != pos {
             return Err(Error::Corrupt(format!(
                 "mapfile runs are not contiguous: expected a run at {pos:#x}, found one at {:#x}",
-                r.pos
+                run.pos
             )));
         }
-        pos = pos.saturating_add(r.size);
+        if run.size == 0 {
+            return Err(Error::Corrupt(format!(
+                "mapfile contains a zero-length run at {pos:#x}"
+            )));
+        }
+        pos = pos.checked_add(run.size).ok_or_else(|| {
+            Error::Corrupt(format!(
+                "mapfile run at {:#x} overflows the offset space",
+                run.pos
+            ))
+        })?;
     }
     if pos != total {
         return Err(Error::Corrupt(format!(
@@ -629,5 +706,135 @@ mod tests {
         assert_eq!(merged[1].size, 0x2000);
         assert_eq!(merged[1].status, MapRunStatus::Unknown);
         assert_eq!(merged[2].status, MapRunStatus::Bad);
+    }
+
+    #[test]
+    fn normalize_resolves_arbitrary_overlap_by_evidence_precedence() {
+        let runs = vec![
+            MapRun {
+                pos: 0,
+                size: 100,
+                status: MapRunStatus::Unknown,
+            },
+            MapRun {
+                pos: 20,
+                size: 70,
+                status: MapRunStatus::Bad,
+            },
+            MapRun {
+                pos: 40,
+                size: 20,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 60,
+                size: 10,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 90,
+                size: u64::MAX,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 5,
+                size: 0,
+                status: MapRunStatus::Bad,
+            },
+        ];
+        let normalized = normalize_runs(runs, 100);
+        validate_runs(&normalized, 100).unwrap();
+        assert_eq!(
+            normalized,
+            vec![
+                MapRun {
+                    pos: 0,
+                    size: 20,
+                    status: MapRunStatus::Unknown
+                },
+                MapRun {
+                    pos: 20,
+                    size: 20,
+                    status: MapRunStatus::Bad
+                },
+                MapRun {
+                    pos: 40,
+                    size: 30,
+                    status: MapRunStatus::Good
+                },
+                MapRun {
+                    pos: 70,
+                    size: 20,
+                    status: MapRunStatus::Bad
+                },
+                MapRun {
+                    pos: 90,
+                    size: 10,
+                    status: MapRunStatus::Good
+                },
+            ]
+        );
+        assert_eq!(normalize_runs(normalized.clone(), 100), normalized);
+    }
+
+    #[test]
+    fn normalization_is_contiguous_for_deterministic_adversarial_cases() {
+        let mut seed = 0x4D59_5DF4_D0F3_3173u64;
+        for _case in 0..100 {
+            let mut runs = Vec::new();
+            for _ in 0..40 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let pos = (seed >> 32) as u64 % 1100;
+                let size = (seed >> 16) as u64 % 300;
+                let status = match seed % 3 {
+                    0 => MapRunStatus::Good,
+                    1 => MapRunStatus::Bad,
+                    _ => MapRunStatus::Unknown,
+                };
+                runs.push(MapRun { pos, size, status });
+            }
+            let normalized = normalize_runs(runs, 1024);
+            validate_runs(&normalized, 1024).unwrap();
+            assert_eq!(normalize_runs(normalized.clone(), 1024), normalized);
+        }
+    }
+
+    #[test]
+    fn validation_rejects_zero_lengths_and_offset_overflow() {
+        assert!(validate_runs(
+            &[MapRun {
+                pos: 0,
+                size: 0,
+                status: MapRunStatus::Good,
+            }],
+            0
+        )
+        .is_err());
+        assert!(validate_runs(
+            &[
+                MapRun {
+                    pos: 0,
+                    size: u64::MAX,
+                    status: MapRunStatus::Good,
+                },
+                MapRun {
+                    pos: u64::MAX,
+                    size: 1,
+                    status: MapRunStatus::Unknown,
+                }
+            ],
+            0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn loader_rejects_oversized_files_before_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.map");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_MAPFILE_BYTES + 1).unwrap();
+        let error = load_mapfile(&path).unwrap_err();
+        assert!(error.to_string().contains("limit"));
     }
 }

@@ -129,7 +129,12 @@ pub struct DdrescueOptions {
     pub source: PathBuf,
     pub destination: PathBuf,
     /// Existing ddrescue-compatible mapfile to import/resume (optional).
+    /// Supplying it also consents to updating an existing destination image.
     pub mapfile: Option<PathBuf>,
+    /// Optional domain map whose finished (`+`) ranges are imaged first.
+    pub domain_mapfile: Option<PathBuf>,
+    /// Legacy alias for `retry_passes`. Setting both to different values is an
+    /// error instead of silently ignoring one option.
     pub max_retries: Option<u32>,
     pub retry_passes: Option<u32>,
 }
@@ -364,22 +369,32 @@ pub fn run_tsk_recover(
 /// GNU ddrescue run: copy `source` to `destination` with mapfile-based resume.
 pub fn run_ddrescue(src: &dyn ReadOnlySource, options: &DdrescueOptions) -> Result<EngineResult> {
     let binary = require_binary(ExternalEngine::Ddrescue)?;
-    let destination = validate_engine_destination(src, &options.destination)?;
+    let parent = options
+        .destination
+        .parent()
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = validate_engine_destination(src, parent)?;
+    let name = options.destination.file_name().ok_or_else(|| {
+        Error::UnsafeDestination(format!(
+            "ddrescue destination {} does not name an image file",
+            options.destination.display()
+        ))
+    })?;
+    let destination = canonical_parent.join(name);
+    if destination.exists() && options.mapfile.is_none() {
+        return Err(Error::UnsafeDestination(format!(
+            "ddrescue destination {} already exists; supply its resume mapfile explicitly or choose a new image",
+            destination.display()
+        )));
+    }
+    if let Some(domain) = &options.domain_mapfile {
+        validate_domain_mapfile(domain, src.len())?;
+    }
 
     let start = now_seconds();
-
+    let arguments = ddrescue_arguments(options, &destination)?;
     let mut cmd = Command::new(binary);
-    // `-n` skip scraping (bounded retry), `-r` max retries. ddrescue's own
-    // mapfile handles resume; we do not attempt to merge mapfiles here.
-    if let Some(r) = options.max_retries {
-        cmd.arg("-r").arg(r.to_string());
-    }
-    if let Some(mapfile) = &options.mapfile {
-        cmd.arg(mapfile.as_os_str());
-    }
-    cmd.arg(options.source.as_os_str());
-    cmd.arg(destination.as_os_str());
-
+    cmd.args(arguments);
     let (stdout, stderr, exit) = run_command(&mut cmd)?;
     let elapsed = now_seconds() - start;
 
@@ -400,6 +415,56 @@ pub fn run_ddrescue(src: &dyn ReadOnlySource, options: &DdrescueOptions) -> Resu
         exit_status: exit,
         wall_seconds: elapsed,
     })
+}
+
+fn ddrescue_arguments(
+    options: &DdrescueOptions,
+    destination: &Path,
+) -> Result<Vec<std::ffi::OsString>> {
+    let retries = match (options.retry_passes, options.max_retries) {
+        (Some(current), Some(legacy)) if current != legacy => {
+            return Err(Error::invalid(
+                "conflicting ddrescue retry_passes and max_retries values",
+            ));
+        }
+        (Some(current), _) => Some(current),
+        (None, legacy) => legacy,
+    };
+    let mut arguments = Vec::new();
+    if let Some(retries) = retries {
+        arguments.push("-r".into());
+        arguments.push(retries.to_string().into());
+    }
+    if let Some(domain) = &options.domain_mapfile {
+        arguments.push(format!("--domain-mapfile={}", domain.display()).into());
+    }
+    // GNU ddrescue syntax is [options] infile outfile [mapfile]. Putting the
+    // mapfile first turns it into the evidence input and can invalidate a run.
+    arguments.push(options.source.as_os_str().to_owned());
+    arguments.push(destination.as_os_str().to_owned());
+    if let Some(mapfile) = &options.mapfile {
+        arguments.push(mapfile.as_os_str().to_owned());
+    }
+    Ok(arguments)
+}
+
+fn validate_domain_mapfile(path: &Path, source_size: u64) -> Result<()> {
+    let map = crate::mapfile::load_mapfile(path)?;
+    crate::mapfile::validate_runs(&map.runs, map.total_size())?;
+    if map.total_size() > source_size {
+        return Err(Error::invalid(format!(
+            "domain map {} covers {} bytes, beyond the {source_size}-byte source",
+            path.display(),
+            map.total_size()
+        )));
+    }
+    if map.good_bytes() == 0 {
+        return Err(Error::invalid(format!(
+            "domain map {} contains no finished (+) ranges",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Run any engine. Raw-device sources are allowed only when the caller has
@@ -574,6 +639,66 @@ mod tests {
     }
 
     #[test]
+    fn ddrescue_arguments_use_gnu_order_and_apply_retries_and_domain() {
+        let options = DdrescueOptions {
+            source: PathBuf::from("source.dd"),
+            destination: PathBuf::from("ignored-by-builder"),
+            mapfile: Some(PathBuf::from("resume.map")),
+            domain_mapfile: Some(PathBuf::from("priority.map")),
+            max_retries: None,
+            retry_passes: Some(3),
+        };
+        let arguments = ddrescue_arguments(&options, Path::new("image.dd")).unwrap();
+        let arguments: Vec<String> = arguments
+            .into_iter()
+            .map(|value| value.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            arguments,
+            vec![
+                "-r",
+                "3",
+                "--domain-mapfile=priority.map",
+                "source.dd",
+                "image.dd",
+                "resume.map",
+            ]
+        );
+
+        let conflict = DdrescueOptions {
+            max_retries: Some(1),
+            retry_passes: Some(2),
+            ..options
+        };
+        assert!(ddrescue_arguments(&conflict, Path::new("image.dd")).is_err());
+    }
+
+    #[test]
+    fn domain_maps_are_bounded_and_must_select_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("domain.map");
+        let runs = crate::mapfile::normalize_runs(
+            vec![crate::mapfile::MapRun {
+                pos: 512,
+                size: 512,
+                status: crate::mapfile::MapRunStatus::Good,
+            }],
+            4096,
+        );
+        std::fs::write(
+            &path,
+            crate::mapfile::render_mapfile(&runs, 4096, None, "now"),
+        )
+        .unwrap();
+        validate_domain_mapfile(&path, 4096).unwrap();
+        assert!(validate_domain_mapfile(&path, 2048).is_err());
+
+        let empty = dir.path().join("empty.map");
+        std::fs::write(&empty, "").unwrap();
+        assert!(validate_domain_mapfile(&empty, 4096).is_err());
+    }
+
+    #[test]
     fn engine_args_wrap_each_options_type() {
         let _ = EngineArgs::Photorec(PhotoRecOptions {
             source: PathBuf::from("a.dd"),
@@ -596,6 +721,7 @@ mod tests {
             source: PathBuf::from("a.dd"),
             destination: PathBuf::from("b"),
             mapfile: None,
+            domain_mapfile: None,
             max_retries: None,
             retry_passes: None,
         });

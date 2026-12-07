@@ -35,11 +35,13 @@ DIRS=(
 )
 
 echo "Checking directories..."
+MISSING=0
 for dir in "${DIRS[@]}"; do
     if [ -d "$dir" ]; then
         echo "  ✓ $dir"
     else
         echo "  ✗ MISSING: $dir"
+        MISSING=$((MISSING + 1))
     fi
 done
 
@@ -178,7 +180,6 @@ FILES=(
 
 echo
 echo "Checking files..."
-MISSING=0
 for file in "${FILES[@]}"; do
     if [ -f "$file" ]; then
         echo "  ✓ $file"
@@ -190,9 +191,9 @@ done
 
 echo
 if [ $MISSING -eq 0 ]; then
-    echo "=== All required files present! ==="
+    echo "=== All required paths present! ==="
     exit 0
 else
-    echo "=== $MISSING files missing ==="
+    echo "=== $MISSING required paths missing ==="
     exit 1
 fi

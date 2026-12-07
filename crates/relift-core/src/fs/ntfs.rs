@@ -1368,6 +1368,38 @@ fn segments_from_data(
     }
     let mapped = logical;
     let complete = !gaps && mapped >= data.real_size;
+
+    // NTFS allocated length can exceed both initialized and real size. Bytes
+    // beyond initialized_size are logically zero; copying the physical cluster
+    // tail would expose stale data from a previous allocation.
+    let uninitialized_tail = data.initialized_size < data.real_size;
+    if uninitialized_tail {
+        let initialized = data.initialized_size;
+        let mut cursor = 0u64;
+        let mut bounded = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let length = segment.length();
+            let start = cursor;
+            let end = start.saturating_add(length);
+            if start >= initialized {
+                bounded.push(Segment::zero(length));
+            } else if end <= initialized {
+                bounded.push(segment);
+            } else {
+                let initialized_len = initialized - start;
+                match segment {
+                    Segment::Data { offset, .. } => {
+                        bounded.push(Segment::data(offset, initialized_len));
+                    }
+                    Segment::Zero { .. } => bounded.push(Segment::zero(initialized_len)),
+                }
+                bounded.push(Segment::zero(end - initialized));
+            }
+            cursor = end;
+        }
+        segments = bounded;
+    }
+
     let note = if gaps {
         Some("data runs contain a logical gap; missing bytes were emitted as zeroes".into())
     } else if mapped < data.real_size {
@@ -1898,11 +1930,9 @@ pub fn scan(
 
         match &parsed.data {
             Some(d) => {
-                candidate.size = if d.real_size != 0 {
-                    d.real_size
-                } else {
-                    candidate.size
-                };
+                // $DATA owns the stream length, including an authoritative
+                // zero. $FILE_NAME may retain a stale pre-deletion size.
+                candidate.size = d.real_size;
                 let (location, data_complete, note) = data_location(d, &boot, volume);
                 candidate.data = location;
                 candidate.complete = data_complete;
@@ -2060,11 +2090,8 @@ pub fn scan(
                 summary.truncated = true;
                 break;
             }
-            let stream_size = if sdata.real_size != 0 {
-                sdata.real_size
-            } else {
-                size
-            };
+            // An ADS may be empty even when the unnamed stream is not.
+            let stream_size = sdata.real_size;
             let mut stream_reasons = vec![
                 "named alternate data stream ($DATA attribute with a name)".to_string(),
                 if parsed.in_use {
@@ -2134,6 +2161,42 @@ mod tests {
         assert_eq!(read_signed(&[0xF0]), -16);
         assert_eq!(read_signed(&[0xFF, 0xFF]), -1);
         assert_eq!(read_signed(&[0x00, 0x01]), 256);
+    }
+
+    #[test]
+    fn uninitialized_nonresident_tail_is_zero_not_stale_cluster_data() {
+        let boot = NtfsBoot {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 1,
+            cluster_size: 512,
+            total_sectors: 100,
+            cluster_count: 100,
+            mft_lcn: 2,
+            mft_mirror_lcn: 3,
+            record_size: 1024,
+            index_record_size: 4096,
+            serial: 1,
+            warnings: Vec::new(),
+        };
+        let data = NtfsData {
+            resident: false,
+            real_size: 1024,
+            initialized_size: 512,
+            runs: vec![Run {
+                vcn: 0,
+                clusters: 2,
+                lcn: Some(4),
+            }],
+            ..NtfsData::empty()
+        };
+        let volume = VolumeRef::new(0, 100 * 512);
+        let (segments, complete, _) = segments_from_data(&data, &boot, &volume);
+        assert!(complete);
+        assert_eq!(segments, vec![Segment::data(2048, 512), Segment::zero(512)]);
+        let source = crate::source::BufferSource::new(vec![0xAB; 100 * 512]);
+        let output = read_segments(&source, &segments, 0, 1024).unwrap();
+        assert_eq!(&output[..512], &[0xAB; 512]);
+        assert_eq!(&output[512..], &[0u8; 512]);
     }
 
     #[test]

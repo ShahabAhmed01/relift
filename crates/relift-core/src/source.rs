@@ -702,6 +702,7 @@ fn compute_raw_identity(
         device_id.as_deref(),
         b"relift-source-identity-v2",
         None,
+        true,
         |offset, len| {
             let mut bytes = vec![0u8; len as usize];
             let mut done = 0usize;
@@ -739,6 +740,7 @@ fn compute_file_identity(path: &Path, size: u64, file: &File) -> Result<SourceId
         None,
         b"relift-source-identity-v2",
         Some(path),
+        false,
         |offset, len| read_sample(file, offset, len).map_err(|error| Error::io(offset, error)),
     )?;
     Ok(SourceIdentity {
@@ -768,6 +770,7 @@ pub(crate) fn derive_virtual_fingerprint<S: ReadOnlySource + ?Sized>(
         None,
         domain.as_bytes(),
         None,
+        false,
         |offset, len| {
             let mut bytes = vec![0u8; len as usize];
             source.read_exact_at(offset, &mut bytes)?;
@@ -807,6 +810,7 @@ fn fingerprint_samples<F>(
     device_id: Option<&str>,
     domain: &[u8],
     fallback_path: Option<&Path>,
+    tolerate_unreadable: bool,
     mut read_sample: F,
 ) -> Result<String>
 where
@@ -821,12 +825,12 @@ where
 
     let block_indices = identity_block_indices(size);
     let mut hit_any = false;
+    let mut degraded = false;
     for &block_idx in &block_indices {
         let offset = block_idx * IDENTITY_BLOCK_SIZE;
         let len = (size - offset).min(IDENTITY_BLOCK_SIZE);
         match read_sample(offset, len) {
             Ok(bytes) => {
-                // Hash each block individually
                 let mut block_hasher = Sha256::new();
                 block_hasher.update(b"relift-block-v1");
                 block_hasher.update(block_idx.to_le_bytes());
@@ -835,13 +839,29 @@ where
                 hit_any = true;
             }
             Err(error) => {
-                if fallback_path.is_none() {
+                if tolerate_unreadable {
+                    degraded = true;
+                } else if fallback_path.is_none() {
                     return Err(error);
                 }
             }
         }
     }
 
+    if degraded {
+        // A failing device must remain openable for imaging. Do not let a
+        // sector becoming readable/unreadable later change its identity: raw
+        // matching still requires the OS device ID and size. This is explicitly
+        // a degraded-device identity, not a claim that sampled bytes matched.
+        let mut stable = Sha256::new();
+        stable.update(domain);
+        stable.update(b"degraded-device-unreadable-samples");
+        stable.update(size.to_le_bytes());
+        if let Some(id) = device_id {
+            stable.update(id.as_bytes());
+        }
+        return Ok(hex(&stable.finalize()));
+    }
     if !hit_any {
         if let Some(path) = fallback_path {
             hasher.update(b"unreadable-sample");
@@ -1473,6 +1493,42 @@ mod tests {
             ensure_same_source(&unidentified_raw, &raw),
             Err(Error::SourceMismatch(message)) if message.contains("unavailable")
         ));
+    }
+
+    #[test]
+    fn degraded_raw_identity_is_stable_but_still_device_scoped() {
+        let first = fingerprint_samples(8192, Some("disk-1"), b"test-raw", None, true, |_, _| {
+            Err(Error::PlainIo(std::io::Error::other("bad sector")))
+        })
+        .unwrap();
+        let second = fingerprint_samples(
+            8192,
+            Some("disk-1"),
+            b"test-raw",
+            None,
+            true,
+            |offset, len| {
+                if offset == 0 {
+                    Err(Error::PlainIo(std::io::Error::other("bad sector")))
+                } else {
+                    Ok(vec![0x5A; len as usize])
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(first, second);
+        let other_device =
+            fingerprint_samples(8192, Some("disk-2"), b"test-raw", None, true, |_, _| {
+                Err(Error::PlainIo(std::io::Error::other("bad sector")))
+            })
+            .unwrap();
+        assert_ne!(first, other_device);
+        assert!(
+            fingerprint_samples(8192, None, b"test-virtual", None, false, |_, _| Err(
+                Error::PlainIo(std::io::Error::other("bad sector"))
+            ),)
+            .is_err()
+        );
     }
 
     #[test]

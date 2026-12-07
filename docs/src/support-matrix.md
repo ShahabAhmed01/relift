@@ -8,33 +8,31 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 
 | Filesystem | Metadata undelete | Status | Notes |
 |------------|-------------------|--------|-------|
-| FAT12/16/32 | ✓ | Fixture-validated | Directory entries, LFN, cluster chains, deleted first-character reconstruction from LFN checksum, FAT2 secondary-table fallback chain evidence |
+| FAT32 | ✓ | Fixture-validated | End-to-end SHA-256 recovery; directory entries, LFN, cluster chains, first-character reconstruction, FAT2 fallback evidence |
+| FAT12/16 | Partial | Implemented; variant evidence pending | Shares the FAT parser, but no separate FAT12/FAT16 end-to-end recovery fixture |
 | exFAT | ✓ | Fixture-validated | Entry sets, allocation bitmap, NoFatChain |
-| NTFS | ✓ | Fixture-validated | $MFT records, resident/non-resident data, sparse runs, $ATTRIBUTE_LIST extension records, named alternate data streams, $I30 directory-index slack, LZNT1 compressed-unit decompression |
-| ext2/3/4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, extent trees, sparse/unwritten runs, JBD2 journal recovery |
-| HFS+ | ✓ | Fixture-validated | Catalog B-tree leaf-node parsing; linked + slack-recovered orphaned records; CNID-based path resolution via thread records |
-| APFS | Partial | Experimental (parser-tested) | Container superblock (NXSB) and volume superblock (APSB) parsed; Fletcher-64-checked scan of all blocks for old file-system tree leaf nodes recovers deleted inodes and directory records with reconstructed original paths (walked from root inode 2). decmpfs decompression (methods 3/4 zlib, 7/8 LZVN) supported for compressed files. Extent physical addresses may have been reused, so recovery is partial-by-design. Encrypted volumes (FileVault) are skipped. |
-| Btrfs | Partial | Experimental (parser-tested) | 101-byte tree headers, 25-byte items, 33-byte key pointers, inode items, and directory items have deterministic synthetic tree fixtures; inode and directory metadata can be listed. Extent/chunk mapping is not implemented, so non-empty file content is not recovered |
-| XFS | Partial | Experimental (parser-tested) | Superblock parsed; AG inode scan recovers deleted (nlink=0) and freed inodes with remaining extent records (older-kernel xfs_undelete behavior). Directory entry scanning recovers original paths from zombie directory entries (walked from root inode). Extent-list format decoded; B+tree-mapped files reported metadata-only. Orphan inodes (no directory entry) reported with Partial confidence. |
-| UDF | Partial | Experimental (parser-tested) | Volume Recognition Sequence parsing, Volume Descriptor Pointer and File Set Descriptor resolution, directory descriptor scanning for files and directories, extent block pointer mapping. Read-only by design (no deletions), useful for optical media. Paths fall back to extent locations. |
-| ISO 9660 | Partial | Experimental (parser-tested) | Primary Volume Descriptor parsing, directory record scanning for files and directories, extent block pointer mapping. Read-only by design (no deletions), but useful for extracting files from unmountable optical media. Paths fall back to extent locations. |
-| ReiserFS | Partial | Experimental (parser-tested) | Superblock parsing, B+ tree node scanning for stat_data items (deleted and live inodes), extent block pointer mapping. Copy-on-write means physical blocks may have been reused, so recovery is partial-by-design. Paths fall back to inode numbers; directory entry parsing not yet implemented. |
-| ReFS | Partial | Experimental (parser-tested) | Boot block parsing, object record scanning for deleted and live objects, extent block pointer mapping. Copy-on-write means physical blocks may have been reused, so recovery is partial-by-design. Paths fall back to object numbers. |
-| F2FS | Partial | Experimental (parser-tested) | Superblock parsing, inode scanning for deleted (i_links=0) and live inodes, extent block pointer mapping. Copy-on-write means physical blocks may have been reused, so recovery is partial-by-design. Paths fall back to inode numbers. |
-| ZFS | Partial | Experimental (parser-tested) | Uberblock parsing, dnode scanning for deleted/freed dnodes with remaining block pointers, ZAP leaf directory entry parsing. Copy-on-write means physical blocks may have been reused, so recovery is partial-by-design. Paths fall back to object numbers without MOS tree traversal. |
-| LVM2 | ✓ | Fixture-validated | PV label parsing, text-format metadata parsing, LV segment mapping, read-only virtual LV assembly (`relift lvm detect|assemble|scan`) |
+| NTFS | ✓ | Fixture-validated | MFT records, resident/non-resident data, sparse runs, attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative |
+| ext4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, JBD2 recovery |
+| ext2/3 | Partial | Implemented; variant evidence pending | Shares the ext parser, but no separate ext2/ext3 end-to-end recovery fixture |
+| HFS+ | Disabled | Quarantined | Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media |
+| APFS | Disabled | Quarantined | Identified; normal metadata recovery is disabled pending real-format extent, record-layout, timestamp, and scan-loop validation |
+| Btrfs | Disabled | Quarantined | Identified; synthetic tree-layout tests exist, but subvolume/chunk/extent mapping and real-media recovery are not validated |
+| XFS | Disabled | Quarantined | Identified; malformed-input arithmetic is bounded, but normal recovery is disabled pending real XFS extent/inode conformance media |
+| UDF / ISO 9660 | Disabled | Quarantined | Identified; experimental live-listing parsers are excluded from deleted-only scans pending correct real-layout validation |
+| ReiserFS / ReFS / F2FS / ZFS | Disabled | Quarantined | Identified; heuristic experimental parsers are excluded from normal recovery pending real-format conformance evidence |
+| LVM2 / Linux MD RAID | Disabled for recovery output | Quarantined | Detection and research assembly code exist, but striped/parity mappings, composite identity, and destination separation are not validated for safe recovery |
 
 **Legend**
 
 - **Fixture-validated** — exercised by the deterministic testkit and end-to-end
   scan → recover → SHA-256 tests.
-- **Experimental (probe-tested)** — parser exists and is wired into scan; probe
-  detection has a deterministic fixture, but metadata-based deleted-file
-  recovery has not been validated against a fixture or real volume.
-- **Experimental (parser-tested)** — deterministic synthetic on-disk layout
-  fixtures exercise parser structure, but content mapping and real-volume
-  behavior are not validated.
-- **Identified only** — detected and reported; no metadata recovery.
+- **Experimental (parser-tested)** — deterministic synthetic fixtures exercise
+  isolated parser structure, not interoperability with a real filesystem.
+- **Quarantined** — identified and reported, but excluded from normal metadata
+  recovery until independently produced real-format images prove exact behavior.
+  Deep carving may still find content; low-level parser tests are not support.
+- **Variant evidence pending** — implemented in a shared parser, but the named
+  variant lacks its own end-to-end scan → recover → SHA-256 fixture.
 
 ## Platform support
 
@@ -60,7 +58,8 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 | Format | Read | Write | Notes |
 |--------|------|-------|-------|
 | Raw image (`.img`, `.dd`, `.001`, any block file) | ✓ | ✓ | Imaging writes a raw image plus SHA-256 manifest |
-| E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, VDI, AFF4, DMG/UDIF, Parallels HDD/HDS | ✓ | Fixture-tested | Integrated with `scan`/`recover`/`image` through `open_source`; read-only |
+| E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2, VDI | ✓ | Experimental fixture-tested | Read-only through `open_source`; real tool-produced corpus, backing-chain, and failing-container behavior remain incomplete |
+| VMDK, AFF4, DMG/UDIF, Parallels HDD/HDS | Quarantined | ✗ | Normal source opening rejects these formats pending real-format conformance validation; convert a copy to raw with a validated external tool |
 | Ex01 (EWF2), L01 | ✗ | ✗ | Not implemented; convert to raw first |
 
 ## Carved format support
@@ -144,8 +143,9 @@ encryption, and it never modifies the encrypted source.
 | Lost-partition signature scan | ✓ | ✗ | `relift partitions-scan`; estimated candidates for review, no table repair |
 | Bad-sector retries and retry passes | ✓ | ✗ | `--retries` and `--retry-passes`; unreadable ranges are zero-filled |
 | Damaged-media rescue state machine | ✓ | ✗ | `relift image --rescue`: copy → trim → sweep → scrape → retry; mapfile import/export |
-| ddrescue mapfile import | ✓ | ✗ | `relift mapfile --summary|--validate|--json`; `--rescue-mapfile` on `relift image` |
-| TOML config defaults | ✓ | ✗ | `--config` applies to scan, list, and recover; CLI values override config |
+| ddrescue mapfile import | ✓ | ✗ | `relift mapfile --summary|--validate|--json`; `--rescue-mapfile` on `relift image`; malformed imports fail instead of being ignored |
+| Priority rescue domain | ✓ | ✗ | `relift rescue-domain SESSION --out MAP` exports filtered candidate extents and optional boot regions as a ddrescue `--domain-mapfile`; source is revalidated and uncovered entries are reported. This is not a complete metadata-first rescue plan |
+| TOML config defaults | ✓ | ✗ | `--config` applies to scan, list, recover, and rescue-domain; explicit CLI values override config, including lower `jobs` and `recursive_depth` |
 | JSON output | ✓ | ✗ | `--json` |
 | JSON/CSV/HTML reports | ✓ | ✓ | `relift report` or the GUI report-format picker |
 | DFXML forensic report | ✓ | ✓ | `relift report --format dfxml` or GUI DFXML export; byte-run provenance |
@@ -163,7 +163,7 @@ encryption, and it never modifies the encrypted source.
 | `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON |
 | `relift lvm` (LVM2 detect/assemble/scan) | ✓ | ✗ | `--pv`, `--vg`, `--lv`, `--session`, JSON |
 | Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
-| Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf without touching any source |
+| Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks |
 | `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✓ | Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS $MFTMirr with cluster geometry + update-sequence validation |
 | Partition repair plan (`partitions --repair-plan`) | ✓ | ✗ | Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range; nothing written to source |
 | Embedded web UI (`serve` at `GET /`) | ✓ | ✗ | Single-file offline UI; no network assets; no telemetry |
@@ -178,7 +178,7 @@ encryption, and it never modifies the encrypted source.
 
 ## Known limitations
 
-See `docs/GAP_REPORT.md` and `docs/limitations.md` for the full list.
+See [the gap report](GAP_REPORT.md) and [limitations](limitations.md) for the full list.
 
 
 

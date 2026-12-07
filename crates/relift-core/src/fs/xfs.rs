@@ -190,7 +190,7 @@ struct XfsInodeCore {
 
 impl XfsInodeCore {
     fn parse(buf: &[u8], offset: usize) -> Option<Self> {
-        if offset + 96 > buf.len() {
+        if offset.checked_add(96)? > buf.len() {
             return None;
         }
         Some(Self {
@@ -235,7 +235,7 @@ struct XfsBmbtRec {
 
 impl XfsBmbtRec {
     fn parse(buf: &[u8], offset: usize) -> Option<Self> {
-        if offset + 32 > buf.len() {
+        if offset.checked_add(32)? > buf.len() {
             return None;
         }
         Some(Self {
@@ -617,11 +617,18 @@ impl XfsContext {
 /// mapped files are reported without extents.
 fn map_xfs_extents(ino_buf: &[u8], inode: &XfsInodeCore) -> Result<(Vec<Segment>, bool)> {
     if inode.format == DINO_FMT_EXTENTS && inode.naextents > 0 {
+        const RECORD_SIZE: usize = 32;
+        const BLOCK_SIZE: u64 = 4096;
+
         let mut segments = Vec::<Segment>::new();
         let mut remaining = inode.naextents as usize;
-        let mut offset = inode.extents_offset as usize;
+        let mut offset = usize::try_from(inode.extents_offset)
+            .map_err(|_| Error::corrupt("XFS extent offset does not fit in memory"))?;
         while remaining > 0 {
-            if offset + 32 > ino_buf.len() {
+            let Some(record_end) = offset.checked_add(RECORD_SIZE) else {
+                break;
+            };
+            if record_end > ino_buf.len() {
                 break;
             }
             let rec = match XfsBmbtRec::parse(ino_buf, offset) {
@@ -631,17 +638,28 @@ fn map_xfs_extents(ino_buf: &[u8], inode: &XfsInodeCore) -> Result<(Vec<Segment>
             // extentflag bit 0 = unwritten (zero-filled); bit 1 = unwritten
             // flag variants. Treat flag 0 as data, others as zero/hole.
             let is_data = rec.extentflag & 1 == 0;
-            let start_logical = rec.startoff * (ino_buf.len() as u64 / 4); // placeholder
-            let _ = start_logical;
-            segments.push(if is_data {
-                Segment::data(rec.startblock * 4096, rec.blockcount * 4096)
+            let length = rec
+                .blockcount
+                .checked_mul(BLOCK_SIZE)
+                .ok_or_else(|| Error::corrupt("XFS extent length overflows u64"))?;
+            if is_data {
+                let start = rec
+                    .startblock
+                    .checked_mul(BLOCK_SIZE)
+                    .ok_or_else(|| Error::corrupt("XFS extent offset overflows u64"))?;
+                start
+                    .checked_add(length)
+                    .ok_or_else(|| Error::corrupt("XFS extent end overflows u64"))?;
+                segments.push(Segment::data(start, length));
             } else {
-                Segment::zero(rec.blockcount * 4096)
-            });
+                segments.push(Segment::zero(length));
+            }
             remaining -= 1;
-            offset += 32;
+            offset = offset
+                .checked_add(RECORD_SIZE)
+                .ok_or_else(|| Error::corrupt("XFS extent record offset overflows usize"))?;
         }
-        Ok((segments, true))
+        Ok((segments, remaining == 0))
     } else if inode.format == DINO_FMT_BTREE {
         // Extent B+tree — not decoded in this implementation.
         Ok((Vec::<Segment>::new(), false))
@@ -968,6 +986,28 @@ mod tests {
         let ctx = XfsContext::new(sb, 0);
         assert!(ctx.ag_offset(2).is_none());
         assert!(ctx.read_inode(&src, &vol, 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn xfs_extent_offsets_and_arithmetic_fail_without_panicking() {
+        assert!(XfsBmbtRec::parse(&[0u8; 32], usize::MAX).is_none());
+
+        let mut bytes = [0u8; 96];
+        bytes[65] = DINO_FMT_EXTENTS;
+        bytes[62..64].copy_from_slice(&1u16.to_be_bytes());
+        bytes[54..62].copy_from_slice(&u64::MAX.to_be_bytes());
+        let inode = XfsInodeCore::parse(&bytes, 0).unwrap();
+        let (_, complete) = map_xfs_extents(&bytes, &inode).unwrap();
+        assert!(!complete);
+
+        let mut record = [0u8; 32];
+        record[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+        record[16..24].copy_from_slice(&2u64.to_be_bytes());
+        bytes[54..62].copy_from_slice(&96u64.to_be_bytes());
+        let inode = XfsInodeCore::parse(&bytes, 0).unwrap();
+        let mut input = bytes.to_vec();
+        input.extend_from_slice(&record);
+        assert!(map_xfs_extents(&input, &inode).is_err());
     }
 
     #[test]

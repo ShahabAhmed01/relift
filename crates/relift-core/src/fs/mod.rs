@@ -1,9 +1,10 @@
 //! Filesystem identification and metadata recovery.
 //!
-//! Support is deliberately tiered. A filesystem is listed as metadata-capable
-//! only when a parser in this crate implements deleted-entry recovery for it and
-//! is covered by fixtures. Everything else is identified but reported as
-//! unsupported for metadata recovery; raw carving may still find content.
+//! Support is deliberately tiered. Normal metadata recovery is limited to
+//! parsers with byte-exact end-to-end fixtures and reviewed on-disk semantics.
+//! Experimental parsers without independent real-format conformance evidence
+//! are quarantined: they are identified but cannot emit recovery candidates in
+//! the normal scan path. Raw carving may still find content.
 
 // On-disk format definitions intentionally keep every documented field (and
 // parsers for key types not yet wired into the recovery path) so the structs
@@ -117,6 +118,12 @@ impl FsKind {
     }
 
     pub fn metadata_supported(self) -> bool {
+        // Only the parsers with end-to-end byte-exact fixtures and layouts that
+        // have received sustained correctness review run in the normal path.
+        // Secondary experimental parsers remain available to targeted tests but
+        // are quarantined until independent, real-format conformance images
+        // prove their extent mapping and deleted/live semantics. Identification
+        // and deep carving are still available for every recognized filesystem.
         matches!(
             self,
             Self::Ntfs
@@ -127,15 +134,6 @@ impl FsKind {
                 | Self::Ext2
                 | Self::Ext3
                 | Self::Ext4
-                | Self::HfsPlus
-                | Self::Xfs
-                | Self::Apfs
-                | Self::Zfs
-                | Self::F2fs
-                | Self::Refs
-                | Self::ReiserFs
-                | Self::Iso9660
-                | Self::Udf
         )
     }
 
@@ -336,7 +334,7 @@ fn identify_fs(kind: FsKind, detail: &str) -> FsInfo {
         Vec::new()
     } else {
         vec![format!(
-            "{} is identified but metadata-based deleted-file recovery is not implemented for it; deep carving remains available",
+            "{} is identified, but its experimental metadata parser is disabled pending real-format conformance validation; deep carving remains available",
             kind.as_str()
         )]
     };

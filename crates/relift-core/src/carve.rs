@@ -18,7 +18,7 @@
 //! emitted only when an available format validator accepts their structure.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -3211,24 +3211,87 @@ fn member_extension(name: &str, fallback: &str) -> String {
 /// path. Names are content-addressed so the same member extracted twice costs
 /// one file and parallel workers cannot collide.
 fn persist_member(dir: &Path, data: &[u8], ext: &str) -> Result<String> {
+    if dir.file_name().and_then(|name| name.to_str()) != Some("embedded") {
+        return Err(crate::error::Error::UnsafeDestination(
+            "recursive extraction requires a session's embedded/ directory so candidates remain session-relative"
+                .into(),
+        ));
+    }
+    let parent = dir.parent().ok_or_else(|| {
+        crate::error::Error::UnsafeDestination("embedded/ has no session parent".into())
+    })?;
     let digest = Sha256::digest(data);
     let mut stem = String::with_capacity(32);
     for byte in digest.iter().take(16) {
         stem.push_str(&format!("{byte:02x}"));
     }
     let file_name = format!("{stem}.{ext}");
-    let full = dir.join(&file_name);
-    if !full.exists() {
-        std::fs::create_dir_all(dir).map_err(|e| crate::error::Error::Io {
-            offset: 0,
-            source: e,
-        })?;
-        std::fs::write(&full, data).map_err(|e| crate::error::Error::Io {
-            offset: 0,
-            source: e,
-        })?;
+    let relative = Path::new("embedded").join(&file_name);
+    let root = crate::safety::DestinationDirectory::open(parent)?;
+
+    if member_entry_exists(dir, &file_name)? {
+        verify_existing_member(dir, &file_name, data)?;
+        return Ok(format!("embedded/{file_name}"));
+    }
+    match root.create_new_file(&relative) {
+        Ok(mut created) => {
+            let mut file = created.file.take().ok_or_else(|| {
+                crate::error::Error::Other("new embedded member has no file handle".into())
+            })?;
+            let result = file.write_all(data).and_then(|()| file.sync_all());
+            if let Err(source) = result {
+                created.remove();
+                return Err(crate::error::Error::Io { offset: 0, source });
+            }
+        }
+        Err(error) => {
+            // Another worker may have won the content-addressed create race.
+            // Reuse it only after proving every byte, never merely because it exists.
+            if member_entry_exists(dir, &file_name)? {
+                verify_existing_member(dir, &file_name, data)?;
+            } else {
+                return Err(error);
+            }
+        }
     }
     Ok(format!("embedded/{file_name}"))
+}
+
+fn member_entry_exists(dir: &Path, file_name: &str) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let (handle, _ancestors) = crate::safety::open_canonical_directory(dir)?;
+    match handle.symlink_metadata(file_name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn verify_existing_member(dir: &Path, file_name: &str, expected: &[u8]) -> Result<()> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+
+    let (handle, _ancestors) = crate::safety::open_canonical_directory(dir)?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let mut file = handle.open_with(file_name, &options)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+        return Err(crate::error::Error::Session(format!(
+            "embedded member {} exists with unexpected type or length; refusing to reuse it",
+            dir.join(file_name).display()
+        )));
+    }
+    let mut actual = Vec::with_capacity(expected.len());
+    file.read_to_end(&mut actual)?;
+    if actual != expected {
+        return Err(crate::error::Error::Session(format!(
+            "embedded member {} does not match its content address; refusing to reuse it",
+            dir.join(file_name).display()
+        )));
+    }
+    Ok(())
 }
 
 /// Recursively decode a validated container candidate and emit its members.
@@ -5104,7 +5167,6 @@ fn validate_zip64(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Va
 
     let mut pos = start;
     let mut local_entries = 0u64;
-    let mut saw_zip64_feature = false;
     let mut encrypted = false;
 
     // Helper: scan an extra-field buffer for the ZIP64 extra field (0x0001)
@@ -5152,24 +5214,16 @@ fn validate_zip64(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Va
         match sig.as_slice() {
             b"PK\x03\x04" => {
                 let h = read_bounded(src, pos, 30, limit)?;
-                let version = u16_le(&h, 4)?;
                 let flags = u16_le(&h, 6)?;
                 if flags & 0x0008 != 0 || flags & 0x0040 != 0 {
                     return None;
-                }
-                if version >= 45 {
-                    saw_zip64_feature = true;
                 }
                 if flags & 0x0001 != 0 {
                     encrypted = true;
                 }
                 let comp32 = u32_le(&h, 18)? as u64;
-                let uncomp32 = u32_le(&h, 22)? as u64;
                 let name_len = u16_le(&h, 26)? as u64;
                 let extra_len = u16_le(&h, 28)? as u64;
-                if comp32 == 0xFFFF_FFFF || uncomp32 == 0xFFFF_FFFF {
-                    saw_zip64_feature = true;
-                }
                 let extra_start = pos.checked_add(30)?;
                 let extra = read_bounded(src, extra_start, extra_len, limit)?;
                 let (orig64, comp64, _rhoff64) = zip64_extra(&extra);
@@ -5197,10 +5251,6 @@ fn validate_zip64(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Va
                         break;
                     }
                     let h = read_bounded(src, pos, 46, limit)?;
-                    let version = u16_le(&h, 6)?;
-                    if version >= 45 {
-                        saw_zip64_feature = true;
-                    }
                     let _comp32 = u32_le(&h, 20)? as u64;
                     let _uncomp32 = u32_le(&h, 24)? as u64;
                     let name_len = u16_le(&h, 28)? as u64;
@@ -5234,21 +5284,31 @@ fn validate_zip64(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Va
                 let _cd_disk = u32_le(&eocd, 12)? as u64;
                 let _entries_disk = u64_le(&eocd, 16)?;
                 let _entries_total = u64_le(&eocd, 24)?;
-                let _cd_size = u64_le(&eocd, 32)?;
-                let cd_offset = u64_le(&eocd, 40)?;
-                // ZIP64 EOCD fixed portion is 48 bytes; extensible data follows.
-                let end = eocd_pos.checked_add(48)?;
-                if end > limit || cd_offset != cd_start - start {
+                let _cd_size = u64_le(&eocd, 40)?;
+                let cd_offset = u64_le(&eocd, 48)?;
+                // The 64-bit size counts bytes after the size field itself.
+                // Include the complete ZIP64 EOCD, its 20-byte locator, and the
+                // ordinary EOCD plus its comment instead of stopping at +48.
+                let eocd_remaining = u64_le(&eocd, 4)?;
+                if eocd_remaining < 44 {
                     return None;
                 }
-                // Confirm the ZIP64 locator (PK\x07\x08) follows, if space allows.
-                if end + 20 <= limit {
-                    if let Some(loc) = find_from(src, end, limit, ZIP64_LOCATOR_SIG) {
-                        let _ = loc;
-                        saw_zip64_feature = true;
-                    }
+                let zip64_end = eocd_pos.checked_add(12)?.checked_add(eocd_remaining)?;
+                if zip64_end > limit || cd_offset != cd_start - start {
+                    return None;
                 }
-                if !saw_zip64_feature {
+                let locator = read_bounded(src, zip64_end, 20, limit)?;
+                if locator.get(0..4) != Some(ZIP64_LOCATOR_SIG) {
+                    return None;
+                }
+                let standard_pos = zip64_end.checked_add(20)?;
+                let standard = read_bounded(src, standard_pos, 22, limit)?;
+                if standard.get(0..4) != Some(b"PK\x05\x06") {
+                    return None;
+                }
+                let comment_len = u16_le(&standard, 20)? as u64;
+                let end = standard_pos.checked_add(22)?.checked_add(comment_len)?;
+                if end > limit {
                     return None;
                 }
                 let mut v = Validated::new(end - start, 96);
@@ -7295,17 +7355,20 @@ fn validate_applesingle(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Opt
 // ===== Additional archive validators =====
 
 fn validate_cab(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 4, limit)?;
-    if h != b"MSCF" {
+    let header = read_bounded(src, start, 36, limit)?;
+    if header.get(0..4) != Some(b"MSCF") {
         return None;
     }
-    if start + 8 > limit {
+    // cbCabinet is the complete cabinet size at offset 8, not a u32 at offset 6.
+    let cabinet_size = u32_le(&header, 8)? as u64;
+    let end = start.checked_add(cabinet_size)?;
+    if cabinet_size < 36 || end > limit {
         return None;
     }
-    let header = read_bounded(src, start, 8, limit)?;
-    let _reserved = u16_le(&header, 4)?;
-    let _cabinet_size = u32_le(&header, 6)?;
-    Some(Validated::new(24, 85).note("CAB: MSCF signature validated"))
+    Some(
+        Validated::new(cabinet_size, 90)
+            .note("CAB: MSCF header and declared cabinet extent validated"),
+    )
 }
 
 fn validate_ace(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -7347,19 +7410,35 @@ fn validate_lzo(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 }
 
 fn validate_par2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 6, limit)?;
-    if h != b"PAR2\0PKG" {
+    let h = read_bounded(src, start, 16, limit)?;
+    if h.get(0..8) != Some(b"PAR2\0PKT") {
         return None;
     }
-    Some(Validated::new(6, 84).note("PAR2: package signature validated"))
+    let packet_len = u64_le(&h, 8)?;
+    let end = start.checked_add(packet_len)?;
+    if packet_len < 64 || end > limit {
+        return None;
+    }
+    Some(
+        Validated::new(packet_len, 78)
+            .partial()
+            .note("PAR2 packet header and extent validated; packet digest is not verified"),
+    )
 }
 
 fn validate_rpm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 3, limit)?;
-    if h != b"\xabED\xabEE\xdb" {
+    let h = read_bounded(src, start, 96, limit)?;
+    if h.get(0..4) != Some(&[0xED, 0xAB, 0xEE, 0xDB]) {
         return None;
     }
-    Some(Validated::new(96, 88).note("RPM: lead signature validated"))
+    if !matches!(h[4], 3 | 4) {
+        return None;
+    }
+    Some(
+        Validated::new(96, 78)
+            .partial()
+            .note("RPM lead validated; header and payload extents require further parsing"),
+    )
 }
 
 fn validate_xar(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -10067,46 +10146,53 @@ fn validate_qcow2(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Va
         return None;
     }
     // Version must be 2 or 3; backing file offset/length at 40/48.
-    let version = u32_le(&h, 4)?;
+    let version = u32_be(&h, 4)?;
     if version != 2 && version != 3 {
         return None;
     }
-    Some(Validated::new(4096, 94).note("QCOW2 header validated"))
+    Some(
+        Validated::new(4096, 78)
+            .partial()
+            .note("QCOW2 header validated; virtual allocation extent is not a complete-file carve"),
+    )
 }
 
 fn validate_vhdx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    // VHDX: "vhdxfile" magic + header at offset 0 / alternate header at 512.
     let h = read_bounded(src, start, 8, limit)?;
     if h != b"vhdxfile" {
         return None;
     }
-    let header_size = u32_le(&h, 8)? as u64;
-    if header_size < 1024 || header_size > 1024 * 1024 {
-        return None;
-    }
-    Some(Validated::new(header_size, 94).note("VHDX header magic + size validated"))
+    Some(
+        Validated::new((limit - start).min(4096), 72)
+            .partial()
+            .note(
+                "VHDX signature validated; container metadata and BAT are not a file carve extent",
+            ),
+    )
 }
 
 fn validate_vmdk(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    // VMDK: plain-text descriptor starting with "# Disk DescriptorFile".
-    let h = read_bounded(src, start, 20, limit)?;
+    let h = read_bounded(src, start, 21, limit)?;
     if h != b"# Disk DescriptorFile" {
         return None;
     }
-    Some(Validated::new(4096, 92).note("VMDK descriptor magic validated"))
+    Some(
+        Validated::new((limit - start).min(4096), 72)
+            .partial()
+            .note("VMDK descriptor signature validated; full extent chain is not established"),
+    )
 }
 
 fn validate_vdi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    // VDI: "<<< Oracle VM VirtualBox Disk Image >>>" magic + header.
-    let h = read_bounded(src, start, 32, limit)?;
+    let h = read_bounded(src, start, 39, limit)?;
     if h != b"<<< Oracle VM VirtualBox Disk Image >>>" {
         return None;
     }
-    let header_size = u32_le(&h, 24)? as u64;
-    if header_size < 32 || header_size > 1024 * 1024 {
-        return None;
-    }
-    Some(Validated::new(header_size, 94).note("VDI header magic + size validated"))
+    Some(
+        Validated::new((limit - start).min(4096), 72)
+            .partial()
+            .note("VDI banner validated; allocation-map extent is not a complete-file carve"),
+    )
 }
 
 fn validate_torrent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -10910,6 +10996,25 @@ mod tests {
     }
 
     #[test]
+    fn persisted_members_never_trust_or_overwrite_existing_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = temp.path().join("session");
+        let embedded = session.join("embedded");
+        std::fs::create_dir_all(&embedded).unwrap();
+        let data = b"member";
+        let relative = persist_member(&embedded, data, "bin").unwrap();
+        assert_eq!(persist_member(&embedded, data, "bin").unwrap(), relative);
+        let full = embedded.join(relative.strip_prefix("embedded/").unwrap());
+        assert_eq!(std::fs::read(&full).unwrap(), data);
+
+        // Same length, different bytes: an existence check would silently
+        // recover the attacker's content, while content verification must fail.
+        std::fs::write(&full, b"XXXXXX").unwrap();
+        assert!(persist_member(&embedded, data, "bin").is_err());
+        assert_eq!(std::fs::read(&full).unwrap(), b"XXXXXX");
+    }
+
+    #[test]
     fn registered_format_count_is_stable() {
         // This guard exists to keep public documentation honest. When the
         // marker set changes, update docs/src/formats.md,
@@ -11676,16 +11781,18 @@ mod tests {
 
         zip64.extend_from_slice(b"hello"); // name
 
-        // ZIP64 end of central directory (PK\x06\x06, 48 bytes fixed)
+        // ZIP64 end of central directory: signature, 64-bit remaining size,
+        // then the 44-byte fixed portion (56 bytes total in this fixture).
         let eocd_start = zip64.len() as u64;
         zip64.extend_from_slice(b"PK\x06\x06"); // sig
+        zip64.extend_from_slice(&44u64.to_le_bytes()); // remaining fixed size
         zip64.extend_from_slice(&45u16.to_le_bytes()); // version made by
         zip64.extend_from_slice(&45u16.to_le_bytes()); // version needed
         zip64.extend_from_slice(&0u32.to_le_bytes()); // this disk
         zip64.extend_from_slice(&0u32.to_le_bytes()); // cd disk
         zip64.extend_from_slice(&1u64.to_le_bytes()); // entries on disk
         zip64.extend_from_slice(&1u64.to_le_bytes()); // total entries
-        let cd_size = (zip64.len() - cd_start as usize) as u64;
+        let cd_size = eocd_start - cd_start;
         zip64.extend_from_slice(&cd_size.to_le_bytes()); // cd size
         zip64.extend_from_slice(&cd_start.to_le_bytes()); // cd offset
 
@@ -11695,6 +11802,16 @@ mod tests {
         zip64.extend_from_slice(&eocd_start.to_le_bytes()); // relative offset of eocd
         zip64.extend_from_slice(&1u32.to_le_bytes()); // total disks
 
+        // Ordinary end of central directory, required after the ZIP64 locator.
+        zip64.extend_from_slice(b"PK\x05\x06");
+        zip64.extend_from_slice(&0u16.to_le_bytes());
+        zip64.extend_from_slice(&0u16.to_le_bytes());
+        zip64.extend_from_slice(&1u16.to_le_bytes());
+        zip64.extend_from_slice(&1u16.to_le_bytes());
+        zip64.extend_from_slice(&(cd_size as u32).to_le_bytes());
+        zip64.extend_from_slice(&(cd_start as u32).to_le_bytes());
+        zip64.extend_from_slice(&0u16.to_le_bytes()); // comment length
+
         let zip64_path = dir.join("archive.zip64");
         std::fs::write(&zip64_path, &zip64).unwrap();
         let zip64_src = FileSource::open(&zip64_path).unwrap();
@@ -11703,10 +11820,10 @@ mod tests {
         let v = validate_zip64(&zip64_src, 0, zip64_src.len())
             .expect("ZIP64 archive should be validated");
         assert!(v.score >= 90, "ZIP64 score should be high, got {}", v.score);
-        assert!(
-            v.length > 100,
-            "ZIP64 length should be substantial, got {}",
-            v.length
+        assert_eq!(
+            v.length,
+            zip64_src.len(),
+            "ZIP64 extent must include its complete EOCD, locator, and standard EOCD"
         );
 
         // ----- Regular ZIP (no ZIP64 features) should be rejected by zip64 -----

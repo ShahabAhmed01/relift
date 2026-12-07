@@ -154,6 +154,8 @@ enum Command {
     Mcp(McpArgs),
     /// Inspect or import a ddrescue-compatible bad-sector mapfile.
     Mapfile(MapfileArgs),
+    /// Export selected candidate extents as a ddrescue priority domain.
+    RescueDomain(RescueDomainArgs),
     /// Assemble Linux MD RAID arrays read-only from component images/devices.
     Raid(RaidArgs),
     /// Discover and assemble Linux LVM2 volume groups and logical volumes
@@ -184,8 +186,7 @@ enum Command {
     Evtx(EvtxArgs),
     /// Scan a file or source with embedded YARA rules.
     Yara(YaraArgs),
-    /// Recover browser history, cookies and downloads from Chrome/Edge/Firefox
-    /// SQLite databases on a source.
+    /// Best-effort browser URL string triage from SQLite-looking source data.
     Browser(BrowserArgs),
     /// Optional orchestration of mature external engines (PhotoRec, TSK
     /// tsk_recover, GNU ddrescue). Relift's native engine stays primary; these
@@ -283,13 +284,14 @@ struct ScanArgs {
     dedup: bool,
 
     /// Worker threads for the signature scan. `1` is sequential.
-    #[arg(long, value_name = "N", default_value = "1")]
-    jobs: usize,
+    /// Explicit values override `scan.jobs`, including a lower value.
+    #[arg(long, value_name = "N")]
+    jobs: Option<usize>,
 
     /// Recurse into container candidates (ZIP, gzip, tar, etc.) this many
-    /// levels deep during carving. `0` disables recursion.
-    #[arg(long, value_name = "N", default_value = "0")]
-    recursive_depth: u32,
+    /// levels deep during carving. `0` disables recursion and overrides config.
+    #[arg(long, value_name = "N")]
+    recursive_depth: Option<u32>,
 
     /// Disable jbd2 journal recovery for ext3/ext4 (journal scan recovers
     /// deleted inodes whose extent tree was zeroed on deletion).
@@ -451,6 +453,33 @@ struct MapfileArgs {
     /// Rescue-domain size in bytes (e.g. 500G, 2TiB) for validation.
     #[arg(long, value_name = "BYTES")]
     size: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RescueDomainArgs {
+    /// Session directory produced by `relift scan`.
+    session: PathBuf,
+
+    /// New ddrescue domain-mapfile to create. Existing files are never replaced.
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+
+    /// Re-open this source instead of the path recorded in the session.
+    #[arg(long, value_name = "PATH")]
+    source: Option<PathBuf>,
+
+    /// Select candidates with the same filters used by list/recover (repeatable).
+    #[arg(long, value_name = "EXPR")]
+    filter: Vec<String>,
+
+    /// Exclude candidates below this confidence label.
+    #[arg(long, value_name = "LABEL")]
+    min_confidence: Option<String>,
+
+    /// Exclude source/GPT boot regions and each volume's first 512 bytes.
+    /// Filesystem metadata beyond these small regions is never implied.
+    #[arg(long)]
+    file_data_only: bool,
 }
 
 #[derive(Debug, Args)]
@@ -756,6 +785,7 @@ struct BrowserArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)] // One-shot CLI request; boxing would complicate Clap's public schema.
 enum EnginesSubcommand {
     /// List external engines available on this host (PhotoRec, TSK
     /// tsk_recover, GNU ddrescue) and what each can do.
@@ -795,8 +825,13 @@ enum EnginesSubcommand {
         #[arg(long, value_name = "N")]
         retry_passes: Option<u32>,
         /// ddrescue only: existing ddrescue-compatible mapfile to import/resume.
+        /// Also consents to updating an existing destination image.
         #[arg(long, value_name = "FILE")]
         mapfile: Option<PathBuf>,
+        /// ddrescue only: restrict this pass to finished (+) ranges in this
+        /// domain map, such as one produced by `relift rescue-domain`.
+        #[arg(long, value_name = "FILE")]
+        domain_mapfile: Option<PathBuf>,
         /// Explicitly confirm touching a raw physical device (read-only).
         #[arg(long)]
         allow_raw_device: bool,
@@ -1270,6 +1305,10 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::SelfUpdate(args) => cmd_self_update(args, cli.json),
         Command::Mcp(args) => cmd_mcp(args, cli.json),
         Command::Mapfile(args) => cmd_mapfile(args, cli.json),
+        Command::RescueDomain(args) => {
+            let config = config::load_config(cli.config.as_deref())?;
+            cmd_rescue_domain(args, cli.json, &config)
+        }
         Command::Raid(args) => cmd_raid(args, cli.json),
         Command::Lvm(args) => cmd_lvm(args, cli.json),
         Command::Fuzzy(args) => cmd_fuzzy(args, cli.json),
@@ -1290,16 +1329,23 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
 }
 
 fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Result<u8> {
-    // --signature-db-export writes a foremost-style conf and exits without
-    // touching any source.
+    // Export is auxiliary output, not an exemption from evidence safety. Open
+    // the source read-only so its identity can reject source aliases, same-
+    // volume outputs, existing files, and symlink redirection before writing.
     if let Some(export_path) = &args.signature_db_export {
         let conf = relift_core::carve::export_signature_db();
-        std::fs::write(export_path, &conf).with_context(|| {
+        let src = open_source(&args.source).with_context(|| {
+            format!("could not open source {} read-only", args.source.display())
+        })?;
+        let mut output = relift_core::safety::create_auxiliary_file(&src.identity(), export_path)
+            .with_context(|| {
             format!(
-                "could not write signature DB to {:#?}",
+                "could not safely create signature DB {}",
                 export_path.display()
             )
         })?;
+        output.file.write_all(conf.as_bytes())?;
+        output.file.sync_all()?;
         if json {
             println!(
                 "{}",
@@ -1406,10 +1452,11 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     request.resume = args.resume;
     request.unallocated = args.unallocated;
     request.dedup = args.dedup || config.scan.dedup.unwrap_or(false);
-    request.jobs = args.jobs.max(config.scan.jobs.unwrap_or(1));
+    request.jobs = args.jobs.or(config.scan.jobs).unwrap_or(1);
     request.recursive_depth = args
         .recursive_depth
-        .max(config.scan.recursive_depth.unwrap_or(0));
+        .or(config.scan.recursive_depth)
+        .unwrap_or(0);
     request.journal = !args.no_journal && config.scan.journal.unwrap_or(true);
 
     // Import signature DB(s) and merge with custom carvers.
@@ -1562,7 +1609,15 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
         let existing_map = args
             .rescue_mapfile
             .as_ref()
-            .and_then(|p| load_mapfile(p).ok());
+            .map(|path| {
+                load_mapfile(path).with_context(|| {
+                    format!(
+                        "could not import requested rescue mapfile {}",
+                        path.display()
+                    )
+                })
+            })
+            .transpose()?;
         let rescue_opts = RescueOptions {
             block_size: 128 * 1024,
             sector_size: 512,
@@ -1634,7 +1689,11 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
                 println!("mapfile:   {}", mapfile.display());
             }
         }
-        return Ok(EXIT_OK);
+        return Ok(if result.bad_bytes > 0 || result.unknown_bytes > 0 {
+            EXIT_PARTIAL
+        } else {
+            EXIT_OK
+        });
     }
 
     let options = ImageOptions {
@@ -1687,7 +1746,11 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
             println!("mapfile:   {}", mapfile.display());
         }
     }
-    Ok(if result.verified || args.no_verify {
+    Ok(if result.bad_bytes > 0 || result.bad_runs > 0 {
+        // Destination read-back verification does not turn zero-filled,
+        // unreadable source ranges into successfully acquired evidence.
+        EXIT_PARTIAL
+    } else if result.verified || args.no_verify {
         EXIT_OK
     } else {
         EXIT_PARTIAL
@@ -1697,6 +1760,21 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
 fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
     let mf = relift_core::mapfile::load_mapfile(&args.mapfile)
         .with_context(|| format!("could not read mapfile {}", args.mapfile.display()))?;
+    if args.size.is_some() && !args.validate {
+        anyhow::bail!("--size requires --validate");
+    }
+    let validated_size = if args.validate {
+        let size = args
+            .size
+            .as_deref()
+            .and_then(parse_size)
+            .ok_or_else(|| anyhow::anyhow!("invalid or missing --size value"))?;
+        relift_core::mapfile::validate_runs(&mf.runs, size)
+            .with_context(|| format!("mapfile {} failed validation", args.mapfile.display()))?;
+        Some(size)
+    } else {
+        None
+    };
     if json {
         let value = serde_json::json!({
             "mapfile": args.mapfile.display().to_string(),
@@ -1711,6 +1789,8 @@ fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
             "bad_percent": if mf.total_size() > 0 { mf.bad_bytes() as f64 / mf.total_size() as f64 * 100.0 } else { 0.0 },
             "unknown_percent": if mf.total_size() > 0 { mf.unknown_bytes() as f64 / mf.total_size() as f64 * 100.0 } else { 0.0 },
             "status_line": mf.status_line.as_ref().map(|s| serde_json::json!({ "pos": s.pos, "status": s.status, "pass": s.pass })),
+            "validation_requested": args.validate,
+            "validated_size": validated_size,
             "runs": mf.runs.iter().map(|r| serde_json::json!({ "pos": r.pos, "size": r.size, "status": r.status.as_char() })).collect::<Vec<_>>(),
             "comments": mf.comments,
         });
@@ -1718,18 +1798,6 @@ fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
         return Ok(EXIT_OK);
     }
     if args.summary || args.validate || args.size.is_some() {
-        if args.size.is_some() && !args.validate {
-            anyhow::bail!("--size requires --validate");
-        }
-        if args.validate {
-            let size = args
-                .size
-                .as_deref()
-                .and_then(parse_size)
-                .ok_or_else(|| anyhow::anyhow!("invalid --size value"))?;
-            relift_core::mapfile::validate_runs(&mf.runs, size)
-                .with_context(|| format!("mapfile {} failed validation", args.mapfile.display()))?;
-        }
         println!("{}", relift_core::mapfile::summarize(&mf));
         return Ok(EXIT_OK);
     }
@@ -1748,6 +1816,108 @@ fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
         println!(
             "  status line: pos={} status={} pass={}",
             sl.pos, sl.status, sl.pass
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_rescue_domain(
+    args: RescueDomainArgs,
+    json: bool,
+    config: &config::Config,
+) -> anyhow::Result<u8> {
+    let header = load_header(&args.session)
+        .with_context(|| format!("could not read session {}", args.session.display()))?;
+    let source_path = args
+        .source
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&header.source.path));
+    let src = open_source(&source_path)
+        .with_context(|| format!("could not open source {} read-only", source_path.display()))?;
+    relift_core::source::ensure_same_source(&header.source, &src.identity())?;
+
+    let min_confidence = match args.min_confidence.as_deref() {
+        Some(value) => Some(parse_confidence(value)?),
+        None => config
+            .filter
+            .min_confidence
+            .as_deref()
+            .map(parse_confidence)
+            .transpose()?,
+    };
+    let filters = merge_filter_expressions(&args.filter, &config.filter);
+    let filter = CandidateFilter::parse_all(&filters)?;
+    let mut builder =
+        relift_core::rescue_domain::RescueDomainBuilder::new(src.len(), src.sector_size())?;
+
+    if !args.file_data_only {
+        // These small ranges make a partial image structurally inspectable.
+        // They are not represented as a complete filesystem-metadata plan.
+        let boot_bytes = src.len().min(1024 * 1024);
+        builder.add_boot_region(0, boot_bytes)?;
+        builder.add_boot_region(src.len() - boot_bytes, boot_bytes)?;
+        for filesystem in &header.filesystems {
+            builder.add_boot_region(filesystem.offset, filesystem.length.min(512))?;
+        }
+    }
+
+    let mut reader = relift_core::session::CandidateReader::open(&args.session)?;
+    while let Some(candidate) = reader.next_candidate() {
+        let candidate = candidate?;
+        if let Some(minimum) = min_confidence {
+            if confidence_rank(candidate.confidence.label) < confidence_rank(minimum) {
+                continue;
+            }
+        }
+        if filter
+            .as_ref()
+            .is_some_and(|filter| !filter.matches(&candidate))
+        {
+            continue;
+        }
+        builder.add_candidate(&candidate)?;
+    }
+    let plan = builder.finish()?;
+    if plan.candidates_seen == 0 {
+        return Err(Error::invalid("no candidates matched the rescue-domain filters").into());
+    }
+
+    let mapfile = plan.mapfile_text();
+    let mut output = relift_core::safety::create_auxiliary_file(&src.identity(), &args.out)
+        .with_context(|| {
+            format!(
+                "could not safely create rescue domain {}",
+                args.out.display()
+            )
+        })?;
+    output.file.write_all(mapfile.as_bytes())?;
+    output.file.sync_all()?;
+
+    if json {
+        print_json(&serde_json::json!({
+            "session": args.session,
+            "domain_mapfile": output.path,
+            "source": src.identity(),
+            "plan": plan,
+            "ddrescue_option": format!("--domain-mapfile={}", output.path.display()),
+            "note": "The domain covers selected source extents and explicitly requested boot regions only; it is not a complete filesystem-metadata rescue plan."
+        }))?;
+    } else {
+        println!("domain map:  {}", output.path.display());
+        println!(
+            "candidates:  {} with ranges, {} uncovered",
+            plan.candidates_with_ranges, plan.candidates_uncovered
+        );
+        println!(
+            "priority:    {} bytes in {} range(s) ({:.4}% of source)",
+            plan.domain_bytes, plan.domain_ranges, plan.coverage_percent
+        );
+        for warning in &plan.warnings {
+            eprintln!("warning: {warning}");
+        }
+        println!(
+            "use with GNU ddrescue: --domain-mapfile={}",
+            output.path.display()
         );
     }
     Ok(EXIT_OK)
@@ -2601,6 +2771,7 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
     // --deep: scan every found range as a manual volume into its own
     // sub-session, exactly like `relift scan --offset/--length`. Read-only.
     let mut deep_sessions: Vec<serde_json::Value> = Vec::new();
+    let mut deep_failed = false;
     if args.deep {
         let session_dir = args
             .session
@@ -2647,6 +2818,7 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
                     deep_sessions.push(entry);
                 }
                 Err(e) => {
+                    deep_failed = true;
                     let entry = serde_json::json!({
                         "volume": vol.index,
                         "offset": vol.offset,
@@ -2663,6 +2835,7 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
         }
     }
 
+    let deep_exit = if deep_failed { EXIT_PARTIAL } else { EXIT_OK };
     if json {
         if let Some(session) = catalog_session {
             print_json(&serde_json::json!({
@@ -2676,7 +2849,7 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
                 "deep_sessions": deep_sessions,
             }))?;
         }
-        return Ok(EXIT_OK);
+        return Ok(deep_exit);
     }
 
     println!("source:       {}", args.source.display());
@@ -2738,7 +2911,7 @@ fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u
         }
     }
 
-    Ok(EXIT_OK)
+    Ok(deep_exit)
 }
 
 fn cmd_virtual_disk(args: VirtualDiskArgs, json: bool) -> anyhow::Result<u8> {
@@ -2897,6 +3070,7 @@ fn cmd_verify(args: VerifyArgs, json: bool) -> anyhow::Result<u8> {
     let mut missing = 0u64;
     let mut partial = 0u64;
     let mut failures: Vec<String> = Vec::new();
+    let mut all_zero_files: Vec<String> = Vec::new();
     if recovered_path.exists() {
         let file = std::fs::File::open(&recovered_path)?;
         let reader = BufReader::new(file);
@@ -2968,9 +3142,22 @@ fn cmd_verify(args: VerifyArgs, json: bool) -> anyhow::Result<u8> {
             if relift_core::hash::digest_eq(&actual, stored_hash) {
                 ok += 1;
                 if args.all_zero_check {
-                    let expected = relift_core::hash::sha256_of_zeroes(actual.len() as u64);
+                    let expected_size = record
+                        .get("expected_size")
+                        .and_then(|value| value.as_u64())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "line {}: expected_size is required for --all-zero-check",
+                                line_number + 1
+                            )
+                        })?;
+                    let expected = relift_core::hash::sha256_of_zeroes(expected_size);
                     if actual == expected {
-                        println!("  [ALL ZERO] {}", path.display());
+                        let display = path.display().to_string();
+                        if !json {
+                            println!("  [ALL ZERO] {display}");
+                        }
+                        all_zero_files.push(display);
                     }
                 }
             } else {
@@ -2987,6 +3174,7 @@ fn cmd_verify(args: VerifyArgs, json: bool) -> anyhow::Result<u8> {
         "missing": missing,
         "partial": partial,
         "failures": failures,
+        "all_zero_files": all_zero_files,
         "all_verified": failed == 0 && missing == 0 && partial == 0 && checked > 0,
     });
     if json {
@@ -3804,17 +3992,21 @@ fn cmd_identify(args: IdentifyArgs) -> anyhow::Result<u8> {
             continue;
         }
         let size = metadata.len();
-        let mut file = std::fs::File::open(path)
+        let inspected = size.min(16 * 1024 * 1024);
+        let file = std::fs::File::open(path)
             .with_context(|| format!("could not open {}", path.display()))?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
+        let mut buf = Vec::with_capacity(inspected as usize);
+        file.take(inspected)
+            .read_to_end(&mut buf)
             .with_context(|| format!("could not read {}", path.display()))?;
 
-        let identified = identify_bytes(&buf);
+        let identified = identify_bytes(&buf)?;
 
         let entry = serde_json::json!({
             "path": path.display().to_string(),
             "size": size,
+            "inspected_bytes": buf.len(),
+            "truncated": size > inspected,
             "format": identified.format,
             "category": identified.category,
             "confidence": identified.confidence,
@@ -3864,7 +4056,7 @@ fn cmd_triage(args: TriageArgs) -> anyhow::Result<u8> {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)
             .with_context(|| format!("could not read {}", path.display()))?;
-        let identified = identify_bytes(&buf);
+        let identified = identify_bytes(&buf)?;
         files.push((path, size, identified.format));
     }
 
@@ -3967,20 +4159,13 @@ fn cmd_triage(args: TriageArgs) -> anyhow::Result<u8> {
 }
 
 /// Identify a file's format from its bytes using the carve validators.
-fn identify_bytes(buf: &[u8]) -> IdentifiedFile {
+fn identify_bytes(buf: &[u8]) -> anyhow::Result<IdentifiedFile> {
     use relift_core::carve::{scan_volume, CarveOptions};
-    use relift_core::source::FileSource;
+    use relift_core::source::BufferSource;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
-    let tmp = std::env::temp_dir().join(format!("relift-identify-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&tmp);
-    let path = tmp.join("probe.bin");
-    let _ = std::fs::write(&path, buf);
-    let src = match FileSource::open(&path) {
-        Ok(s) => s,
-        Err(_) => return IdentifiedFile::unknown(),
-    };
+    let src = BufferSource::new(buf);
     let volume = relift_core::fs::VolumeRef::new(0, src.len());
     let options = CarveOptions {
         min_size: 1,
@@ -3999,11 +4184,9 @@ fn identify_bytes(buf: &[u8]) -> IdentifiedFile {
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};
-    let _ = scan_volume(&src, &volume, &options, &mut sink, &mut progress);
+    scan_volume(&src, &volume, &options, &mut sink, &mut progress)?;
 
-    let _ = std::fs::remove_dir_all(&tmp);
-
-    if let Some(best) = sink.items.first() {
+    Ok(if let Some(best) = sink.items.first() {
         IdentifiedFile {
             format: best.format.clone(),
             category: category_from_format(&best.format),
@@ -4011,7 +4194,7 @@ fn identify_bytes(buf: &[u8]) -> IdentifiedFile {
         }
     } else {
         IdentifiedFile::unknown()
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -5857,17 +6040,15 @@ fn respond_with(
     Ok(())
 }
 
-/// Merge two recovery sessions into one, deduplicating by content SHA-256
-/// (carved candidates) or by path+offset (metadata candidates).
-fn cmd_session_merge(args: SessionMergeArgs, _json: bool) -> anyhow::Result<u8> {
-    let a = load_candidates(&args.a)
-        .with_context(|| format!("could not read session {}", args.a.display()))?;
-    let b = load_candidates(&args.b)
-        .with_context(|| format!("could not read session {}", args.b.display()))?;
-    let header_a = load_header(&args.a)
+/// Merge two sessions for the *same* evidence source. Physical extents are not
+/// portable across sources, so a mismatch is rejected before output creation.
+fn cmd_session_merge(args: SessionMergeArgs, json: bool) -> anyhow::Result<u8> {
+    let mut header_a = load_header(&args.a)
         .with_context(|| format!("could not read header {}", args.a.display()))?;
-    // The merged session is output too: it must stay off the evidence media of
-    // both input sessions, and existing session files are never truncated.
+    let header_b = load_header(&args.b)
+        .with_context(|| format!("could not read header {}", args.b.display()))?;
+    relift_core::source::ensure_same_source(&header_a.source, &header_b.source)
+        .with_context(|| "refusing to merge candidates from different evidence sources")?;
     let safety_a = relift_core::report::session_source_identity(&args.a)
         .with_context(|| format!("could not resolve the source of {}", args.a.display()))?;
     let safety_b = relift_core::report::session_source_identity(&args.b)
@@ -5877,101 +6058,136 @@ fn cmd_session_merge(args: SessionMergeArgs, _json: bool) -> anyhow::Result<u8> 
             relift_core::safety::open_auxiliary_directory(&safety_b, &args.out).map(|_| dir)
         })
         .with_context(|| format!("unsafe merge output directory {}", args.out.display()))?;
-    for existing in ["session.json", "candidates.jsonl"] {
-        if std::fs::symlink_metadata(args.out.join(existing)).is_ok() {
-            bail!(
-                "{} already exists in {}; refusing to overwrite an existing session file",
-                existing,
-                args.out.display()
-            );
-        }
+    let mut entries = std::fs::read_dir(&args.out)?;
+    if entries.next().is_some() {
+        bail!(
+            "merge output {} is not empty; choose a new session directory",
+            args.out.display()
+        );
     }
+
     let mut seen: HashMap<String, bool> = HashMap::new();
-    let mut merged: Vec<relift_core::candidate::Candidate> = Vec::new();
-    for c in a.into_iter().chain(b) {
-        let key = match &c.content_sha256 {
-            Some(hash) => format!("sha256:{hash}"),
-            None => format!("path:offset:{}@{}", c.path, c.volume_offset),
-        };
-        if seen.contains_key(&key) {
-            continue;
+    let mut summary = relift_core::session::SessionSummary::default();
+    let mut duplicates = 0u64;
+    let mut next_id = 1u64;
+    let mut output = out_dir.create_new_file(Path::new("candidates.jsonl"))?;
+    for session in [&args.a, &args.b] {
+        let mut reader = relift_core::session::CandidateReader::open(session)?;
+        while let Some(candidate) = reader.next_candidate() {
+            let mut candidate = candidate?;
+            let key = merge_candidate_key(&candidate);
+            if seen.insert(key, true).is_some() {
+                duplicates += 1;
+                continue;
+            }
+            candidate.id = next_id;
+            next_id = next_id
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("merged candidate ID space exhausted"))?;
+            observe_merge_summary(&mut summary, &candidate);
+            serde_json::to_writer(&mut output.file, &candidate)?;
+            output.file.write_all(b"\n")?;
         }
-        seen.insert(key, true);
-        merged.push(c);
     }
-    // Copy header from the first session, update summary/count.
-    let mut header = header_a;
-    header.summary = compute_merge_summary(&merged);
-    header.created = relift_core::session::now_iso();
-    relift_core::session::save_header_to(&args.out, &header)
-        .with_context(|| "could not write merged header")?;
-    let mut f = out_dir.create_new_file(Path::new("candidates.jsonl"))?;
-    for c in &merged {
-        serde_json::to_writer(&mut f.file, c)?;
-        f.file.write_all(b"\n")?;
-    }
-    if _json {
+    output.file.sync_all()?;
+
+    let mut readme = out_dir.create_new_file(Path::new("README.txt"))?;
+    readme.file.write_all(
+        b"Relift merged session. Candidate IDs were reassigned during merge. This session is not scan-resumable.\n",
+    )?;
+    readme.file.sync_all()?;
+
+    let now = relift_core::session::now_iso();
+    header_a.session_id = format!("merged-{now}-{}", std::process::id());
+    header_a.created = now.clone();
+    header_a.finished = Some(now);
+    header_a.status = SessionStatus::Complete;
+    header_a.summary = summary;
+    header_a.checkpoint = None;
+    header_a.partition_table = None;
+    header_a.filesystems = Vec::new();
+    header_a.destination = None;
+    header_a.recovery = None;
+    header_a.error = None;
+    header_a.warnings.extend(header_b.warnings);
+    header_a.warnings.push(format!(
+        "Merged {} and {} with {duplicates} duplicate candidate(s) omitted; not scan-resumable",
+        args.a.display(),
+        args.b.display()
+    ));
+    relift_core::session::save_header_to(&args.out, &header_a)
+        .with_context(|| "could not publish merged header")?;
+    let total = header_a.summary.candidates;
+    if json {
         print_json(&serde_json::json!({
             "action": "session-merge",
             "sessions": [args.a, args.b],
             "output": args.out,
-            "total": merged.len(),
+            "total": total,
+            "duplicates_omitted": duplicates,
         }))?;
     } else {
         println!(
-            "merged {} candidates -> {}",
-            merged.len(),
+            "merged {total} candidates ({duplicates} duplicates omitted) -> {}",
             args.out.display()
         );
     }
     Ok(EXIT_OK)
 }
 
-fn compute_merge_summary(
-    candidates: &[relift_core::candidate::Candidate],
-) -> relift_core::session::SessionSummary {
-    use relift_core::candidate::{ConfidenceLabel, RecoveryMethod};
-    let mut summary = relift_core::session::SessionSummary::default();
-    for c in candidates {
-        summary.candidates += 1;
-        match c.confidence.label {
-            ConfidenceLabel::Verified => {
-                *summary
-                    .by_confidence
-                    .entry("verified".to_string())
-                    .or_default() += 1
-            }
-            ConfidenceLabel::Likely => {
-                *summary
-                    .by_confidence
-                    .entry("likely".to_string())
-                    .or_default() += 1
-            }
-            ConfidenceLabel::Partial => {
-                *summary
-                    .by_confidence
-                    .entry("partial".to_string())
-                    .or_default() += 1
-            }
-            ConfidenceLabel::Unverified => {
-                *summary
-                    .by_confidence
-                    .entry("unverified".to_string())
-                    .or_default() += 1
-            }
-        }
-        if c.method == RecoveryMethod::Carved {
-            *summary.by_method.entry("carved".to_string()).or_default() += 1;
-        } else {
-            *summary.by_method.entry("metadata".to_string()).or_default() += 1;
-        }
-        if c.has_content() {
-            summary.with_content += 1;
-        } else {
-            summary.metadata_only += 1;
+fn merge_candidate_key(candidate: &relift_core::candidate::Candidate) -> String {
+    if candidate.method == relift_core::candidate::RecoveryMethod::Carved {
+        if let Some(hash) = &candidate.content_sha256 {
+            return format!("carved-sha256:{hash}");
         }
     }
-    summary
+    let first_offset = match &candidate.data {
+        relift_core::candidate::DataLocation::Extents { extents } => {
+            extents.first().map(|extent| extent.offset)
+        }
+        relift_core::candidate::DataLocation::Raw { offset, .. } => Some(*offset),
+        _ => None,
+    };
+    format!(
+        "metadata:{}@{}:{}:{:#x}",
+        candidate.display_path(),
+        candidate.volume_offset,
+        candidate.record_id.as_deref().unwrap_or(""),
+        first_offset.unwrap_or(u64::MAX)
+    )
+}
+
+fn observe_merge_summary(
+    summary: &mut relift_core::session::SessionSummary,
+    candidate: &relift_core::candidate::Candidate,
+) {
+    summary.candidates += 1;
+    match candidate.state {
+        relift_core::candidate::EntryState::Deleted => summary.deleted += 1,
+        relift_core::candidate::EntryState::Live => summary.live += 1,
+        relift_core::candidate::EntryState::Carved => {}
+    }
+    if candidate.has_content() {
+        summary.with_content += 1;
+    } else {
+        summary.metadata_only += 1;
+    }
+    *summary
+        .by_method
+        .entry(candidate.method.as_str().to_string())
+        .or_default() += 1;
+    *summary
+        .by_category
+        .entry(candidate.category.as_str().to_string())
+        .or_default() += 1;
+    *summary
+        .by_confidence
+        .entry(candidate.confidence.label.as_str().to_string())
+        .or_default() += 1;
+    *summary
+        .by_format
+        .entry(candidate.format.clone())
+        .or_default() += 1;
 }
 
 /// Diff two recovery sessions: candidates present in one but not the other.
@@ -6149,6 +6365,7 @@ fn cmd_engines(args: EnginesArgs, json: bool) -> anyhow::Result<u8> {
             all,
             retry_passes,
             mapfile,
+            domain_mapfile,
             allow_raw_device,
         } => {
             let src = open_source(&source)
@@ -6191,6 +6408,7 @@ fn cmd_engines(args: EnginesArgs, json: bool) -> anyhow::Result<u8> {
                         source,
                         destination: dest,
                         mapfile,
+                        domain_mapfile,
                         max_retries: None,
                         retry_passes,
                     })
@@ -6219,7 +6437,11 @@ fn cmd_engines(args: EnginesArgs, json: bool) -> anyhow::Result<u8> {
                     println!("stdout:\n{}", result.stdout);
                 }
             }
-            Ok(EXIT_OK)
+            Ok(if result.exit_status == Some(0) {
+                EXIT_OK
+            } else {
+                EXIT_RUNTIME
+            })
         }
     }
 }

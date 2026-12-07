@@ -11,6 +11,12 @@ on:
         description: "Optional libFuzzer seed for reproducing a prior sequence"
         required: false
         type: string
+  workflow_call:
+    inputs:
+      fuzz_seed:
+        description: "Optional libFuzzer seed for reproducing a prior sequence"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -226,7 +232,7 @@ jobs:
 
   build-cli:
     name: Release CLI (${{ matrix.platform }})
-    needs: [test, clippy, frontend]
+    needs: [test, clippy, frontend, repository-checks, fuzz]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:

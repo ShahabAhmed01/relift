@@ -8,6 +8,8 @@ use serde_json::Value;
 use relift_core::candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, RecoveryMethod,
 };
+use relift_core::session::{SessionHeader, SessionOptions, SessionStatus, SessionSummary};
+use relift_core::source::{FileSource, ReadOnlySource};
 
 struct TestDirectory(PathBuf);
 
@@ -124,6 +126,148 @@ fn json_scan_cannot_bypass_same_volume_protection() {
     assert!(scan.stdout.is_empty());
     assert!(String::from_utf8_lossy(&scan.stderr).contains("same storage volume"));
     assert!(!session.exists(), "unsafe JSON scan created output");
+}
+
+#[test]
+fn signature_export_cannot_truncate_the_evidence_source() {
+    let temp = TestDirectory::new();
+    let image = temp.path().join("source.img");
+    let session = temp.path().join("session");
+    let original = b"evidence bytes must survive signature export";
+    fs::write(&image, original).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .arg("scan")
+        .arg(&image)
+        .arg("--session")
+        .arg(&session)
+        .arg("--signature-db-export")
+        .arg(&image)
+        .output()
+        .expect("launch relift CLI");
+
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(fs::read(&image).unwrap(), original);
+    assert!(!session.exists(), "unsafe export created a session");
+}
+
+#[test]
+fn rescue_domain_help_and_source_overwrite_guard() {
+    let help = run_cli(&["rescue-domain", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--filter"));
+    assert!(text.contains("--file-data-only"));
+
+    let temp = TestDirectory::new();
+    let image = temp.path().join("source.img");
+    let original: Vec<u8> = (0..8192).map(|index| (index % 251) as u8).collect();
+    fs::write(&image, &original).unwrap();
+    let source = FileSource::open(&image).unwrap();
+    let session = temp.path().join("session");
+    fs::create_dir(&session).unwrap();
+    let header = SessionHeader {
+        schema: 1,
+        tool: "relift".into(),
+        tool_version: "test".into(),
+        session_id: "rescue-domain-contract".into(),
+        created: "2026-12-07T00:00:00Z".into(),
+        finished: None,
+        status: SessionStatus::Complete,
+        source: source.identity(),
+        options: SessionOptions::default(),
+        checkpoint: None,
+        partition_table: None,
+        filesystems: Vec::new(),
+        summary: SessionSummary::default(),
+        destination: None,
+        recovery: None,
+        warnings: Vec::new(),
+        error: None,
+    };
+    fs::write(
+        session.join("session.json"),
+        serde_json::to_vec(&header).unwrap(),
+    )
+    .unwrap();
+    let mut candidate = Candidate::new(
+        "important.bin",
+        512,
+        "bin",
+        DataLocation::raw(1024, 512),
+        RecoveryMethod::Metadata,
+        Confidence::new(ConfidenceLabel::Likely, 50, Vec::new()),
+        "test",
+    );
+    candidate.id = 1;
+    fs::write(
+        session.join("candidates.jsonl"),
+        format!("{}\n", serde_json::to_string(&candidate).unwrap()),
+    )
+    .unwrap();
+
+    let output = run_cli(&[
+        "rescue-domain",
+        session.to_str().unwrap(),
+        "--out",
+        image.to_str().unwrap(),
+        "--file-data-only",
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(fs::read(&image).unwrap(), original);
+}
+
+#[test]
+fn session_merge_rejects_different_sources_before_creating_output() {
+    let temp = TestDirectory::new();
+    let image_a = temp.path().join("a.img");
+    let image_b = temp.path().join("b.img");
+    fs::write(&image_a, b"source A").unwrap();
+    fs::write(&image_b, b"source B").unwrap();
+
+    let write_session = |session: &std::path::Path, image: &std::path::Path, id: &str| {
+        fs::create_dir(session).unwrap();
+        let source = FileSource::open(image).unwrap();
+        let header = SessionHeader {
+            schema: 1,
+            tool: "relift".into(),
+            tool_version: "test".into(),
+            session_id: id.into(),
+            created: "2026-12-07T00:00:00Z".into(),
+            finished: None,
+            status: SessionStatus::Complete,
+            source: source.identity(),
+            options: SessionOptions::default(),
+            checkpoint: None,
+            partition_table: None,
+            filesystems: Vec::new(),
+            summary: SessionSummary::default(),
+            destination: None,
+            recovery: None,
+            warnings: Vec::new(),
+            error: None,
+        };
+        fs::write(
+            session.join("session.json"),
+            serde_json::to_vec(&header).unwrap(),
+        )
+        .unwrap();
+    };
+    let session_a = temp.path().join("session-a");
+    let session_b = temp.path().join("session-b");
+    write_session(&session_a, &image_a, "a");
+    write_session(&session_b, &image_b, "b");
+    let output_dir = temp.path().join("merged");
+
+    let output = run_cli(&[
+        "session-merge",
+        session_a.to_str().unwrap(),
+        session_b.to_str().unwrap(),
+        "--out",
+        output_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(!output_dir.exists());
 }
 
 #[test]

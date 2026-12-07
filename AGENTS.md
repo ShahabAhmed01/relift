@@ -243,10 +243,10 @@ The following are tracked in `docs/src/GAP_REPORT.md`:
 
 - **TUI**: no terminal user interface; CLI, GUI and MCP are the supported interfaces.
 - **Self-update** (`relift self-update`): status stub; no update check or install.
-- **Scanning virtual/forensic images**: E01/S01 (EWF1), VHD/VHDX, VMDK,
-  QCOW/QCOW2, VDI, AFF4, DMG/UDIF, and Parallels HDD/HDS images are
-  auto-detected by extension and scanned through `VirtualDiskReader` via
-  `relift scan`. Ex01/L01 are not implemented; convert those to raw before scanning.
+- **Scanning virtual/forensic images**: E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2,
+  and VDI are experimental fixture-tested readers through `VirtualDiskReader`.
+  VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 are quarantined or unimplemented;
+  convert a copy to raw with a validated external tool before scanning.
 - **Lost-partition recovery**: `relift partitions-scan` reports signature-based
   candidate ranges, and `partitions-scan --deep --session DIR` scans each range
   into its own `{session}/lost-NN` sub-session. It does not repair a partition

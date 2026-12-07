@@ -39,6 +39,7 @@ const MAX_GROUPS: u32 = 65_536;
 const MAX_DIR_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DIR_DEPTH: u32 = 64;
 const MAX_EXTENTS: usize = 1_000_000;
+const MAX_EXTENT_NODES: usize = 100_000;
 const MAX_INDIRECT_BLOCKS: u64 = 4_000_000;
 
 const INCOMPAT_FILETYPE: u32 = 0x0002;
@@ -364,11 +365,9 @@ fn parse_inode(number: u32, raw: Vec<u8>, inode_size: u32) -> Option<Inode> {
     } else {
         0
     };
-    let mut size = size_lo | (size_hi << 32);
-    // ext4 inline data uses the inode body for tiny files.
-    if size == 0 && u32_le(&raw, 32).unwrap_or(0) & EXT4_INLINE_DATA_FL != 0 {
-        size = 60;
-    }
+    // The inode size is authoritative, including zero for an empty inline
+    // file. Never manufacture 60 bytes from stale i_block contents.
+    let size = size_lo | (size_hi << 32);
     let flags = u32_le(&raw, 32).unwrap_or(0);
     let mut i_block = [0u8; 60];
     i_block.copy_from_slice(&raw[40..100]);
@@ -731,6 +730,43 @@ impl<'a> ExtScan<'a> {
         out: &mut Vec<ExtentRun>,
         depth_left: u32,
     ) -> Result<()> {
+        let mut visited = HashSet::new();
+        let mut visited_count = 0usize;
+        self.collect_extents_inner(
+            node,
+            expected_depth,
+            out,
+            depth_left,
+            None,
+            &mut visited,
+            &mut visited_count,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_extents_inner(
+        &self,
+        node: &[u8],
+        expected_depth: u16,
+        out: &mut Vec<ExtentRun>,
+        depth_left: u32,
+        physical_node: Option<u64>,
+        visited: &mut HashSet<u64>,
+        visited_count: &mut usize,
+    ) -> Result<()> {
+        if let Some(block) = physical_node {
+            if !visited.insert(block) {
+                return Err(Error::Corrupt(format!(
+                    "ext extent tree contains a cycle or shared child at block {block}"
+                )));
+            }
+            *visited_count += 1;
+            if *visited_count > MAX_EXTENT_NODES {
+                return Err(Error::unsupported(
+                    "ext extent tree exceeds the interior-node scan budget",
+                ));
+            }
+        }
         if node.len() < 12 {
             return Err(Error::Corrupt("ext extent node is truncated".into()));
         }
@@ -799,7 +835,15 @@ impl<'a> ExtScan<'a> {
                     ));
                 }
                 let block = self.read_block(child)?;
-                self.collect_extents(&block, depth - 1, out, depth_left - 1)?;
+                self.collect_extents_inner(
+                    &block,
+                    depth - 1,
+                    out,
+                    depth_left - 1,
+                    Some(child),
+                    visited,
+                    visited_count,
+                )?;
             }
         }
         Ok(())
@@ -826,8 +870,14 @@ impl<'a> ExtScan<'a> {
             return Ok((Vec::new(), true, None));
         }
         if inode.flags & EXT4_EXTENTS_FL != 0 {
+            let root_depth = u16_le(&inode.i_block, 6).unwrap_or(0);
+            if root_depth > 8 {
+                return Err(Error::unsupported(
+                    "ext extent tree exceeds the supported depth",
+                ));
+            }
             let mut runs = Vec::new();
-            self.collect_extents(&inode.i_block, 0, &mut runs, 8)?;
+            self.collect_extents(&inode.i_block, root_depth, &mut runs, 8)?;
             self.runs_to_segments(inode, runs, size)
         } else {
             self.indirect_segments(inode, size)
@@ -1808,6 +1858,73 @@ mod tests {
         // fixture integration tests. Here we assert the header helpers.
         assert_eq!(u16_le(&node, 0), Some(0xF30A));
         assert_eq!(u32_le(&node, 20), Some(100));
+    }
+
+    #[test]
+    fn empty_inline_inode_does_not_expose_stale_iblock_bytes() {
+        let mut raw = vec![0xA5u8; 256];
+        raw[0..2].copy_from_slice(&0x81A4u16.to_le_bytes());
+        raw[4..8].copy_from_slice(&0u32.to_le_bytes());
+        raw[108..112].copy_from_slice(&0u32.to_le_bytes());
+        raw[32..36].copy_from_slice(&EXT4_INLINE_DATA_FL.to_le_bytes());
+        let inode = parse_inode(42, raw, 256).unwrap();
+        assert_eq!(inode.size, 0);
+    }
+
+    #[test]
+    fn extent_tree_honours_depth_and_rejects_cycles() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+
+        let fixture = relift_testkit::ext4_image();
+        let mut bytes = fixture.image().to_vec();
+        let block_size = relift_testkit::EXT4_BLOCK_SIZE as usize;
+        let child = 8u64;
+        let at = child as usize * block_size;
+        // Child leaf: one extent mapping logical block 3 to physical block 100
+        // for two clusters.
+        bytes[at..at + 2].copy_from_slice(&0xF30Au16.to_le_bytes());
+        bytes[at + 2..at + 4].copy_from_slice(&1u16.to_le_bytes());
+        bytes[at + 4..at + 6].copy_from_slice(&4u16.to_le_bytes());
+        bytes[at + 6..at + 8].copy_from_slice(&0u16.to_le_bytes());
+        bytes[at + 12..at + 16].copy_from_slice(&3u32.to_le_bytes());
+        bytes[at + 16..at + 18].copy_from_slice(&2u16.to_le_bytes());
+        bytes[at + 18..at + 20].copy_from_slice(&0u16.to_le_bytes());
+        bytes[at + 20..at + 24].copy_from_slice(&100u32.to_le_bytes());
+
+        let mut root = [0u8; 60];
+        root[0..2].copy_from_slice(&0xF30Au16.to_le_bytes());
+        root[2..4].copy_from_slice(&1u16.to_le_bytes());
+        root[4..6].copy_from_slice(&4u16.to_le_bytes());
+        root[6..8].copy_from_slice(&1u16.to_le_bytes());
+        root[16..20].copy_from_slice(&(child as u32).to_le_bytes());
+
+        let src = BufferSource::new(bytes.clone());
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        let mut runs = Vec::new();
+        scanner.collect_extents(&root, 1, &mut runs, 8).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].logical, 3);
+        assert_eq!(runs[0].physical, Some(100));
+
+        // A depth-two root and a child that points back to itself must fail on
+        // the second visit rather than recursing indefinitely.
+        root[6..8].copy_from_slice(&2u16.to_le_bytes());
+        bytes[at + 6..at + 8].copy_from_slice(&1u16.to_le_bytes());
+        bytes[at + 16..at + 20].copy_from_slice(&(child as u32).to_le_bytes());
+        bytes[at + 20..at + 22].copy_from_slice(&0u16.to_le_bytes());
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        let error = scanner
+            .collect_extents(&root, 2, &mut Vec::new(), 8)
+            .unwrap_err();
+        assert!(error.to_string().contains("cycle"), "{error}");
     }
 
     #[test]

@@ -29,15 +29,42 @@ fn case_dir(label: &str) -> PathBuf {
 }
 
 fn recover_fixture(label: &str, image: &[u8], files: &[FixtureFile]) {
+    recover_fixture_with_scanner(label, image, files, false);
+}
+
+fn recover_fixture_with_scanner(
+    label: &str,
+    image: &[u8],
+    files: &[FixtureFile],
+    direct_experimental_hfs: bool,
+) {
     let base = case_dir(label);
     let image_path = base.join("source.img");
     fs::write(&image_path, image).unwrap();
     let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
 
     let session = base.join("session");
-    let request = ScanRequest::new(&session);
-    let mut scan_progress = |_p: ScanProgress| {};
-    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+    let header = if direct_experimental_hfs {
+        // Exercise the quarantined parser explicitly against its byte-built
+        // fixture. The normal scan path stays disabled pending real HFS+ media.
+        let mut session = crate::session::Session::create(
+            &session,
+            src.identity(),
+            crate::session::SessionOptions::default(),
+        )
+        .unwrap();
+        let volume = crate::fs::VolumeRef::new(0, src.len());
+        let options = crate::fs::FsScanOptions::default();
+        crate::fs::hfs::scan(&src, &volume, &options, &mut session).unwrap();
+        session
+            .finish(crate::session::SessionStatus::Complete)
+            .unwrap();
+        session.header().clone()
+    } else {
+        let request = ScanRequest::new(&session);
+        let mut scan_progress = |_p: ScanProgress| {};
+        run_scan(&src, &request, &mut scan_progress).unwrap()
+    };
     assert_eq!(header.status, crate::session::SessionStatus::Complete);
 
     let candidates = crate::session::load_candidates(&session).unwrap();
@@ -357,7 +384,12 @@ fn ext4_journal_disabled_reports_unmapped_data() {
 #[test]
 fn recovers_hfsplus_catalog_slack_files() {
     let fixture = hfsplus_full_image();
-    recover_fixture("hfsplus-catalog-slack", fixture.image(), &fixture.files);
+    recover_fixture_with_scanner(
+        "hfsplus-catalog-slack",
+        fixture.image(),
+        &fixture.files,
+        true,
+    );
 }
 
 /// HFS+ probe still identifies the full image.

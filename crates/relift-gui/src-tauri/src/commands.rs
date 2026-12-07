@@ -10,7 +10,7 @@ use relift_core::{
     safety::validate_destination,
     scan::{run_scan, ScanProgress, ScanRequest},
     session::load_header,
-    source::{open_source, ReadOnlySource},
+    source::{looks_like_device, open_source, ReadOnlySource},
 };
 
 use crate::state::AppState;
@@ -52,6 +52,10 @@ pub struct ScanOptionsDto {
     pub resume: bool,
 }
 
+const fn default_recover_dry_run() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RecoverOptionsDto {
     pub session_dir: String,
@@ -64,8 +68,12 @@ pub struct RecoverOptionsDto {
     pub excluded_ids: Vec<u64>,
     pub verify: bool,
     /// Validate and plan without creating outputs or changing the session.
-    #[serde(default)]
+    /// Defaults to true so an omitted flag can never cause a write.
+    #[serde(default = "default_recover_dry_run")]
     pub dry_run: bool,
+    /// Required in addition to `dry_run = false` before any files are written.
+    #[serde(default)]
+    pub confirm: bool,
     /// Must be set by the user after confirming the device; recovering from a
     /// raw-device session is refused without it.
     #[serde(default)]
@@ -325,6 +333,51 @@ fn validate_recovery_destination(
     validate_destination(&src.identity(), dest)
 }
 
+/// Validate every request field that can fail closed before reading a session
+/// or opening its source. In particular, an omitted dry-run flag defaults to a
+/// plan, and a real write always needs a separate explicit confirmation.
+fn validate_recovery_request(
+    options: &RecoverOptionsDto,
+) -> Result<Option<ConfidenceLabel>, String> {
+    if !options.dry_run && !options.confirm {
+        return Err(
+            "recovery with dry_run=false writes files; pass confirm=true only after reviewing \
+             the dry-run destination and selection"
+                .into(),
+        );
+    }
+
+    match options.min_confidence.as_deref() {
+        None => Ok(None),
+        Some(value) => {
+            let label = match value.trim().to_ascii_lowercase().as_str() {
+                "verified" => ConfidenceLabel::Verified,
+                "likely" => ConfidenceLabel::Likely,
+                "partial" => ConfidenceLabel::Partial,
+                "unverified" => ConfidenceLabel::Unverified,
+                _ => {
+                    return Err(format!(
+                    "unknown min_confidence {value:?}; use verified, likely, partial or unverified"
+                ))
+                }
+            };
+            Ok(Some(label))
+        }
+    }
+}
+
+/// Check consent before `open_source`: raw opening fingerprints the device and
+/// therefore performs physical reads before an identity-based gate could run.
+fn ensure_raw_path_confirmed(path: &std::path::Path, allow_raw_device: bool) -> Result<(), String> {
+    if looks_like_device(path) && !allow_raw_device {
+        return Err(format!(
+            "{} is a raw device; confirm the exact source and destination before enabling raw-device access",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Raw devices are physical evidence: refuse to touch one unless the UI
 /// passed the explicit per-operation confirmation flag.
 fn ensure_raw_device_confirmed(
@@ -446,6 +499,10 @@ pub async fn scan_cmd(
     let cancel_guard = CancelOperationGuard::claim(&state.scan_cancel, "scan")?;
     let cancel_flag = cancel_guard.flag();
 
+    ensure_raw_path_confirmed(
+        std::path::Path::new(&options.source),
+        options.allow_raw_device,
+    )?;
     let src = open_source(&options.source).map_err(|e| format!("could not open source: {}", e))?;
 
     let identity = src.identity();
@@ -645,6 +702,10 @@ pub async fn candidate_preview_cmd(
         let session_dir = std::path::PathBuf::from(request.session_dir);
         let header =
             load_header(&session_dir).map_err(|e| format!("could not read session: {e}"))?;
+        ensure_raw_path_confirmed(
+            std::path::Path::new(&header.source.path),
+            request.allow_raw_device,
+        )?;
         let src =
             open_source(&header.source.path).map_err(|e| format!("could not open source: {e}"))?;
         let identity = src.identity();
@@ -668,6 +729,9 @@ pub async fn recover_cmd(
     options: RecoverOptionsDto,
     state: State<'_, AppState>,
 ) -> Result<RecoverySummaryDto, String> {
+    // Fail closed before reading the session or opening/fingerprinting its source.
+    let min_confidence = validate_recovery_request(&options)?;
+
     let cancel_guard = CancelOperationGuard::claim(&state.recover_cancel, "recovery")?;
     let cancel_flag = cancel_guard.flag();
 
@@ -675,6 +739,7 @@ pub async fn recover_cmd(
         .map_err(|e| format!("could not read session: {}", e))?;
 
     let source_path = std::path::PathBuf::from(&header.source.path);
+    ensure_raw_path_confirmed(&source_path, options.allow_raw_device)?;
     let src = open_source(&source_path).map_err(|e| format!("could not open source: {}", e))?;
     ensure_raw_device_confirmed(&src.identity(), options.allow_raw_device)?;
 
@@ -685,18 +750,6 @@ pub async fn recover_cmd(
     // directory on the evidence volume before the safety check ran.
     validate_recovery_destination(src.as_ref(), &dest)
         .map_err(|e| format!("unsafe destination: {e}"))?;
-
-    let min_confidence =
-        options
-            .min_confidence
-            .as_deref()
-            .and_then(|v| match v.to_lowercase().as_str() {
-                "verified" => Some(ConfidenceLabel::Verified),
-                "likely" => Some(ConfidenceLabel::Likely),
-                "partial" => Some(ConfidenceLabel::Partial),
-                "unverified" => Some(ConfidenceLabel::Unverified),
-                _ => None,
-            });
 
     let mut recover_options = RecoverOptions::new(dest);
     recover_options.verify = options.verify;
@@ -765,6 +818,10 @@ pub async fn create_image_cmd(
     app: AppHandle,
     options: ImageOptionsDto,
 ) -> Result<serde_json::Value, String> {
+    ensure_raw_path_confirmed(
+        std::path::Path::new(&options.source),
+        options.allow_raw_device,
+    )?;
     let src = open_source(&options.source).map_err(|e| format!("could not open source: {}", e))?;
     ensure_raw_device_confirmed(&src.identity(), options.allow_raw_device)?;
     let dest = std::path::PathBuf::from(&options.dest);
@@ -875,6 +932,10 @@ fn resolve_fs_check_volume(
 
 #[tauri::command]
 pub async fn fs_check_cmd(options: FsCheckRequestDto) -> Result<FsCheckDto, String> {
+    ensure_raw_path_confirmed(
+        std::path::Path::new(&options.source),
+        options.allow_raw_device,
+    )?;
     let src = open_source(&options.source).map_err(|e| format!("could not open source: {}", e))?;
     ensure_raw_device_confirmed(&src.identity(), options.allow_raw_device)?;
     let volume = resolve_fs_check_volume(src.as_ref(), &options)?;
@@ -970,6 +1031,10 @@ pub async fn export_selection_cmd(
 fn import_selection_file(request: SelectionImportRequestDto) -> Result<SelectionImportDto, String> {
     let session_dir = std::path::PathBuf::from(request.session_dir);
     let header = load_header(&session_dir).map_err(|e| format!("could not read session: {e}"))?;
+    ensure_raw_path_confirmed(
+        std::path::Path::new(&header.source.path),
+        request.allow_raw_device,
+    )?;
     let src =
         open_source(&header.source.path).map_err(|e| format!("could not open source: {e}"))?;
     let identity = src.identity();
@@ -1057,12 +1122,14 @@ pub async fn get_sessions_dir() -> Result<String, String> {
 mod dto_contract_tests {
     use super::{
         candidate_preview_with_source, claim_cancel_slot, ensure_raw_device_confirmed,
-        release_cancel_slot, request_cancellation, resolve_fs_check_volume, selected_candidates,
-        source_kind_str, validate_recovery_destination, CancelOperationGuard,
+        ensure_raw_path_confirmed, release_cancel_slot, request_cancellation,
+        resolve_fs_check_volume, selected_candidates, source_kind_str,
+        validate_recovery_destination, validate_recovery_request, CancelOperationGuard,
         CandidatePageRequestDto, CandidatePreviewRequestDto, CandidateSelectionSummaryRequestDto,
         DeviceInfoDto, FsCheckRequestDto, ImageOptionsDto, RecoverOptionsDto, ReportRequestDto,
         ScanOptionsDto, SelectionImportRequestDto,
     };
+    use relift_core::candidate::ConfidenceLabel;
     use relift_core::source::{BufferSource, FileSource, SourceIdentity, SourceKind};
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1221,6 +1288,12 @@ mod dto_contract_tests {
             ..device.clone()
         };
         assert!(ensure_raw_device_confirmed(&image, false).is_ok());
+        #[cfg(windows)]
+        {
+            let raw_path = std::path::Path::new(r"\\.\PhysicalDrive0");
+            assert!(ensure_raw_path_confirmed(raw_path, false).is_err());
+            assert!(ensure_raw_path_confirmed(raw_path, true).is_ok());
+        }
         assert_eq!(source_kind_str(SourceKind::RawDevice), "raw_device");
         assert_eq!(source_kind_str(SourceKind::Image), "image");
     }
@@ -1252,26 +1325,93 @@ mod dto_contract_tests {
     }
 
     #[test]
-    fn recover_options_deserialize_dry_run_and_raw_confirmation() {
+    fn recover_options_default_to_dry_run_without_write_confirmation() {
         let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
-            "session_dir": "s",
-            "dest": "d",
+            "session_dir": "does-not-exist",
+            "dest": "also-does-not-exist",
             "verify": true
         }))
         .unwrap();
-        assert!(!options.dry_run);
+        assert!(options.dry_run);
+        assert!(!options.confirm);
         assert!(!options.allow_raw_device);
+        assert_eq!(validate_recovery_request(&options).unwrap(), None);
 
         let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
             "session_dir": "s",
             "dest": "d",
             "verify": true,
-            "dry_run": true,
+            "dry_run": false,
+            "confirm": true,
             "allow_raw_device": true
         }))
         .unwrap();
-        assert!(options.dry_run);
+        assert!(!options.dry_run);
+        assert!(options.confirm);
         assert!(options.allow_raw_device);
+        assert_eq!(validate_recovery_request(&options).unwrap(), None);
+    }
+
+    #[test]
+    fn recover_request_fails_closed_when_write_confirmation_is_missing() {
+        let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "does-not-exist",
+            "dest": "also-does-not-exist",
+            "verify": true,
+            "dry_run": false
+        }))
+        .unwrap();
+
+        let error = validate_recovery_request(&options).unwrap_err();
+        assert!(error.contains("confirm=true"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn recover_request_rejects_unknown_confidence_in_plan_and_write_modes() {
+        for dry_run in [true, false] {
+            let options = RecoverOptionsDto {
+                session_dir: "does-not-exist".into(),
+                dest: "also-does-not-exist".into(),
+                min_confidence: Some("not-a-confidence".into()),
+                ids: None,
+                selection_rules: Vec::new(),
+                excluded_ids: Vec::new(),
+                verify: true,
+                dry_run,
+                confirm: !dry_run,
+                allow_raw_device: false,
+            };
+
+            let error = validate_recovery_request(&options).unwrap_err();
+            assert!(
+                error.contains("unknown min_confidence"),
+                "unexpected error in dry_run={dry_run} mode: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn recover_request_accepts_every_supported_confidence_label() {
+        for (text, expected) in [
+            ("verified", ConfidenceLabel::Verified),
+            ("LIKELY", ConfidenceLabel::Likely),
+            (" partial ", ConfidenceLabel::Partial),
+            ("unverified", ConfidenceLabel::Unverified),
+        ] {
+            let options = RecoverOptionsDto {
+                session_dir: "does-not-exist".into(),
+                dest: "also-does-not-exist".into(),
+                min_confidence: Some(text.into()),
+                ids: None,
+                selection_rules: Vec::new(),
+                excluded_ids: Vec::new(),
+                verify: true,
+                dry_run: true,
+                confirm: false,
+                allow_raw_device: false,
+            };
+            assert_eq!(validate_recovery_request(&options).unwrap(), Some(expected));
+        }
     }
 
     #[test]

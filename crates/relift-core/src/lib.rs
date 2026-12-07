@@ -40,6 +40,7 @@ pub mod recover;
 pub mod recovery_list;
 pub mod report;
 pub mod rescue;
+pub mod rescue_domain;
 pub mod safety;
 pub mod salvage;
 pub mod scan;

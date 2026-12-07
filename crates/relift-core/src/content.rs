@@ -208,8 +208,25 @@ fn read_compressed(
 }
 
 fn decode_unit(src: &dyn ReadOnlySource, unit: &NtfsCompressedUnit) -> Result<Vec<u8>> {
+    if unit.logical as usize > crate::lznt1::MAX_OUTPUT
+        || unit.stored as usize > crate::lznt1::MAX_OUTPUT
+    {
+        return Err(Error::unsupported(format!(
+            "NTFS compression unit exceeds the {}-byte preview limit",
+            crate::lznt1::MAX_OUTPUT
+        )));
+    }
     let mut stored = Vec::with_capacity(unit.stored as usize);
+    let mut declared_stored = 0u64;
     for segment in &unit.segments {
+        declared_stored = declared_stored
+            .checked_add(segment.length())
+            .ok_or_else(|| Error::Corrupt("NTFS compressed segment total overflow".into()))?;
+        if declared_stored > unit.stored || declared_stored as usize > crate::lznt1::MAX_OUTPUT {
+            return Err(Error::Corrupt(
+                "NTFS compressed segments exceed their declared stored size".into(),
+            ));
+        }
         match segment {
             Segment::Data { offset, length } => {
                 let mut bytes = read_exact_range(src, *offset, *length)?;
@@ -217,6 +234,12 @@ fn decode_unit(src: &dyn ReadOnlySource, unit: &NtfsCompressedUnit) -> Result<Ve
             }
             Segment::Zero { length } => stored.resize(stored.len() + *length as usize, 0),
         }
+    }
+    if declared_stored != unit.stored {
+        return Err(Error::Corrupt(format!(
+            "NTFS compressed segments contain {declared_stored} bytes, expected {}",
+            unit.stored
+        )));
     }
     if stored.is_empty() {
         return Ok(vec![0u8; unit.logical as usize]);
@@ -416,6 +439,24 @@ mod tests {
             read_candidate_range(&src, Path::new("."), &c, 10, 8).unwrap(),
             b"BB"
         );
+    }
+
+    #[test]
+    fn malicious_compressed_units_are_rejected_before_allocation() {
+        let source = crate::source::BufferSource::new(Vec::new());
+        let unit = crate::candidate::NtfsCompressedUnit {
+            segments: Vec::new(),
+            stored: 0,
+            logical: u64::MAX,
+        };
+        assert!(decode_unit(&source, &unit).is_err());
+
+        let inconsistent = crate::candidate::NtfsCompressedUnit {
+            segments: vec![crate::candidate::Segment::zero(128)],
+            stored: 1,
+            logical: 128,
+        };
+        assert!(decode_unit(&source, &inconsistent).is_err());
     }
 
     #[test]

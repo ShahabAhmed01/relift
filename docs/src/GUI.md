@@ -9,9 +9,10 @@ see [`CLI.md`](CLI.md) for imaging, shell completions, and other commands.
 The first screen lists devices visible to the operating system and lets the
 user select a raw image file. It shows the device path, type, size, filesystem
 label when available, accessibility status, and any OS-provided note. It does
-not inspect SMART health or reliably determine SSD TRIM status. Raw images,
-E01/S01, VHD/VHDX, VMDK, QCOW/QCOW2, VDI, AFF4, DMG/UDIF, and Parallels HDD/HDS
-are supported directly; Ex01/L01 must be converted to raw first.
+not inspect SMART health or reliably determine SSD TRIM status. Raw images and
+E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are read experimentally. VMDK, AFF4,
+DMG/UDIF, Parallels, Ex01, and L01 must be converted to raw first; the normal
+opener rejects quarantined formats.
 
 The safety notice recommends stopping use of the source and recovering to a
 different volume. Raw-device output separation is checked against physical
@@ -62,9 +63,13 @@ The preview shows candidate metadata and validator notes plus bounded content
 read directly from the source: image thumbnails, text, PDF/media information,
 or a hex fallback. Strict byte and decoder limits apply.
 
-The user selects a destination folder and starts recovery. The shared recovery
-engine validates the destination and verifies output hashes by default. The GUI
-shows recovered, partial, failed, and byte counts when the operation finishes.
+The user selects a destination folder and starts recovery. Every write begins
+with a dry run, and the actual write uses the exact immutable destination and
+selection snapshot shown in that plan. Backend IPC requests also default to dry
+run and require a separate `confirm=true` for writes. Raw-device consent is
+checked before the source is opened or fingerprinted. The shared recovery engine
+validates the destination and verifies output hashes by default. The GUI shows
+recovered, partial, failed, and byte counts when the operation finishes.
 Recovery destination safety is still subject to the platform limits in
 [`support-matrix.md`](support-matrix.md).
 
