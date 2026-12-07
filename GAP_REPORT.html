@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">8.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">9.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">10.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">11.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">12.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">13.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">14.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">15.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">16.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">17.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">18.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html" class="active"><strong aria-hidden="true">19.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html" class="active"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -174,6 +174,30 @@
                         <h1 id="gap-report"><a class="header" href="#gap-report">Gap report</a></h1>
 <p>Documented gaps in Relift's current implementation. Each gap is honest,
 deliberate, and tracked.</p>
+<h2 id="current-safety-consolidation-2026-12-07"><a class="header" href="#current-safety-consolidation-2026-12-07">Current safety consolidation (2026-12-07)</a></h2>
+<p>The <a href="support-matrix.html">support matrix</a> is authoritative for normal support.
+Following a source audit, normal metadata recovery is limited to FAT32, exFAT,
+NTFS, and ext4. FAT12/16 and ext2/3 are implemented variants without separate
+end-to-end fixtures. HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660,
+and UDF are identified but quarantined from normal metadata recovery until
+independently produced real-format images prove their layout, extent mapping,
+and live/deleted semantics. LVM2/MD RAID recovery output is also quarantined
+pending striped/parity and composite-identity validation.</p>
+<p>VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
+E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
+readers. Ex01/L01 still require conversion. <code>relift rescue-domain</code> now exports
+filtered source-backed candidate extents and optional small boot regions as a
+ddrescue domain map. It does not yet provide a complete metadata-first phase
+planner, read-once cache, or map-aware recovery reads.</p>
+<p>Damaged-device identity sampling now falls back to a stable degraded raw-device
+identity so unreadable media can be imaged; raw matching still requires size and
+OS device identity. Regular/virtual images still fail on read errors. Imaging
+resume still compares checkpointed prefix bytes with the source: checkpoints
+containing zero-filled unreadable ranges can be refused when those sectors remain
+bad or later become readable. Preserving and retrying prior bad-range state across
+simple-image resume remains open; use the rescue map workflow for that case.
+Other historical entries below describe research code and must not be read as
+normal-support claims.</p>
 <h2 id="filesystem-parsing-gaps"><a class="header" href="#filesystem-parsing-gaps">Filesystem parsing gaps</a></h2>
 <h3 id="fat121632"><a class="header" href="#fat121632">FAT12/16/32</a></h3>
 <ul>
@@ -325,9 +349,10 @@ mapfile, and exports a ddrescue-compatible mapfile.</li>
 <code>.FAA..ZZZ</code>) are supported directly; <code>relift scan evidence.E01</code> works without
 conversion. <code>.Ex01</code> (EWF2) and <code>.L01</code> (logical evidence) are rejected with an
 actionable message rather than scanned raw.</li>
-<li>VHD/VHDX, VMDK, QCOW/QCOW2, VDI, E01/S01, AFF4, DMG/UDIF, and Parallels
-HDD/HDS are integrated with <code>scan</code> through the virtual-disk source; Ex01
-(EWF2) and L01 must still be converted to raw before scanning.</li>
+<li>E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested
+readers; real tool-produced corpus, backing-chain, and damaged-container
+validation remains incomplete. VMDK, AFF4, DMG/UDIF, and Parallels are
+quarantined by the normal source opener and must be converted to raw.</li>
 <li>Imaging can resume from a versioned JSONL checkpoint map at durable prefix
 boundaries. Checkpoints default to 256 MiB; uncheckpointed bytes are recopied
 after interruption. Unreadable sectors are retried, still-bad ranges are

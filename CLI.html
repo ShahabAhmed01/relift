@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html" class="active"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">8.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">9.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">10.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">11.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">12.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">13.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">14.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">15.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">16.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">17.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">18.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">19.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html" class="active"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -179,7 +179,7 @@
 <tr><td><code>--json</code></td><td>Emit machine-readable JSON on stdout</td></tr>
 <tr><td><code>--help</code></td><td>Show help</td></tr>
 <tr><td><code>--version</code></td><td>Print version</td></tr>
-<tr><td><code>--config &lt;FILE&gt;</code></td><td>Use a TOML config file; otherwise search <code>./relift.toml</code> and the user config directory. Applies to <code>scan</code>, <code>list</code>, and <code>recover</code>.</td></tr>
+<tr><td><code>--config &lt;FILE&gt;</code></td><td>Use a TOML config file; otherwise search <code>./relift.toml</code> and the user config directory. Applies to <code>scan</code>, <code>list</code>, <code>recover</code>, and <code>rescue-domain</code>.</td></tr>
 </tbody></table>
 </div>
 <p>Config values are defaults. Explicit command-line values take precedence. Unknown
@@ -239,7 +239,7 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--carve-format &lt;FORMAT&gt;</code></td><td>Restrict carving to this format (repeatable); see <code>relift formats</code>. Overrides config <code>scan.carve_formats</code>. Default: all registered formats</td></tr>
 <tr><td><code>--custom-carver &lt;JSON&gt;</code></td><td>Add a user-defined custom carver from a JSON spec (repeatable)</td></tr>
 <tr><td><code>--signature-db &lt;PATH&gt;</code></td><td>Import a foremost-style signature database (.conf) and carve with its formats (repeatable). Invalid lines are reported as warnings</td></tr>
-<tr><td><code>--signature-db-export &lt;PATH&gt;</code></td><td>Export all registered carve formats as a foremost-style signature database (.conf) and exit without touching any source</td></tr>
+<tr><td><code>--signature-db-export &lt;PATH&gt;</code></td><td>Export all registered carve formats as a foremost-style signature database (.conf) and exit. The source is opened read-only for identity checks; output is create-new, alias-rejecting, and destination-validated</td></tr>
 <tr><td><code>--jobs &lt;N&gt;</code></td><td>Worker threads for the signature scan (<code>1</code> is sequential). Default: config <code>scan.jobs</code> or <code>1</code>.</td></tr>
 <tr><td><code>--recursive-depth &lt;N&gt;</code></td><td>Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. <code>0</code> disables. Default: config <code>scan.recursive_depth</code> or <code>0</code>.</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
@@ -371,7 +371,12 @@ are never overwritten.</p>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image or raw device path</td></tr>
 <tr><td><code>--dest &lt;FILE&gt;</code></td><td>New image file to create (never overwrites existing)</td></tr>
 <tr><td><code>--resume</code></td><td>Resume from the last durable checkpoint in the existing <code>.partial</code> image and <code>.relift-map.jsonl</code> file</td></tr>
-<tr><td><code>--no-verify</code></td><td>Do not re-read the finished image to verify its hash</td></tr>
+<tr><td><code>--no-verify</code></td><td>Do not re-read the finished image to verify its hash; known bad sectors still produce partial exit status</td></tr>
+<tr><td><code>--retries &lt;N&gt;</code></td><td>Retries per failed read before marking a sector bad (default 3)</td></tr>
+<tr><td><code>--retry-passes &lt;N&gt;</code></td><td>Additional passes over still-unreadable ranges (default 2)</td></tr>
+<tr><td><code>--mapfile &lt;FILE&gt;</code></td><td>Write a ddrescue-compatible good/bad mapfile</td></tr>
+<tr><td><code>--rescue</code></td><td>Run copy → trim → sweep → scrape → retry acquisition instead of simple imaging</td></tr>
+<tr><td><code>--rescue-mapfile &lt;FILE&gt;</code></td><td>Import an existing mapfile with <code>--rescue</code>; missing/malformed imports fail</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
@@ -406,6 +411,37 @@ coverage for a given rescue-domain size.</p>
 <p><strong>Example:</strong></p>
 <pre><code class="language-sh">relift mapfile copy.map --summary --validate --size 500G
 </code></pre>
+<h3 id="relift-rescue-domain"><a class="header" href="#relift-rescue-domain"><code>relift rescue-domain</code></a></h3>
+<p>Build a GNU ddrescue <code>--domain-mapfile</code> from the source-backed extents of
+selected candidates in an existing session. This lets an operator image valuable
+file data before a later full-device pass. Relift reopens the source read-only,
+verifies its identity against the session, streams candidates, aligns physical
+ranges to source sectors, merges overlaps, and fails on out-of-source extents.</p>
+<pre><code>relift rescue-domain &lt;SESSION&gt; --out &lt;FILE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SESSION&gt;</code></td><td>Session directory produced by <code>relift scan</code></td></tr>
+<tr><td><code>--out &lt;FILE&gt;</code></td><td>New domain mapfile; existing files and source aliases are refused</td></tr>
+<tr><td><code>--source &lt;PATH&gt;</code></td><td>Reopen a moved source instead of the recorded path; content identity must still match</td></tr>
+<tr><td><code>--filter &lt;EXPR&gt;</code></td><td>Use the same repeatable candidate filters as <code>list</code>/<code>recover</code></td></tr>
+<tr><td><code>--min-confidence &lt;LABEL&gt;</code></td><td>Exclude candidates below this confidence</td></tr>
+<tr><td><code>--file-data-only</code></td><td>Exclude source/GPT boot regions and each recorded volume's first 512 bytes</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable plan, source identity, warnings, and ddrescue option</td></tr>
+</tbody></table>
+</div>
+<p>By default, the map includes the first and last 1 MiB of the source and each
+recorded volume's first 512 bytes. These small regions do <strong>not</strong> constitute a
+complete filesystem-metadata rescue plan. Resident, metadata-only, zero-length,
+and extracted candidates without direct physical extents are counted and
+reported as uncovered. No range is invented from a declared file size.</p>
+<pre><code class="language-sh">relift rescue-domain ./session --out photos.map --filter 'ext:jpg,png'
+# After verifying the exact source and destination devices:
+ddrescue --domain-mapfile=photos.map /dev/sdX /mnt/recovery/partial.img /mnt/recovery/rescue.map
+# Continue later with a full pass using the same image and resume map.
+</code></pre>
+<p>The external-engine adapter also accepts <code>--domain-mapfile</code> for GNU ddrescue.
+An existing ddrescue destination is refused unless its resume mapfile is
+explicitly supplied. Nonzero engine exits are failures.</p>
 <h3 id="relift-doctor"><a class="header" href="#relift-doctor"><code>relift doctor</code></a></h3>
 <p>Run self-tests for hashing, carving, storage and raw access.</p>
 <pre><code>relift doctor [--json]
@@ -758,7 +794,7 @@ text, PDF info, video/audio head, or hex dump). Never writes to the source.</p>
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;PATH&gt;</code></td><td>File to preview</td></tr>
-<tr><td><code>--max-bytes &lt;BYTES&gt;</code></td><td>Cap for bytes read (default: <code>1M</code>)</td></tr>
+<tr><td><code>--max-bytes &lt;BYTES&gt;</code></td><td>Cap for bytes read (default: <code>1M</code>; hard maximum 16 MiB)</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
@@ -773,8 +809,9 @@ cookies, Windows artifacts, bitcoin wallets).</p>
 <pre><code>relift yara &lt;SOURCE&gt; [--rule-file &lt;FILE&gt;] [--max-matches &lt;N&gt;] [--json]
 </code></pre>
 <h3 id="relift-browser"><a class="header" href="#relift-browser"><code>relift browser</code></a></h3>
-<p>Recover browser history, cookies and downloads from Chrome/Edge/Firefox
-SQLite databases found on a source (works on carved/recovered databases too).</p>
+<p>Best-effort extraction of HTTP/HTTPS URL strings from SQLite-looking data with
+absolute offsets. This is heuristic triage, not schema-aware Chrome/Firefox
+history, cookie, or download recovery.</p>
 <pre><code>relift browser &lt;SOURCE&gt; [--max-hits &lt;N&gt;] [--json]
 </code></pre>
 <h2 id="exit-codes"><a class="header" href="#exit-codes">Exit codes</a></h2>
@@ -794,7 +831,7 @@ SQLite databases found on a source (works on carved/recovered databases too).</p
 <li><code>--quiet</code>, <code>--dry-run</code> on <code>scan</code></li>
 <li><code>--preserve-paths</code>, <code>--preserve-times</code>, <code>--on-conflict</code> on <code>recover</code></li>
 <li><code>--map</code> and <code>--rate-limit</code> on <code>image</code></li>
-<li>Filter expressions: <code>mime:</code>, <code>size:</code>, <code>date:</code>, <code>conf:</code>, <code>hash:</code></li>
+<li>Filter expressions: <code>mime:</code>, <code>date:</code>, <code>conf:</code>, <code>hash:</code> (<code>size:</code> and named timestamp filters are implemented)</li>
 <li>JSON Schema files (<code>docs/schemas/</code>)</li>
 </ul>
 

@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">8.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html" class="active"><strong aria-hidden="true">9.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">10.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">11.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">12.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">13.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">14.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">15.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">16.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">17.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">18.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">19.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html" class="active"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -173,11 +173,11 @@
                     <main>
                         <h1 id="forensic-use-and-evidence-handling"><a class="header" href="#forensic-use-and-evidence-handling">Forensic Use and Evidence Handling</a></h1>
 <p>Relift is a data-recovery utility, not a certified forensic acquisition tool.
-It has no case-management mode, DFXML export, source-range hashing, investigator
-fields, hardware write-blocker control, or forensic-grade checkpointing. Scan
-resume is a crash-recovery convenience, not a chain-of-custody control. Do not
-describe its output as a validated forensic image or a complete chain-of-
-custody record.</p>
+It has no case-management mode, full-source hash manifest, investigator fields,
+hardware write-blocker control, or trusted chain-of-custody log. DFXML byte-run
+export and SHA-256 read-back verification exist, but scan resume is a crash-
+recovery convenience, not a custody control. Do not describe its output as a
+validated forensic image or a complete chain-of-custody record.</p>
 <p>For legally or professionally consequential evidence, follow your
 organization's procedures and applicable standards. Use a hardware write
 blocker and a validated forensic acquisition tool when required. Have a
@@ -198,12 +198,12 @@ ddrescue-compatible mapfile. It is not a forensic acquisition substitute.</li>
 session directory, report, and recovered output under controlled storage.</li>
 </ol>
 <p>Example for an already-created raw image:</p>
-<pre><code class="language-sh">relift scan /evidence/source.img --session /evidence/session --mode quick
-relift list /evidence/session --json
-relift recover /evidence/session --dest /recovery --dry-run
+<pre><code class="language-sh">relift scan /evidence/source.img --session /work/session --mode quick
+relift list /work/session --json
+relift recover /work/session --dest /recovery --dry-run
 # After reviewing the plan and confirming /recovery is a separate physical volume:
-relift recover /evidence/session --dest /recovery
-relift report /evidence/session --format json --out /evidence/report.json
+relift recover /work/session --dest /recovery
+relift report /work/session --format dfxml --out /work/report.dfxml
 </code></pre>
 <p>For metadata plus carving, use <code>--mode deep</code>. Raw device paths, permissions,
 and destination checks vary by operating system; see
@@ -227,15 +227,17 @@ closed when it cannot establish separation. For image-file sources, Relift
 checks that sessions and recovery destinations use a different storage
 volume from the image and fails closed when volume identity is unknown. The
 check does not determine whether separate volumes share one physical disk.</li>
-<li>Only raw disk images are supported directly; other containers must be
-converted with an appropriate tool.</li>
-<li>Filesystem recovery has deterministic synthetic-fixture evidence only.
-Real-media accuracy and forensic validation have not been established.</li>
-<li>Relift does not decrypt BitLocker, LUKS, or FileVault, reconstruct RAID, or
-repair partition tables.</li>
-<li>No <code>--forensic</code>, <code>--case-id</code>, <code>--investigator</code>, <code>--verify</code>, or DFXML export
-option exists. SHA-256 recovery verification is on by default and can be
-disabled with <code>--no-verify</code>.</li>
+<li>E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested
+readers. VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 must be converted to
+raw with a validated external tool.</li>
+<li>Normal metadata recovery has deterministic FAT32/exFAT/NTFS/ext4 fixture
+evidence and narrow OS-created loopback runs, not representative physical-
+media validation. Secondary parsers are quarantined.</li>
+<li>Relift does not decrypt BitLocker, LUKS, or FileVault, and RAID/LVM recovery
+is quarantined. Partition repair is planning-only; nothing is written to media.</li>
+<li>There is no <code>--forensic</code>, <code>--case-id</code>, or <code>--investigator</code> mode. SHA-256
+recovery verification is on by default and can be disabled with <code>--no-verify</code>;
+JSON/CSV/HTML/DFXML reports are available.</li>
 </ul>
 <p>See <a href="limitations.html"><code>limitations.md</code></a>, <a href="GAP_REPORT.html"><code>GAP_REPORT.md</code></a>, and
 <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a> for current support and evidence status.</p>
