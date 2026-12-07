@@ -33,7 +33,8 @@ sibling harvesting, atomic partial reports,
 cross-filesystem fragmentation verification, external-tool error capture, and
 independent scoring behavior. Platform-specific CI fixes
 for Linux directory sync, macOS `dev_t`, nightly fuzzing, and coverage installation
-are included in this tree and await verification on their real runners. Additional
+were verified by [CI run 47729869660](https://github.com/ShahabAhmed01/relift/actions/runs/47729869660),
+including the exact XFS timeout seed replay. Additional
 regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF validation,
 SGI verbatim/RLE geometry and scanlines, sustained M2TS packet/PID checks,
 checksummed EWF section chains, source-bounded XFS geometry, and ext4 deletion

@@ -111,7 +111,11 @@ NTFS quick scans preserved all original paths. PhotoRec recovered 4–6 exact
 files per non-empty case but also emitted hundreds to thousands of unexpected
 outputs, which remain separate from exact matches. Deep-scan precision remains
 a work item. This is one deterministic small-image run, not a comparative rate
-or real-device claim.
+or real-device claim. Follow-up run 47729873448 measured the M2TS/E01 validator
+fixes: NTFS simple-delete unexpected outputs fell from 67 to 1 while retaining
+10/10 exact recoveries, and quick-format unexpected outputs fell from 65 to 0.
+Seeded CI run 47729869660 also completed the exact XFS timeout replay without a
+hang.
 
 ## Scoring and publication requirements
 
