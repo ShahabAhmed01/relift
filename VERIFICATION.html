@@ -173,9 +173,9 @@
                     <main>
                         <h1 id="verification-status"><a class="header" href="#verification-status">Verification status</a></h1>
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
-<h2 id="current-local-audit-run-2026-12-06"><a class="header" href="#current-local-audit-run-2026-12-06">Current local audit run (2026-12-06)</a></h2>
+<h2 id="current-local-audit-run-2026-12-07"><a class="header" href="#current-local-audit-run-2026-12-07">Current local audit run (2026-12-07)</a></h2>
 <p>On Windows 11 x86_64, the updated working tree passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
-<code>cargo test --workspace --all-targets --locked</code> with <strong>516 tests</strong>: 427 core,
+<code>cargo test --workspace --all-targets --locked</code> with <strong>518 tests</strong>: 429 core,
 25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 19 benchmark.
 <code>npm run check</code> completed with zero errors/warnings and <code>npm run build</code> produced
 the production frontend. <code>npm audit --audit-level=low</code> reported zero known
@@ -211,7 +211,8 @@ subsequently passed on Linux, macOS, Windows, and Linux MSRV 1.95, including
 both bounded fuzz targets, coverage, documentation, and release CLI builds.
 Follow-up regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF
 validation, SGI verbatim/RLE geometry and scanlines, sustained M2TS packet/PID
-checks, and hostile XFS geometry multiplication overflow. An OS-shaped ext4
+checks, checksummed EWF section chains, and hostile XFS geometry multiplication
+overflow plus source-bounded allocation-group walks. An OS-shaped ext4
 fixture now clears the live inode's size and extent tree: journal-enabled
 recovery restores the historical size and exact bytes, while journal-disabled
 and legacy metadata-only cases skip without creating verified empty outputs or
