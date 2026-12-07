@@ -2,11 +2,11 @@
 
 This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.
 
-## Current local audit run (2026-12-06)
+## Current local audit run (2026-12-07)
 
 On Windows 11 x86_64, the updated working tree passed `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
-`cargo test --workspace --all-targets --locked` with **516 tests**: 427 core,
+`cargo test --workspace --all-targets --locked` with **518 tests**: 429 core,
 25 CLI unit, 18 CLI contract, 3 MCP stdio, 18 GUI, 6 testkit, and 19 benchmark.
 `npm run check` completed with zero errors/warnings and `npm run build` produced
 the production frontend. `npm audit --audit-level=low` reported zero known
@@ -45,7 +45,8 @@ subsequently passed on Linux, macOS, Windows, and Linux MSRV 1.95, including
 both bounded fuzz targets, coverage, documentation, and release CLI builds.
 Follow-up regressions cover forced small-volume FAT32 layouts, CorelDRAW RIFF
 validation, SGI verbatim/RLE geometry and scanlines, sustained M2TS packet/PID
-checks, and hostile XFS geometry multiplication overflow. An OS-shaped ext4
+checks, checksummed EWF section chains, and hostile XFS geometry multiplication
+overflow plus source-bounded allocation-group walks. An OS-shaped ext4
 fixture now clears the live inode's size and extent tree: journal-enabled
 recovery restores the historical size and exact bytes, while journal-disabled
 and legacy metadata-only cases skip without creating verified empty outputs or

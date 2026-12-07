@@ -7157,11 +7157,71 @@ fn validate_pfb(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 // ===== Disk image / forensic validators =====
 
 fn validate_e01(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let h = read_bounded(src, start, 3, limit)?;
-    if h != b"EVF" {
+    // EWF-E01/S01: full file signature followed by checksummed 76-byte section
+    // descriptors. Walk to the terminal descriptor instead of accepting "EVF"
+    // text or returning an arbitrary 512-byte fragment as a complete image.
+    const HEADER: u64 = 13;
+    const DESCRIPTOR: u64 = 76;
+    const MAX_SECTIONS: usize = 4096;
+    let header = read_bounded(src, start, HEADER, limit)?;
+    if header[0..8] != *b"EVF\x09\x0D\x0A\xFF\x00" {
         return None;
     }
-    Some(Validated::new(512, 90).note("EnCase E01 evidence file header validated"))
+    let segment = u16_le(&header, 9)?;
+    if segment == 0 || segment as usize > 20_000 {
+        return None;
+    }
+    let available = limit.checked_sub(start)?;
+    let mut offset = HEADER;
+    for _ in 0..MAX_SECTIONS {
+        let data_start = offset.checked_add(DESCRIPTOR)?;
+        if data_start > available || data_start > MAX_E01 {
+            return None;
+        }
+        let descriptor_start = start.checked_add(offset)?;
+        let descriptor = read_bounded(src, descriptor_start, DESCRIPTOR, limit)?;
+        let type_bytes = &descriptor[0..16];
+        let type_len = type_bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(type_bytes.len());
+        if type_len == 0
+            || !type_bytes[..type_len]
+                .iter()
+                .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+            || type_bytes[type_len..].iter().any(|byte| *byte != 0)
+        {
+            return None;
+        }
+        if u32_le(&descriptor, 72)? != crate::ewf::adler32(&descriptor[0..72]) {
+            return None;
+        }
+        let next = u64_le(&descriptor, 16)?;
+        let size = u64_le(&descriptor, 24)?;
+        if size > 0 && size < DESCRIPTOR {
+            return None;
+        }
+        let section_end = if size >= DESCRIPTOR {
+            data_start.checked_add(size - DESCRIPTOR)?
+        } else {
+            data_start
+        };
+        if section_end > available || (next >= data_start && section_end > next) {
+            return None;
+        }
+        let kind = std::str::from_utf8(&type_bytes[..type_len]).ok()?;
+        if kind == "done" {
+            return Some(
+                Validated::new(section_end, 94)
+                    .note("EWF signature and checksummed section chain validated"),
+            );
+        }
+        if next <= offset || next > available || next > MAX_E01 {
+            return None;
+        }
+        offset = next;
+    }
+    None
 }
 
 fn validate_vfd(_src: &dyn ReadOnlySource, _start: u64, _limit: u64) -> Option<Validated> {
@@ -11431,6 +11491,35 @@ mod tests {
         rle16.extend_from_slice(&[0, 0x82, 1, 2, 3, 4, 0, 0]);
         let src = crate::source::BufferSource::new(rle16.clone());
         assert!(validate_sgi(&src, 0, rle16.len() as u64).is_some());
+    }
+
+    #[test]
+    fn e01_requires_a_checksum_valid_section_chain() {
+        fn descriptor(kind: &str, next: u64) -> [u8; 76] {
+            let mut bytes = [0u8; 76];
+            bytes[..kind.len()].copy_from_slice(kind.as_bytes());
+            bytes[16..24].copy_from_slice(&next.to_le_bytes());
+            bytes[24..32].copy_from_slice(&76u64.to_le_bytes());
+            let checksum = crate::ewf::adler32(&bytes[..72]);
+            bytes[72..76].copy_from_slice(&checksum.to_le_bytes());
+            bytes
+        }
+
+        let mut image = b"EVF\x09\x0D\x0A\xFF\x00\x01\x01\x00\x00\x00".to_vec();
+        image.extend_from_slice(&descriptor("volume", 89));
+        image.extend_from_slice(&descriptor("done", 0));
+        let src = crate::source::BufferSource::new(image.clone());
+        let valid = validate_e01(&src, 0, image.len() as u64).expect("valid EWF chain");
+        assert_eq!(valid.length, image.len() as u64);
+
+        let mut bad_checksum = image.clone();
+        bad_checksum[13 + 72] ^= 1;
+        let src = crate::source::BufferSource::new(bad_checksum);
+        assert!(validate_e01(&src, 0, image.len() as u64).is_none());
+        let src = crate::source::BufferSource::new(image[..89].to_vec());
+        assert!(validate_e01(&src, 0, 89).is_none());
+        let src = crate::source::BufferSource::new(b"EVF unrelated text".to_vec());
+        assert!(validate_e01(&src, 0, 18).is_none());
     }
 
     #[test]

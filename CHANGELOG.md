@@ -178,8 +178,9 @@ Notable changes to Relift are recorded here.
 - Platform and lab reliability: Linux session directory synchronization now
   reopens the pinned capability directory through `/proc/self/fd` instead of
   calling `fsync` on an `O_PATH` descriptor; macOS raw-device identity uses the
-  platform `dev_t`; CI fuzzing explicitly selects nightly and coverage installation
-  no longer depends on a removed action. The OS-created lab now uses consistent
+  platform `dev_t`; CI fuzzing explicitly selects nightly, applies per-input
+  timeouts, and uploads failure artifacts with optional seed replay; coverage
+  installation no longer depends on a removed action. The OS-created lab now uses consistent
   corpus paths, a 4096-byte exFAT cluster size, and TSK's `-V` version flag.
   Fragmentation is now verified from non-contiguous payload bytes rather than
   `filefrag`, and fragmented setup writes a small first extent before a large
@@ -190,8 +191,9 @@ Notable changes to Relift are recorded here.
   from BPB structure, CDR carving requires a valid CorelDRAW RIFF form and
   declared length, SGI carving checks complete geometry plus verbatim or
   per-scanline RLE payloads instead of its two-byte magic alone, M2TS requires
-  eight packet headers with valid flags and distinct PIDs, and XFS geometry uses
-  checked multiplication. PhotoRec is
+  eight packet headers with valid flags and distinct PIDs, and E01 requires a
+  full EWF signature and Adler-checked section chain. XFS geometry uses checked
+  multiplication and source-bounded allocation-group/block walks. PhotoRec is
   invoked with one canonical scripted command string. Deleted ext inodes whose
   size and extent tree were cleared now restore both from a usable jbd2 copy;
   without that evidence they are skipped as metadata-only instead of producing

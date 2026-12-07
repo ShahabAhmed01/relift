@@ -1,6 +1,6 @@
 # Build and verification status
 
-**Last local verification:** 2026-12-06, Windows 11 x86_64
+**Last local verification:** 2026-12-07, Windows 11 x86_64
 **Toolchains:** Rust 1.100.0 stable MSVC (MSRV 1.95), Node.js 26.13.0
 
 ## Current local checks
@@ -8,7 +8,7 @@
 | Check | Result |
 |---|---|
 | Rust formatting | PASS: `cargo fmt --all -- --check` |
-| Workspace tests | PASS: 516 tests, `cargo test --workspace --all-targets --locked` |
+| Workspace tests | PASS: 518 tests, `cargo test --workspace --all-targets --locked` |
 | Rust lints | PASS: `cargo clippy --workspace --all-targets --locked -- -D warnings` |
 | Rust documentation | PASS: `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locked` |
 | Optimized workspace build | PASS: `cargo build --release --workspace --locked` |

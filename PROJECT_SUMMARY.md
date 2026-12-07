@@ -30,7 +30,7 @@ implemented.
 
 ## Verification
 
-The Rust workspace test suite passes (516 tests on 2026-12-06); the full workspace suite, Clippy and rustdoc with warnings denied, optimized release build, Svelte and TypeScript checks, and frontend production build passed on 2026-12-06. A Windows x64 Tauri MSI/NSIS bundle was previously built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 329 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
+The Rust workspace test suite passes (518 tests on 2026-12-07); the full workspace suite, Clippy and rustdoc with warnings denied, optimized release build, Svelte and TypeScript checks, and frontend production build passed on 2026-12-06. A Windows x64 Tauri MSI/NSIS bundle was previously built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 329 format identifiers, including marker-only entries; see docs/src/formats.md for validator coverage details.
 
 All recovery accuracy evidence is synthetic. No physical drive or representative real-media corpus has been validated. Open release gates are listed in docs/GAP_REPORT.md.
 

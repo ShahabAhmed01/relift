@@ -393,9 +393,37 @@ pub fn scan(
     let agblocks = sb.agblocks as u64;
 
     let mut ctx = XfsContext::new(sb.clone(), volume.offset);
+    if agcount == 0 {
+        return Ok(ctx.finish_summary());
+    }
+    if blocksize == 0 || agblocks == 0 {
+        let mut summary = ctx.finish_summary();
+        summary
+            .warnings
+            .push("invalid XFS geometry: block size and AG blocks must be nonzero".into());
+        return Ok(summary);
+    }
+    if blocksize > volume.length {
+        let mut summary = ctx.finish_summary();
+        summary
+            .warnings
+            .push("invalid XFS geometry: block size exceeds the source".into());
+        return Ok(summary);
+    }
+    let Some(ag_span) = agblocks.checked_mul(blocksize) else {
+        let mut summary = ctx.finish_summary();
+        summary
+            .warnings
+            .push("invalid XFS geometry: allocation-group span overflow".into());
+        return Ok(summary);
+    };
+    // Never iterate attacker-declared counts beyond groups and blocks that can
+    // physically exist in this source. The bounds checks inside the loops are
+    // still required; these caps make reaching them a constant-time operation.
+    let scan_agcount = agcount.min(volume.length.div_ceil(ag_span));
 
     // Walk every AG, decode inode cores, and collect directory entries.
-    for agno in 0..agcount {
+    for agno in 0..scan_agcount {
         if options.is_cancelled() {
             return Ok(ctx.finish_summary());
         }
@@ -419,7 +447,7 @@ pub fn scan(
         // Scan the AG block-by-block for inode cores. XFS inodes are packed
         // into inode clusters; we scan each 512-byte sub-block for a plausible
         // inode core (non-zero mode, plausible nlink).
-        let blocks_in_ag = agblocks;
+        let blocks_in_ag = agblocks.min(volume.length.saturating_sub(ag_start).div_ceil(blocksize));
         for blk in 0..blocks_in_ag {
             if options.is_cancelled() {
                 return Ok(ctx.finish_summary());
@@ -940,6 +968,27 @@ mod tests {
         let ctx = XfsContext::new(sb, 0);
         assert!(ctx.ag_offset(2).is_none());
         assert!(ctx.read_inode(&src, &vol, 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn xfs_scan_caps_hostile_geometry_to_source_length() {
+        let cases: [(u32, u32, u32); 2] = [
+            (0xFC4E_2BA9, 0xB4B4_B4B4, 0xB4B4_B4B4),
+            (512, u32::MAX, u32::MAX),
+        ];
+        for (blocksize, agblocks, agcount) in cases {
+            let mut bytes = vec![0u8; 512];
+            bytes[0..4].copy_from_slice(b"XFSB");
+            bytes[4..8].copy_from_slice(&blocksize.to_be_bytes());
+            bytes[84..88].copy_from_slice(&agblocks.to_be_bytes());
+            bytes[88..92].copy_from_slice(&agcount.to_be_bytes());
+            let src = crate::source::BufferSource::new(bytes);
+            let volume = VolumeRef::new(0, src.len());
+            let options = FsScanOptions::default();
+            let mut sink = crate::fs::VecSink::default();
+            let summary = scan(&src, &volume, &options, &mut sink).unwrap();
+            assert_eq!(summary.kind, Some(FsKind::Xfs));
+        }
     }
 
     #[test]
