@@ -221,6 +221,17 @@ variant lacks its own end-to-end scan → recover → SHA-256 fixture.</li>
 <li><strong>macOS:</strong> <code>open(..., O_RDONLY)</code>; destination checks fail closed.</li>
 </ul>
 <p>There is no io_uring, <code>O_DIRECT</code>, or OS-specific direct-I/O path.</p>
+<h2 id="damaged-media-and-raw-access-safety"><a class="header" href="#damaged-media-and-raw-access-safety">Damaged-media and raw-access safety</a></h2>
+<div class="table-wrapper"><table><thead><tr><th>Capability</th><th>Status</th><th>Evidence / boundary</th></tr></thead><tbody>
+<tr><td>Metadata-only device enumeration</td><td>✓</td><td>Default listing does not open or fingerprint raw devices; unprobed access is not reported as readable</td></tr>
+<tr><td>Default local doctor</td><td>✓</td><td>Raw check is explicitly not run; exact-path raw checks require <code>allow_raw_device</code></td></tr>
+<tr><td>ddrescue-map enforcement on recovery reads</td><td>✓</td><td>Strict full-source map validation and source-adapter tests prove bad/unfinished ranges are not read; raw actual-size and identity-sample preflight runs before fingerprint content</td></tr>
+<tr><td>Candidate map coverage</td><td>✓</td><td>Good/bad/untried bytes account for logical size, overlap, sparse holes, compressed stored segments, resident/extracted data, and unused slack</td></tr>
+<tr><td>Partial map recovery</td><td>Opt-in</td><td><code>--allow-map-partial</code> zero-fills missing ranges; output is partial and <code>verified=false</code></td></tr>
+<tr><td>GUI mapfile selection</td><td>Not implemented</td><td>CLI and MCP support mapfiles; GUI selection is future work</td></tr>
+<tr><td>Physical failing-drive validation</td><td>Not performed</td><td>Tests use synthetic sources and injected bad ranges, not physical media</td></tr>
+</tbody></table>
+</div>
 <h2 id="image-format-support"><a class="header" href="#image-format-support">Image format support</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Format</th><th>Read</th><th>Write</th><th>Notes</th></tr></thead><tbody>
 <tr><td>Raw image (<code>.img</code>, <code>.dd</code>, <code>.001</code>, any block file)</td><td>✓</td><td>✓</td><td>Imaging writes a raw image plus SHA-256 manifest</td></tr>

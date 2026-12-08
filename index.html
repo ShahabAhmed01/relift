@@ -174,7 +174,7 @@
                         <h1 id="relift-documentation"><a class="header" href="#relift-documentation">Relift Documentation</a></h1>
 <p>Welcome to the Relift documentation. Relift is a free, open-source, read-only deleted-file recovery tool for disk images and drives.</p>
 <blockquote>
-<p><strong>Preview status.</strong> Validation is limited to deterministic synthetic fixtures. No physical drive or representative recovery corpus has been validated. Release binaries are unsigned. See <a href="VERIFICATION.html">Verification</a> for the current evidence boundary.</p>
+<p><strong>Validation boundary.</strong> Evidence includes deterministic fixtures, a 12-case OS-created loopback matrix, and one project-run Quick scan of a third-party RELIC NTFS image (198/270 intact deleted files exact). No physical drive or representative public-corpus study has been validated. Release binaries are unsigned. See <a href="VERIFICATION.html">Verification</a> for the current evidence boundary.</p>
 </blockquote>
 <h2 id="what-relift-does"><a class="header" href="#what-relift-does">What Relift Does</a></h2>
 <p>Relift scans disk images and raw devices without writing to them, records what it finds in a session directory, and recovers validated byte ranges only to a separate destination. Unsupported filesystems and unvalidated carves are reported, never silently presented as recovered.</p>
@@ -182,8 +182,10 @@
 <ul>
 <li><strong>Read-only by construction</strong> – <code>ReadOnlySource</code> exposes no write method; the engine cannot modify the source device</li>
 <li><strong>Byte-for-byte recovery</strong> verified against synthetic fixtures with SHA-256</li>
-<li><strong>Filesystem metadata recovery</strong> – FAT12/16/32, exFAT, NTFS, ext2/3/4 and HFS+ catalog slack (fixture-validated); APFS, Btrfs and XFS parsers are implemented but experimental</li>
+<li><strong>Filesystem metadata recovery</strong> – FAT32, exFAT, NTFS, and ext4 are fixture-validated; FAT12/16 and ext2/3 are shared-parser variants pending separate fixtures. HFS+, APFS, Btrfs, XFS, and other secondary parsers are quarantined from normal scans</li>
 <li><strong>Signature carving</strong> – 329 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in <a href="formats.html">Supported Formats</a>)</li>
+<li><strong>Map-aware damaged-media recovery</strong> – ddrescue good/bad/untried coverage is enforced on every source read; optional zero-filled partial output is never marked verified</li>
+<li><strong>Consent-gated raw access</strong> – enumeration and default doctor do not open physical devices; exact-path raw operations require confirmation</li>
 <li><strong>Session-based workflow</strong> – scan → session → recover → report, with checkpoint resume</li>
 <li><strong>Cross-platform</strong> – Windows, macOS, and Linux</li>
 <li><strong>No telemetry</strong> – fully offline by default</li>

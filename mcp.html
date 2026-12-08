@@ -195,13 +195,13 @@ requested version falls back to the newest supported one.</p>
 <h2 id="tools"><a class="header" href="#tools">Tools</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Tool</th><th>Arguments</th><th>Purpose</th></tr></thead><tbody>
 <tr><td><code>relift_capabilities</code></td><td>none</td><td>Version, filesystems, carve-format count, safety policy, limitations</td></tr>
-<tr><td><code>relift_devices</code></td><td>none</td><td>Enumerate volumes and readable disks</td></tr>
-<tr><td><code>relift_doctor</code></td><td>none</td><td>Hashing, carving, storage, and raw-access self-tests</td></tr>
+<tr><td><code>relift_devices</code></td><td>optional <code>source</code>, <code>allow_raw_device</code></td><td>Metadata-only enumeration by default; exact-path raw probe only with confirmation</td></tr>
+<tr><td><code>relift_doctor</code></td><td>optional <code>raw_device</code>, <code>allow_raw_device</code></td><td>Local self-tests without physical access by default; opt-in exact-path raw read</td></tr>
 <tr><td><code>relift_formats</code></td><td>none</td><td>Every registered carve format</td></tr>
 <tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>allow_raw_device</code></td><td>Read-only scan into a session</td></tr>
 <tr><td><code>relift_list</code></td><td><code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code></td><td>Filter and page candidates</td></tr>
 <tr><td><code>relift_session_info</code></td><td><code>session</code></td><td>Session header and candidate count</td></tr>
-<tr><td><code>relift_recover</code></td><td><code>session</code>, <code>dest</code>, <code>source</code>, <code>dry_run</code>, <code>confirm</code>, <code>verify</code>, <code>ids</code>, <code>min_confidence</code>, <code>filter</code>, <code>allow_raw_device</code></td><td>Plan or perform recovery</td></tr>
+<tr><td><code>relift_recover</code></td><td><code>session</code>, <code>dest</code>, <code>source</code>, <code>dry_run</code>, <code>confirm</code>, <code>verify</code>, <code>ids</code>, <code>min_confidence</code>, <code>filter</code>, <code>mapfile</code>, <code>allow_map_partial</code>, <code>allow_raw_device</code></td><td>Plan or perform recovery, optionally enforcing ddrescue map coverage</td></tr>
 <tr><td><code>relift_image</code></td><td><code>source</code>, <code>dest</code>, <code>verify</code>, <code>retries</code>, <code>retry_passes</code>, <code>mapfile</code>, <code>allow_raw_device</code>, <code>confirm</code></td><td>Create a verified image</td></tr>
 <tr><td><code>relift_partitions</code></td><td><code>source</code>, <code>allow_raw_device</code></td><td>Read MBR/GPT/APM and probe filesystems</td></tr>
 </tbody></table>
@@ -216,9 +216,10 @@ agents:</p>
 source.</li>
 <li><strong>Raw devices are gated.</strong> <code>relift_scan</code>, <code>relift_recover</code>, <code>relift_image</code>,
 and <code>relift_partitions</code> reject a raw-device source unless
-<code>allow_raw_device: true</code> is supplied. Set it only after the human confirms
-the exact device path, that it is the intended evidence device, and that it
-is not mounted.</li>
+<code>allow_raw_device: true</code> is supplied. <code>relift_devices</code> is metadata-only
+unless an exact <code>source</code> and the flag are supplied; <code>relift_doctor</code> performs
+no raw access unless an exact <code>raw_device</code> and the flag are supplied. Set the
+flag only after the human confirms the intended evidence path and mount state.</li>
 <li><strong>Recovery is a dry run by default.</strong> <code>relift_recover</code> defaults to
 <code>dry_run: true</code>. Writing requires both <code>dry_run: false</code> and
 <code>confirm: true</code>, which should only follow human approval of the destination
@@ -227,6 +228,12 @@ and file selection.</li>
 <code>confirm: true</code> for a raw-device source.</li>
 <li><strong>Destination separation is still enforced by <code>relift-core</code>.</strong> A destination
 on the source's physical volume is refused even if every MCP flag is set.</li>
+<li><strong>Recovery maps are enforced.</strong> <code>relift_recover</code> accepts a <code>mapfile</code> for the
+exact opened source. Bad/unfinished ranges are never read. Affected files are
+skipped unless <code>allow_map_partial: true</code>; that mode writes zero-filled gaps,
+returns <code>partial</code>, and leaves <code>verified=false</code>. Raw identity samples and
+actual device size are checked before fingerprint reads. Review
+<code>source_coverage</code> and <code>map_incomplete</code> in the result.</li>
 </ol>
 <h2 id="typical-agent-flow"><a class="header" href="#typical-agent-flow">Typical agent flow</a></h2>
 <ol>

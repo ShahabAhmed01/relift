@@ -176,10 +176,12 @@
 <code>relift-core</code> library through Tauri commands. The GUI is a subset of the CLI;
 see <a href="CLI.html"><code>CLI.md</code></a> for imaging, shell completions, and other commands.</p>
 <h2 id="choose-a-source"><a class="header" href="#choose-a-source">Choose a source</a></h2>
-<p>The first screen lists devices visible to the operating system and lets the
-user select a raw image file. It shows the device path, type, size, filesystem
-label when available, accessibility status, and any OS-provided note. It does
-not inspect SMART health or reliably determine SSD TRIM status. Raw images and
+<p>The first screen lists device metadata visible to the operating system and lets
+the user select a raw image file or enter an exact raw device path. Enumeration
+does not open or fingerprint raw disks; entries are labeled <strong>Not probed</strong> until
+an operation explicitly confirms and opens that path. The view shows path, type,
+size/filesystem label when available, probe state, and any OS-provided note. It
+does not inspect SMART health or reliably determine SSD TRIM status. Raw images and
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are read experimentally. VMDK, AFF4,
 DMG/UDIF, Parallels, Ex01, and L01 must be converted to raw first; the normal
 opener rejects quarantined formats.</p>
@@ -238,8 +240,15 @@ selection snapshot shown in that plan. Backend IPC requests also default to dry
 run and require a separate <code>confirm=true</code> for writes. Raw-device consent is
 checked before the source is opened or fingerprinted. The shared recovery engine
 validates the destination and verifies output hashes by default. The GUI shows
-recovered, partial, failed, and byte counts when the operation finishes.
-Recovery destination safety is still subject to the platform limits in
+recovered, partial, failed, and byte counts when the operation finishes.</p>
+<p>For damaged media, the plan step accepts an optional ddrescue-compatible
+mapfile. When one is selected, every read is limited to rescued ranges, files
+touching bad or unfinished ranges are skipped by default, and the plan and
+result report map-incomplete candidates. An explicit checkbox enables
+zero-filled partial output; those files are always reported as partial and
+never verified. The backend uses the same geometry-aware opener as the CLI, so
+raw-device identity samples are preflighted before fingerprint content is read.</p>
+<p>Recovery destination safety is still subject to the platform limits in
 <a href="support-matrix.html"><code>support-matrix.md</code></a>.</p>
 <p>The results screen also exports the streamed session as JSON, CSV, HTML, or
 DFXML. Reports are new files on a validated separate volume; existing files are
@@ -250,11 +259,15 @@ selection IDs, so the original filter rules are not presumed to be stable.</p>
 <h2 id="current-exclusions"><a class="header" href="#current-exclusions">Current exclusions</a></h2>
 <ul>
 <li>No imaging workflow in the GUI; use <code>relift image</code> from the CLI.</li>
+<li>No graphical map-coverage view; the recovery plan and result report
+map-incomplete counts. Inspect the ddrescue mapfile directly for per-range
+details.</li>
 <li>No folder-tree view.</li>
 <li>No live pause control for a running scan; checkpoint resume is available after
 cancellation, failure, or a crash.</li>
 <li>No device-health, SMART, or TRIM diagnosis.</li>
-<li>The older screenshots in <code>docs/assets/screenshots/</code> remain unverified and are not product evidence. A separate real-app capture set is recorded in <a href="../GUI_CAPTURE.html">GUI_CAPTURE.md</a> and <a href="../assets/demo/verified-2026-11-28/PROVENANCE.html">its provenance</a>. Those captures use generated synthetic data; they do not establish recovery accuracy on real media.</li>
+<li>The older screenshots in <code>docs/assets/screenshots/</code> remain unverified and are not product evidence. A separate real-app capture set is recorded in <a href="../GUI_CAPTURE.html">GUI_CAPTURE.md</a> and <a href="../assets/demo/verified-2026-11-28/PROVENANCE.html">its provenance</a>. Those captures use generated synthetic data; they do not establish recovery
+accuracy on real media.</li>
 </ul>
 <p>The GUI is built in the release workflow, but platform runtime behavior,
 accessibility, cold-start time, and large-result performance have not been

@@ -210,9 +210,16 @@ min_confidence = &quot;likely&quot;
 </code></pre>
 <h2 id="commands"><a class="header" href="#commands">Commands</a></h2>
 <h3 id="relift-devices"><a class="header" href="#relift-devices"><code>relift devices</code></a></h3>
-<p>List physical disks and partitions exposed by the operating system.</p>
+<p>List volume and block-device metadata exposed by the operating system <strong>without
+opening or fingerprinting raw disks</strong>. Unprobed entries are labeled accordingly;
+<code>accessible</code> is not inferred from a device name. An exact raw device can be
+probed read-only only after explicit confirmation:</p>
 <pre><code>relift devices [--json]
+relift devices --source /dev/sdX --allow-raw-device --json
+# Windows example: relift devices --source '\\.\PhysicalDrive1' --allow-raw-device
 </code></pre>
+<p>The GUI likewise leaves raw entries unprobed and accepts an exact raw path. It
+does not open that path until the user confirms the subsequent operation.</p>
 <h3 id="relift-scan"><a class="header" href="#relift-scan"><code>relift scan</code></a></h3>
 <p>Probe filesystems and write deleted-file candidates to a session directory.</p>
 <p>Keep the session directory off the evidence storage. Raw-device scans enforce
@@ -342,7 +349,9 @@ image volume and fails closed if it cannot identify either volume.</p>
 <tr><td><code>--min-confidence &lt;LABEL&gt;</code></td><td>Skip candidates below this confidence (<code>verified</code>, <code>likely</code>, <code>partial</code>, <code>unverified</code>)</td></tr>
 <tr><td><code>--id &lt;N&gt;</code></td><td>Recover only these candidate IDs (repeatable)</td></tr>
 <tr><td><code>--selection-file &lt;FILE&gt;</code></td><td>Recover IDs from <code>list --selection-out</code>; revalidates session ID, source identity, and every candidate's metadata. Conflicts with <code>--id</code></td></tr>
-<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+<tr><td><code>--mapfile &lt;FILE&gt;</code></td><td>Enforce a ddrescue map for this exact source. Bad and untried/unfinished ranges are never read; affected candidates are skipped by default</td></tr>
+<tr><td><code>--allow-map-partial</code></td><td>With <code>--mapfile</code>, write rescued portions and zero-fill bad/untried gaps. Output is always <code>partial</code> and <code>verified=false</code>; requires <code>--mapfile</code></td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output, including per-file <code>source_coverage</code> and summary <code>map_incomplete</code> when a map is used</td></tr>
 </tbody></table>
 </div>
 <p><strong>Examples:</strong></p>
@@ -359,9 +368,29 @@ relift recover ./session --dest /mnt/recovery --id 123 --id 456
 relift recover ./session --dest /mnt/recovery \
   --selection-file ./photos-selection.json --dry-run
 
+# Enforce acquisition-map coverage without re-reading bad/unfinished areas
+relift recover ./session --dest /mnt/recovery --mapfile rescue.map --dry-run
+
+# Explicitly salvage partial files; missing ranges become zeroes, never verified data
+relift recover ./session --dest /mnt/recovery \
+  --mapfile rescue.map --allow-map-partial
+
 # Without post-write hash verification
 relift recover ./session --dest /mnt/recovery --no-verify
 </code></pre>
+<p>A recovery map must contain contiguous, non-overlapping runs covering exactly
+the opened source size; gaps, overlaps, and wrong-sized maps are refused.
+Coverage is calculated from the physical reads each candidate actually needs:
+cluster slack beyond its logical size, sparse zero holes, resident data, and
+previously extracted members are not invented as source reads. Non-rescued
+ranges are blocked in the read-only source adapter, not merely displayed as a
+warning. For a raw source, Relift opens the handle only for actual geometry,
+rejects a map/source size mismatch, and preflights every identity-sample range
+before fingerprint content is read. If a sample is non-rescued, use the rescued
+image; fingerprint verification is never bypassed. Skipped or zero-filled
+map-incomplete selections produce partial exit status (5). A destination
+read-back hash in partial mode proves only the integrity of the zero-filled copy,
+never the missing original bytes.</p>
 <h3 id="relift-image"><a class="header" href="#relift-image"><code>relift image</code></a></h3>
 <p>Copy a source to a new image file and write a SHA-256 manifest. Existing files
 are never overwritten.</p>
@@ -443,9 +472,14 @@ ddrescue --domain-mapfile=photos.map /dev/sdX /mnt/recovery/partial.img /mnt/rec
 An existing ddrescue destination is refused unless its resume mapfile is
 explicitly supplied. Nonzero engine exits are failures.</p>
 <h3 id="relift-doctor"><a class="header" href="#relift-doctor"><code>relift doctor</code></a></h3>
-<p>Run self-tests for hashing, carving, storage and raw access.</p>
+<p>Run self-tests for hashing, carving, and temporary storage. By default the raw
+check is reported as <strong>not run</strong> and no physical device is opened or
+fingerprinted. Raw access requires an exact path and separate confirmation:</p>
 <pre><code>relift doctor [--json]
+relift doctor --raw-device /dev/sdX --allow-raw-device --json
 </code></pre>
+<p>The same rule applies to MCP <code>relift_doctor</code>: an omitted <code>raw_device</code> performs
+no physical access; supplying one requires <code>allow_raw_device: true</code>.</p>
 <h3 id="relift-formats"><a class="header" href="#relift-formats"><code>relift formats</code></a></h3>
 <p>List the registered carve formats and their count. A registered identifier is
 not a guarantee of emission: marker-only entries never emit, and every emitted
