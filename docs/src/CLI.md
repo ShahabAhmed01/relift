@@ -46,11 +46,19 @@ min_confidence = "likely"
 
 ### `relift devices`
 
-List physical disks and partitions exposed by the operating system.
+List volume and block-device metadata exposed by the operating system **without
+opening or fingerprinting raw disks**. Unprobed entries are labeled accordingly;
+`accessible` is not inferred from a device name. An exact raw device can be
+probed read-only only after explicit confirmation:
 
 ```
 relift devices [--json]
+relift devices --source /dev/sdX --allow-raw-device --json
+# Windows example: relift devices --source '\\.\PhysicalDrive1' --allow-raw-device
 ```
+
+The GUI likewise leaves raw entries unprobed and accepts an exact raw path. It
+does not open that path until the user confirms the subsequent operation.
 
 ### `relift scan`
 
@@ -206,7 +214,9 @@ relift recover <SESSION> --dest <DIR> [OPTIONS]
 | `--min-confidence <LABEL>` | Skip candidates below this confidence (`verified`, `likely`, `partial`, `unverified`) |
 | `--id <N>` | Recover only these candidate IDs (repeatable) |
 | `--selection-file <FILE>` | Recover IDs from `list --selection-out`; revalidates session ID, source identity, and every candidate's metadata. Conflicts with `--id` |
-| `--json` | Machine-readable JSON output |
+| `--mapfile <FILE>` | Enforce a ddrescue map for this exact source. Bad and untried/unfinished ranges are never read; affected candidates are skipped by default |
+| `--allow-map-partial` | With `--mapfile`, write rescued portions and zero-fill bad/untried gaps. Output is always `partial` and `verified=false`; requires `--mapfile` |
+| `--json` | Machine-readable JSON output, including per-file `source_coverage` and summary `map_incomplete` when a map is used |
 
 **Examples:**
 
@@ -224,9 +234,30 @@ relift recover ./session --dest /mnt/recovery --id 123 --id 456
 relift recover ./session --dest /mnt/recovery \
   --selection-file ./photos-selection.json --dry-run
 
+# Enforce acquisition-map coverage without re-reading bad/unfinished areas
+relift recover ./session --dest /mnt/recovery --mapfile rescue.map --dry-run
+
+# Explicitly salvage partial files; missing ranges become zeroes, never verified data
+relift recover ./session --dest /mnt/recovery \
+  --mapfile rescue.map --allow-map-partial
+
 # Without post-write hash verification
 relift recover ./session --dest /mnt/recovery --no-verify
 ```
+
+A recovery map must contain contiguous, non-overlapping runs covering exactly
+the opened source size; gaps, overlaps, and wrong-sized maps are refused.
+Coverage is calculated from the physical reads each candidate actually needs:
+cluster slack beyond its logical size, sparse zero holes, resident data, and
+previously extracted members are not invented as source reads. Non-rescued
+ranges are blocked in the read-only source adapter, not merely displayed as a
+warning. For a raw source, Relift opens the handle only for actual geometry,
+rejects a map/source size mismatch, and preflights every identity-sample range
+before fingerprint content is read. If a sample is non-rescued, use the rescued
+image; fingerprint verification is never bypassed. Skipped or zero-filled
+map-incomplete selections produce partial exit status (5). A destination
+read-back hash in partial mode proves only the integrity of the zero-filled copy,
+never the missing original bytes.
 
 ### `relift image`
 
@@ -333,11 +364,17 @@ explicitly supplied. Nonzero engine exits are failures.
 
 ### `relift doctor`
 
-Run self-tests for hashing, carving, storage and raw access.
+Run self-tests for hashing, carving, and temporary storage. By default the raw
+check is reported as **not run** and no physical device is opened or
+fingerprinted. Raw access requires an exact path and separate confirmation:
 
 ```
 relift doctor [--json]
+relift doctor --raw-device /dev/sdX --allow-raw-device --json
 ```
+
+The same rule applies to MCP `relift_doctor`: an omitted `raw_device` performs
+no physical access; supplying one requires `allow_raw_device: true`.
 
 ### `relift formats`
 

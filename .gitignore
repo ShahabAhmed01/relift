@@ -40,3 +40,4 @@ mingw.7z
 
 # mdBook build output
 /book/
+/*.html

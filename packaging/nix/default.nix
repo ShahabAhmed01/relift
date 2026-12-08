@@ -1,36 +1,31 @@
-{ stdenv, fetchFromGitHub, cargo, rustc, openssl, libiconv, cmake, pkg-config }:
+{ lib, rustPlatform }:
 
-stdenv.mkDerivation rec {
-  pname = "relift"
-  version = "1.0.0"
+rustPlatform.buildRustPackage {
+  pname = "relift";
+  version = "1.0.0";
 
-  src = fetchFromGitHub {
-    owner = "ShahabAhmed01";
-    repo = "relift";
-    rev = "v${version}";
-    sha256 = "PLACEHOLDER_SHA256";
+  # Evaluate from a Relift checkout, for example:
+  #   nix-build -E 'with import <nixpkgs> {}; callPackage ./packaging/nix {}'
+  #
+  # Release packaging must pin a vetted revision and verified source hash
+  # instead of using an unverified placeholder.
+  src = lib.cleanSourceWith {
+    src = ../..;
+    filter = path: _type:
+      let name = baseNameOf path;
+      in !builtins.elem name [ "target" "book" "node_modules" ".git" ];
   };
 
-  nativeBuildInputs = [ cargo rustc openssl libiconv cmake pkg-config ];
+  cargoLock.lockFile = ../../Cargo.lock;
+  cargoBuildFlags = [ "--package" "relift-cli" ];
+  cargoTestFlags = [ "--package" "relift-cli" ];
+  doCheck = true;
 
-  buildPhase = ''
-    cargo build --release --workspace -p relift-cli
-  '';
-
-  installPhase = ''
-    mkdir -p $out/bin
-    cp target/release/relift $out/bin/relift
-  '';
-
-  checkPhase = ''
-    cargo test --workspace --locked
-  '';
-
-  meta = with stdenv.lib; {
+  meta = with lib; {
     homepage = "https://github.com/ShahabAhmed01/relift";
     description = "Free, read-only deleted-file recovery tool";
     license = licenses.gpl3OrLater;
-    maintainers = [ maintainers.shahabahmed01 ];
-    platforms = platforms.linux;
+    mainProgram = "relift";
+    platforms = platforms.linux ++ platforms.darwin;
   };
 }

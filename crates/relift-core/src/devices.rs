@@ -1,12 +1,12 @@
 //! Device and volume enumeration, plus the `doctor` self-test.
 //!
-//! Enumeration is intentionally conservative. It reports what the operating
-//! system exposes and whether Relift can open it read-only; it never claims a
-//! device is recoverable when access requires privileges that are not present.
+//! Enumeration is intentionally conservative and metadata-only: it does not
+//! open or fingerprint raw devices. `access_probed` distinguishes an established
+//! read-only open from an unprobed name; no entry implies recoverability.
 
 use serde::Serialize;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::source::{RawDeviceSource, ReadOnlySource};
 use crate::VERSION;
 
@@ -21,6 +21,9 @@ pub struct DeviceInfo {
     pub sector_size: Option<u32>,
     pub read_only: Option<bool>,
     pub accessible: bool,
+    /// Whether an actual read-only open established `accessible`. Metadata-only
+    /// enumeration leaves this false and never fingerprints a raw device.
+    pub access_probed: bool,
     pub note: Option<String>,
 }
 
@@ -61,6 +64,42 @@ pub fn list_devices() -> DeviceList {
             .push("device enumeration is not implemented on this platform".into());
         out
     }
+}
+
+/// Probe one exact raw device after explicit operator confirmation.
+///
+/// Unlike enumeration, this opens and fingerprints the device. Keeping the
+/// consent check here as well as in frontends prevents an automation caller
+/// from accidentally turning a metadata request into physical-media access.
+pub fn probe_raw_device(path: &std::path::Path, allow_raw_device: bool) -> Result<DeviceInfo> {
+    if !allow_raw_device {
+        return Err(Error::invalid(format!(
+            "{} is a raw device; explicit allow_raw_device confirmation is required before opening or fingerprinting it",
+            path.display()
+        )));
+    }
+    if !crate::source::looks_like_device(path) {
+        return Err(Error::invalid(format!(
+            "{} is not a recognized raw-device path; open disk images without the raw-device flag",
+            path.display()
+        )));
+    }
+    let device = RawDeviceSource::open(path)?;
+    let description = device.description();
+    Ok(DeviceInfo {
+        path: path.to_string_lossy().to_string(),
+        kind: "disk".into(),
+        label: None,
+        filesystem: None,
+        size: Some(description.identity.size),
+        sector_size: Some(description.sector_size),
+        read_only: Some(true),
+        accessible: true,
+        access_probed: true,
+        note: Some(
+            "opened read-only after explicit confirmation; mounted volumes may still change".into(),
+        ),
+    })
 }
 
 #[cfg(windows)]
@@ -166,51 +205,21 @@ mod windows {
                 sector_size: None,
                 read_only: Some(flags & 0x0008_0000 != 0),
                 accessible: true,
+                access_probed: false,
                 note: Some(kind_note.into()),
             });
         }
 
-        let mut permission_denied = false;
-        for n in 0..=15u32 {
-            let path = format!(r"\\.\PhysicalDrive{n}");
-            match RawDeviceSource::open(&path) {
-                Ok(dev) => {
-                    let desc = dev.description();
-                    out.devices.push(DeviceInfo {
-                        path,
-                        kind: "disk".into(),
-                        label: None,
-                        filesystem: None,
-                        size: Some(desc.identity.size),
-                        sector_size: Some(desc.sector_size),
-                        read_only: Some(true),
-                        accessible: true,
-                        note: Some(
-                            "opened with GENERIC_READ only; mounted volumes may still change"
-                                .into(),
-                        ),
-                    });
-                }
-                Err(crate::error::Error::Io { source, .. })
-                    if source.kind() == std::io::ErrorKind::PermissionDenied =>
-                {
-                    permission_denied = true;
-                    break;
-                }
-                Err(_) => {}
-            }
-        }
-        if permission_denied {
-            out.warnings.push(
-                "Raw physical disks could not be enumerated because this process is not \
-                 elevated. Drive letters are still listed. Run an elevated shell to see \
-                 \\\\.\\PhysicalDriveN entries."
-                    .into(),
-            );
-        }
         out.warnings.push(
-            "Enumeration is advisory. Relift opens sources read-only; imaging a device before \
-             recovery is still safer than scanning a mounted volume."
+            "PhysicalDrive paths are not opened or fingerprinted during enumeration. Enter an \
+             exact raw path and explicitly confirm it before a scan, or use `relift devices \
+             --source <PATH> --allow-raw-device` to probe it."
+                .into(),
+        );
+        out.warnings.push(
+            "Enumeration is metadata-only and advisory. Relift opens sources read-only only after \
+             raw-device confirmation; imaging a device before recovery is still safer than \
+             scanning a mounted volume."
                 .into(),
         );
         out
@@ -252,7 +261,8 @@ mod linux {
                     sector_size: None,
                     read_only: Some(ro),
                     accessible: true,
-                    note: Some(format!("mounted at {mount}")),
+                    access_probed: false,
+                    note: Some(format!("mounted at {mount}; raw access not probed")),
                 });
             }
         } else {
@@ -284,14 +294,16 @@ mod linux {
                     size,
                     sector_size: Some(512),
                     read_only: ro,
-                    accessible: true,
-                    note: Some("sysfs block device; open is read-only".into()),
+                    accessible: false,
+                    access_probed: false,
+                    note: Some("sysfs metadata only; raw access has not been probed".into()),
                 });
             }
         }
         out.warnings.push(
-            "Linux block devices are opened O_RDONLY. Raw access may require root; if open \
-             fails, image the device from a privileged shell and scan the image."
+            "Linux block devices are listed from mount/sysfs metadata without opening them. Raw \
+             access requires explicit confirmation and may require root; if open fails, image \
+             the device from a privileged shell and scan the image."
                 .into(),
         );
         out
@@ -318,33 +330,24 @@ mod macos {
                     continue;
                 }
                 let path = format!("/dev/{name}");
-                let (size, sector, detail) = match RawDeviceSource::open(&path) {
-                    Ok(dev) => {
-                        let d = dev.description();
-                        (
-                            Some(d.identity.size),
-                            Some(d.sector_size),
-                            "open read-only".to_string(),
-                        )
-                    }
-                    Err(e) => (None, None, format!("could not open read-only: {e}")),
-                };
                 out.devices.push(DeviceInfo {
                     path,
                     kind: "disk".into(),
                     label: None,
                     filesystem: None,
-                    size,
-                    sector_size: sector,
-                    read_only: Some(true),
-                    accessible: size.is_some(),
-                    note: Some(detail),
+                    size: None,
+                    sector_size: None,
+                    read_only: None,
+                    accessible: false,
+                    access_probed: false,
+                    note: Some("device name only; raw access has not been probed".into()),
                 });
             }
         }
         out.warnings.push(
-            "macOS raw disks usually require elevated privileges. Mounted APFS/HFS+ volumes are \
-             not enumerated here; use `diskutil list` and pass /dev/diskNsM explicitly."
+            "macOS disks are names from /dev only; none was opened. Raw disks usually require \
+             elevated privileges. Mounted APFS/HFS+ volumes are not enumerated here; use \
+             `diskutil list` and confirm /dev/diskNsM explicitly."
                 .into(),
         );
         out
@@ -376,7 +379,42 @@ pub struct DoctorReport {
     pub overall: CheckStatus,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DoctorOptions {
+    /// Exact raw device to open and read. `None` performs no physical access.
+    pub raw_device: Option<std::path::PathBuf>,
+    /// Required whenever `raw_device` is present.
+    pub allow_raw_device: bool,
+}
+
+/// Run local self-tests without opening or fingerprinting any physical device.
 pub fn doctor() -> DoctorReport {
+    build_doctor(None)
+}
+
+/// Run self-tests with an optional exact-path raw-device check.
+pub fn doctor_with_options(options: DoctorOptions) -> Result<DoctorReport> {
+    let raw_device = match options.raw_device {
+        Some(path) => {
+            if !options.allow_raw_device {
+                return Err(Error::invalid(
+                    "raw doctor access requires allow_raw_device=true and an exact device path",
+                ));
+            }
+            if !crate::source::looks_like_device(&path) {
+                return Err(Error::invalid(format!(
+                    "{} is not a recognized raw-device path",
+                    path.display()
+                )));
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    Ok(build_doctor(raw_device.as_deref()))
+}
+
+fn build_doctor(raw_device: Option<&std::path::Path>) -> DoctorReport {
     let mut checks = Vec::new();
     checks.push(Check {
         name: "build".into(),
@@ -480,7 +518,14 @@ pub fn doctor() -> DoctorReport {
         },
     });
 
-    let (raw_status, raw_detail) = raw_access_check();
+    let (raw_status, raw_detail) = match raw_device {
+        Some(path) => raw_access_check(path),
+        None => (
+            CheckStatus::Warn,
+            "not run: no physical device was opened; opt in with an exact raw path and explicit confirmation"
+                .into(),
+        ),
+    };
     checks.push(Check {
         name: "raw device access".into(),
         status: raw_status,
@@ -516,60 +561,83 @@ pub fn doctor() -> DoctorReport {
     }
 }
 
-fn raw_access_check() -> (CheckStatus, String) {
-    let candidates: &[&str] = if cfg!(windows) {
-        &[r"\\.\PhysicalDrive0"]
-    } else if cfg!(target_os = "macos") {
-        &["/dev/disk0"]
-    } else {
-        &["/dev/sda", "/dev/nvme0n1", "/dev/vda"]
-    };
-    for path in candidates {
-        match RawDeviceSource::open(path) {
-            Ok(dev) => {
-                let mut buf = [0u8; 512];
-                return match dev.read_at(0, &mut buf) {
-                    Ok(n) if n > 0 => (
-                        CheckStatus::Pass,
-                        format!(
-                            "{path} opened read-only, {} bytes, sector size {}",
-                            dev.len(),
-                            dev.sector_size()
-                        ),
-                    ),
-                    Ok(_) => (
-                        CheckStatus::Warn,
-                        format!("{path} opened but returned no data at offset 0"),
-                    ),
-                    Err(e) => (
-                        CheckStatus::Warn,
-                        format!("{path} opened but the first read failed: {e}"),
-                    ),
-                };
-            }
-            Err(crate::error::Error::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                return (
-                    CheckStatus::Warn,
+fn raw_access_check(path: &std::path::Path) -> (CheckStatus, String) {
+    let display = path.display().to_string();
+    match RawDeviceSource::open(path) {
+        Ok(dev) => {
+            let mut buf = [0u8; 512];
+            match dev.read_at(0, &mut buf) {
+                Ok(n) if n > 0 => (
+                    CheckStatus::Pass,
                     format!(
-                        "{path} requires elevation. Relift can still scan disk images without \
-                         administrator privileges."
+                        "{display} opened read-only after explicit confirmation, {} bytes, sector size {}",
+                        dev.len(),
+                        dev.sector_size()
                     ),
-                );
+                ),
+                Ok(_) => (
+                    CheckStatus::Warn,
+                    format!("{display} opened but returned no data at offset 0"),
+                ),
+                Err(e) => (
+                    CheckStatus::Warn,
+                    format!("{display} opened but the first read failed: {e}"),
+                ),
             }
-            Err(_) => {}
         }
+        Err(error) => (
+            CheckStatus::Warn,
+            format!("{display} could not be tested read-only: {error}"),
+        ),
     }
-    (
-        CheckStatus::Warn,
-        "no raw block device could be opened; this is normal without elevation or in a \
-         container. Image files work without it."
-            .into(),
-    )
 }
 
 /// Convenience used by the CLI to open a device with a focused error message.
 pub fn open_for_scan(path: &str) -> Result<Box<dyn ReadOnlySource>> {
     crate::source::open_source(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example_raw_path() -> &'static std::path::Path {
+        #[cfg(windows)]
+        {
+            std::path::Path::new(r"\\.\PhysicalDrive0")
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::path::Path::new("/dev/disk0")
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            std::path::Path::new("/dev/sda")
+        }
+    }
+
+    #[test]
+    fn raw_probe_and_doctor_require_consent_before_any_open() {
+        let error = probe_raw_device(example_raw_path(), false).unwrap_err();
+        assert!(error.to_string().contains("confirmation"));
+
+        let error = doctor_with_options(DoctorOptions {
+            raw_device: Some(example_raw_path().to_path_buf()),
+            allow_raw_device: false,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("allow_raw_device"));
+    }
+
+    #[test]
+    fn default_doctor_reports_raw_check_as_not_run() {
+        let report = doctor();
+        let raw = report
+            .checks
+            .iter()
+            .find(|check| check.name == "raw device access")
+            .unwrap();
+        assert_eq!(raw.status, CheckStatus::Warn);
+        assert!(raw.detail.contains("no physical device was opened"));
+    }
 }

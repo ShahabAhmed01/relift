@@ -1,6 +1,21 @@
 # Test Results — Relift
 
-## Latest resumable-imaging run (2026-12-08)
+## Latest full-workspace run (2026-12-09)
+
+Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64).
+The run passed **561 tests**: 460 core, 28 CLI unit, 22 CLI contract,
+3 MCP stdio, 22 GUI, 6 testkit, and 20 benchmark tests. No test failed or was
+ignored. The same tree passed formatting, workspace Clippy with warnings denied,
+Rustdoc with warnings denied, `cargo deny check`, frontend type-check/build and
+`npm audit`, release-metadata, documentation-consistency, link, encoding,
+release-target, project-structure, and workflow-pin checks. The pin guard
+confirmed all 44 remote action references use full commit SHAs. New coverage
+includes GUI mapfile selection and partial-map validation, the benchmark
+quarantine regression, and in-memory fuzz targets. No physical device was
+accessed. See the dated section in [`VERIFICATION.md`](src/VERIFICATION.md) for
+full evidence.
+
+## Earlier resumable-imaging run (2026-12-08)
 
 Command: `cargo test --workspace --lib --bins --tests --examples --locked`
 (Windows 11 x86_64). The run passed **545 tests**: 448 core, 27 CLI unit,
@@ -12,7 +27,7 @@ denied, and Rustdoc also passed. No physical device was accessed; raw-device
 power-loss behavior remains unvalidated. See the dated follow-up in
 [`VERIFICATION.md`](src/VERIFICATION.md) for the full command record.
 
-## Current safety-consolidation run (2026-12-07)
+## Earlier safety-consolidation run (2026-12-07)
 
 Command: `cargo test --workspace --lib --bins --tests --examples` (Windows 11 x86_64).
 This target set runs the complete unit/integration suites without the long-running
@@ -253,7 +268,7 @@ Covering: source opening/read-only behavior, truncated reads, FAT/exFAT/NTFS/ext
 
 ## What was NOT run
 
-- **Fuzz smoke tests:** `cargo +nightly fuzz run` requires nightly toolchain and clang/libFuzzer; not executed in this local session. CI runs bounded fuzz (5000 runs each) on Linux schedule/workflow_dispatch.
+- **Fuzz smoke tests:** `cargo +nightly fuzz run` requires nightly toolchain and clang/libFuzzer; not executed in this local session. CI runs bounded in-memory fuzz targets on Linux, defaulting to five minutes per target with a `fuzz_seconds` override.
 - **Benchmark smoke test:** `cargo bench -p relift-bench -- --test` not executed locally. CI runs on schedule/workflow_dispatch.
 - **Frontend checks:** `npm ci`, `npm run check`, `npm run build`, `npm audit` not executed locally (Node.js script execution policy restricted in this PowerShell session). CI runs these on ubuntu-latest.
 - **Tauri GUI build:** `npm run tauri build` not executed locally. Previously verified on Windows (BUILD_STATUS.md).

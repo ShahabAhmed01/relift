@@ -3,6 +3,7 @@
   import { goto } from '$app/navigation';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
+  import { open } from '@tauri-apps/plugin-dialog';
   import { 
     CheckCircle, 
     AlertTriangle, 
@@ -36,6 +37,9 @@
     bytes_written_human: string;
     bytes_planned: number;
     bytes_planned_human: string;
+    mapfile: string | null;
+    map_incomplete: number;
+    allow_map_partial: boolean;
     warnings: string[];
   }
 
@@ -53,6 +57,8 @@
   let progress = $state<RecoveryProgress>({ index: 0, total: 0, percent: 0 });
   let results: Array<{name: string; status: string; path?: string; note?: string}> = $state([]);
   let rawConfirmed = $state(false);
+  let mapfile = $state('');
+  let allowMapPartial = $state(false);
 
   // Computed
   let hasFailures = $derived(summary !== null && (summary.failed > 0 || summary.partial > 0));
@@ -92,6 +98,25 @@
     return await invoke<string>('select_directory');
   }
 
+  async function pickMapfile() {
+    const path = await open({
+      multiple: false,
+      filters: [
+        { name: 'ddrescue Mapfiles', extensions: ['map', 'txt'] },
+        { name: 'All Files', extensions: ['*'] }
+      ]
+    });
+    if (path) {
+      mapfile = Array.isArray(path) ? path[0] : path;
+      allowMapPartial = false;
+    }
+  }
+
+  function clearMapfile() {
+    mapfile = '';
+    allowMapPartial = false;
+  }
+
   async function runRecovery(dest: string, dryRunMode: boolean): Promise<RecoverySummary> {
     const session = sessionInfo();
     if (!(await ensureRawConfirmed())) {
@@ -103,7 +128,9 @@
         dest,
         verify: true,
         dry_run: dryRunMode,
-        allow_raw_device: rawConfirmed
+        allow_raw_device: rawConfirmed,
+        mapfile: mapfile.trim() || null,
+        allow_map_partial: allowMapPartial
       }
     });
   }
@@ -144,9 +171,15 @@
 
     const plan = dryRun;
     if (!plan) return;
+    const mapNote = plan.map_incomplete > 0
+      ? `\n\nWarning: ${plan.map_incomplete} file(s) touch non-rescued ranges. ` +
+        (plan.allow_map_partial
+          ? 'Missing bytes will be zero-filled; those outputs are partial and never verified.'
+          : 'Those files will be skipped.')
+      : '';
     const proceed = confirm(
       `Dry run plan: write ${plan.attempted} file(s), about ${plan.bytes_planned_human}, ` +
-      `to:\n${plan.destination}\n\nStart the real recovery now?`
+      `to:\n${plan.destination}${mapNote}\n\nStart the real recovery now?`
     );
     if (!proceed) return;
 
@@ -253,6 +286,26 @@
           </div>
         </dl>
 
+        {#if summary.map_incomplete > 0}
+          <div class="card p-4 border-border/50 bg-warning-muted/30">
+            <h3 class="text-sm font-medium text-warning flex items-center gap-2 mb-2">
+              <AlertTriangle class="w-4 h-4" />
+              Incomplete source coverage
+            </h3>
+            <p class="text-sm text-text-muted">
+              {summary.map_incomplete} candidate(s) touched bad or unfinished ranges in the
+              recovery map.
+              {#if summary.allow_map_partial}
+                Missing bytes were zero-filled; these outputs are partial and are never
+                marked verified.
+              {:else}
+                These candidates were skipped. Use a rescued image or explicitly enable
+                zero-filled partial output.
+              {/if}
+            </p>
+          </div>
+        {/if}
+
         {#if summary.warnings.length}
           <div class="card p-4 border-border/50 bg-warning-muted/30">
             <h3 class="text-sm font-medium text-warning flex items-center gap-2 mb-2">
@@ -314,6 +367,44 @@
             </p>
           </div>
 
+          <div>
+            <label class="label" for="recovery-mapfile">Damaged-media mapfile (optional)</label>
+            <div class="flex gap-2">
+              <input
+                id="recovery-mapfile"
+                type="text"
+                placeholder="No mapfile — read the whole source"
+                readonly
+                value={mapfile}
+                class="input flex-1 bg-surface"
+              />
+              <button class="btn-secondary" onclick={pickMapfile}>
+                <Folder class="w-4 h-4" />
+                Browse…
+              </button>
+              {#if mapfile}
+                <button class="btn-ghost px-3" onclick={clearMapfile} aria-label="Clear mapfile">
+                  <XCircle class="w-4 h-4" />
+                </button>
+              {/if}
+            </div>
+            <p class="text-xs text-text-muted mt-1">
+              Use a ddrescue-compatible map from a damaged-drive rescue. Files touching
+              bad or unfinished ranges are skipped by default.
+            </p>
+            <label class="flex items-center gap-2 mt-2 text-sm text-text">
+              <input
+                type="checkbox"
+                bind:checked={allowMapPartial}
+                disabled={!mapfile}
+              />
+              <span>
+                Zero-fill missing ranges for map-incomplete files
+                <span class="text-text-muted">(partial, never verified)</span>
+              </span>
+            </label>
+          </div>
+
           <div class="card p-4 border-border/50 bg-warning-muted/30">
             <h3 class="text-sm font-medium text-warning flex items-center gap-2 mb-2">
               <AlertTriangle class="w-4 h-4" />
@@ -349,6 +440,12 @@
               <dd class="text-text">{dryRun.attempted}</dd>
               <dt class="text-text-muted">Planned bytes</dt>
               <dd class="text-text monospace">{dryRun.bytes_planned_human}</dd>
+              {#if dryRun.mapfile}
+                <dt class="text-text-muted">Mapfile</dt>
+                <dd class="text-text truncate" title={dryRun.mapfile}>{dryRun.mapfile}</dd>
+                <dt class="text-text-muted">Map-incomplete</dt>
+                <dd class="text-text">{dryRun.map_incomplete}{dryRun.allow_map_partial ? ' (zero-filled, unverified)' : ' (skipped)'}</dd>
+              {/if}
             </dl>
             {#if dryRun.warnings.length}
               <ul class="text-sm text-text-muted space-y-1 mt-2">

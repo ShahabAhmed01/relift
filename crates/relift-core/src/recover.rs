@@ -21,6 +21,7 @@ use crate::content::open_extracted_file;
 use crate::error::{Error, Result};
 use crate::filter::CandidateFilter;
 use crate::hash::{hash_reader, Hasher};
+use crate::map_recovery::{MapAwareSource, RecoveryMap, SourceCoverage};
 use crate::safety::{
     ensure_destination_directory, sanitize_filename, sanitize_relative, validate_destination,
     validate_destination_path, DestinationDirectory,
@@ -50,6 +51,12 @@ pub struct RecoverOptions {
     /// Plan only: validate the source and destination, list what would be
     /// written, and leave both the session and destination untouched.
     pub dry_run: bool,
+    /// Optional ddrescue coverage for the exact opened source. Non-rescued
+    /// ranges are never read. By default candidates needing them are skipped.
+    pub recovery_map: Option<RecoveryMap>,
+    /// Explicitly permit partial outputs whose bad/untried ranges are zeroed.
+    /// Such outputs are always Partial and `verified` remains false.
+    pub allow_map_partial: bool,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -64,6 +71,8 @@ impl RecoverOptions {
             excluded_ids: HashSet::new(),
             filter: None,
             dry_run: false,
+            recovery_map: None,
+            allow_map_partial: false,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -100,6 +109,9 @@ pub struct RecoveredFile {
     pub confidence: String,
     pub method: String,
     pub note: Option<String>,
+    /// Present only when a recovery map was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_coverage: Option<SourceCoverage>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +133,13 @@ pub struct RecoverySummary {
     pub warnings: Vec<String>,
     pub started: String,
     pub finished: String,
+    /// Mapfile path when map-aware recovery was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mapfile: Option<String>,
+    /// Selected candidates whose required source ranges include bad/unfinished bytes.
+    pub map_incomplete: u64,
+    /// Whether non-rescued ranges may be replaced with zeroes in partial output.
+    pub allow_map_partial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +152,9 @@ pub struct RecoveryProgress {
 
 /// Recover a session into `options.dest`. The session's recorded source
 /// identity must still match the opened source; a changed image is refused.
+/// When `recovery_map` is used with a raw device, open it through
+/// [`crate::map_recovery::open_source_with_recovery_map`] so identity samples
+/// are covered by the same no-non-rescued-reads guarantee as candidate data.
 pub fn run_recovery(
     session_dir: &Path,
     src: &dyn ReadOnlySource,
@@ -167,6 +189,13 @@ pub fn run_recovery(
     } else {
         Some(DestinationDirectory::open(&dest)?)
     };
+    // Construct this before any session/output write. Besides enforcing the map
+    // on every later read, this proves that the map and opened source sizes agree.
+    let map_source = options
+        .recovery_map
+        .as_ref()
+        .map(|map| MapAwareSource::new(src, map, options.allow_map_partial))
+        .transpose()?;
     let started = now_iso();
     if !options.dry_run {
         header.status = SessionStatus::Recovering;
@@ -202,6 +231,13 @@ pub fn run_recovery(
         warnings: Vec::new(),
         started,
         finished: String::new(),
+        mapfile: options.recovery_map.as_ref().map(|map| {
+            map.origin()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<provided map>".into())
+        }),
+        map_incomplete: 0,
+        allow_map_partial: options.allow_map_partial,
     };
     let mut index = 0u64;
 
@@ -259,12 +295,54 @@ pub fn run_recovery(
                 confidence: candidate.confidence.label.as_str().into(),
                 method: candidate.method.as_str().into(),
                 note: Some("no content location was recoverable from metadata".into()),
+                source_coverage: None,
             };
             if !options.dry_run {
                 append_json_line(session_dir, RECOVERED_FILE, &record)?;
             }
             push_result(&mut summary, record);
             continue;
+        }
+        let source_coverage = options
+            .recovery_map
+            .as_ref()
+            .map(|map| map.coverage_for(&candidate))
+            .transpose()?;
+        if let Some(coverage) = source_coverage {
+            if coverage.has_missing() {
+                summary.map_incomplete = summary.map_incomplete.saturating_add(1);
+                if !options.allow_map_partial {
+                    summary.skipped += 1;
+                    let action = if coverage.good_bytes == 0 {
+                        "no rescued source bytes are available"
+                    } else {
+                        "only part of the required source data was rescued"
+                    };
+                    let record = RecoveredFile {
+                        id: candidate.id,
+                        name: candidate.name.clone(),
+                        original_path: candidate.display_path(),
+                        output_path: None,
+                        expected_size: candidate.size,
+                        bytes_written: 0,
+                        sha256: None,
+                        verified: false,
+                        status: RecoveryStatus::Skipped,
+                        confidence: candidate.confidence.label.as_str().into(),
+                        method: candidate.method.as_str().into(),
+                        note: Some(format!(
+                            "{}; {action}; the candidate was not read. Rescue the missing ranges or explicitly enable zero-filled partial recovery",
+                            coverage.description()
+                        )),
+                        source_coverage: Some(coverage),
+                    };
+                    if !options.dry_run {
+                        append_json_line(session_dir, RECOVERED_FILE, &record)?;
+                    }
+                    push_result(&mut summary, record);
+                    continue;
+                }
+            }
         }
         summary.attempted += 1;
         if options.dry_run {
@@ -282,21 +360,33 @@ pub fn run_recovery(
                 status: RecoveryStatus::Planned,
                 confidence: candidate.confidence.label.as_str().into(),
                 method: candidate.method.as_str().into(),
-                note: Some("dry run: nothing was written".into()),
+                note: Some(match source_coverage.filter(|coverage| coverage.has_missing()) {
+                    Some(coverage) => format!(
+                        "dry run: nothing was written; {} bad/untried bytes would be zero-filled, producing a partial, unverified file",
+                        coverage.missing_bytes()
+                    ),
+                    None => "dry run: nothing was written".into(),
+                }),
+                source_coverage,
             };
             push_result(&mut summary, record);
         } else {
             let destination_root = destination_root.as_ref().ok_or_else(|| {
                 Error::Other("recovery destination was not opened for a write run".into())
             })?;
+            let read_source = map_source
+                .as_ref()
+                .map(|source| source as &dyn ReadOnlySource)
+                .unwrap_or(src);
             let outcome = recover_one(
-                src,
+                read_source,
                 session_dir,
                 &dest,
                 destination_root,
                 &candidate,
                 options.verify,
                 &options.cancelled,
+                source_coverage,
             );
             match outcome {
                 Ok(record) => {
@@ -326,6 +416,7 @@ pub fn run_recovery(
                         confidence: candidate.confidence.label.as_str().into(),
                         method: candidate.method.as_str().into(),
                         note: Some(e.to_string()),
+                        source_coverage,
                     };
                     append_json_line(session_dir, RECOVERED_FILE, &record)?;
                     push_result(&mut summary, record.clone());
@@ -350,6 +441,17 @@ pub fn run_recovery(
                 .into(),
         );
     }
+    if summary.map_incomplete > 0 {
+        summary.warnings.push(format!(
+            "mapfile: {} selected candidate(s) require bad or untried/unfinished source bytes; {}",
+            summary.map_incomplete,
+            if options.allow_map_partial {
+                "partial outputs contain zero-filled gaps and are not verified against the original data"
+            } else {
+                "those candidates were skipped without reading the non-rescued ranges"
+            }
+        ));
+    }
     summary.finished = now_iso();
     if options.is_cancelled() {
         summary.warnings.push("recovery was cancelled".into());
@@ -365,7 +467,11 @@ pub fn run_recovery(
             started: summary.started.clone(),
             finished: Some(summary.finished.clone()),
         });
-        header.status = if summary.failed > 0 || summary.partial > 0 || options.is_cancelled() {
+        header.status = if summary.failed > 0
+            || summary.partial > 0
+            || summary.map_incomplete > 0
+            || options.is_cancelled()
+        {
             SessionStatus::RecoveryPartial
         } else {
             SessionStatus::Recovered
@@ -429,6 +535,7 @@ fn recover_one(
     candidate: &Candidate,
     verify: bool,
     cancelled: &AtomicBool,
+    source_coverage: Option<SourceCoverage>,
 ) -> Result<RecoveredFile> {
     let rel = output_relative_path(candidate);
     let mut output = create_output(root_path, root, &rel)?;
@@ -438,7 +545,8 @@ fn recover_one(
     })?;
     let mut hasher = Hasher::new();
     let mut written = 0u64;
-    let mut complete = candidate.complete;
+    let map_incomplete = source_coverage.is_some_and(SourceCoverage::has_missing);
+    let mut complete = candidate.complete && !map_incomplete;
     let write_result = {
         let mut ctx = CopyCtx {
             out: &mut file,
@@ -489,10 +597,16 @@ fn recover_one(
     }
 
     let mut verified = false;
+    let mut read_back_matched = false;
     let mut output_path = Some(path.to_string_lossy().to_string());
     if !io_failed && verify {
         match hash_reader(&mut file) {
-            Ok(actual) if actual == hash => verified = true,
+            Ok(actual) if actual == hash => {
+                read_back_matched = true;
+                // A matching hash of a zero-filled partial copy proves only
+                // destination integrity, never completeness of original data.
+                verified = !map_incomplete;
+            }
             Ok(actual) => {
                 io_failed = true;
                 note = Some(format!(
@@ -538,6 +652,21 @@ fn recover_one(
         status = RecoveryStatus::Partial;
     }
 
+    if let Some(coverage) = source_coverage.filter(|coverage| coverage.has_missing()) {
+        let mut map_note = format!(
+            "{}; non-rescued ranges were zero-filled; the output is partial and unverified against the original data",
+            coverage.description()
+        );
+        if read_back_matched {
+            map_note
+                .push_str("; destination read-back matched only the hash of this zero-filled copy");
+        }
+        note = Some(match note {
+            Some(existing) => format!("{existing}; {map_note}"),
+            None => map_note,
+        });
+    }
+
     Ok(RecoveredFile {
         id: candidate.id,
         name: candidate.name.clone(),
@@ -551,6 +680,7 @@ fn recover_one(
         confidence: candidate.confidence.label.as_str().into(),
         method: candidate.method.as_str().into(),
         note,
+        source_coverage,
     })
 }
 
@@ -930,6 +1060,31 @@ mod tests {
         );
         candidate.complete = true;
         setup_with_candidate(candidate)
+    }
+
+    fn setup_raw() -> (PathBuf, PathBuf) {
+        let mut candidate = Candidate::new(
+            "greeting.txt",
+            11,
+            "txt",
+            DataLocation::raw(0, 11),
+            RecoveryMethod::FatDirectory,
+            Confidence::verified(98, "test"),
+            "fat32",
+        );
+        candidate.complete = true;
+        setup_with_candidate(candidate)
+    }
+
+    fn mixed_recovery_map() -> RecoveryMap {
+        let mapfile = crate::mapfile::parse_mapfile("0 5 +\n5 2 -\n7 4 ?\n").unwrap();
+        RecoveryMap::from_mapfile(&mapfile, 11).unwrap()
+    }
+
+    fn use_current_test_identity(session: &Path, src: &impl ReadOnlySource) {
+        let mut header = load_header(session).unwrap();
+        header.source = src.identity();
+        save_header_to(session, &header).unwrap();
     }
 
     #[test]
@@ -1319,6 +1474,124 @@ mod tests {
     }
 
     #[test]
+    fn map_incomplete_candidates_are_skipped_in_plan_and_write_modes() {
+        let (base, session) = setup_raw();
+        let src = open_test_source(base.join("src.img"));
+        use_current_test_identity(&session, &src);
+
+        for dry_run in [true, false] {
+            let dest = base.join(if dry_run { "map-dry-out" } else { "map-out" });
+            if !dry_run {
+                fs::create_dir_all(&dest).unwrap();
+            }
+            let mut options = RecoverOptions::new(&dest);
+            options.dry_run = dry_run;
+            options.recovery_map = Some(mixed_recovery_map());
+            let mut progress = |_p: RecoveryProgress| {};
+            let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+
+            assert_eq!(summary.attempted, 0);
+            assert_eq!(summary.skipped, 1);
+            assert_eq!(summary.map_incomplete, 1);
+            assert_eq!(summary.bytes_planned, 0);
+            assert_eq!(summary.results.len(), 1);
+            let record = &summary.results[0];
+            assert_eq!(record.status, RecoveryStatus::Skipped);
+            assert!(!record.verified);
+            assert_eq!(record.source_coverage.unwrap().good_bytes, 5);
+            assert_eq!(record.source_coverage.unwrap().bad_bytes, 2);
+            assert_eq!(record.source_coverage.unwrap().untried_bytes, 4);
+            assert!(record.note.as_ref().unwrap().contains("not read"));
+            if dry_run {
+                assert!(!dest.exists());
+                assert!(!session.join(RECOVERED_FILE).exists());
+            } else {
+                assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+                assert!(session.join(RECOVERED_FILE).exists());
+                assert_eq!(
+                    load_header(&session).unwrap().status,
+                    SessionStatus::RecoveryPartial
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn map_partial_mode_zero_fills_gaps_without_claiming_verification() {
+        let (base, session) = setup_raw();
+        let src = open_test_source(base.join("src.img"));
+        use_current_test_identity(&session, &src);
+
+        let plan_dest = base.join("map-partial-plan");
+        let mut plan = RecoverOptions::new(&plan_dest);
+        plan.dry_run = true;
+        plan.recovery_map = Some(mixed_recovery_map());
+        plan.allow_map_partial = true;
+        let mut progress = |_p: RecoveryProgress| {};
+        let planned = run_recovery(&session, &src, &plan, &mut progress).unwrap();
+        assert_eq!(planned.attempted, 1);
+        assert_eq!(planned.map_incomplete, 1);
+        assert_eq!(planned.bytes_planned, 11);
+        assert_eq!(planned.results[0].status, RecoveryStatus::Planned);
+        assert!(planned.results[0]
+            .note
+            .as_ref()
+            .unwrap()
+            .contains("zero-filled"));
+        assert!(!plan_dest.exists());
+
+        let dest = base.join("map-partial-out");
+        let mut options = RecoverOptions::new(&dest);
+        options.recovery_map = Some(mixed_recovery_map());
+        options.allow_map_partial = true;
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+        assert_eq!(summary.attempted, 1);
+        assert_eq!(summary.succeeded, 0);
+        assert_eq!(summary.partial, 1);
+        assert_eq!(summary.map_incomplete, 1);
+        assert_eq!(summary.bytes_written, 11);
+        let record = &summary.results[0];
+        assert_eq!(record.status, RecoveryStatus::Partial);
+        assert!(!record.verified);
+        assert_eq!(
+            fs::read(dest.join("greeting.txt")).unwrap(),
+            b"hello\0\0\0\0\0\0"
+        );
+        assert!(record.note.as_ref().unwrap().contains("zero-filled"));
+        assert!(record
+            .note
+            .as_ref()
+            .unwrap()
+            .contains("read-back matched only"));
+        let log = fs::read_to_string(session.join(RECOVERED_FILE)).unwrap();
+        assert!(log.contains("source_coverage"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fully_rescued_map_preserves_normal_verified_recovery() {
+        let (base, session) = setup_raw();
+        let src = open_test_source(base.join("src.img"));
+        use_current_test_identity(&session, &src);
+        let mapfile = crate::mapfile::parse_mapfile("0 11 +\n").unwrap();
+        let mut options = RecoverOptions::new(base.join("map-good-out"));
+        options.recovery_map = Some(RecoveryMap::from_mapfile(&mapfile, 11).unwrap());
+        let mut progress = |_p: RecoveryProgress| {};
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(summary.map_incomplete, 0);
+        assert!(summary.results[0].verified);
+        assert_eq!(summary.results[0].status, RecoveryStatus::Recovered);
+        assert_eq!(
+            fs::read(base.join("map-good-out/greeting.txt")).unwrap(),
+            b"hello world"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn filter_selects_candidates_for_recovery() {
         let (base, session) = setup();
         let image = base.join("src.img");
@@ -1385,6 +1658,7 @@ mod tests {
             &extracted,
             false,
             &AtomicBool::new(false),
+            None,
         )
         .unwrap();
 

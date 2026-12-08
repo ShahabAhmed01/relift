@@ -29,6 +29,7 @@ pub struct DeviceInfoDto {
     pub size: Option<u64>,
     pub size_human: String,
     pub accessible: bool,
+    pub access_probed: bool,
     pub note: Option<String>,
 }
 
@@ -78,6 +79,14 @@ pub struct RecoverOptionsDto {
     /// raw-device session is refused without it.
     #[serde(default)]
     pub allow_raw_device: bool,
+    /// Optional ddrescue-compatible mapfile. When set, every read is limited to
+    /// rescued ranges and covered candidates may be skipped or zero-filled.
+    #[serde(default)]
+    pub mapfile: Option<String>,
+    /// Opt in to zero-filled gaps for map-incomplete candidates. Output is
+    /// always partial and unverified.
+    #[serde(default)]
+    pub allow_map_partial: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -225,6 +234,9 @@ pub struct RecoverySummaryDto {
     pub bytes_written_human: String,
     pub bytes_planned: u64,
     pub bytes_planned_human: String,
+    pub mapfile: Option<String>,
+    pub map_incomplete: u64,
+    pub allow_map_partial: bool,
     pub warnings: Vec<String>,
 }
 
@@ -346,6 +358,18 @@ fn validate_recovery_request(
                 .into(),
         );
     }
+    if options.allow_map_partial
+        && options
+            .mapfile
+            .as_deref()
+            .is_none_or(|path| path.trim().is_empty())
+    {
+        return Err(
+            "allow_map_partial requires a mapfile; partial map recovery zero-fills missing \
+             ranges and is never marked verified"
+                .into(),
+        );
+    }
 
     match options.min_confidence.as_deref() {
         None => Ok(None),
@@ -419,6 +443,7 @@ pub async fn list_devices_cmd() -> Result<Vec<DeviceInfoDto>, String> {
             size: device.size,
             size_human,
             accessible: device.accessible,
+            access_probed: device.access_probed,
             note: device.note,
         });
     }
@@ -740,7 +765,22 @@ pub async fn recover_cmd(
 
     let source_path = std::path::PathBuf::from(&header.source.path);
     ensure_raw_path_confirmed(&source_path, options.allow_raw_device)?;
-    let src = open_source(&source_path).map_err(|e| format!("could not open source: {}", e))?;
+    let recovery_map = match options
+        .mapfile
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    {
+        Some(path) => Some(
+            relift_core::map_recovery::RecoveryMap::load(path, header.source.size)
+                .map_err(|e| format!("could not use recovery mapfile {path}: {e}"))?,
+        ),
+        None => None,
+    };
+    let src = match &recovery_map {
+        Some(map) => relift_core::map_recovery::open_source_with_recovery_map(&source_path, map)
+            .map_err(|e| format!("could not safely open source with its recovery map: {e}"))?,
+        None => open_source(&source_path).map_err(|e| format!("could not open source: {}", e))?,
+    };
     ensure_raw_device_confirmed(&src.identity(), options.allow_raw_device)?;
 
     let dest = std::path::PathBuf::from(&options.dest);
@@ -758,6 +798,8 @@ pub async fn recover_cmd(
     recover_options.selection_rules = options.selection_rules;
     recover_options.excluded_ids = options.excluded_ids.into_iter().collect();
     recover_options.dry_run = options.dry_run;
+    recover_options.recovery_map = recovery_map;
+    recover_options.allow_map_partial = options.allow_map_partial;
     // Wire the cancel flag the UI's Cancel button sets; recovery checks it
     // between candidates and mid-file while copying.
     recover_options.cancelled = cancel_flag.clone();
@@ -803,6 +845,9 @@ pub async fn recover_cmd(
         bytes_written_human: relift_core::util::human_bytes(summary.bytes_written),
         bytes_planned: summary.bytes_planned,
         bytes_planned_human: relift_core::util::human_bytes(summary.bytes_planned),
+        mapfile: summary.mapfile,
+        map_incomplete: summary.map_incomplete,
+        allow_map_partial: summary.allow_map_partial,
         warnings: summary.warnings,
     })
 }
@@ -1240,6 +1285,7 @@ mod dto_contract_tests {
             size: Some(1024),
             size_human: "1 KiB".to_string(),
             accessible: true,
+            access_probed: false,
             note: None,
         };
         let value = serde_json::to_value(device).unwrap();
@@ -1294,6 +1340,16 @@ mod dto_contract_tests {
             assert!(ensure_raw_path_confirmed(raw_path, false).is_err());
             assert!(ensure_raw_path_confirmed(raw_path, true).is_ok());
         }
+        #[cfg(not(windows))]
+        {
+            let raw_path = if cfg!(target_os = "macos") {
+                std::path::Path::new("/dev/disk0")
+            } else {
+                std::path::Path::new("/dev/sda")
+            };
+            assert!(ensure_raw_path_confirmed(raw_path, false).is_err());
+            assert!(ensure_raw_path_confirmed(raw_path, true).is_ok());
+        }
         assert_eq!(source_kind_str(SourceKind::RawDevice), "raw_device");
         assert_eq!(source_kind_str(SourceKind::Image), "image");
     }
@@ -1335,6 +1391,8 @@ mod dto_contract_tests {
         assert!(options.dry_run);
         assert!(!options.confirm);
         assert!(!options.allow_raw_device);
+        assert!(options.mapfile.is_none());
+        assert!(!options.allow_map_partial);
         assert_eq!(validate_recovery_request(&options).unwrap(), None);
 
         let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
@@ -1367,6 +1425,32 @@ mod dto_contract_tests {
     }
 
     #[test]
+    fn partial_map_recovery_requires_a_mapfile() {
+        let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "s",
+            "dest": "d",
+            "verify": true,
+            "allow_map_partial": true
+        }))
+        .unwrap();
+        let error = validate_recovery_request(&options).unwrap_err();
+        assert!(
+            error.contains("requires a mapfile"),
+            "unexpected error: {error}"
+        );
+
+        let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "s",
+            "dest": "d",
+            "verify": true,
+            "mapfile": "rescue.map",
+            "allow_map_partial": true
+        }))
+        .unwrap();
+        assert_eq!(validate_recovery_request(&options).unwrap(), None);
+    }
+
+    #[test]
     fn recover_request_rejects_unknown_confidence_in_plan_and_write_modes() {
         for dry_run in [true, false] {
             let options = RecoverOptionsDto {
@@ -1380,6 +1464,8 @@ mod dto_contract_tests {
                 dry_run,
                 confirm: !dry_run,
                 allow_raw_device: false,
+                mapfile: None,
+                allow_map_partial: false,
             };
 
             let error = validate_recovery_request(&options).unwrap_err();
@@ -1409,6 +1495,8 @@ mod dto_contract_tests {
                 dry_run: true,
                 confirm: false,
                 allow_raw_device: false,
+                mapfile: None,
+                allow_map_partial: false,
             };
             assert_eq!(validate_recovery_request(&options).unwrap(), Some(expected));
         }

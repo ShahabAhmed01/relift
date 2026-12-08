@@ -10,18 +10,15 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        relift = pkgs.rustPlatform.buildRustPackage rec {
+        relift = pkgs.rustPlatform.buildRustPackage {
           pname = "relift";
           version = "1.0.0";
-          src = pkgs.fetchFromGitHub {
-            owner = "ShahabAhmed01";
-            repo = "relift";
-            rev = "v${version}";
-            sha256 = "37403a06ac73235308124fae3dcbffeab35806f937202ec2521d1ec4c2d7d395";
-          };
+          # Build this flake's checkout. A submitted package must pin a vetted
+          # revision and verified source hash instead.
+          src = self;
           cargoLock.lockFile = ../../Cargo.lock;
-          nativeBuildInputs = [ pkgs.pkg-config pkgs.cmake ];
-          buildInputs = [ pkgs.openssl pkgs.libiconv ];
+          cargoBuildFlags = [ "--package" "relift-cli" ];
+          cargoTestFlags = [ "--package" "relift-cli" ];
           doCheck = true;
         };
       in
@@ -29,7 +26,7 @@
         packages.default = relift;
         checks.default = relift;
         devShells.default = pkgs.mkShell {
-          buildInputs = [ relift pkgs.openssl pkgs.libiconv pkgs.cmake pkgs.pkg-config ];
+          inputsFrom = [ relift ];
         };
       }
     );

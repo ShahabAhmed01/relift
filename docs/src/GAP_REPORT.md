@@ -19,7 +19,10 @@ E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
 readers. Ex01/L01 still require conversion. `relift rescue-domain` now exports
 filtered source-backed candidate extents and optional small boot regions as a
 ddrescue domain map. It does not yet provide a complete metadata-first phase
-planner, read-once cache, or map-aware recovery reads.
+planner or read-once cache. Core, CLI, MCP, and GUI recovery now enforce a
+supplied mapfile: non-rescued ranges are not read, incomplete candidates are
+skipped by default, and explicit zero-filled partial output is never marked
+verified.
 
 Damaged-device identity sampling now falls back to a stable degraded raw-device
 identity so unreadable media can be imaged; raw matching still requires size and
@@ -27,8 +30,11 @@ OS device identity. Regular/virtual images still fail on read errors. Simple-ima
 resume persists bad-range transitions with durable prefix checkpoints, masks those
 known zero-filled ranges during source-prefix validation, and retries them after
 resuming the copy. Schema-1 maps upgrade through an append-only schema marker.
-Map-aware recovery reads and raw-device power-loss validation remain open.
-Other historical entries below describe research code and must not be read as
+GUI mapfile controls are available; a dedicated map-coverage view, read-once
+caching, and raw-device power-loss validation
+remain open. Default device enumeration and doctor no longer open raw devices;
+exact-path raw probes require explicit confirmation. Other historical entries
+below describe research code and must not be read as
 normal-support claims.
 
 ## Filesystem parsing gaps
@@ -231,14 +237,17 @@ normal-support claims.
   `validation_corpus_precision_and_recall` measures precision and recall against
   these fixtures and asserts that any file marked `Recovered` has byte-exact
   output. This is a regression guard, not a real-media claim.
-- No real NTFS/ext4 volumes available locally. All validation so far is against
-  deterministic synthetic fixtures (FAT32, exFAT, NTFS, ext4) with SHA-256 byte
-  comparison.
+- Development-host tests primarily use deterministic synthetic fixtures (FAT32,
+  exFAT, NTFS, ext4) with SHA-256 comparison. A separate 12-case OS-created
+  loopback matrix and one project-run Quick scan of a third-party RELIC NTFS
+  image are documented in `docs/VALIDATION/README.md`; they are narrow evidence,
+  not physical-media or representative-corpus validation.
 - Cross-platform CI builds and runs the synthetic test suite on macOS. This
   Windows development host cannot exercise macOS raw-device behavior, and no
   raw physical media has been validated on any platform.
-- Public test images or real-volume validation still needed before claiming
-  real-media recovery.
+- Broader public images, current-revision reruns, independent reproduction, and
+  physical-media validation are still needed before claiming general real-media
+  recovery accuracy.
 - `cargo-fuzz` harnesses for the signature carver and filesystem probes are checked in under `fuzz/`, and CI runs bounded fuzz executions on Linux runners (nightly + clang). Local Windows execution is blocked because the clang/libFuzzer runtime DLL is not installed on this host; the harnesses compile cleanly. A sustained 24-hour fuzz campaign and crash-minimized corpus remain pending CI execution.
 - Code coverage is measured in CI via `cargo-tarpaulin` and uploaded to Codecov.
 
@@ -302,6 +311,15 @@ normal-support claims.
 The following capabilities were added since the last gap report and are
 unit/fixture tested:
 
+- **Mapfile-aware recovery and raw-access consent**: `recover --mapfile` strictly
+  validates full-source ddrescue coverage, computes unique physical bytes needed
+  by each candidate (excluding sparse holes, resident/extracted data, and unused
+  slack), blocks bad/unfinished reads, preflights actual-size raw identity
+  samples before fingerprint content, and emits per-file `source_coverage` plus
+  summary `map_incomplete`. Strict skip is the default; `--allow-map-partial`
+  explicitly zero-fills gaps and always yields partial, unverified output. MCP
+  exposes the same policy. Device enumeration is metadata-only, and raw doctor/
+  probe operations require an exact path and `allow_raw_device`.
 - **Specification-correct `fs-check`**: all FAT32 FSInfo signatures at primary
   and BPB-selected backup locations, exFAT main/backup boot-region checksums,
   NTFS `$MFTMirr` cluster geometry and update-sequence fixups, and strict range
@@ -426,17 +444,25 @@ unit/fixture tested:
   blocks overwriting a published release. The source-to-release version choice
   remains an owner decision. Future checksum generation waits for both SBOMs
   and covers all 14 payload assets (12 binaries and two SBOMs), then attaches
-  the checksum manifest; v1.0.0 remains unchanged.
+  the checksum manifest; v1.0.0 remains unchanged. The workflow also requests
+  build-provenance attestations for every downloaded release asset after the
+  checksum manifest is created. That step has not yet run for a published
+  release, and it does not make the artifacts OS-code-signed or notarized.
 - Release artifact generation is now gated on format/lint, workspace tests,
   frontend checks, production build, and a full npm audit. This workflow change
   has been exercised locally at the component level but has not yet run on
   GitHub Actions.
 - Package-manager manifests are maintained under `packaging/` for Homebrew,
   winget, Scoop, AUR (PKGBUILD and PKGBUILD-bin), Flatpak, Snap, Chocolatey,
-  and Nix (default.nix and flake.nix). No package-manager submission has been
-  accepted: Homebrew, Scoop, and Flathub PRs are closed unmerged; winget remains
-  open but unmerged with validation and CLA blockers; AUR and Snap have not been
-  submitted. See [`../../SUBMISSION_GUIDE.md`](../../SUBMISSION_GUIDE.md).
+  and Nix (default.nix and flake.nix). The Nix expressions build the
+  checked-out source and therefore carry no unverified release hash; submitted
+  packages must pin a vetted revision. Chocolatey text now matches the support
+  matrix instead of advertising quarantined metadata parsers. No
+  package-manager submission has been accepted: Homebrew, Scoop, and Flathub
+  PRs are closed unmerged; winget remains open but unmerged with validation and
+  CLA blockers; AUR and Snap have not been submitted. No manifest has been
+  installed as clean-environment release evidence in this session. See
+  [`../../SUBMISSION_GUIDE.md`](../../SUBMISSION_GUIDE.md).
 - Linux ARM64 is cross-compiled for the CLI only; GUI bundles are x86_64.
 
 ## Deliberate exclusions (not bugs)

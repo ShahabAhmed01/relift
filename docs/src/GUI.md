@@ -6,10 +6,12 @@ see [`CLI.md`](CLI.md) for imaging, shell completions, and other commands.
 
 ## Choose a source
 
-The first screen lists devices visible to the operating system and lets the
-user select a raw image file. It shows the device path, type, size, filesystem
-label when available, accessibility status, and any OS-provided note. It does
-not inspect SMART health or reliably determine SSD TRIM status. Raw images and
+The first screen lists device metadata visible to the operating system and lets
+the user select a raw image file or enter an exact raw device path. Enumeration
+does not open or fingerprint raw disks; entries are labeled **Not probed** until
+an operation explicitly confirms and opens that path. The view shows path, type,
+size/filesystem label when available, probe state, and any OS-provided note. It
+does not inspect SMART health or reliably determine SSD TRIM status. Raw images and
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are read experimentally. VMDK, AFF4,
 DMG/UDIF, Parallels, Ex01, and L01 must be converted to raw first; the normal
 opener rejects quarantined formats.
@@ -80,6 +82,15 @@ run and require a separate `confirm=true` for writes. Raw-device consent is
 checked before the source is opened or fingerprinted. The shared recovery engine
 validates the destination and verifies output hashes by default. The GUI shows
 recovered, partial, failed, and byte counts when the operation finishes.
+
+For damaged media, the plan step accepts an optional ddrescue-compatible
+mapfile. When one is selected, every read is limited to rescued ranges, files
+touching bad or unfinished ranges are skipped by default, and the plan and
+result report map-incomplete candidates. An explicit checkbox enables
+zero-filled partial output; those files are always reported as partial and
+never verified. The backend uses the same geometry-aware opener as the CLI, so
+raw-device identity samples are preflighted before fingerprint content is read.
+
 Recovery destination safety is still subject to the platform limits in
 [`support-matrix.md`](support-matrix.md).
 
@@ -93,11 +104,15 @@ selection IDs, so the original filter rules are not presumed to be stable.
 ## Current exclusions
 
 - No imaging workflow in the GUI; use `relift image` from the CLI.
+- No graphical map-coverage view; the recovery plan and result report
+  map-incomplete counts. Inspect the ddrescue mapfile directly for per-range
+  details.
 - No folder-tree view.
 - No live pause control for a running scan; checkpoint resume is available after
   cancellation, failure, or a crash.
 - No device-health, SMART, or TRIM diagnosis.
-- The older screenshots in `docs/assets/screenshots/` remain unverified and are not product evidence. A separate real-app capture set is recorded in [GUI_CAPTURE.md](../GUI_CAPTURE.md) and [its provenance](../assets/demo/verified-2026-11-28/PROVENANCE.md). Those captures use generated synthetic data; they do not establish recovery accuracy on real media.
+- The older screenshots in `docs/assets/screenshots/` remain unverified and are not product evidence. A separate real-app capture set is recorded in [GUI_CAPTURE.md](../GUI_CAPTURE.md) and [its provenance](../assets/demo/verified-2026-11-28/PROVENANCE.md). Those captures use generated synthetic data; they do not establish recovery
+accuracy on real media.
 
 The GUI is built in the release workflow, but platform runtime behavior,
 accessibility, cold-start time, and large-result performance have not been

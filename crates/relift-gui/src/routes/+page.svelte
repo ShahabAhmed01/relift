@@ -22,6 +22,7 @@
     size?: number;
     size_human: string;
     accessible: boolean;
+    access_probed: boolean;
     note?: string;
   }
 
@@ -39,6 +40,7 @@
   // Base folder for scan sessions. Must be on a different volume than the
   // source image; the backend rejects a session dir that shares it.
   let sessionBase = $state('');
+  let rawPath = $state('');
 
   // Boot-sector check state
   let fsChecking = $state(false);
@@ -67,6 +69,21 @@
     } catch (e) {
       console.error('Failed to load devices:', e);
     }
+  }
+
+  function useExactRawPath() {
+    const path = rawPath.trim();
+    if (!path) return;
+    selectedDevice = {
+      path,
+      kind: 'disk',
+      size_human: 'unknown until confirmed',
+      accessible: false,
+      access_probed: false,
+      note: 'Manual raw path; not opened yet'
+    };
+    selectedImage = null;
+    showImagePicker = false;
   }
 
   async function handleImageSelect() {
@@ -259,6 +276,28 @@
         </div>
       {/if}
 
+      <details class="mb-4 rounded-lg bg-surface border border-border p-3">
+        <summary class="text-sm text-text cursor-pointer">Use an exact raw device path</summary>
+        <form class="mt-3" onsubmit={(event) => { event.preventDefault(); useExactRawPath(); }}>
+          <label class="label" for="raw-device-path">Physical disk or volume path</label>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <input
+              id="raw-device-path"
+              type="text"
+              bind:value={rawPath}
+              placeholder="Examples: /dev/sdb or \\.\PhysicalDrive1"
+              class="input flex-1 monospace"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="submit" class="btn-secondary" disabled={!rawPath.trim()}>Select path</button>
+          </div>
+          <p class="text-xs text-text-muted mt-2">
+            Nothing is opened yet. Relift asks for confirmation before reading this exact path.
+          </p>
+        </form>
+      </details>
+
       <div class="grid gap-3" style="grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));">
         {#each devices as device}
           {@const DeviceIcon = getKindIcon(device.kind)}
@@ -268,7 +307,7 @@
             class:ring-accent={selectedDevice?.path === device.path}
             class:bg-surface-hover={selectedDevice?.path === device.path}
             onclick={() => { selectedDevice = device; selectedImage = null; showImagePicker = false; }}
-            disabled={!device.accessible}
+            disabled={!device.accessible && device.access_probed}
             aria-pressed={selectedDevice?.path === device.path}
           >
             <div class="flex items-start gap-3 mb-3">
@@ -293,15 +332,15 @@
             </div>
 
             <div class="flex items-center justify-between pt-3 border-t border-border">
-              <span class={device.accessible ? 'badge badge-success' : 'badge badge-warning'}>
-                {device.accessible ? 'Accessible' : 'Unavailable'}
+              <span class={device.access_probed ? (device.accessible ? 'badge badge-success' : 'badge badge-warning') : 'badge badge-unverified'}>
+                {device.access_probed ? (device.accessible ? 'Accessible' : 'Unavailable') : 'Not probed'}
               </span>
               {#if device.note}
                 <span class="text-xs text-text-muted truncate max-w-[150px]" title={device.note}>{device.note}</span>
               {/if}
             </div>
 
-            {#if !device.accessible}
+            {#if device.access_probed && !device.accessible}
               <div class="mt-3 p-2 rounded bg-error-muted text-error text-xs">
                 The operating system did not allow access; elevated privileges may be required.
               </div>
@@ -312,8 +351,8 @@
         {#if devices.length === 0}
           <div class="col-span-full card p-8 text-center text-text-muted">
             <HardDrive class="w-12 h-12 mx-auto mb-3 text-text-subtle" />
-            <p>No drives detected</p>
-            <p class="text-xs mt-1">Try running as administrator/root</p>
+            <p>No mounted volumes detected</p>
+            <p class="text-xs mt-1">Open an image or enter an exact raw path above</p>
           </div>
         {/if}
       </div>

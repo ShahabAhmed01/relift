@@ -601,9 +601,24 @@ impl fmt::Debug for RawDeviceSource {
 
 impl RawDeviceSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_identity_preflight(path, |_| Ok(()))
+    }
+
+    /// Open the handle far enough to establish its actual geometry, then run a
+    /// guard before any identity-sample content is read. Map-aware recovery uses
+    /// this to reject wrong-sized devices and non-rescued sample ranges without
+    /// weakening fingerprint verification. The handle is closed on guard error.
+    pub(crate) fn open_with_identity_preflight<F>(
+        path: impl AsRef<Path>,
+        preflight: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(u64) -> Result<()>,
+    {
         let p = path.as_ref();
         let path_str = p.to_string_lossy().to_string();
         let (inner, len, device_id) = raw::open(p)?;
+        preflight(len)?;
         let identity = compute_raw_identity(p, len, device_id.clone(), &inner)?;
         Ok(Self {
             inner,
@@ -803,6 +818,22 @@ fn identity_block_indices(size: u64) -> Vec<u64> {
         indices.dedup();
         indices
     }
+}
+
+/// Physical ranges read by the current raw-source identity algorithm.
+///
+/// Map-aware frontends use this before opening a raw device. If any range is
+/// not rescued, they can refuse the open instead of discovering later that
+/// identity sampling touched a known-bad or unfinished region.
+pub fn identity_sample_ranges(size: u64) -> Vec<(u64, u64)> {
+    identity_block_indices(size)
+        .into_iter()
+        .map(|block_idx| {
+            let offset = block_idx * IDENTITY_BLOCK_SIZE;
+            let length = (size - offset).min(IDENTITY_BLOCK_SIZE);
+            (offset, length)
+        })
+        .collect()
 }
 
 fn fingerprint_samples<F>(

@@ -8,7 +8,7 @@
 
 Relift scans disk images and raw devices without writing to them, records what it finds in a session directory, and recovers validated byte ranges only to a separate destination. Unsupported filesystems and unvalidated carves are reported, never silently presented as recovered.
 
-> **Release: v1.0.0 stable.** Recovery evidence includes deterministic fixtures and one 12-case OS-created loopback run at code revision `7dd08ca`: Quick recovered 40/40 simple-delete targets, 43/44 fragmented targets, and 0/44 quick-format targets; Deep recovered 40/40, 43/44, and 10/44 respectively, with duplicate and unexpected outputs. No physical drive or independent public corpus has been validated; these small-image results do not predict physical-media recovery. [Full report](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384). Release binaries are unsigned and not notarized. The published v1.0.0 bundles still report application version `0.1.0`; current source metadata is aligned at `1.0.0` for a future release. Do not rely on Relift as the only copy or recovery method for important data.
+> **Release: v1.0.0 stable.** Recovery evidence includes deterministic fixtures and one 12-case OS-created loopback run at code revision `7dd08ca`: Quick recovered 40/40 simple-delete targets, 43/44 fragmented targets, and 0/44 quick-format targets; Deep recovered 40/40, 43/44, and 10/44 respectively, with duplicate and unexpected outputs. A separate project-run Quick scan of one third-party RELIC NTFS image at `42981d9` recovered 198/270 intact deleted files byte-exactly; this is one image and one run, not independent or representative validation. No physical drive has been validated. [Loopback report](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) · [Validation evidence](docs/VALIDATION/README.md). Release binaries are unsigned and not notarized. The published v1.0.0 bundles still report application version `0.1.0`; current source metadata is aligned at `1.0.0` for a future release. Do not rely on Relift as the only copy or recovery method for important data.
 
 > **Safety first.** Never write to the source device. Always recover to a different physical volume than the one you are scanning. Use `--dry-run` before writing any recovered files. Stop using the drive immediately after deletion — continued use overwrites deleted data.
 
@@ -45,6 +45,9 @@ the safety of the evidence over the speed of the recovery.
 - **Read-only by construction.** `ReadOnlySource` exposes no write method, so
   the recovery engine cannot modify the source. Imaging and recovery write only
   to an explicitly selected destination.
+- **Physical access is consent-gated.** Device enumeration is metadata-only and
+  the default doctor does not open raw media. Raw scans, probes, and doctor
+  checks require an exact path and explicit confirmation before opening it.
 - **Raw-device output is checked before writes.** Relift refuses a session or
   recovery destination on the same physical disk as a raw source, including
   partition and stacked-device ancestry on Linux. For image-file sources,
@@ -68,6 +71,11 @@ the safety of the evidence over the speed of the recovery.
   bad-range records let resume validate zero-filled sectors and retry those
   ranges after continuing the copy with `--retry-passes`. Existing schema-1
   checkpoints upgrade without discarding the prior durable checkpoint.
+- **Damaged-media maps are enforced during recovery.** `recover --mapfile`
+  preflights raw identity samples and prevents candidate reads from bad or
+  untried/unfinished ranges, with per-file source coverage. Incomplete candidates
+  are skipped by default; explicit `--allow-map-partial` output has zero-filled
+  gaps and is never marked verified.
 - **Offline by default.** Relift contains no network client and sends no
   telemetry. The optional MCP server is local stdio only and opens no port.
 
@@ -80,6 +88,7 @@ the safety of the evidence over the speed of the recovery.
 | Signature carving | 329 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Encrypted-media detection | BitLocker and LUKS1/LUKS2 signature detection | Detection only; credential unlock/decryption is not implemented. Unlock or convert a separate copy with a validated external tool |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
+| Map-aware damaged-media recovery | Strict ddrescue map validation, per-candidate good/bad/untried coverage, blocked non-rescued reads, optional zero-filled partial output | Unit and recovery tests; no physical failing-drive validation |
 | CLI | scan, recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, session, self-update, completions, mcp | Process-level contract tests |
 | Boot-sector redundancy (`fs-check`) | FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS `$MFTMirr`; read-only, nothing written to media | Fixture-tested |
 | Lost-partition deep scan (`partitions-scan --deep`) | Signature-found ranges scanned into `{session}/lost-NN` sub-sessions; read-only | Fixture-tested end-to-end |
@@ -114,7 +123,7 @@ The release includes `SHA256SUMS`. On Linux or macOS, verify a download with:
 sha256sum --check SHA256SUMS
 ```
 
-All assets are unsigned and not notarized. Checksums detect byte mismatches; they do not authenticate the publisher. No package-manager submission is currently accepted; see [submission status](SUBMISSION_GUIDE.md).
+All assets are unsigned and not notarized. Checksums detect byte mismatches; they do not authenticate the publisher. Releases produced by the updated workflow also publish build-provenance attestations, which bind each asset to this repository's release workflow and can be checked with `gh attestation verify <asset> --repo ShahabAhmed01/relift`; they are not operating-system signatures. The published v1.0.0 assets predate that step. No package-manager submission is currently accepted; see [submission status](SUBMISSION_GUIDE.md).
 
 ### From source
 
@@ -239,7 +248,7 @@ above, but it still needs refreshing after major UI changes.
 
 ## Evidence and limitations
 
-- **Validation boundary:** Normal FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison; FAT12/16 and ext2/3 lack separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. No physical media has been validated.
+- **Validation boundary:** Normal FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison; FAT12/16 and ext2/3 lack separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. A 12-case OS-created loopback matrix and one third-party RELIC NTFS Quick run add narrow evidence, but no physical media or representative public-corpus study has been validated.
 - **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 containers are not implemented; VMDK/AFF4/DMG/Parallels are quarantined and must be converted to raw. E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested readers.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.

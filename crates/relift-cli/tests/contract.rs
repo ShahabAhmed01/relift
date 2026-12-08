@@ -57,6 +57,29 @@ fn version_json_has_stable_contract_fields() {
 }
 
 #[test]
+fn device_and_doctor_raw_access_is_opt_in() {
+    let output = run_cli(&["devices", "--allow-raw-device"]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = run_cli(&["doctor", "--raw-device", "/dev/sda"]);
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = run_cli(&["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let raw = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "raw device access")
+        .unwrap();
+    assert_eq!(raw["status"], "warn");
+    assert!(raw["detail"]
+        .as_str()
+        .unwrap()
+        .contains("no physical device was opened"));
+}
+
+#[test]
 fn image_help_exposes_checkpoint_resume() {
     let output = run_cli(&["image", "--help"]);
 
@@ -766,6 +789,14 @@ fn recovery_selection_list_flags_are_exposed_and_conflicts_are_rejected() {
         help.contains("--selection-file"),
         "recover help was:\n{help}"
     );
+    assert!(help.contains("--mapfile"), "recover help was:\n{help}");
+    assert!(
+        help.contains("--allow-map-partial"),
+        "recover help was:\n{help}"
+    );
+
+    let output = run_cli(&["recover", "session", "--dest", "out", "--allow-map-partial"]);
+    assert_eq!(output.status.code(), Some(2));
 
     let output = run_cli(&[
         "recover",

@@ -2,7 +2,7 @@
 
 ## Release support
 
-The [v1.0.0 GitHub release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0) is marked stable; the earlier [v0.1.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v0.1.0) is a prerelease. Both have unsigned assets, and macOS bundles are not notarized. `SHA256SUMS` checks file integrity but does not authenticate the publisher. There is no formal security-support window. Check the repository for current status before use.
+The [v1.0.0 GitHub release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0) is marked stable; the earlier [v0.1.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v0.1.0) is a prerelease. Both have unsigned assets, and macOS bundles are not notarized. `SHA256SUMS` checks file integrity but does not authenticate the publisher. Future releases produced by the updated workflow also generate build-provenance attestations, verifiable with `gh attestation verify`; those attestations bind assets to the release workflow, not to an operating-system code-signing identity. There is no formal security-support window. Check the repository for current status before use.
 
 ## Report a vulnerability
 

@@ -2,7 +2,40 @@
 
 This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.
 
-## Current safety-consolidation run (2026-12-07)
+## Current full-workspace gate (2026-12-09)
+
+On Windows 11 x86_64, the combined working tree passed
+`cargo test --workspace --all-targets --locked` with **561 tests**: 460 core,
+28 CLI unit, 22 CLI contract, 3 MCP stdio, 22 GUI, 6 testkit, and 20 benchmark.
+No test failed or was ignored. `cargo fmt --all -- --check`, `cargo clippy
+--workspace --all-targets --locked -- -D warnings`, and `cargo doc --workspace
+--no-deps --locked` with `RUSTDOCFLAGS='-D warnings'` passed. `cargo deny check`
+passed advisories, bans, licenses, and sources; duplicate-version warnings for
+transitive Tauri/windows crates remain non-blocking. `npm run check` found zero
+diagnostics, `npm run build` completed, and `npm audit --audit-level=low` found
+zero vulnerabilities. Release-metadata, documentation-consistency (329 carve
+formats across 14 files), Markdown-link (73 files), encoding (243 files),
+release-target, and project-structure checks passed. No physical device was
+accessed.
+
+New coverage in this run includes GUI mapfile selection and fail-closed
+`allow_map_partial` validation, GUI recovery through the shared geometry-aware
+map opener, the benchmark quarantine regression, and in-memory fuzz targets that
+remove per-iteration disk writes. Every GitHub Actions reference is pinned to a
+full commit SHA and protected by `node scripts/check-workflow-pins.mjs` (44
+remote references); `cargo-deny`, `cargo-fuzz`, and `cargo-tarpaulin` installs
+are version-pinned; fuzz duration defaults to 300 seconds per target with a
+`fuzz_seconds` workflow input. The separate `fuzz` workspace passed formatting
+and `cargo check --manifest-path fuzz/Cargo.toml --locked` after stale lock
+entries were pruned. The release workflow now requests build-provenance
+attestations for downloaded assets, but that step has not run for a published
+release and does not replace code signing or notarization.
+
+The Nix expressions and Chocolatey package text were updated but could not be
+evaluated or installed on this host; clean-environment package evidence and a
+sustained 24-hour fuzz campaign remain open.
+
+## Earlier safety-consolidation run (2026-12-07)
 
 On Windows 11 x86_64, the working tree passed **542 tests** with
 `cargo test --workspace --lib --bins --tests --examples`: 445 core, 27 CLI unit,
@@ -28,8 +61,11 @@ normalization, XFS overflow, NTFS zero initialization, ext depth/cycle/empty
 inline cases, safe recursive member persistence, bounded previews/content reads,
 and complete ZIP64 extents. Secondary experimental parsers are quarantined from
 normal scans; their isolated synthetic parser tests are not support evidence.
-The latest upstream XFS fuzz failure still needs a seeded CI replay and a new
-green workflow; local unit tests are not a substitute for that gate.
+The earlier XFS fuzz seed was subsequently replayed successfully in CI; bounded
+smoke fuzzing is not a substitute for the sustained campaign and minimized
+corpus that remain open. Current-main CI later regressed on a non-Windows unused
+import; the working tree adds a Unix raw-path consent test to fix that cause,
+but a new cross-platform workflow is still required.
 
 ### Follow-up: resumable bad-range imaging (2026-12-08)
 
@@ -204,7 +240,7 @@ unverified.
 
 | Gate | Requirement | Status | Evidence or remaining work |
 |---|---|---|---|
-| G1 | Linux, macOS, and Windows CI | PASS | [GitHub Actions run 47729869660](https://github.com/ShahabAhmed01/relift/actions/runs/47729869660) passed on Linux, macOS, and Windows with stable Rust and on Linux with MSRV 1.95 at commit `9367332`, including frontend, documentation, dependency, coverage, seeded fuzz replay, and release CLI gates. |
+| G1 | Linux, macOS, and Windows CI | FAIL ON COMMITTED MAIN; FIX AWAITS CI | [Run 47729869660](https://github.com/ShahabAhmed01/relift/actions/runs/47729869660) was the last fully green run at `9367332`. Current [run 47990217697](https://github.com/ShahabAhmed01/relift/actions/runs/47990217697) fails non-Windows Clippy/tests on an unused `ensure_raw_path_confirmed` import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred. |
 | G2 | Metadata recall and precision targets | PARTIAL | Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. [Current-code OS-created run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. No representative real-media corpus or comparative accuracy study exists. |
 | G3 | Carving recall and precision targets | PARTIAL | 329 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks; no physical-device before/after test |
@@ -214,8 +250,8 @@ unverified.
 | G8 | GUI cold start and large-result performance | PARTIAL | Generated JSONL Criterion run on Windows measured 500,000-row global page query at 585 ms median and global selection summary at 542 ms median (10 samples). UI pages cap at 100 and the backend heap at 250 candidates. Full Tauri response time, process RSS, cold start, and accessibility remain unmeasured |
 | G9 | CLI JSON and exit-code contracts | PASS | CLI process tests cover version JSON, help, usage/runtime/safety exit codes, and fail-closed image scans; Tauri DTO casing contract tests |
 | G10 | Resume interrupted scan after process termination | IMPLEMENTED | Volume-level checkpoint resume: `relift scan --resume` and GUI **Resume scan** revalidate source size/fingerprint, skip completed volumes, and rescan the interrupted volume from its start. Verified by unit tests (cancelled-carve, multi-volume skip, mismatch refusal, completed-session refusal), GUI DTO tests, and a real process-kill test whose resumed `candidates.jsonl` is byte-identical (SHA-256) to an uninterrupted scan. |
-| G11 | 24-hour parser fuzzing | BLOCKED | [CI run 47732871524](https://github.com/ShahabAhmed01/relift/actions/runs/47732871524) found an XFS offset-overflow crash in `fuzz_filesystem` (seed 2448670665). The working tree adds checked XFS arithmetic and deterministic overflow regressions, but the failing seed and both targets must still be rerun and green before release. A sustained 24-hour campaign and minimized corpus remain pending. |
-| G12 | Signed and notarized platform releases | PENDING | Release assets are unsigned; credentials are not configured |
+| G11 | 24-hour parser fuzzing | PARTIAL | [CI run 47732871524](https://github.com/ShahabAhmed01/relift/actions/runs/47732871524) found an XFS offset-overflow crash (seed 2448670665); checked arithmetic, deterministic regressions, and a later seeded replay addressed that failure. Current bounded smoke jobs pass and now default to five minutes per target with in-memory inputs, but a sustained 24-hour campaign and committed minimized corpus remain pending. |
+| G12 | Signed and notarized platform releases | PENDING | Release assets are unsigned; credentials are not configured. The release workflow now requests build-provenance attestations for downloaded assets, but that is not OS code signing or notarization and it has not yet run for a published release |
 | G13 | Screenshots from the running GUI | PASS | Fresh 1280 × 800 captures of the Windows Tauri app against a generated FAT32 image are in `docs/assets/demo/verified-2026-11-28/`; legacy screenshots remain unverified and unused. |
 | G14 | Deployed, indexed documentation site | PARTIAL | [Docs site](https://shahabahmed01.github.io/relift/) returned HTTP 200 on 2026-11-28 with the Relift Documentation title; Google Search Console/Bing indexing and search visibility are unverified. |
 | G15 | Product and documentation honesty review | PARTIAL | Claims were reconciled with implementation; visual, accessibility, and external launch review remain |
@@ -259,6 +295,6 @@ No physical device was accessed during this verification. macOS raw-device behav
 
 ## Release state
 
-The latest GitHub release is [v1.0.0](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0), marked stable, with unsigned assets and a SHA256SUMS manifest. The checksum file detects byte mismatches but does not authenticate the publisher. No signing or notarization credentials are configured. Release assets still identify the application as `0.1.0`, while the Git tag is `v1.0.0`; reconcile this version drift before the next release. Package-manager submissions have not been accepted; the current PR states and blockers are recorded in `../RELEASE_READINESS.md`.
+The latest GitHub release is [v1.0.0](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0), marked stable, with unsigned assets and a SHA256SUMS manifest. The checksum file detects byte mismatches but does not authenticate the publisher. No signing or notarization credentials are configured. The updated release workflow requests build-provenance attestations for downloaded assets, which can bind future assets to the repository workflow via `gh attestation verify`; the v1.0.0 release predates that step. Release assets still identify the application as `0.1.0`, while the Git tag is `v1.0.0`; reconcile this version drift before the next release. Package-manager submissions have not been accepted; the current PR states and blockers are recorded in `../RELEASE_READINESS.md`.
 
 See docs/GAP_REPORT.md for the authoritative open work list and docs/support-matrix.md for implementation status.

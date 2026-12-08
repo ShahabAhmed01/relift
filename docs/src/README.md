@@ -2,7 +2,7 @@
 
 Welcome to the Relift documentation. Relift is a free, open-source, read-only deleted-file recovery tool for disk images and drives.
 
-> **Preview status.** Validation is limited to deterministic synthetic fixtures. No physical drive or representative recovery corpus has been validated. Release binaries are unsigned. See [Verification](VERIFICATION.md) for the current evidence boundary.
+> **Validation boundary.** Evidence includes deterministic fixtures, a 12-case OS-created loopback matrix, and one project-run Quick scan of a third-party RELIC NTFS image (198/270 intact deleted files exact). No physical drive or representative public-corpus study has been validated. Release binaries are unsigned. See [Verification](VERIFICATION.md) for the current evidence boundary.
 
 ## What Relift Does
 
@@ -12,8 +12,10 @@ Relift scans disk images and raw devices without writing to them, records what i
 
 - **Read-only by construction** – `ReadOnlySource` exposes no write method; the engine cannot modify the source device
 - **Byte-for-byte recovery** verified against synthetic fixtures with SHA-256
-- **Filesystem metadata recovery** – FAT12/16/32, exFAT, NTFS, ext2/3/4 and HFS+ catalog slack (fixture-validated); APFS, Btrfs and XFS parsers are implemented but experimental
+- **Filesystem metadata recovery** – FAT32, exFAT, NTFS, and ext4 are fixture-validated; FAT12/16 and ext2/3 are shared-parser variants pending separate fixtures. HFS+, APFS, Btrfs, XFS, and other secondary parsers are quarantined from normal scans
 - **Signature carving** – 329 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in [Supported Formats](formats.md))
+- **Map-aware damaged-media recovery** – ddrescue good/bad/untried coverage is enforced on every source read; optional zero-filled partial output is never marked verified
+- **Consent-gated raw access** – enumeration and default doctor do not open physical devices; exact-path raw operations require confirmation
 - **Session-based workflow** – scan → session → recover → report, with checkpoint resume
 - **Cross-platform** – Windows, macOS, and Linux
 - **No telemetry** – fully offline by default

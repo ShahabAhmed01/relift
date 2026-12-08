@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use relift_core::candidate::EntryState;
 use relift_core::content::{read_candidate_range, MAX_RANGE_READ};
-use relift_core::fs::{scan_metadata, FsScanOptions, VecSink, VolumeRef};
+use relift_core::fs::{probe, scan_metadata, FsScanOptions, FsSummary, VecSink, VolumeRef};
 use relift_core::hash::{hash_bytes, hash_file};
 use relift_core::session::load_candidates;
 use relift_core::source::{BufferSource, ReadOnlySource};
@@ -181,6 +181,11 @@ impl BenchmarkRunner {
 
     /// Scan a read-only memory source and compare bounded candidate content.
     /// No session, recovery output, or safety-check bypass is needed.
+    ///
+    /// This is the fast in-process path, not a substitute for
+    /// [`Self::run_relift_cli`]. It must still mirror the production metadata
+    /// gate: parsers quarantined by `FsKind::metadata_supported` must not
+    /// contribute candidates to a result labeled `relift`.
     pub fn run_relift_api(&self, corpus: &CorpusImage) -> Result<ToolResult> {
         let start = Instant::now();
         let image = fs::read(&corpus.image_path).context("read source image")?;
@@ -190,8 +195,28 @@ impl BenchmarkRunner {
         let source = BufferSource::new(image);
         let volume = VolumeRef::new(0, source.len());
         let mut sink = VecSink::default();
-        let summary = scan_metadata(&source, &volume, &FsScanOptions::default(), &mut sink)
-            .context("scan synthetic image")?;
+        let summary = match probe(&source, &volume) {
+            Some(info) if info.kind.metadata_supported() => {
+                scan_metadata(&source, &volume, &FsScanOptions::default(), &mut sink)
+                    .context("scan synthetic image")?
+            }
+            Some(info) => FsSummary {
+                kind: Some(info.kind),
+                label: info.label,
+                warnings: vec![format!(
+                    "{} is identified, but its experimental metadata parser is disabled pending real-format conformance validation",
+                    info.kind.as_str()
+                )],
+                ..Default::default()
+            },
+            None => FsSummary {
+                warnings: vec![
+                    "no known filesystem signature at offset 0x0; metadata recovery skipped"
+                        .into(),
+                ],
+                ..Default::default()
+            },
+        };
 
         let deleted: Vec<_> = sink
             .items
@@ -1069,5 +1094,33 @@ mod tests {
         let corpus = corpus_with(&[RecoveryState::Unrecoverable]);
         let results = match_recovery_results(&corpus, Vec::new()).unwrap();
         assert_eq!(results[0].match_type, MatchType::CorrectlyUnrecovered);
+    }
+
+    #[test]
+    fn api_results_exclude_quarantined_metadata_parsers() {
+        let temp = tempfile::tempdir().unwrap();
+        let builder = crate::CorpusBuilder::new(temp.path()).unwrap();
+        let corpus = builder
+            .generate_image(
+                crate::corpus::FilesystemType::HfsPlus,
+                crate::corpus::DeletionScenario::SimpleDelete,
+                1,
+            )
+            .unwrap();
+        assert!(!corpus.ground_truth.is_empty());
+        let runner = BenchmarkRunner::new(None, None, None, temp.path().join("bench")).unwrap();
+        let result = runner.run_relift_api(&corpus).unwrap();
+        assert_eq!(result.tool_name, "relift");
+        assert_eq!(
+            result.candidates_found, 0,
+            "quarantined parser contributed candidates"
+        );
+        assert!(result
+            .stderr
+            .contains("experimental metadata parser is disabled"));
+        assert!(
+            result.missed_files > 0,
+            "ground truth must still be scored as missed"
+        );
     }
 }

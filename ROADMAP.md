@@ -4,8 +4,8 @@ This roadmap lists open work only. The authoritative support and release gaps ar
 
 ## Priority 1: Independent evidence and safety
 
-- Publish a successful operating-system-created loopback recovery-lab report with raw hashes, commands, exact/partial/missing outcomes, and verified multi-run fragmentation.
-- Build a legally redistributable public corpus from CFReDS, DFRWS, and Digital Corpora sources with independently documented ground truth; compare Relift, PhotoRec, and TSK under one protocol.
+- Produce a current-revision, full-schema operating-system-created loopback matrix and preserve sanitized raw JSON, hashes, commands, exact/partial/missing outcomes, and verified multi-run fragmentation durably rather than only in expiring artifacts.
+- Expand the single RELIC NTFS Quick result into repeated current-revision Quick/Deep runs and a legally redistributable public corpus from CFReDS, DFRWS, and Digital Corpora with independently documented ground truth; compare Relift, PhotoRec, and TSK under one protocol.
 - Differential-test real ddrescue mapfiles and interrupted output in both directions with injected read failures.
 - Audit every experimental filesystem parser against OS-created images, beginning with APFS/XFS content extents and Btrfs extent/chunk mapping.
 - Run sustained parser fuzzing, retain minimized crash/hang corpora, and measure full-app memory and responsiveness on large sessions.

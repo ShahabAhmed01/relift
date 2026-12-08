@@ -11,12 +11,22 @@ on:
         description: "Optional libFuzzer seed for reproducing a prior sequence"
         required: false
         type: string
+      fuzz_seconds:
+        description: "Seconds per fuzz target (default 300)"
+        required: false
+        type: string
+        default: "300"
   workflow_call:
     inputs:
       fuzz_seed:
         description: "Optional libFuzzer seed for reproducing a prior sequence"
         required: false
         type: string
+      fuzz_seconds:
+        description: "Seconds per fuzz target"
+        required: false
+        type: string
+        default: "300"
 
 permissions:
   contents: read
@@ -35,8 +45,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-09
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -46,12 +56,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux GUI dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config build-essential
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-09
         with:
           components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -81,16 +91,16 @@ jobs:
             os: ubuntu-latest
             toolchain: "1.95.0"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config build-essential
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-09
         with:
           toolchain: ${{ matrix.toolchain }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
@@ -107,8 +117,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
@@ -131,11 +141,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
       - name: Check release metadata
@@ -147,12 +157,14 @@ jobs:
           node scripts/check-encoding.mjs
       - name: Check release target behavior
         run: node scripts/test-check-release-target.mjs
+      - name: Check workflow action pins
+        run: node scripts/check-workflow-pins.mjs
       - name: Verify project structure
         run: bash verify_structure.sh
       - name: Check recovery-lab helpers
         run: python -m unittest scripts/validation/test_realfs_bakeoff.py
       - name: Install cargo-deny
-        run: cargo install cargo-deny --locked
+        run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Check dependencies and licenses
         run: cargo deny check
 
@@ -161,35 +173,39 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install native fuzz dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y clang build-essential
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb # nightly branch, 2026-12-09
         with:
           components: rust-src
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Fuzz the signature carver
         working-directory: fuzz
         env:
           FUZZ_SEED: ${{ inputs.fuzz_seed }}
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
         run: |
           args=()
           if [[ -n "$FUZZ_SEED" ]]; then args+=("-seed=$FUZZ_SEED"); fi
-          cargo +nightly fuzz run fuzz_carver -- "${args[@]}" -max_total_time=60 -timeout=10
+          seconds="${FUZZ_SECONDS:-300}"
+          cargo +nightly fuzz run fuzz_carver -- "${args[@]}" -max_total_time="$seconds" -timeout=10
       - name: Fuzz filesystem probes
         working-directory: fuzz
         env:
           FUZZ_SEED: ${{ inputs.fuzz_seed }}
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
         run: |
           args=()
           if [[ -n "$FUZZ_SEED" ]]; then args+=("-seed=$FUZZ_SEED"); fi
-          cargo +nightly fuzz run fuzz_filesystem -- "${args[@]}" -max_total_time=60 -timeout=10
+          seconds="${FUZZ_SECONDS:-300}"
+          cargo +nightly fuzz run fuzz_filesystem -- "${args[@]}" -max_total_time="$seconds" -timeout=10
       - name: Upload fuzz failure artifacts
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
           path: fuzz/artifacts/
@@ -201,16 +217,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux GUI dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config build-essential
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-09
         with:
           components: llvm-tools-preview
       - name: Build frontend assets required by Tauri
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
@@ -221,11 +237,11 @@ jobs:
           npm ci
           npm run build
       - name: Install cargo-tarpaulin
-        run: cargo install cargo-tarpaulin --locked
+        run: cargo install cargo-tarpaulin --version 0.38.1 --locked
       - name: Generate coverage report
         run: cargo tarpaulin --workspace --all-targets --locked --out Xml
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           file: ./coverage.xml
           fail_ci_if_error: false
@@ -252,12 +268,12 @@ jobs:
             target: x86_64-apple-darwin
             binary: relift
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-09
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --locked -p relift-cli --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: relift-${{ matrix.platform }}
           path: target/${{ matrix.target }}/release/${{ matrix.binary }}

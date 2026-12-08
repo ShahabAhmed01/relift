@@ -6,6 +6,31 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Mapfile-enforced recovery**: `relift recover --mapfile` strictly validates
+  full-source ddrescue coverage, computes per-candidate good/bad/untried bytes,
+  and blocks every read from non-rescued ranges. Affected files are skipped by
+  default; `--allow-map-partial` explicitly preserves rescued bytes with
+  zero-filled gaps while always reporting partial, unverified output. JSON
+  includes `source_coverage` and `map_incomplete`, and MCP and desktop recovery
+  expose the same gates. Raw recovery also validates actual device size and every
+  identity-sample range before fingerprint content is read; wrong-sized or
+  non-rescued samples fail closed instead of bypassing source verification.
+- **Supply-chain hardening**: every GitHub Actions reference across CI, docs,
+  recovery-lab, and release workflows is pinned to a full commit SHA, and CI tool
+  installs pin `cargo-deny`, `cargo-fuzz`, and `cargo-tarpaulin` versions, and a
+  repository guard (`scripts/check-workflow-pins.mjs`) fails CI if any remote
+  action reference loses its full-SHA pin. Stale
+  root-level mdBook HTML artifacts were removed so published claims come only
+  from `docs/src`. Fuzz targets now run fully in memory instead of writing each
+  input to disk, and CI fuzz duration defaults to five minutes per target with a
+  `fuzz_seconds` override. Release workflows now request build-provenance
+  attestations for every downloaded asset; the step has not yet run for a
+  published release.
+- **Consent-safe device discovery and diagnostics**: enumeration is now
+  metadata-only, and default doctor performs no raw open or fingerprint. Exact
+  raw probes require `allow_raw_device`; the GUI offers a manual raw-path flow
+  with honest not-probed states. Unix raw-path tests also fix the non-Windows
+  unused-import CI failure.
 - **Clearer desktop scan choice**: quick metadata recovery and deep signature
   carving are now visible before scan start, with plain-language guidance on
   names, scan time, and the limits of carved results.
@@ -31,6 +56,16 @@ Notable changes to Relift are recorded here.
   ranges across interruption, validate zero-filled sectors safely, restore
   partially applied retry patches, and retry them after resume. Existing
   schema-1 maps upgrade with an append-only marker.
+- **Benchmark quarantine parity**: the fast in-process `relift` benchmark path
+  now applies the same `metadata_supported` gate as production scans, so
+  experimental parsers cannot contribute candidates to a result labeled
+  `relift`. A regression test verifies an HFS+ image scores zero candidates and
+  its ground truth remains counted as missed instead of being silently dropped.
+- **Honest packaging manifests**: the Nix expressions now build the checked-out
+  source instead of carrying an unverified `PLACEHOLDER_SHA256`, and unused
+  OpenSSL/CMake dependencies were removed. The Chocolatey description now
+  matches the support matrix (NTFS/FAT/exFAT/ext metadata recovery; HFS+/APFS
+  parsers quarantined) and the current 329-format carving registry.
 
 - **Portable recovery lists**: `relift list --selection-out FILE` exports the
   full filtered selection, and `relift recover --selection-file FILE` imports

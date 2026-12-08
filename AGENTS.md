@@ -45,7 +45,10 @@ npm run tauri build
 
 The latest GitHub release is v1.0.0 (stable), published with unsigned artifacts
 and a SHA256SUMS manifest. The packaged application metadata still reports
-0.1.0. As of 2026-11-28, no package-manager submission is accepted: Homebrew,
+0.1.0. Future releases produced by the updated workflow also publish
+build-provenance attestations (`gh attestation verify <asset> --repo
+ShahabAhmed01/relift`); the published v1.0.0 assets predate that step. As of
+2026-11-28, no package-manager submission is accepted: Homebrew,
 Scoop, and Flathub pull requests are closed unmerged; the winget pull request is
 open but has validation and CLA blockers; AUR and Snap have not been submitted.
 See SUBMISSION_GUIDE.md for links and current verification limits.
@@ -157,6 +160,29 @@ relift mapfile /mnt/backup/rescue.map --summary --validate --size 500G
 ```bash
 relift report ./session --format dfxml --out ./report.dfxml
 ```
+
+### 10. Map-aware damaged-media recovery
+
+```bash
+# The map must describe the exact opened source with complete contiguous runs.
+# Bad and untried/unfinished ranges are never read; affected files are skipped.
+relift recover ./session --dest /mnt/recovery --mapfile /mnt/backup/rescue.map --dry-run
+
+# Only with operator approval: preserve rescued portions and zero-fill gaps.
+# Outputs are Partial and verified=false; their hashes describe zero-filled copies.
+relift recover ./session --dest /mnt/recovery \
+  --mapfile /mnt/backup/rescue.map --allow-map-partial
+```
+
+Review `source_coverage` and `map_incomplete` in JSON. Map-incomplete selections
+exit with partial status (5). Never describe zero-filled output as original data.
+For raw sources, actual-geometry identity samples are preflighted before
+fingerprint reads; if this fails, open the rescued image instead of bypassing
+source verification.
+
+Default device enumeration and `relift doctor` do not open raw devices. Raw
+probing/doctor checks require an exact path plus `--allow-raw-device` after human
+confirmation.
 
 ## Machine-readable interfaces
 
@@ -272,8 +298,8 @@ Tools:
 | Tool | Purpose |
 |------|---------|
 | `relift_capabilities` | Version, filesystems, safety policy, limitations |
-| `relift_devices` | Enumerate volumes and readable disks |
-| `relift_doctor` | Self-tests for hashing, carving, storage, raw access |
+| `relift_devices` | Metadata-only enumeration; exact-path raw probe requires consent |
+| `relift_doctor` | Self-tests without raw access by default; exact-path raw check requires consent |
 | `relift_formats` | Registered carve formats and count (usable with `relift scan --carve-format`) |
 | `relift_scan` | Read-only scan into a session |
 | `relift_list` | Filter and page candidates |
@@ -284,7 +310,8 @@ Tools:
 
 Safety gates enforced by the server:
 
-- raw-device operations require `allow_raw_device: true`;
+- raw-device operations require `allow_raw_device: true`; device enumeration and
+  doctor are metadata/local-only by default, while exact-path probes require it;
 - recovery defaults to `dry_run: true` and refuses to write without
   `confirm: true`;
 - imaging a raw device requires `confirm: true`;

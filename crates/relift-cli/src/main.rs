@@ -20,7 +20,10 @@ use clap_complete::{generate, Shell};
 use relift_core::browser;
 use relift_core::candidate::ConfidenceLabel;
 use relift_core::carve::{parse_format_selection, registered_format_count, registered_formats};
-use relift_core::devices::{doctor, list_devices, CheckStatus};
+use relift_core::devices::{
+    doctor, doctor_with_options, list_devices, probe_raw_device, CheckStatus, DeviceList,
+    DoctorOptions,
+};
 use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
@@ -106,10 +109,10 @@ enum Command {
     Recover(RecoverArgs),
     /// Copy a source to a new image file and write a SHA-256 manifest.
     Image(ImageArgs),
-    /// List volumes and readable disks exposed by the operating system.
-    Devices,
-    /// Run self-tests for hashing, carving, storage and raw access.
-    Doctor,
+    /// List device metadata without opening raw disks; optionally probe one confirmed path.
+    Devices(DeviceArgs),
+    /// Run self-tests without raw access, or opt into an exact-path raw check.
+    Doctor(DoctorArgs),
     /// List the registered carve formats usable with --carve-format.
     Formats,
     /// Extract printable strings from a source (ASCII and UTF-16LE).
@@ -346,6 +349,28 @@ struct ListArgs {
 }
 
 #[derive(Debug, Args)]
+struct DeviceArgs {
+    /// Open and fingerprint this exact raw device instead of metadata-only listing.
+    #[arg(long, value_name = "PATH", requires = "allow_raw_device")]
+    source: Option<PathBuf>,
+
+    /// Confirm physical-device access for --source. Never opens a device by itself.
+    #[arg(long, requires = "source")]
+    allow_raw_device: bool,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Test this exact raw device read-only. Omit for a no-device-access self-test.
+    #[arg(long, value_name = "PATH", requires = "allow_raw_device")]
+    raw_device: Option<PathBuf>,
+
+    /// Confirm the exact --raw-device path before opening and reading it.
+    #[arg(long, requires = "raw_device")]
+    allow_raw_device: bool,
+}
+
+#[derive(Debug, Args)]
 struct RecoverArgs {
     /// Session directory produced by `relift scan`.
     session: PathBuf,
@@ -386,6 +411,16 @@ struct RecoverArgs {
     /// --selection-out`. The session, source, and every entry are revalidated.
     #[arg(long, value_name = "FILE", conflicts_with = "id")]
     selection_file: Option<PathBuf>,
+
+    /// Use a ddrescue mapfile for this exact source. Bad/untried ranges are
+    /// never read; affected candidates are skipped unless partial mode is enabled.
+    #[arg(long, value_name = "FILE")]
+    mapfile: Option<PathBuf>,
+
+    /// With --mapfile, write partial files with zero-filled bad/untried ranges.
+    /// These outputs are always partial and never marked verified.
+    #[arg(long, requires = "mapfile")]
+    allow_map_partial: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1281,8 +1316,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             cmd_recover(args, cli.json, &config)
         }
         Command::Image(args) => cmd_image(args, cli.json),
-        Command::Devices => cmd_devices(cli.json),
-        Command::Doctor => cmd_doctor(cli.json),
+        Command::Devices(args) => cmd_devices(args, cli.json),
+        Command::Doctor(args) => cmd_doctor(args, cli.json),
         Command::Formats => cmd_formats(cli.json),
         Command::Strings(args) => cmd_strings(args, cli.json),
         Command::Artifacts(args) => cmd_artifacts(args, cli.json),
@@ -1523,8 +1558,31 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
         .source
         .clone()
         .unwrap_or_else(|| PathBuf::from(&header.source.path));
-    let src = open_source(&source_path)
-        .with_context(|| format!("could not open source {}", source_path.display()))?;
+    let recovery_map = args
+        .mapfile
+        .as_ref()
+        .map(|path| {
+            relift_core::map_recovery::RecoveryMap::load(path, header.source.size).with_context(
+                || {
+                    format!(
+                        "could not use recovery mapfile {} for this source",
+                        path.display()
+                    )
+                },
+            )
+        })
+        .transpose()?;
+    let src = match &recovery_map {
+        Some(map) => relift_core::map_recovery::open_source_with_recovery_map(&source_path, map)
+            .with_context(|| {
+                format!(
+                    "could not safely open source {} with its recovery map",
+                    source_path.display()
+                )
+            })?,
+        None => open_source(&source_path)
+            .with_context(|| format!("could not open source {}", source_path.display()))?,
+    };
     let min_confidence = match args.min_confidence.as_deref() {
         Some(value) => Some(parse_confidence(value)?),
         None => config
@@ -1583,6 +1641,8 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
     options.ids = ids;
     options.filter = filter;
     options.dry_run = args.dry_run;
+    options.recovery_map = recovery_map;
+    options.allow_map_partial = args.allow_map_partial;
 
     let mut printer = Progress::new(!json);
     let summary = {
@@ -1598,7 +1658,10 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
     } else {
         print_recovery_summary(&summary);
     }
-    Ok(recovery_exit_code(summary.failed, summary.partial))
+    Ok(recovery_exit_code(
+        summary.failed,
+        summary.partial.saturating_add(summary.map_incomplete),
+    ))
 }
 
 fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
@@ -1923,8 +1986,19 @@ fn cmd_rescue_domain(
     Ok(EXIT_OK)
 }
 
-fn cmd_devices(json: bool) -> anyhow::Result<u8> {
-    let list = list_devices();
+fn cmd_devices(args: DeviceArgs, json: bool) -> anyhow::Result<u8> {
+    let list = match args.source {
+        Some(source) => {
+            let device = probe_raw_device(&source, args.allow_raw_device)
+                .with_context(|| format!("could not probe raw device {}", source.display()))?;
+            DeviceList {
+                platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+                devices: vec![device],
+                warnings: Vec::new(),
+            }
+        }
+        None => list_devices(),
+    };
     if json {
         print_json(&list)?;
         return Ok(EXIT_OK);
@@ -1947,7 +2021,9 @@ fn cmd_devices(json: bool) -> anyhow::Result<u8> {
             label,
             fs,
             size,
-            if device.accessible {
+            if !device.access_probed {
+                "unprobed"
+            } else if device.accessible {
                 "readable"
             } else {
                 "locked"
@@ -1963,8 +2039,15 @@ fn cmd_devices(json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
-fn cmd_doctor(json: bool) -> anyhow::Result<u8> {
-    let report = doctor();
+fn cmd_doctor(args: DoctorArgs, json: bool) -> anyhow::Result<u8> {
+    let report = if args.raw_device.is_some() {
+        doctor_with_options(DoctorOptions {
+            raw_device: args.raw_device,
+            allow_raw_device: args.allow_raw_device,
+        })?
+    } else {
+        doctor()
+    };
     if json {
         print_json(&report)?;
     } else {
@@ -3524,6 +3607,18 @@ fn print_scan_summary(header: &SessionHeader, session: &Path) {
 
 fn print_recovery_summary(summary: &RecoverySummary) {
     println!("destination: {}", summary.destination);
+    if let Some(mapfile) = &summary.mapfile {
+        println!(
+            "mapfile:     {} ({}; {} candidate(s) with missing source coverage)",
+            mapfile,
+            if summary.allow_map_partial {
+                "zero-filled partial output enabled"
+            } else {
+                "incomplete candidates skipped"
+            },
+            summary.map_incomplete
+        );
+    }
     println!(
         "considered:  {} (attempted {}, recovered {}, partial {}, failed {}, skipped {})",
         summary.considered,
@@ -3562,6 +3657,9 @@ fn print_recovery_summary(summary: &RecoverySummary) {
         match &record.output_path {
             Some(path) => println!("{status:<10} {} -> {path}", record.original_path),
             None => println!("{status:<10} {}", record.original_path),
+        }
+        if let Some(coverage) = record.source_coverage {
+            println!("  {}", coverage.description());
         }
         if let Some(note) = &record.note {
             println!("  {note}");

@@ -18,17 +18,22 @@
     <summary>Free, read-only deleted-file recovery tool. Recovers deleted files from disk images and raw devices (HDD, SSD, USB, SD) using filesystem metadata recovery and signature carving.</summary>
     <description>
 Relift recovers deleted files from disk images and raw devices (HDD, SSD, USB, SD).
-It uses filesystem metadata recovery (NTFS $MFT, FAT/exFAT directories, ext4 inodes,
-APFS B-trees) for original names/paths/timestamps and signature carving (251 registered
-format identifiers; every emitted candidate passes a format-specific validator).
+It uses filesystem metadata recovery (NTFS $MFT, FAT/exFAT directories, ext2/3/4
+inodes) for original names/paths/timestamps and signature carving (329 registered
+format identifiers; every emitted candidate must pass a format-specific validator).
+
+Supported metadata recovery: NTFS, FAT12/16/32, exFAT, and ext2/3/4. Other
+filesystems are identified and can be carved; experimental metadata parsers,
+including HFS+ and APFS, are quarantined pending real-format conformance
+validation. LVM2 and MD RAID assembly are read-only container access, not
+deleted-file recovery.
 
 Strict read-only on source; recovery only to a different physical volume.
 
 Features:
-- Metadata undelete for NTFS, FAT12/16/32, exFAT, ext2/3/4, HFS+
+- Metadata undelete for NTFS, FAT12/16/32, exFAT, ext2/3/4
 - JBD2 journal recovery for zeroed ext4 extents
 - NTFS $ATTRIBUTE_LIST and alternate data stream recovery
-- HFS+ catalog slack-space recovery
 - LVM2 read-only volume group / logical volume assembly
 - MD RAID assembly (levels linear, 0, 1, 4, 5, 6, 10)
 - Signature carving with validator-gated format confirmation

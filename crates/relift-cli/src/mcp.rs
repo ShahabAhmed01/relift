@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
 use relift_core::carve::{registered_format_count, registered_formats};
-use relift_core::devices::{doctor, list_devices};
+use relift_core::devices::{
+    doctor, doctor_with_options, list_devices, probe_raw_device, DoctorOptions,
+};
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::exif;
 use relift_core::filter::CandidateFilter;
@@ -236,8 +238,8 @@ fn error_kind(error: &anyhow::Error) -> &'static str {
 fn dispatch_tool(name: &str, args: &Value) -> anyhow::Result<Value> {
     match name {
         "relift_capabilities" => Ok(capabilities()),
-        "relift_devices" => Ok(serde_json::to_value(list_devices())?),
-        "relift_doctor" => Ok(serde_json::to_value(doctor())?),
+        "relift_devices" => tool_devices(args),
+        "relift_doctor" => tool_doctor(args),
         "relift_formats" => Ok(json!({
             "count": registered_format_count(),
             "formats": registered_formats(),
@@ -266,6 +268,41 @@ fn dispatch_tool(name: &str, args: &Value) -> anyhow::Result<Value> {
     }
 }
 
+fn tool_devices(args: &Value) -> anyhow::Result<Value> {
+    match optional_str(args, "source") {
+        Some(source) => {
+            let allow = optional_bool(args, "allow_raw_device").unwrap_or(false);
+            if !allow {
+                bail!("probing a raw device requires source and allow_raw_device=true after human confirmation");
+            }
+            let device = probe_raw_device(Path::new(source), allow)?;
+            Ok(serde_json::to_value(device)?)
+        }
+        None => {
+            if optional_bool(args, "allow_raw_device").unwrap_or(false) {
+                bail!("allow_raw_device requires an exact source path");
+            }
+            Ok(serde_json::to_value(list_devices())?)
+        }
+    }
+}
+
+fn tool_doctor(args: &Value) -> anyhow::Result<Value> {
+    let report = match optional_str(args, "raw_device") {
+        Some(path) => doctor_with_options(DoctorOptions {
+            raw_device: Some(PathBuf::from(path)),
+            allow_raw_device: optional_bool(args, "allow_raw_device").unwrap_or(false),
+        })?,
+        None => {
+            if optional_bool(args, "allow_raw_device").unwrap_or(false) {
+                bail!("allow_raw_device requires an exact raw_device path");
+            }
+            doctor()
+        }
+    };
+    Ok(serde_json::to_value(report)?)
+}
+
 fn capabilities() -> Value {
     json!({
         "tool": "relift",
@@ -280,7 +317,7 @@ fn capabilities() -> Value {
             "destination_rule": "recovery output must be on a different physical volume; enforced by relift-core",
             "recover_default": "dry_run",
             "recover_write_gate": "dry_run=false requires confirm=true",
-            "raw_device_gate": "scan, recover and image require allow_raw_device=true for a raw device",
+            "raw_device_gate": "enumeration is metadata-only; scan, recover, image and raw probes/doctor require allow_raw_device=true for an exact raw device",
             "raw_image_gate": "imaging a raw device additionally requires confirm=true"
         },
         "limitations": [
@@ -410,7 +447,19 @@ fn tool_recover(args: &Value) -> anyhow::Result<Value> {
     let source_path = optional_str(args, "source")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&header.source.path));
-    let src = open_mcp_source(&source_path, args, "recover")?;
+    ensure_mcp_raw_path_confirmed(&source_path, args, "recover")?;
+    let recovery_map = optional_str(args, "mapfile")
+        .map(|path| relift_core::map_recovery::RecoveryMap::load(path, header.source.size))
+        .transpose()?;
+    let src = match &recovery_map {
+        Some(map) => relift_core::map_recovery::open_source_with_recovery_map(&source_path, map)?,
+        None => open_source(&source_path)?,
+    };
+    gate_raw_device(src.as_ref(), args, "recover")?;
+    let allow_map_partial = optional_bool(args, "allow_map_partial").unwrap_or(false);
+    if allow_map_partial && recovery_map.is_none() {
+        bail!("allow_map_partial requires a mapfile for the exact opened source");
+    }
 
     let mut options = RecoverOptions::new(destination);
     options.dry_run = dry_run;
@@ -420,6 +469,8 @@ fn tool_recover(args: &Value) -> anyhow::Result<Value> {
         .transpose()?;
     options.ids = optional_u64_array(args, "ids")?.map(|ids| ids.into_iter().collect());
     options.filter = CandidateFilter::parse_all(&optional_str_array(args, "filter")?)?;
+    options.recovery_map = recovery_map;
+    options.allow_map_partial = allow_map_partial;
 
     let mut progress = |_progress: relift_core::recover::RecoveryProgress| {};
     let summary = run_recovery(Path::new(session), src.as_ref(), &options, &mut progress)?;
@@ -1044,12 +1095,7 @@ fn parse_bytes(value: &str, field: &str) -> anyhow::Result<u64> {
     })
 }
 
-fn open_mcp_source(
-    path: impl AsRef<Path>,
-    args: &Value,
-    operation: &str,
-) -> anyhow::Result<Box<dyn ReadOnlySource>> {
-    let path = path.as_ref();
+fn ensure_mcp_raw_path_confirmed(path: &Path, args: &Value, operation: &str) -> anyhow::Result<()> {
     // RawDeviceSource::open fingerprints the device immediately. Consent must
     // therefore be checked from the path before any device content is read.
     if looks_like_device(path) && !optional_bool(args, "allow_raw_device").unwrap_or(false) {
@@ -1058,6 +1104,16 @@ fn open_mcp_source(
             path.display()
         );
     }
+    Ok(())
+}
+
+fn open_mcp_source(
+    path: impl AsRef<Path>,
+    args: &Value,
+    operation: &str,
+) -> anyhow::Result<Box<dyn ReadOnlySource>> {
+    let path = path.as_ref();
+    ensure_mcp_raw_path_confirmed(path, args, operation)?;
     let src = open_source(path)?;
     gate_raw_device(src.as_ref(), args, operation)?;
     Ok(src)
@@ -1175,13 +1231,27 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "relift_devices",
-            "List volumes and readable disks exposed by the operating system. Read-only.",
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            "List device metadata without opening raw disks. An exact source plus allow_raw_device=true opts into a read-only probe.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Exact raw device to probe; omit for metadata-only enumeration." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "additionalProperties": false
+            }),
         ),
         tool(
             "relift_doctor",
-            "Run Relift self-tests for hashing, carving, storage and raw access.",
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            "Run local self-tests without raw access, or opt into an exact-path raw-device read.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "raw_device": { "type": "string", "description": "Exact raw device to open and read; omit for no physical access." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "additionalProperties": false
+            }),
         ),
         tool(
             "relift_formats",
@@ -1261,6 +1331,8 @@ fn tool_definitions() -> Vec<Value> {
                     "ids": { "type": "array", "items": { "type": "integer" } },
                     "min_confidence": { "type": "string", "enum": ["verified", "likely", "partial", "unverified"] },
                     "filter": { "type": "array", "items": { "type": "string" } },
+                    "mapfile": { "type": "string", "description": "ddrescue map for this exact source; bad/untried ranges are never read." },
+                    "allow_map_partial": { "type": "boolean", "default": false, "description": "Allow zero-filled partial output when map coverage is incomplete; never marked verified." },
                     "allow_raw_device": { "type": "boolean", "default": false }
                 },
                 "required": ["session", "dest"],
@@ -1748,6 +1820,39 @@ mod tests {
             error.to_string().contains("allow_raw_device=true"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn raw_probe_and_doctor_tools_require_consent_before_opening() {
+        #[cfg(windows)]
+        let path = r"\\.\PhysicalDriveDefinitelyNotPresent";
+        #[cfg(not(windows))]
+        let path = "/dev/relift-definitely-not-present";
+
+        let probe = dispatch_tool(
+            "relift_devices",
+            &json!({ "source": path, "allow_raw_device": false }),
+        )
+        .unwrap_err();
+        assert!(probe.to_string().contains("allow_raw_device"));
+        let doctor = dispatch_tool(
+            "relift_doctor",
+            &json!({ "raw_device": path, "allow_raw_device": false }),
+        )
+        .unwrap_err();
+        assert!(doctor.to_string().contains("allow_raw_device"));
+
+        let default_doctor = dispatch_tool("relift_doctor", &json!({})).unwrap();
+        let raw_check = default_doctor["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "raw device access")
+            .unwrap();
+        assert!(raw_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("no physical device was opened"));
     }
 
     #[test]

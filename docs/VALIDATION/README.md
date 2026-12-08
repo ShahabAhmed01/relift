@@ -47,7 +47,11 @@ Metrics are strict:
   reported separately;
 - per-filesystem/scenario aggregation retains false positives;
 - Relift's documented partial-recovery exit code 5 is harvested, not mistaken
-  for total tool failure.
+  for total tool failure;
+- the fast in-process `relift` path applies the same production
+  `metadata_supported` gate as `run_scan`, so quarantined experimental parsers
+  cannot contribute candidates to a `relift` score. Ground truth for such an
+  image is still scored as missed.
 
 Generated images, original payloads, work directories, and reports are ignored
 by Git. The earlier committed accuracy artifacts were withdrawn because they

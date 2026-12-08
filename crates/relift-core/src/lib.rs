@@ -31,6 +31,7 @@ pub mod hashdb;
 pub mod imaging;
 pub mod lvm2;
 pub mod lznt1;
+pub mod map_recovery;
 pub mod mapfile;
 pub mod parallels;
 pub mod partitions;

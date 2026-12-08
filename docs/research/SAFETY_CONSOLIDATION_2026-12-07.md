@@ -144,9 +144,11 @@ media accuracy evidence or a superiority benchmark. Exact records are in
 4. **Bind raw destination checks to opened-handle physical identity.** A path
    replacement race must not change which disk is evaluated after the source was
    opened. Composite RAID/LVM identity needs every member's backing identity.
-5. **Add map-aware recovery reads and read-once caching.** Candidate extents
-   should intersect mapfile good/bad/untried states, avoiding known-bad original-
-   device reads and making partial coverage explicit.
+5. **Map-aware recovery reads — completed 2026-12-09; caching remains open.**
+   Core, CLI, and MCP recovery now intersect required candidate extents with
+   mapfile good/bad/untried states, block non-rescued reads, skip incomplete
+   candidates by default, and make explicit zero-filled partial output
+   unverified. GUI mapfile controls and read-once caching remain future work.
 6. **Continue high-value stable-parser work.** NTFS index-root/attribute-list
    continuation and fragmented-MFT/bitmap behavior, FAT/exFAT ownership and
    directory slack, ext journal commit/allocator bounds, and SQLite overflow

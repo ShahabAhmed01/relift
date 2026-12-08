@@ -53,6 +53,18 @@ Raw-device access is implemented with a read-only handle on each platform:
 
 There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 
+## Damaged-media and raw-access safety
+
+| Capability | Status | Evidence / boundary |
+|---|---|---|
+| Metadata-only device enumeration | ✓ | Default listing does not open or fingerprint raw devices; unprobed access is not reported as readable |
+| Default local doctor | ✓ | Raw check is explicitly not run; exact-path raw checks require `allow_raw_device` |
+| ddrescue-map enforcement on recovery reads | ✓ | Strict full-source map validation and source-adapter tests prove bad/unfinished ranges are not read; raw actual-size and identity-sample preflight runs before fingerprint content |
+| Candidate map coverage | ✓ | Good/bad/untried bytes account for logical size, overlap, sparse holes, compressed stored segments, resident/extracted data, and unused slack |
+| Partial map recovery | Opt-in | `--allow-map-partial` zero-fills missing ranges; output is partial and `verified=false` |
+| GUI mapfile selection | Not implemented | CLI and MCP support mapfiles; GUI selection is future work |
+| Physical failing-drive validation | Not performed | Tests use synthetic sources and injected bad ranges, not physical media |
+
 ## Image format support
 
 | Format | Read | Write | Notes |
