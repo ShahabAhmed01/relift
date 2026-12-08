@@ -54,6 +54,24 @@ READMEs; this review did not install the tools or verify their recovery claims.
   its project documentation describes filesystem undelete, custom carvers,
   carving, and bad-sector imaging [S29].
 
+### Additional projects found in the wider GitHub review
+
+These projects were discovered during a broader search on 2026-12-08. Their
+README claims were reviewed, but the tools were not installed or run.
+
+| Project | Documented strength | What Relift should learn | Limit in this review |
+|---|---|---|---|
+| [FileHound](https://github.com/Aldiharley/filehound) | Windows 11 NTFS search plus recovery from Recycle Bin metadata, USN history, Previous Versions/Shadow Copies, and free-space carving; reports per-file hashes and DFXML [S53] | A source-by-source recovery view can make Windows-native recovery understandable. Shadow-copy results need their own provenance and must be copied to a separate destination. | Windows-only; README and tests were inspected remotely, not executed here. |
+| [Full Recovery](https://github.com/snb-dev/Full-recovery) | Early-stage Windows/macOS/Linux/Android app; filesystem undelete plus carving, image previews, and platform-specific phone trash/cache workflows [S54] | Keep platform-specific data sources visibly distinct; phone recovery must state the OS access boundary and exact source (trash, cache, backup). | Project labels itself early development; platform and accuracy claims are not independently validated. |
+| [SectorRec](https://geo-tp.github.io/SectorRec/) | Guided cross-platform desktop workflow that orchestrates PhotoRec, TSK, TestDisk, and ddrescue; image resume, SMART details, and portable packages [S55] | Clear per-case method guidance and a safe imaging workflow help novices choose a method before scanning. External engine results must retain engine/version attribution. | The site describes an orchestration frontend, not an independent recovery engine; no shared benchmark was found. |
+| [recovery-qt](https://github.com/sinanislekdemir/recovery-qt) | Qt GUI derived from PhotoRec with selective browsing, previews, filesystem-aware scans, cancelable operations, and documented LUKS support [S56] | Reviewable selective recovery and cancellation are core workflow expectations; encrypted-source support needs independently verified credential handling. | README describes broad filesystem support that this desk review did not validate against real volumes. |
+
+The new findings reinforce three product priorities: recover Windows-native
+versions as explicitly attributed read-only sources, explain scan-method choice
+before a user starts, and preserve engine/source provenance in every report.
+They do not justify copying claims or broad parser support without byte-exact
+validation.
+
 Relift now presents Quick and Deep scan choices directly on the desktop start
 screen and has added an opt-in photo grid that reads up to six bounded,
 read-only thumbnails per page. The latest complete small-image matrix ran at
@@ -440,7 +458,9 @@ Digler is Go, not Rust, but belongs in the same modern open-source cohort becaus
 
 ## Sources
 
-All links accessed 2026-12-04. Vendor pages can change without notice; version numbers are those displayed on the review date.
+Baseline links were accessed 2026-12-04; selected project READMEs were rechecked
+2026-12-08. Vendor pages can change without notice; version numbers are those
+displayed on the review date.
 
 - [S1] TestDisk/PhotoRec presentation, CGSecurity: https://www.cgsecurity.org/testdisk_doc/presentation.html
 - [S2] PhotoRec chapter (7.2), CGSecurity: https://www.cgsecurity.org/testdisk_doc/photorec.html
@@ -494,3 +514,7 @@ All links accessed 2026-12-04. Vendor pages can change without notice; version n
 - [S50] Runtime RAID Reconstructor: https://www.runtime.org/raid.htm
 - [S51] ReclaiMe: https://www.reclaime.com/
 - [S52] ReclaiMe Pro features: https://www.reclaime-pro.com/features/multiple-filesystems.aspx
+- [S53] FileHound repository: https://github.com/Aldiharley/filehound
+- [S54] Full Recovery repository: https://github.com/snb-dev/Full-recovery
+- [S55] SectorRec project site and source links: https://geo-tp.github.io/SectorRec/
+- [S56] recovery-qt repository: https://github.com/sinanislekdemir/recovery-qt
