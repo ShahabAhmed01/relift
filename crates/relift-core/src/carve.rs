@@ -3732,6 +3732,18 @@ fn scan_volume_range(
                     }
                 }
             }
+            // MPEG-TS uses a one-byte sync marker, so arbitrary data can
+            // trigger millions of hits. Its 8-packet precheck needs 1.5 KiB;
+            // use the chunk already in memory to reject noise before the
+            // validator performs a separate source read for every hit.
+            if marker.format == "ts" && marker.adjust == 0 {
+                if let Some(bytes) = buf.get(hit as usize..) {
+                    if bytes.len() >= mpegts_precheck_size() && !mpegts_precheck(bytes) {
+                        summary.signature_hits += 1;
+                        continue;
+                    }
+                }
+            }
             hits.push((abs_start, mi));
         }
         hits.sort_unstable();
@@ -6730,6 +6742,44 @@ const MPEGTS_MIN_DISTINCT_PIDS: usize = 2;
 /// Real TS streams are continuous; a single gap is tolerable (e.g., corruption).
 const MPEGTS_MAX_GAPS: u32 = 2;
 
+const fn mpegts_precheck_size() -> usize {
+    188 * MPEGTS_MIN_PACKETS as usize
+}
+
+/// Reject isolated MPEG-TS sync-byte hits without reading from the source.
+/// The caller supplies the already-buffered bytes beginning at a candidate.
+fn mpegts_precheck(bytes: &[u8]) -> bool {
+    let Some(precheck) = bytes.get(..mpegts_precheck_size()) else {
+        return false;
+    };
+    let mut first_pid = None;
+    let mut distinct_pids = 0usize;
+    for index in 0..MPEGTS_MIN_PACKETS as usize {
+        let offset = index * 188;
+        let Some(packet) = precheck.get(offset..offset + 4) else {
+            return false;
+        };
+        if packet[0] != 0x47 {
+            return false;
+        }
+        let tei = (packet[1] & 0x80) != 0;
+        let pid = ((packet[1] as u16 & 0x1F) << 8) | packet[2] as u16;
+        let afc = (packet[3] >> 4) & 0x03;
+        if tei || afc == 0 {
+            return false;
+        }
+        match first_pid {
+            None => {
+                first_pid = Some(pid);
+                distinct_pids = 1;
+            }
+            Some(first) if first != pid => distinct_pids = MPEGTS_MIN_DISTINCT_PIDS,
+            _ => {}
+        }
+    }
+    distinct_pids >= MPEGTS_MIN_DISTINCT_PIDS
+}
+
 fn validate_mpegts(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     const PACKET: u64 = 188;
     // Cheap precheck before the extent walk. The one-byte 0x47 marker occurs
@@ -6739,24 +6789,7 @@ fn validate_mpegts(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<V
     // so require the same minimum packet count the full validator uses.
     let precheck_len = PACKET * u64::from(MPEGTS_MIN_PACKETS);
     let precheck = read_bounded(src, start, precheck_len, limit)?;
-    let mut precheck_pids: smallvec::SmallVec<[u16; 8]> = smallvec::SmallVec::new();
-    for index in 0..MPEGTS_MIN_PACKETS as usize {
-        let offset = index * PACKET as usize;
-        let packet = precheck.get(offset..offset + 4)?;
-        if packet[0] != 0x47 {
-            return None;
-        }
-        let tei = (packet[1] & 0x80) != 0;
-        let pid = ((packet[1] as u16 & 0x1F) << 8) | packet[2] as u16;
-        let afc = (packet[3] >> 4) & 0x03;
-        if tei || afc == 0 {
-            return None;
-        }
-        if !precheck_pids.contains(&pid) {
-            precheck_pids.push(pid);
-        }
-    }
-    if precheck_pids.len() < MPEGTS_MIN_DISTINCT_PIDS {
+    if !mpegts_precheck(&precheck) {
         return None;
     }
 
@@ -10565,8 +10598,29 @@ fn memmem_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::fs::VecSink;
-    use crate::source::FileSource;
+    use crate::source::{BufferSource, FileSource, SourceIdentity};
     use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingSource {
+        inner: BufferSource,
+        read_calls: AtomicUsize,
+    }
+
+    impl ReadOnlySource for CountingSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> crate::error::Result<usize> {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_at(offset, buf)
+        }
+
+        fn identity(&self) -> SourceIdentity {
+            self.inner.identity()
+        }
+    }
 
     #[test]
     fn ogg_crc_reference_vector() {
@@ -10825,6 +10879,39 @@ mod tests {
         assert!(
             validate_mpegts(&src, 0, src.len()).is_none(),
             "isolated sync bytes must not validate as a transport stream"
+        );
+    }
+
+    #[test]
+    fn mpegts_dense_noise_uses_the_buffered_chunk_for_precheck() {
+        let mut data = vec![0u8; 2 * 1024 * 1024];
+        for byte in data.iter_mut().step_by(257) {
+            *byte = 0x47;
+        }
+        let src = CountingSource {
+            inner: BufferSource::new(data),
+            read_calls: AtomicUsize::new(0),
+        };
+        let volume = VolumeRef::new(0, src.len());
+        let mut sink = VecSink::default();
+        let mut progress = |_done: u64, _total: u64| {};
+        let summary = scan_volume(
+            &src,
+            &volume,
+            &CarveOptions {
+                formats: Some(vec!["ts".into()]),
+                jobs: 1,
+                ..Default::default()
+            },
+            &mut sink,
+            &mut progress,
+        )
+        .unwrap();
+        assert_eq!(summary.emitted, 0);
+        assert_eq!(
+            src.read_calls.load(Ordering::Relaxed),
+            1,
+            "isolated TS sync hits should be rejected from the chunk already read"
         );
     }
 

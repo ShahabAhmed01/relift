@@ -147,9 +147,16 @@ that metadata-only Quick mode is not a replacement for a carver when content
 coverage is the priority.
 
 The `--mode deep --jobs 1` attempt was interrupted after more than 14 minutes;
-it is excluded from scoring. A separate `--mode deep --jobs 8` run is still
-pending and is not included here until it completes and its outputs are scored.
-The source image remained hash-identical after the completed Quick run.
+it is excluded from scoring. A separate `--mode deep --jobs 8` attempt was
+interrupted at 30 minutes without a completed session or score; its partial
+candidate index is excluded. The source image still matched the expected
+SHA-256 after both Deep attempts. These are performance observations on one
+Windows host, not a representative runtime benchmark. Follow-up code review
+found that the one-byte MPEG-TS sync marker could cause a separate 1.5 KiB
+source read for every `0x47` hit. Relift now checks those hits against the
+already-buffered scan chunk first. The focused four-test MPEG-TS suite passes,
+including a regression assertion that dense 2 MiB sync noise needs only one
+source read. A full-corpus Deep retest of this change remains outstanding.
 
 ### Latest complete matrix — 2026-12-08
 
