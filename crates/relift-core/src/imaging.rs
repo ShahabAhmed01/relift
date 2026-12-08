@@ -23,7 +23,8 @@ use crate::VERSION;
 
 const COPY_BLOCK: usize = 8 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_INTERVAL: u64 = 256 * 1024 * 1024;
-const IMAGE_MAP_SCHEMA: u32 = 1;
+const IMAGE_MAP_SCHEMA: u32 = 2;
+const MAX_IMAGE_MAP_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_RETRIES: u32 = 3;
 const DEFAULT_RETRY_PASSES: u32 = 2;
 
@@ -131,6 +132,12 @@ enum ImageMapRecord {
         schema: u32,
         source: crate::source::SourceIdentity,
     },
+    /// A range state change committed by the following checkpoint.
+    Range {
+        start: u64,
+        length: u64,
+        bad: bool,
+    },
     Checkpoint {
         offset: u64,
         sha256: String,
@@ -141,6 +148,8 @@ enum ImageMapRecord {
 struct ImageCheckpoint {
     offset: u64,
     sha256: String,
+    bad_ranges: Vec<MapRun>,
+    schema: u32,
 }
 
 /// Copy `src` to a new image file. The caller must have chosen a destination
@@ -233,111 +242,161 @@ pub fn create_image(
     let started = std::time::Instant::now();
     let total = src.len();
 
-    let (mut partial_output, mut map_output, mut at, mut hasher, resumed, mut checkpoint_at) =
-        if options.resume {
-            if !destination_root.entry_exists(&partial_name)?
-                || !destination_root.entry_exists(&map_name)?
-            {
-                return Err(Error::UnsafeDestination(format!(
-                    "resume requires both {} and {}; start a new image without --resume",
-                    partial.display(),
-                    canonical_parent.join(&map_name).display()
-                )));
-            }
-            let mut map = destination_root.open_existing_file(&map_name)?;
-            let map_file = map.file.as_mut().ok_or_else(|| {
-                Error::Other("opened image map did not contain a file handle".into())
-            })?;
-            if src.is_same_file(map_file)? {
-                return Err(Error::UnsafeDestination(
+    let (
+        mut partial_output,
+        mut map_output,
+        mut at,
+        mut hasher,
+        resumed,
+        mut checkpoint_at,
+        mut bad_runs,
+        mut checkpoint_bad_runs,
+    ) = if options.resume {
+        if !destination_root.entry_exists(&partial_name)?
+            || !destination_root.entry_exists(&map_name)?
+        {
+            return Err(Error::UnsafeDestination(format!(
+                "resume requires both {} and {}; start a new image without --resume",
+                partial.display(),
+                canonical_parent.join(&map_name).display()
+            )));
+        }
+        let mut map = destination_root.open_existing_file(&map_name)?;
+        let map_file = map
+            .file
+            .as_mut()
+            .ok_or_else(|| Error::Other("opened image map did not contain a file handle".into()))?;
+        if src.is_same_file(map_file)? {
+            return Err(Error::UnsafeDestination(
                     "image checkpoint map is the same underlying file as the read-only source; refusing to resume"
                         .into(),
                 ));
-            }
-            let mut partial_output = destination_root.open_existing_file(&partial_name)?;
-            let partial_file = partial_output.file.as_mut().ok_or_else(|| {
-                Error::Other("opened partial image did not contain a file handle".into())
-            })?;
-            if src.is_same_file(partial_file)? {
-                return Err(Error::UnsafeDestination(
+        }
+        let mut partial_output = destination_root.open_existing_file(&partial_name)?;
+        let partial_file = partial_output.file.as_mut().ok_or_else(|| {
+            Error::Other("opened partial image did not contain a file handle".into())
+        })?;
+        if src.is_same_file(partial_file)? {
+            return Err(Error::UnsafeDestination(
                     "partial image is the same underlying file as the read-only source; refusing to resume"
                         .into(),
                 ));
-            }
-            if files_are_same(map_file, partial_file)? {
-                return Err(Error::UnsafeDestination(
+        }
+        if files_are_same(map_file, partial_file)? {
+            return Err(Error::UnsafeDestination(
                     "image checkpoint map and partial image are the same underlying file; refusing to resume"
                         .into(),
                 ));
-            }
-            let checkpoint = load_map(map_file, &source_identity, total)?;
-            let partial_len = partial_file
-                .metadata()
-                .map_err(|source| Error::Io { offset: 0, source })?
-                .len();
-            if partial_len < checkpoint.offset {
-                return Err(Error::Session(format!(
+        }
+        let mut checkpoint = load_map(map_file, &source_identity, total)?;
+        let partial_len = partial_file
+            .metadata()
+            .map_err(|source| Error::Io { offset: 0, source })?
+            .len();
+        if partial_len < checkpoint.offset {
+            return Err(Error::Session(format!(
                     "partial image is {partial_len} bytes, shorter than the last durable checkpoint at {} bytes",
                     checkpoint.offset
                 )));
-            }
-            let hasher = hash_prefix(partial_file, checkpoint.offset)?;
+        }
+        let mut hasher = hash_prefix(partial_file, checkpoint.offset)?;
+        let partial_matches_checkpoint = hasher.snapshot_hex() == checkpoint.sha256;
+        if !partial_matches_checkpoint
+            && hash_prefix_masked(partial_file, checkpoint.offset, &checkpoint.bad_ranges)?
+                .snapshot_hex()
+                != checkpoint.sha256
+        {
+            return Err(Error::Session(
+                "partial image differs from its last durable checkpoint outside recorded bad ranges; refusing to resume".into(),
+            ));
+        }
+        if hash_source_prefix(src, checkpoint.offset, &checkpoint.bad_ranges)?.snapshot_hex()
+            != checkpoint.sha256
+        {
+            return Err(Error::SourceMismatch(
+                    "source bytes before the last durable image checkpoint changed or became unreadable outside recorded bad ranges; refusing to resume"
+                        .into(),
+                ));
+        }
+        if !partial_matches_checkpoint {
+            // A process can stop while a retry pass is patching a previously
+            // bad range. Restore those bytes to the checkpoint's zero-filled
+            // state so resume never trusts a partially applied retry.
+            zero_file_ranges(partial_file, checkpoint.offset, &checkpoint.bad_ranges)?;
+            partial_file.sync_all().map_err(|source| Error::Io {
+                offset: checkpoint.offset,
+                source,
+            })?;
+            hasher = hash_prefix(partial_file, checkpoint.offset)?;
             if hasher.snapshot_hex() != checkpoint.sha256 {
                 return Err(Error::Session(
-                    "partial image does not match its last durable checkpoint; refusing to resume"
+                    "partial image could not be restored to its durable checkpoint; refusing to resume"
                         .into(),
                 ));
             }
-            if hash_source_prefix(src, checkpoint.offset)?.snapshot_hex() != checkpoint.sha256 {
-                return Err(Error::SourceMismatch(
-                    "source bytes before the last durable image checkpoint changed; refusing to resume"
-                        .into(),
-                ));
-            }
-            partial_file
-                .set_len(checkpoint.offset)
-                .map_err(|source| Error::Io {
-                    offset: checkpoint.offset,
-                    source,
-                })?;
-            partial_file
-                .seek(SeekFrom::Start(checkpoint.offset))
-                .map_err(|source| Error::Io {
-                    offset: checkpoint.offset,
-                    source,
-                })?;
-            (
-                partial_output,
-                map,
-                checkpoint.offset,
-                hasher,
-                true,
-                checkpoint.offset,
-            )
-        } else {
-            if destination_root.entry_exists(&partial_name)?
-                || destination_root.entry_exists(&map_name)?
-            {
-                return Err(Error::UnsafeDestination(format!(
-                    "{} or {} already exists; use --resume to continue a Relift image",
-                    canonical_parent.join(&partial_name).display(),
-                    canonical_parent.join(&map_name).display()
-                )));
-            }
-            let partial_output = destination_root.create_new_file(&partial_name)?;
-            let mut map = match destination_root.create_new_file(&map_name) {
-                Ok(map) => map,
-                Err(error) => {
-                    partial_output.remove();
-                    return Err(error);
-                }
-            };
-            let map_file = map.file.as_mut().ok_or_else(|| {
-                Error::Other("new image map did not contain an open file handle".into())
+        }
+        if checkpoint.schema == 1 {
+            // Schema 1 did not record unreadable ranges. It is safe to
+            // continue only when its exact source-prefix check above
+            // succeeded; append a schema marker before writing schema 2
+            // range events so an interrupted upgrade retains the old map.
+            upgrade_map(map_file, &source_identity, &mut checkpoint)?;
+        }
+        partial_file
+            .set_len(checkpoint.offset)
+            .map_err(|source| Error::Io {
+                offset: checkpoint.offset,
+                source,
             })?;
-            write_map_header(map_file, &source_identity)?;
-            (partial_output, map, 0, Hasher::new(), false, 0)
+        partial_file
+            .seek(SeekFrom::Start(checkpoint.offset))
+            .map_err(|source| Error::Io {
+                offset: checkpoint.offset,
+                source,
+            })?;
+        (
+            partial_output,
+            map,
+            checkpoint.offset,
+            hasher,
+            true,
+            checkpoint.offset,
+            checkpoint.bad_ranges.clone(),
+            checkpoint.bad_ranges,
+        )
+    } else {
+        if destination_root.entry_exists(&partial_name)?
+            || destination_root.entry_exists(&map_name)?
+        {
+            return Err(Error::UnsafeDestination(format!(
+                "{} or {} already exists; use --resume to continue a Relift image",
+                canonical_parent.join(&partial_name).display(),
+                canonical_parent.join(&map_name).display()
+            )));
+        }
+        let partial_output = destination_root.create_new_file(&partial_name)?;
+        let mut map = match destination_root.create_new_file(&map_name) {
+            Ok(map) => map,
+            Err(error) => {
+                partial_output.remove();
+                return Err(error);
+            }
         };
+        let map_file = map.file.as_mut().ok_or_else(|| {
+            Error::Other("new image map did not contain an open file handle".into())
+        })?;
+        write_map_header(map_file, &source_identity)?;
+        (
+            partial_output,
+            map,
+            0,
+            Hasher::new(),
+            false,
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
 
     let mut out = partial_output.file.take().ok_or_else(|| {
         Error::Other("new partial image did not contain an open file handle".into())
@@ -349,15 +408,22 @@ pub fn create_image(
     progress(at, total);
     let mut buf = vec![0u8; COPY_BLOCK];
     let mut warnings = Vec::new();
-    // Bad-sector runs discovered during the copy pass.
-    let mut bad_runs: Vec<MapRun> = Vec::new();
+    // `bad_runs` includes bad ranges from a previous durable checkpoint when
+    // resuming. Range changes are persisted atomically with each new checkpoint.
     while at < total {
         if options.cancelled.load(Ordering::Relaxed) {
             out.flush()
                 .map_err(|source| Error::Io { offset: at, source })?;
             out.sync_all()
                 .map_err(|source| Error::Io { offset: at, source })?;
-            save_checkpoint(map_file, at, &hasher.snapshot_hex(), &mut checkpoint_at)?;
+            save_checkpoint(
+                map_file,
+                at,
+                &hasher.snapshot_hex(),
+                &mut checkpoint_at,
+                &bad_runs,
+                &mut checkpoint_bad_runs,
+            )?;
             return Err(Error::Cancelled);
         }
         let want = ((total - at) as usize).min(buf.len());
@@ -421,7 +487,14 @@ pub fn create_image(
                 .map_err(|source| Error::Io { offset: at, source })?;
             out.sync_all()
                 .map_err(|source| Error::Io { offset: at, source })?;
-            save_checkpoint(map_file, at, &hasher.snapshot_hex(), &mut checkpoint_at)?;
+            save_checkpoint(
+                map_file,
+                at,
+                &hasher.snapshot_hex(),
+                &mut checkpoint_at,
+                &bad_runs,
+                &mut checkpoint_bad_runs,
+            )?;
         }
         if at % (256 * 1024 * 1024) < COPY_BLOCK as u64 {
             out.flush().map_err(|e| Error::Io {
@@ -457,21 +530,29 @@ pub fn create_image(
         // The copy-stream hasher is stale after patching. Recompute the digest
         // from the finished file and publish a fresh checkpoint so a resume
         // cannot accept the pre-retry prefix.
-        let digest = hash_reader(&mut out)?;
-        checkpoint_at = 0;
-        save_checkpoint(map_file, at, &digest, &mut checkpoint_at)?;
-        digest
+        hash_reader(&mut out)?
     } else {
-        let snapshot = hasher.snapshot_hex();
-        save_checkpoint(map_file, at, &snapshot, &mut checkpoint_at)?;
         hasher.finish_hex()
     };
+    save_checkpoint(
+        map_file,
+        at,
+        &digest,
+        &mut checkpoint_at,
+        &bad_runs,
+        &mut checkpoint_bad_runs,
+    )?;
 
     // Write the ddrescue-compatible bad-sector mapfile if requested.
     let mut bad_bytes: u64 = 0;
     let merged: Vec<MapRun> = merge_runs(std::mem::take(&mut bad_runs));
     for run in &merged {
         bad_bytes = bad_bytes.saturating_add(run.length);
+    }
+    if bad_bytes > 0 {
+        warnings.push(format!(
+            "{bad_bytes} bytes remained unreadable after imaging retries; see the bad-sector map"
+        ));
     }
     let mapfile_path = if let Some((map_root, map_name, full_path)) = &mapfile_output {
         write_mapfile(map_root, map_name, &merged, total)?;
@@ -625,6 +706,16 @@ fn resume_finalized_image(
     drop(image_output.file.take());
 
     let image_path = image_output.path.clone();
+    let bad_bytes = checkpoint
+        .bad_ranges
+        .iter()
+        .fold(0u64, |total, run| total.saturating_add(run.length));
+    let mut warnings = Vec::new();
+    if bad_bytes > 0 {
+        warnings.push(format!(
+            "{bad_bytes} bytes remained unreadable when the image checkpoint was committed"
+        ));
+    }
     let manifest = ImageManifest {
         schema: crate::SCHEMA_VERSION,
         tool: "relift".to_string(),
@@ -639,7 +730,7 @@ fn resume_finalized_image(
         retry_passes: 0,
         recovered_bytes: 0,
         verification: "SHA-256 of the finished image matches the durable checkpoint".to_string(),
-        warnings: Vec::new(),
+        warnings,
     };
     let manifest_path = write_manifest(destination_root, manifest_name, &image_path, &manifest)?;
     drop(map_output.file.take());
@@ -653,9 +744,9 @@ fn resume_finalized_image(
         resumed: true,
         manifest_path: Some(manifest_path),
         elapsed_seconds: started.elapsed().as_secs_f64(),
-        bad_bytes: 0,
+        bad_bytes,
         recovered_bytes: 0,
-        bad_runs: 0,
+        bad_runs: checkpoint.bad_ranges.len(),
         mapfile_path: None,
     })
 }
@@ -708,6 +799,15 @@ fn load_map(
     source: &crate::source::SourceIdentity,
     total: u64,
 ) -> Result<ImageCheckpoint> {
+    let map_len = file
+        .metadata()
+        .map_err(|source| Error::Io { offset: 0, source })?
+        .len();
+    if map_len > MAX_IMAGE_MAP_BYTES {
+        return Err(Error::Session(format!(
+            "image checkpoint map is {map_len} bytes (limit {MAX_IMAGE_MAP_BYTES})"
+        )));
+    }
     file.seek(SeekFrom::Start(0))
         .map_err(|source| Error::Io { offset: 0, source })?;
     let mut reader = BufReader::new(file);
@@ -722,14 +822,16 @@ fn load_map(
     }
     let header: ImageMapRecord = serde_json::from_slice(&line[..line.len() - 1])
         .map_err(|error| Error::Session(format!("invalid image checkpoint header: {error}")))?;
-    match header {
+    let mut schema = match header {
         ImageMapRecord::Header {
             schema,
             source: recorded,
-        } if schema == IMAGE_MAP_SCHEMA && recorded == *source => {}
-        ImageMapRecord::Header { schema, .. } if schema != IMAGE_MAP_SCHEMA => {
+        } if (schema == 1 || schema == IMAGE_MAP_SCHEMA) && recorded == *source => schema,
+        ImageMapRecord::Header { schema, .. }
+            if schema != 1 && schema != IMAGE_MAP_SCHEMA =>
+        {
             return Err(Error::Session(format!(
-                "image checkpoint schema {schema} is not supported (expected {IMAGE_MAP_SCHEMA})"
+                "image checkpoint schema {schema} is not supported (expected 1 or {IMAGE_MAP_SCHEMA})"
             )))
         }
         ImageMapRecord::Header { .. } => {
@@ -742,14 +844,25 @@ fn load_map(
                 "image checkpoint map does not begin with a header".into(),
             ))
         }
-    }
+        ImageMapRecord::Range { .. } => {
+            return Err(Error::Session(
+                "image checkpoint map does not begin with a header".into(),
+            ))
+        }
+    };
 
     let mut valid_len = read as u64;
     let mut checkpoint = ImageCheckpoint {
         offset: 0,
         sha256: Hasher::new().snapshot_hex(),
+        bad_ranges: Vec::new(),
+        schema,
     };
+    let mut pending_ranges = Vec::new();
+    let mut scanned_len = valid_len;
+    let mut has_checkpoint = false;
     loop {
+        let record_start = scanned_len;
         line.clear();
         let read = reader
             .read_until(b'\n', &mut line)
@@ -760,16 +873,50 @@ fn load_map(
         if read == 0 || line.last() != Some(&b'\n') {
             break;
         }
-        let Ok(ImageMapRecord::Checkpoint { offset, sha256 }) =
-            serde_json::from_slice::<ImageMapRecord>(&line[..line.len() - 1])
-        else {
+        let Ok(record) = serde_json::from_slice::<ImageMapRecord>(&line[..line.len() - 1]) else {
             break;
         };
-        if offset < checkpoint.offset || offset > total || !valid_sha256(&sha256) {
-            break;
+        scanned_len = scanned_len.saturating_add(read as u64);
+        match record {
+            ImageMapRecord::Range { start, length, bad }
+                if schema >= 2 && length > 0 && start.checked_add(length).is_some() =>
+            {
+                pending_ranges.push((start, length, bad));
+            }
+            ImageMapRecord::Range { .. } => break,
+            ImageMapRecord::Checkpoint { offset, sha256 }
+                if offset >= checkpoint.offset && offset <= total && valid_sha256(&sha256) =>
+            {
+                let mut bad_ranges = checkpoint.bad_ranges.clone();
+                for (start, length, bad) in pending_ranges.drain(..) {
+                    apply_bad_range_change(&mut bad_ranges, start, length, bad, offset)?;
+                }
+                checkpoint = ImageCheckpoint {
+                    offset,
+                    sha256,
+                    bad_ranges,
+                    schema,
+                };
+                valid_len = scanned_len;
+                has_checkpoint = true;
+            }
+            ImageMapRecord::Checkpoint { .. } => break,
+            ImageMapRecord::Header {
+                schema: next_schema,
+                source: recorded,
+            } if schema == 1
+                && next_schema == IMAGE_MAP_SCHEMA
+                && recorded == *source
+                && pending_ranges.is_empty()
+                && record_start == valid_len
+                && (has_checkpoint || checkpoint.offset == 0) =>
+            {
+                schema = next_schema;
+                checkpoint.schema = schema;
+                valid_len = scanned_len;
+            }
+            ImageMapRecord::Header { .. } => break,
         }
-        checkpoint = ImageCheckpoint { offset, sha256 };
-        valid_len = valid_len.saturating_add(read as u64);
     }
 
     let file = reader.into_inner();
@@ -789,20 +936,72 @@ fn save_checkpoint(
     offset: u64,
     sha256: &str,
     previous_offset: &mut u64,
+    bad_ranges: &[MapRun],
+    previous_bad_ranges: &mut Vec<MapRun>,
 ) -> Result<()> {
-    if offset == *previous_offset {
+    let bad_ranges = merge_runs(bad_ranges.to_vec());
+    let changes = diff_bad_ranges(previous_bad_ranges, &bad_ranges);
+    if offset == *previous_offset && changes.is_empty() {
         return Ok(());
+    }
+    for (start, length, bad) in &changes {
+        write_bounded_map_record(
+            file,
+            &ImageMapRecord::Range {
+                start: *start,
+                length: *length,
+                bad: *bad,
+            },
+            offset,
+        )?;
     }
     let record = ImageMapRecord::Checkpoint {
         offset,
         sha256: sha256.to_string(),
     };
-    serde_json::to_writer(&mut *file, &record)?;
-    file.write_all(b"\n")
-        .map_err(|source| Error::Io { offset, source })?;
+    write_bounded_map_record(file, &record, offset)?;
     file.sync_all()
         .map_err(|source| Error::Io { offset, source })?;
     *previous_offset = offset;
+    *previous_bad_ranges = bad_ranges;
+    Ok(())
+}
+
+fn write_bounded_map_record(file: &mut File, record: &ImageMapRecord, offset: u64) -> Result<()> {
+    let mut bytes = serde_json::to_vec(record)?;
+    bytes.push(b'\n');
+    let current_len = file
+        .metadata()
+        .map_err(|source| Error::Io { offset, source })?
+        .len();
+    if current_len.saturating_add(bytes.len() as u64) > MAX_IMAGE_MAP_BYTES {
+        return Err(Error::Session(format!(
+            "image checkpoint map would exceed the {MAX_IMAGE_MAP_BYTES}-byte limit"
+        )));
+    }
+    file.write_all(&bytes)
+        .map_err(|source| Error::Io { offset, source })
+}
+
+fn upgrade_map(
+    file: &mut File,
+    source: &crate::source::SourceIdentity,
+    checkpoint: &mut ImageCheckpoint,
+) -> Result<()> {
+    let record = ImageMapRecord::Header {
+        schema: IMAGE_MAP_SCHEMA,
+        source: source.clone(),
+    };
+    write_bounded_map_record(file, &record, checkpoint.offset)?;
+    file.sync_all().map_err(|source| Error::Io {
+        offset: checkpoint.offset,
+        source,
+    })?;
+    file.seek(SeekFrom::End(0)).map_err(|source| Error::Io {
+        offset: checkpoint.offset,
+        source,
+    })?;
+    checkpoint.schema = IMAGE_MAP_SCHEMA;
     Ok(())
 }
 
@@ -835,13 +1034,73 @@ fn hash_prefix(file: &mut File, len: u64) -> Result<Hasher> {
     Ok(hasher)
 }
 
-fn hash_source_prefix(source: &dyn ReadOnlySource, len: u64) -> Result<Hasher> {
+fn hash_prefix_masked(file: &mut File, len: u64, bad_ranges: &[MapRun]) -> Result<Hasher> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| Error::Io { offset: 0, source })?;
     let mut hasher = Hasher::new();
     let mut buf = vec![0u8; 1024 * 1024];
     let mut at = 0u64;
     while at < len {
         let want = (len - at).min(buf.len() as u64) as usize;
-        source.read_exact_at(at, &mut buf[..want])?;
+        let n = file
+            .read(&mut buf[..want])
+            .map_err(|source| Error::Io { offset: at, source })?;
+        if n == 0 {
+            return Err(Error::UnexpectedEof {
+                offset: at,
+                wanted: want,
+                got: 0,
+            });
+        }
+        zero_bad_ranges(&mut buf[..n], at, bad_ranges);
+        hasher.update(&buf[..n]);
+        at += n as u64;
+    }
+    Ok(hasher)
+}
+
+fn zero_file_ranges(file: &mut File, len: u64, ranges: &[MapRun]) -> Result<()> {
+    let zeros = vec![0u8; 1024 * 1024];
+    for run in ranges {
+        let mut at = run.start.min(len);
+        let end = run.start.saturating_add(run.length).min(len);
+        while at < end {
+            file.seek(SeekFrom::Start(at))
+                .map_err(|source| Error::Io { offset: at, source })?;
+            let count = (end - at).min(zeros.len() as u64) as usize;
+            file.write_all(&zeros[..count])
+                .map_err(|source| Error::Io { offset: at, source })?;
+            at += count as u64;
+        }
+    }
+    Ok(())
+}
+
+fn hash_source_prefix(
+    source: &dyn ReadOnlySource,
+    len: u64,
+    bad_ranges: &[MapRun],
+) -> Result<Hasher> {
+    let mut hasher = Hasher::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut at = 0u64;
+    while at < len {
+        let want = (len - at).min(buf.len() as u64) as usize;
+        let (done, unreadable) = source.read_at_tolerant(at, &mut buf[..want])?;
+        if done != want {
+            return Err(Error::SourceMismatch(format!(
+                "source ended while validating the checkpointed prefix at {:#x}",
+                at + done as u64
+            )));
+        }
+        for (start, length) in unreadable {
+            if !range_is_covered(bad_ranges, start, length) {
+                return Err(Error::SourceMismatch(format!(
+                    "source range {start:#x}+{length:#x} became unreadable outside the durable bad-range map"
+                )));
+            }
+        }
+        zero_bad_ranges(&mut buf[..want], at, bad_ranges);
         hasher.update(&buf[..want]);
         at += want as u64;
     }
@@ -850,6 +1109,134 @@ fn hash_source_prefix(source: &dyn ReadOnlySource, len: u64) -> Result<Hasher> {
 
 fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn diff_bad_ranges(previous: &[MapRun], current: &[MapRun]) -> Vec<(u64, u64, bool)> {
+    let mut changes: Vec<_> = subtract_ranges(current, previous)
+        .into_iter()
+        .map(|(start, length)| (start, length, true))
+        .chain(
+            subtract_ranges(previous, current)
+                .into_iter()
+                .map(|(start, length)| (start, length, false)),
+        )
+        .collect();
+    changes.sort_unstable_by_key(|(start, _, bad)| (*start, !*bad));
+    changes
+}
+
+fn subtract_ranges(base: &[MapRun], subtract: &[MapRun]) -> Vec<(u64, u64)> {
+    let mut output = Vec::new();
+    for run in base {
+        let end = run.start.saturating_add(run.length);
+        let mut cursor = run.start;
+        for blocker in subtract {
+            let blocker_end = blocker.start.saturating_add(blocker.length);
+            if blocker_end <= cursor {
+                continue;
+            }
+            if blocker.start >= end {
+                break;
+            }
+            if blocker.start > cursor {
+                output.push((cursor, blocker.start.min(end) - cursor));
+            }
+            cursor = cursor.max(blocker_end.min(end));
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            output.push((cursor, end - cursor));
+        }
+    }
+    output
+}
+
+fn apply_bad_range_change(
+    bad_ranges: &mut Vec<MapRun>,
+    start: u64,
+    length: u64,
+    bad: bool,
+    checkpoint_offset: u64,
+) -> Result<()> {
+    let end = start
+        .checked_add(length)
+        .ok_or_else(|| Error::Session("image checkpoint bad range overflows".into()))?
+        .min(checkpoint_offset);
+    let start = start.min(checkpoint_offset);
+    if start >= end {
+        return Ok(());
+    }
+    if bad {
+        bad_ranges.push(MapRun {
+            start,
+            length: end - start,
+            status: MapStatus::Bad,
+        });
+        *bad_ranges = merge_runs(std::mem::take(bad_ranges));
+        return Ok(());
+    }
+
+    let mut remaining = Vec::with_capacity(bad_ranges.len().saturating_add(1));
+    for run in bad_ranges.drain(..) {
+        let run_end = run.start.saturating_add(run.length);
+        if run_end <= start || run.start >= end {
+            remaining.push(run);
+            continue;
+        }
+        if run.start < start {
+            remaining.push(MapRun {
+                start: run.start,
+                length: start - run.start,
+                status: MapStatus::Bad,
+            });
+        }
+        if run_end > end {
+            remaining.push(MapRun {
+                start: end,
+                length: run_end - end,
+                status: MapStatus::Bad,
+            });
+        }
+    }
+    *bad_ranges = remaining;
+    Ok(())
+}
+
+fn range_is_covered(ranges: &[MapRun], start: u64, length: u64) -> bool {
+    let Some(end) = start.checked_add(length) else {
+        return false;
+    };
+    let mut cursor = start;
+    for run in ranges {
+        let run_end = run.start.saturating_add(run.length);
+        if run_end <= cursor {
+            continue;
+        }
+        if run.start > cursor {
+            return false;
+        }
+        cursor = cursor.max(run_end.min(end));
+        if cursor >= end {
+            return true;
+        }
+    }
+    cursor >= end
+}
+
+fn zero_bad_ranges(buf: &mut [u8], offset: u64, bad_ranges: &[MapRun]) {
+    let end = offset.saturating_add(buf.len() as u64);
+    for run in bad_ranges {
+        let run_end = run.start.saturating_add(run.length);
+        let start = run.start.max(offset);
+        let stop = run_end.min(end);
+        if start < stop {
+            let first = (start - offset) as usize;
+            let last = (stop - offset) as usize;
+            buf[first..last].fill(0);
+        }
+    }
 }
 
 fn suffixed_name(name: &Path, suffix: &str) -> PathBuf {
@@ -1180,6 +1567,93 @@ mod tests {
     }
 
     #[test]
+    fn schema_one_image_map_upgrades_without_rewriting_its_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-image-schema-upgrade-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("source.img");
+        let data: Vec<u8> = (0..2 * COPY_BLOCK)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        fs::write(&source_path, &data).unwrap();
+        let source = open_test_source(&source_path);
+        let image_path = dir.join("copy.img");
+        let partial_path = dir.join("copy.img.partial");
+        let map_path = dir.join("copy.img.relift-map.jsonl");
+        let checkpoint_offset = 512 * 1024;
+        fs::write(&partial_path, &data[..checkpoint_offset as usize]).unwrap();
+        let mut hasher = Hasher::new();
+        hasher.update(&data[..checkpoint_offset as usize]);
+
+        let root = DestinationDirectory::open(&dir.canonicalize().unwrap()).unwrap();
+        let mut map = root
+            .create_new_file(Path::new("copy.img.relift-map.jsonl"))
+            .unwrap();
+        let map_file = map.file.as_mut().unwrap();
+        write_bounded_map_record(
+            map_file,
+            &ImageMapRecord::Header {
+                schema: 1,
+                source: source.identity(),
+            },
+            0,
+        )
+        .unwrap();
+        write_bounded_map_record(
+            map_file,
+            &ImageMapRecord::Checkpoint {
+                offset: checkpoint_offset,
+                sha256: hasher.snapshot_hex(),
+            },
+            checkpoint_offset,
+        )
+        .unwrap();
+        map_file.sync_all().unwrap();
+        drop(map);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let options = ImageOptions {
+            resume: true,
+            cancelled: cancelled.clone(),
+            ..ImageOptions::default()
+        };
+        let mut progress = |done: u64, _total: u64| {
+            if done >= checkpoint_offset {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        };
+        let error = create_image(&source, &image_path, &options, &mut progress).unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+
+        let map_text = fs::read_to_string(&map_path).unwrap();
+        assert_eq!(map_text.matches("\"record\":\"header\"").count(), 2);
+        assert!(map_text.contains("\"schema\":2"));
+        let mut map = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&map_path)
+            .unwrap();
+        let checkpoint = load_map(&mut map, &source.identity(), data.len() as u64).unwrap();
+        assert_eq!(checkpoint.offset, checkpoint_offset);
+        assert_eq!(checkpoint.schema, IMAGE_MAP_SCHEMA);
+        drop(map);
+
+        let options = ImageOptions {
+            resume: true,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            ..ImageOptions::default()
+        };
+        let mut progress = |_done: u64, _total: u64| {};
+        let result = create_image(&source, &image_path, &options, &mut progress).unwrap();
+        assert!(result.verified);
+        assert_eq!(fs::read(result.path).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn image_resume_refuses_a_changed_source() {
         let dir = std::env::temp_dir().join(format!(
             "relift-image-source-mismatch-{}",
@@ -1253,11 +1727,14 @@ mod tests {
         let map_file = map.file.as_mut().unwrap();
         write_map_header(map_file, &source.identity()).unwrap();
         let mut checkpoint_at = 0;
+        let mut checkpoint_bad_ranges = Vec::new();
         save_checkpoint(
             map_file,
             checkpoint_offset,
             &hasher.snapshot_hex(),
             &mut checkpoint_at,
+            &[],
+            &mut checkpoint_bad_ranges,
         )
         .unwrap();
         drop(map);
@@ -1432,11 +1909,14 @@ mod tests {
         let mut hasher = Hasher::new();
         hasher.update(&data);
         let mut checkpoint_at = 0;
+        let mut checkpoint_bad_ranges = Vec::new();
         save_checkpoint(
             map_file,
             data.len() as u64,
             &hasher.snapshot_hex(),
             &mut checkpoint_at,
+            &[],
+            &mut checkpoint_bad_ranges,
         )
         .unwrap();
         drop(map);
@@ -1505,6 +1985,157 @@ mod tests {
             identity.path = format!("test-volume://{}", identity.path);
             identity
         }
+    }
+
+    struct SwitchableBadSectorSource {
+        inner: FileSource,
+        unreadable: Arc<AtomicBool>,
+        start: u64,
+        end: u64,
+    }
+
+    impl ReadOnlySource for SwitchableBadSectorSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn sector_size(&self) -> u32 {
+            self.inner.sector_size()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            let overlaps =
+                offset < self.end && offset.saturating_add(buf.len() as u64) > self.start;
+            if self.unreadable.load(Ordering::Relaxed) && overlaps {
+                return Err(io::Error::other("simulated transient bad sector").into());
+            }
+            self.inner.read_at(offset, buf)
+        }
+
+        fn identity(&self) -> SourceIdentity {
+            let mut identity = self.inner.identity();
+            identity.path = format!("test-volume://{}", identity.path);
+            identity
+        }
+    }
+
+    fn cancel_after_first_copy_block(
+        source: &dyn ReadOnlySource,
+        dir: &Path,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let options = ImageOptions {
+            checkpoint_interval_bytes: 64 * 1024 * 1024,
+            retries: 0,
+            retry_passes: 0,
+            cancelled: cancelled.clone(),
+            ..ImageOptions::default()
+        };
+        let mut progress = |done: u64, _total: u64| {
+            if done >= COPY_BLOCK as u64 {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        };
+        let result = create_image(source, &dir.join("copy.img"), &options, &mut progress);
+        assert!(matches!(result, Err(Error::Cancelled)));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_image_resumes_with_a_durable_bad_sector_map() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-image-resume-bad-range-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("source.img");
+        let data: Vec<u8> = (0..10 * 1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        fs::write(&source_path, &data).unwrap();
+        let source = BadSectorSource::new(&source_path, vec![(64 * 1024, 512)]).unwrap();
+        cancel_after_first_copy_block(&source, &dir, Arc::new(AtomicBool::new(false))).unwrap();
+
+        let map = fs::read_to_string(dir.join("copy.img.relift-map.jsonl")).unwrap();
+        assert!(map.contains("\"record\":\"range\""));
+        assert!(map.contains("\"bad\":true"));
+
+        let options = ImageOptions {
+            resume: true,
+            checkpoint_interval_bytes: 64 * 1024 * 1024,
+            retries: 0,
+            retry_passes: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            ..ImageOptions::default()
+        };
+        let mut progress = |_done: u64, _total: u64| {};
+        let result = create_image(&source, &dir.join("copy.img"), &options, &mut progress).unwrap();
+
+        assert!(result.resumed);
+        assert!(result.verified);
+        assert_eq!(result.bad_bytes, 512);
+        assert_eq!(result.bad_runs, 1);
+        let recovered = fs::read(&result.path).unwrap();
+        assert_eq!(&recovered[..64 * 1024], &data[..64 * 1024]);
+        assert!(recovered[64 * 1024..64 * 1024 + 512]
+            .iter()
+            .all(|byte| *byte == 0));
+        assert_eq!(&recovered[64 * 1024 + 512..], &data[64 * 1024 + 512..]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumed_image_retries_previously_unreadable_ranges() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-image-resume-retry-bad-range-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("source.img");
+        let data: Vec<u8> = (0..10 * 1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        fs::write(&source_path, &data).unwrap();
+        let unreadable = Arc::new(AtomicBool::new(true));
+        let source = SwitchableBadSectorSource {
+            inner: FileSource::open(&source_path).unwrap(),
+            unreadable: unreadable.clone(),
+            start: 64 * 1024,
+            end: 64 * 1024 + 512,
+        };
+        cancel_after_first_copy_block(&source, &dir, Arc::new(AtomicBool::new(false))).unwrap();
+        // Model a process stopping partway through an in-place retry patch.
+        let mut partial = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("copy.img.partial"))
+            .unwrap();
+        partial.seek(SeekFrom::Start(source.start)).unwrap();
+        partial
+            .write_all(&data[source.start as usize..source.start as usize + 128])
+            .unwrap();
+        partial.sync_all().unwrap();
+        unreadable.store(false, Ordering::Relaxed);
+
+        let options = ImageOptions {
+            resume: true,
+            checkpoint_interval_bytes: 64 * 1024 * 1024,
+            retries: 0,
+            retry_passes: 2,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            ..ImageOptions::default()
+        };
+        let mut progress = |_done: u64, _total: u64| {};
+        let result = create_image(&source, &dir.join("copy.img"), &options, &mut progress).unwrap();
+
+        assert!(result.resumed);
+        assert!(result.verified);
+        assert_eq!(result.bad_bytes, 0);
+        assert_eq!(result.bad_runs, 0);
+        assert_eq!(result.recovered_bytes, 512);
+        assert_eq!(fs::read(&result.path).unwrap(), data);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

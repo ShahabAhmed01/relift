@@ -31,6 +31,18 @@ normal scans; their isolated synthetic parser tests are not support evidence.
 The latest upstream XFS fuzz failure still needs a seeded CI replay and a new
 green workflow; local unit tests are not a substitute for that gate.
 
+### Follow-up: resumable bad-range imaging (2026-12-08)
+
+After adding durable bad-range state to simple-image checkpoints, Windows 11
+x86_64 passed `cargo test --workspace --lib --bins --tests --examples --locked`
+with **545 tests**: 448 core, 27 CLI unit, 21 CLI contract, 3 MCP stdio, 21 GUI,
+6 testkit, and 19 benchmark tests. This includes persistent bad-range resume,
+recovery after a partially applied retry patch, retry of ranges that become
+readable after interruption, and schema-1 map upgrade coverage. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+--locked -- -D warnings`, and `cargo doc --workspace --no-deps --locked` passed.
+No physical device was accessed; raw-device power-loss behavior remains
+unvalidated.
+
 ## Earlier local audit run (2026-12-07)
 
 On Windows 11 x86_64, the updated working tree passed `cargo fmt --all --
@@ -186,7 +198,7 @@ unverified.
 | G16 | Installable package-manager releases | PENDING | No submission has been accepted. Homebrew #328237 is closed unmerged after template and CI failures; Scoop #8883 is closed unmerged because the manifest fails package criteria and has a layout/version issue; winget #490778 remains open with a singleton-manifest validation error and CLA requirement; Flathub #11383 is closed because it targeted the wrong base branch. AUR and Snap have not been submitted. See `../RELEASE_READINESS.md`. |
 | G17 | Launch materials and distribution | PENDING | No verified launch kit or launch execution |
 | G18 | Current verification record | PASS | This file records current evidence and explicitly marks remaining gates |
-| G19 | Resume interrupted imaging safely | IMPLEMENTED | Synthetic tests cover cancellation after a durable checkpoint, torn JSONL tail recovery, changed source-prefix bytes including an unsampled identity region, modified-prefix refusal, source/output hard-link refusal, and completing manifest publication after a final-rename interruption. Raw-device behavior and power-loss testing remain unvalidated. |
+| G19 | Resume interrupted imaging safely | IMPLEMENTED | Synthetic tests cover cancellation after a durable checkpoint, torn JSONL tail recovery, changed source-prefix bytes including an unsampled identity region, modified-prefix refusal, source/output hard-link refusal, manifest publication after a final-rename interruption, persistent/transient bad-range resume, recovery from a partial retry patch, and append-only schema-1 map upgrade. Raw-device behavior and power-loss testing remain unvalidated. |
 
 ## Historical local checks (2026-11-15)
 

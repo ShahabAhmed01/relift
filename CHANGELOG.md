@@ -22,6 +22,10 @@ Notable changes to Relift are recorded here.
   malformed-import errors, degraded raw-device identity, and partial-status
   handling for incomplete images. `docs/research/LANDSCAPE_2026-12-07.md` adds a
   new primary-source competitor and licensing review.
+- **Resumable bad-range imaging**: durable checkpoint maps now retain unreadable
+  ranges across interruption, validate zero-filled sectors safely, restore
+  partially applied retry patches, and retry them after resume. Existing
+  schema-1 maps upgrade with an append-only marker.
 
 - **Portable recovery lists**: `relift list --selection-out FILE` exports the
   full filtered selection, and `relift recover --selection-file FILE` imports

@@ -133,9 +133,14 @@ media accuracy evidence or a superiority benchmark. Exact records are in
    legally redistributable images with exact ground truth before re-enabling any
    quarantined parser or container. Do not turn parser count back into a marketing
    metric without byte-exact evidence.
-3. **Finish damaged-image resume state.** Preserve known-good, bad, and untried
-   ranges across simple-image resume so zero-filled bad sectors can be retried
-   without prefix-hash contradictions or loss of provenance.
+3. **Damaged-image resume state — completed 2026-12-08.** Simple-image checkpoint
+   schema 2 persists bad-range transitions alongside durable prefix digests.
+   Resume masks recorded zero-filled ranges while validating the prefix, restores
+   any partially patched retry ranges to zero, rejects newly unreadable ranges
+   outside that map, and retries known bad ranges after continuing the copy.
+   Schema-1 maps upgrade with an append-only marker.
+   Synthetic tests cover persistent and transient bad sectors plus migration;
+   raw-device power-loss behavior remains unvalidated.
 4. **Bind raw destination checks to opened-handle physical identity.** A path
    replacement race must not change which disk is evaluated after the source was
    opened. Composite RAID/LVM identity needs every member's backing identity.

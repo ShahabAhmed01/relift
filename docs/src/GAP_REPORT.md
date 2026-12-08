@@ -23,11 +23,11 @@ planner, read-once cache, or map-aware recovery reads.
 
 Damaged-device identity sampling now falls back to a stable degraded raw-device
 identity so unreadable media can be imaged; raw matching still requires size and
-OS device identity. Regular/virtual images still fail on read errors. Imaging
-resume still compares checkpointed prefix bytes with the source: checkpoints
-containing zero-filled unreadable ranges can be refused when those sectors remain
-bad or later become readable. Preserving and retrying prior bad-range state across
-simple-image resume remains open; use the rescue map workflow for that case.
+OS device identity. Regular/virtual images still fail on read errors. Simple-image
+resume persists bad-range transitions with durable prefix checkpoints, masks those
+known zero-filled ranges during source-prefix validation, and retries them after
+resuming the copy. Schema-1 maps upgrade through an append-only schema marker.
+Map-aware recovery reads and raw-device power-loss validation remain open.
 Other historical entries below describe research code and must not be read as
 normal-support claims.
 

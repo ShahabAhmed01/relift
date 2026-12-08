@@ -64,10 +64,10 @@ the safety of the evidence over the speed of the recovery.
   after the source identity is revalidated.
 - **Interrupted imaging can resume.** `relift image --resume` validates the
   source identity and checks the last durable output checkpoint against both
-  the saved image prefix and the current source bytes before continuing. A
-  normal run also retries unreadable sectors and re-reads still-bad ranges with
-  `--retry-passes`; `--resume` continues a copied prefix and does not re-run
-  those passes.
+  the saved image prefix and the current source bytes before continuing. Durable
+  bad-range records let resume validate zero-filled sectors and retry those
+  ranges after continuing the copy with `--retry-passes`. Existing schema-1
+  checkpoints upgrade without discarding the prior durable checkpoint.
 - **Offline by default.** Relift contains no network client and sends no
   telemetry. The optional MCP server is local stdio only and opens no port.
 

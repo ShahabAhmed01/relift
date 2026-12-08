@@ -122,9 +122,9 @@ The session's recorded options (carving, live entries, volume selection, manual
 range, candidate limit) are reused. The source is re-opened read-only and its
 size and sampled fingerprint must match the session, otherwise resume is
 refused with exit code 4. Live pause/resume is not supported. Interrupted image
-copies can continue with `relift image --resume`; a normal image run retries
-unreadable sectors and re-reads still-bad ranges with `--retry-passes`, but
-resume does not re-run those passes.
+copies can continue with `relift image --resume`; their durable checkpoint map
+preserves known bad ranges, validates their zero-filled output bytes, and retries
+them after the resumed copy with `--retry-passes`.
 
 ### `relift list`
 
@@ -258,12 +258,12 @@ relift image /dev/sdb --dest /mnt/backup/drive.img
 
 If imaging is interrupted, rerun the same command with `--resume`. Relift
 revalidates the source identity and checks the saved image prefix against the
-current source bytes before continuing. This re-reads the checkpointed prefix.
-Checkpoints are synced every 256 MiB by default; an interruption may require
-recopying bytes since the last checkpoint. `--resume` only applies to a Relift
-partial image and its matching map file. A normal run retries unreadable
-sectors and re-reads still-bad ranges with `--retry-passes`; resume does not
-re-run those passes. Relift can import an existing ddrescue mapfile and
+current source bytes before continuing. This re-reads the checkpointed prefix;
+known zero-filled bad ranges are accounted for from the durable map. Checkpoints
+are synced every 256 MiB by default; an interruption may require recopying bytes
+since the last checkpoint. `--resume` only applies to a Relift partial image and
+its matching map file. It retries persisted bad ranges after the remaining copy
+using `--retry-passes`. Relift can import an existing ddrescue mapfile and
 implements the copy → trim → sweep → scrape → retry rescue state machine with
 `--rescue` on `relift image`, plus `relift mapfile` to inspect or import
 mapfiles.

@@ -90,7 +90,7 @@ retracted or corrected when the code or tests no longer support it.
 |---|---|---|---|---|---|
 | I1 | Image is opened with `create_new` (existing file never overwritten) | Unit tests: `existing_manifest_is_never_overwritten`, `final_image_name_collision_does_not_replace_existing_file` | unit-tested | `crates/relift-core/src/imaging.rs` | Yes |
 | I2 | Image SHA-256 verified by re-read | Unit test: `image_roundtrip_and_manifest` | unit-tested | `crates/relift-core/src/imaging.rs` | Yes |
-| I3 | Interrupted imaging resumes from a durable prefix checkpoint | Synthetic tests cover cancellation, torn map tail, changed source bytes, partial-image tampering, source/output hard-link refusal, and manifest finalization after rename | unit-tested | `crates/relift-core/src/imaging.rs` | Yes |
+| I3 | Interrupted imaging resumes from a durable prefix checkpoint, preserving and retrying known bad ranges | Synthetic tests cover cancellation, torn map tail, changed source bytes, partial-image tampering, source/output hard-link refusal, manifest finalization after rename, persistent/transient bad ranges, partial retry-patch recovery, and schema-1 map upgrade | unit-tested | `crates/relift-core/src/imaging.rs` | Yes |
 
 ## Interface claims
 
