@@ -253,7 +253,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Evidence</th><th>Level</th><th>Location</th><th>Verified</th></tr></thead><tbody>
 <tr><td>I1</td><td>Image is opened with <code>create_new</code> (existing file never overwritten)</td><td>Unit tests: <code>existing_manifest_is_never_overwritten</code>, <code>final_image_name_collision_does_not_replace_existing_file</code></td><td>unit-tested</td><td><code>crates/relift-core/src/imaging.rs</code></td><td>Yes</td></tr>
 <tr><td>I2</td><td>Image SHA-256 verified by re-read</td><td>Unit test: <code>image_roundtrip_and_manifest</code></td><td>unit-tested</td><td><code>crates/relift-core/src/imaging.rs</code></td><td>Yes</td></tr>
-<tr><td>I3</td><td>Interrupted imaging resumes from a durable prefix checkpoint</td><td>Synthetic tests cover cancellation, torn map tail, changed source bytes, partial-image tampering, source/output hard-link refusal, and manifest finalization after rename</td><td>unit-tested</td><td><code>crates/relift-core/src/imaging.rs</code></td><td>Yes</td></tr>
+<tr><td>I3</td><td>Interrupted imaging resumes from a durable prefix checkpoint, preserving and retrying known bad ranges</td><td>Synthetic tests cover cancellation, torn map tail, changed source bytes, partial-image tampering, source/output hard-link refusal, manifest finalization after rename, persistent/transient bad ranges, partial retry-patch recovery, and schema-1 map upgrade</td><td>unit-tested</td><td><code>crates/relift-core/src/imaging.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="interface-claims"><a class="header" href="#interface-claims">Interface claims</a></h2>

@@ -275,9 +275,9 @@ The session's recorded options (carving, live entries, volume selection, manual
 range, candidate limit) are reused. The source is re-opened read-only and its
 size and sampled fingerprint must match the session, otherwise resume is
 refused with exit code 4. Live pause/resume is not supported. Interrupted image
-copies can continue with <code>relift image --resume</code>; a normal image run retries
-unreadable sectors and re-reads still-bad ranges with <code>--retry-passes</code>, but
-resume does not re-run those passes.</p>
+copies can continue with <code>relift image --resume</code>; their durable checkpoint map
+preserves known bad ranges, validates their zero-filled output bytes, and retries
+them after the resumed copy with <code>--retry-passes</code>.</p>
 <h3 id="relift-list"><a class="header" href="#relift-list"><code>relift list</code></a></h3>
 <p>List candidates saved in a session without writing anything.</p>
 <pre><code>relift list &lt;SESSION&gt; [OPTIONS]
@@ -385,12 +385,12 @@ are never overwritten.</p>
 </code></pre>
 <p>If imaging is interrupted, rerun the same command with <code>--resume</code>. Relift
 revalidates the source identity and checks the saved image prefix against the
-current source bytes before continuing. This re-reads the checkpointed prefix.
-Checkpoints are synced every 256 MiB by default; an interruption may require
-recopying bytes since the last checkpoint. <code>--resume</code> only applies to a Relift
-partial image and its matching map file. A normal run retries unreadable
-sectors and re-reads still-bad ranges with <code>--retry-passes</code>; resume does not
-re-run those passes. Relift can import an existing ddrescue mapfile and
+current source bytes before continuing. This re-reads the checkpointed prefix;
+known zero-filled bad ranges are accounted for from the durable map. Checkpoints
+are synced every 256 MiB by default; an interruption may require recopying bytes
+since the last checkpoint. <code>--resume</code> only applies to a Relift partial image and
+its matching map file. It retries persisted bad ranges after the remaining copy
+using <code>--retry-passes</code>. Relift can import an existing ddrescue mapfile and
 implements the copy → trim → sweep → scrape → retry rescue state machine with
 <code>--rescue</code> on <code>relift image</code>, plus <code>relift mapfile</code> to inspect or import
 mapfiles.</p>

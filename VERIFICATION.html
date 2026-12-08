@@ -196,6 +196,15 @@ and complete ZIP64 extents. Secondary experimental parsers are quarantined from
 normal scans; their isolated synthetic parser tests are not support evidence.
 The latest upstream XFS fuzz failure still needs a seeded CI replay and a new
 green workflow; local unit tests are not a substitute for that gate.</p>
+<h3 id="follow-up-resumable-bad-range-imaging-2026-12-08"><a class="header" href="#follow-up-resumable-bad-range-imaging-2026-12-08">Follow-up: resumable bad-range imaging (2026-12-08)</a></h3>
+<p>After adding durable bad-range state to simple-image checkpoints, Windows 11
+x86_64 passed <code>cargo test --workspace --lib --bins --tests --examples --locked</code>
+with <strong>545 tests</strong>: 448 core, 27 CLI unit, 21 CLI contract, 3 MCP stdio, 21 GUI,
+6 testkit, and 19 benchmark tests. This includes persistent bad-range resume,
+recovery after a partially applied retry patch, retry of ranges that become
+readable after interruption, and schema-1 map upgrade coverage. <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and <code>cargo doc --workspace --no-deps --locked</code> passed.
+No physical device was accessed; raw-device power-loss behavior remains
+unvalidated.</p>
 <h2 id="earlier-local-audit-run-2026-12-07"><a class="header" href="#earlier-local-audit-run-2026-12-07">Earlier local audit run (2026-12-07)</a></h2>
 <p>On Windows 11 x86_64, the updated working tree passed <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
 <code>cargo test --workspace --all-targets --locked</code> with <strong>518 tests</strong>: 429 core,
@@ -335,7 +344,7 @@ unverified.</p>
 <tr><td>G16</td><td>Installable package-manager releases</td><td>PENDING</td><td>No submission has been accepted. Homebrew #328237 is closed unmerged after template and CI failures; Scoop #8883 is closed unmerged because the manifest fails package criteria and has a layout/version issue; winget #490778 remains open with a singleton-manifest validation error and CLA requirement; Flathub #11383 is closed because it targeted the wrong base branch. AUR and Snap have not been submitted. See <code>../RELEASE_READINESS.md</code>.</td></tr>
 <tr><td>G17</td><td>Launch materials and distribution</td><td>PENDING</td><td>No verified launch kit or launch execution</td></tr>
 <tr><td>G18</td><td>Current verification record</td><td>PASS</td><td>This file records current evidence and explicitly marks remaining gates</td></tr>
-<tr><td>G19</td><td>Resume interrupted imaging safely</td><td>IMPLEMENTED</td><td>Synthetic tests cover cancellation after a durable checkpoint, torn JSONL tail recovery, changed source-prefix bytes including an unsampled identity region, modified-prefix refusal, source/output hard-link refusal, and completing manifest publication after a final-rename interruption. Raw-device behavior and power-loss testing remain unvalidated.</td></tr>
+<tr><td>G19</td><td>Resume interrupted imaging safely</td><td>IMPLEMENTED</td><td>Synthetic tests cover cancellation after a durable checkpoint, torn JSONL tail recovery, changed source-prefix bytes including an unsampled identity region, modified-prefix refusal, source/output hard-link refusal, manifest publication after a final-rename interruption, persistent/transient bad-range resume, recovery from a partial retry patch, and append-only schema-1 map upgrade. Raw-device behavior and power-loss testing remain unvalidated.</td></tr>
 </tbody></table>
 </div>
 <h2 id="historical-local-checks-2026-11-15"><a class="header" href="#historical-local-checks-2026-11-15">Historical local checks (2026-11-15)</a></h2>
