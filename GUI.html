@@ -190,14 +190,15 @@ destination use a different storage volume from the image and refuses when it
 cannot identify the volumes. The image check does not determine whether two
 volumes share one physical disk. If the source is failing, consider
 professional recovery or image it before scanning.</p>
-<p>Advanced options currently include:</p>
-<ul>
-<li>Quick scan: filesystem metadata.</li>
-<li>Deep scan: metadata plus validated signature carving, with optional format selection.</li>
-<li>Include files that are still allocated.</li>
-<li>Choose a session output folder on a separate volume.</li>
-<li>Run a read-only FAT32/exFAT/NTFS boot-sector redundancy check.</li>
-</ul>
+<p>The two scan strategies are shown before the main scan button. <strong>Quick scan</strong>
+reads filesystem metadata and is the recommended first choice for recent
+deletions when names and folders matter. <strong>Deep scan</strong> also runs validated
+signature carving; it can find content after formatting or filesystem damage,
+but takes longer and carved results may have no original name or may include
+extra matches. Both strategies inspect the source read-only.</p>
+<p>Advanced options include listing files that are still allocated, selecting
+carve formats for a deep scan, choosing a session output folder on a separate
+volume, and running a read-only FAT32/exFAT/NTFS boot-sector redundancy check.</p>
 <p>Formatted-partition recovery, lost-partition recovery, and worker-thread
 controls are not implemented in the GUI.</p>
 <h2 id="scan"><a class="header" href="#scan">Scan</a></h2>
@@ -225,6 +226,12 @@ selection exceptions.
 The preview shows candidate metadata and validator notes plus bounded content
 read directly from the source: image thumbnails, text, PDF/media information,
 or a hex fallback. Strict byte and decoder limits apply.</p>
+<p>When the image type filter is active, <strong>Photo grid</strong> shows image candidates as
+thumbnails six at a time. Opening the grid reads previews directly from the
+source only after the user chooses that view; reads are capped at 16 MiB per
+image and 96 MiB per six-image batch. Larger images are skipped with an
+explanation. The existing individual preview remains available from the grid
+and list.</p>
 <p>The user selects a destination folder and starts recovery. Every write begins
 with a dry run, and the actual write uses the exact immutable destination and
 selection snapshot shown in that plan. Backend IPC requests also default to dry
