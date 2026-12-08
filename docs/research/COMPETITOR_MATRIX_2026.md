@@ -1,12 +1,12 @@
 # 2026 Data-Recovery Competitor Matrix
 
 **Baseline reviewed:** 2026-12-04; Relift status corrected 2026-12-05; selected competitor releases and project documentation rechecked 2026-12-08.
-**Scope:** Desk research on 20 open-source/free tools and 10 commercial products, plus the 2025–2026 Rust recovery cohort. This extends, and does not replace, [`COMPETITIVE_ANALYSIS.md`](COMPETITIVE_ANALYSIS.md) (reviewed 2026-11-28).  
+**Scope:** Desk research on 20 open-source/free tools and 10 commercial products, plus the 2025–2026 Rust recovery cohort; one Relift Quick run against RELIC's public NTFS corpus is recorded in [`validation evidence`](../VALIDATION/README.md). This extends, and does not replace, [`COMPETITIVE_ANALYSIS.md`](COMPETITIVE_ANALYSIS.md) (reviewed 2026-11-28).
 **Bottom line:** Relift has a credible safety-first, cross-platform core and an unusual automation surface. It does not have the filesystem breadth, encryption handling, field evidence, or consumer polish of the mature commercial suites. No overall winner is declared.
 
 ## Method, evidence grades, and limits
 
-This is a documentation and source review, not a hands-on bake-off. No product was installed, no recovery was run, and no shared corpus was used. Vendor and project claims are reported as claims. Feature-page silence is **not** proof of absence; those cells say **not established**.
+This is primarily a documentation and source review, not a hands-on cross-tool bake-off. Relift alone was run on one public corpus image; no competing product was installed or run here. Vendor and project claims are reported as claims. Feature-page silence is **not** proof of absence; those cells say **not established**.
 
 | Grade | Meaning |
 |---|---|
@@ -28,7 +28,7 @@ Relift is GPL-3.0-or-later, Rust 1.95+, with CLI, Tauri/Svelte GUI, local HTTP A
 - **Commercial suites win on breadth, not transparency.** R-Studio and UFS Explorer document dozens of filesystems, RAID layouts, LVM/Storage Spaces, and credentialed encryption that no open-source tool here matches end-to-end [S36][S38].
 - **The 2025–2026 open-source cohort is converging:** read-only engines, filesystem-aware undelete, signature carving, bad-sector imaging, and AI/MCP interfaces (Unearth, Relift). Reclaim, OpenRecover, and Unlost target narrower consumer niches [S25][S26][S29][S30].
 - **Relift's defensible differentiators are safety, validator evidence, rescue workflow, and automation** — not format count, real-world accuracy, or commercial-grade RAID/encryption coverage [S31][S32].
-- **The biggest credibility gap is evidence, not features.** Relift has deterministic fixtures and one 12-case OS-created loopback run at code revision `7dd08ca`; Ghost Recover has 88 synthetic checks; OpenRecover cites a 268,000-file personal run. None is a shared, reproducible accuracy study [S23][S25][S31].
+- **The biggest credibility gap is still breadth and repeatability of real-filesystem evidence.** Relift has deterministic fixtures, one 12-case OS-created loopback run at code revision `7dd08ca`, and one Quick run against RELIC's NTFS deleted-file image at `42981d9`; the latter recovered 198 of 270 intact deleted files byte-exactly. Ghost Recover has 88 synthetic checks; OpenRecover cites a 268,000-file personal run. RELIC's Open Recovr/PhotoRec results remain project-published single runs, while the Relift result here is one image and one run [S23][S25][S31][S58].
 
 ### Selected live-source updates — 2026-12-08
 
@@ -65,10 +65,15 @@ README claims were reviewed, but the tools were not installed or run.
 | [Full Recovery](https://github.com/snb-dev/Full-recovery) | Early-stage Windows/macOS/Linux/Android app; filesystem undelete plus carving, image previews, and platform-specific phone trash/cache workflows [S54] | Keep platform-specific data sources visibly distinct; phone recovery must state the OS access boundary and exact source (trash, cache, backup). | Project labels itself early development; platform and accuracy claims are not independently validated. |
 | [SectorRec](https://geo-tp.github.io/SectorRec/) | Guided cross-platform desktop workflow that orchestrates PhotoRec, TSK, TestDisk, and ddrescue; image resume, SMART details, and portable packages [S55] | Clear per-case method guidance and a safe imaging workflow help novices choose a method before scanning. External engine results must retain engine/version attribution. | The site describes an orchestration frontend, not an independent recovery engine; no shared benchmark was found. |
 | [recovery-qt](https://github.com/sinanislekdemir/recovery-qt) | Qt GUI derived from PhotoRec with selective browsing, previews, filesystem-aware scans, cancelable operations, and documented LUKS support [S56] | Reviewable selective recovery and cancellation are core workflow expectations; encrypted-source support needs independently verified credential handling. | README describes broad filesystem support that this desk review did not validate against real volumes. |
+| [Open Recovr](https://github.com/jlerouge/open-recovr) | Cross-platform one-screen app with a quick/deep flow, original-name NTFS recovery, previews, per-file structure checks, 9 languages, and optional PhotoRec engine [S57] | Report why each candidate is intact, damaged, or empty before the user recovers it; keep native and external engine results distinguishable. | The project’s RELIC benchmark publishes one run per image/tool on one PC; it is useful evidence, not an independent or statistical study [S58]. |
+| [SectorForge](https://github.com/terraseraph/sectorforge) | Portable Windows/Linux app; resumable imaging, bad-sector map, metadata recovery, carving, and partial confidence when a candidate overlaps unreadable areas [S59] | Use acquisition-map state when deciding whether recovered extents are complete; this directly addresses Relift’s open map-aware recovery-read gap. | Project README documents the behavior; this review did not run it, and its Storage Spaces safety limitation is disclosed by its author. |
+| [Trace Recovery](https://github.com/RedTeamMatrix/trace-recovery) | Windows forensic-review prototype with source-extent provenance, case notes/tags/timelines, and bounded CRC-verified PNG reconstruction over one forward gap [S60] | A narrowly bounded, explainable fragment reconstruction strategy is a useful design reference for Relift’s fragmentation work. | Prototype scope; one PNG gap model is not general fragmented-file recovery. |
+| [RELIC dataset](https://github.com/jlerouge/relic-dataset) | CC0 corpus of five Windows-created 2 GB images, aged through repeated writes/deletes, with per-file ground truth and an official scorer [S58] | Keep the dataset as a recurring regression corpus; score exact recovery, damaged output, junk, live-file output, and intact-file recall separately. | Relift Quick scored 198/270 intact NTFS deleted files exact (73.3% recall) on one image/run; published Open Recovr/PhotoRec comparisons are also single project runs. FAT32/exFAT truth lacks extents, so recall is underestimated there [S58]. |
 
-The new findings reinforce three product priorities: recover Windows-native
+The new findings reinforce four product priorities: recover Windows-native
 versions as explicitly attributed read-only sources, explain scan-method choice
-before a user starts, and preserve engine/source provenance in every report.
+before a user starts, preserve engine/source provenance in every report, and
+expand public-corpus validation across Relift modes and the other RELIC images.
 They do not justify copying claims or broad parser support without byte-exact
 validation.
 
@@ -375,7 +380,7 @@ Digler is Go, not Rust, but belongs in the same modern open-source cohort becaus
 
 | # | Feature | Impact | Difficulty | Why it matters | Acceptance evidence |
 |---|---|---|---|---|---|
-| P0-1 | **Real-media validation corpus and public benchmark** | 5 | 4 | Synthetic-only evidence is the biggest credibility gap versus every mature tool. | 100+ documented images across 6 filesystems and 3 deletion methods; SHA-256 ground truth; precision/recall/false positives; speed and RSS; reproducible harness; third-party rerun. |
+| P0-1 | **Public-corpus validation and benchmark** | 5 | 4 | Synthetic-only evidence is the biggest credibility gap versus mature tools. RELIC offers a permissively licensed starting corpus, but only five images across NTFS/FAT32/exFAT and no independent Relift score [S58]. | First rerun RELIC v1.0 from pinned image hashes against Relift and reference tools; respect NTFS intact-extent truth and report FAT32/exFAT recall as underestimated. Then extend to 100+ documented images across 6 filesystems and 3 deletion methods; record precision/recall/false positives, speed/RSS, source hashes, commands, and third-party reruns. |
 | P0-2 | **APFS real-volume validation and snapshot depth** | 5 | 5 | APFS is the default macOS filesystem; Relift has experimental old-node recovery but no real-volume evidence, while commercial tools document mature recovery. | OS-created unencrypted APFS images; names, paths, extents, sparse files; snapshot-aware tests; published limits. |
 | P0-3 | **Credentialed encryption unlock (BitLocker, LUKS/LUKS2, FileVault 2/APFS)** | 5 | 5 | Large classes of modern drives are unreadable without it; competitors document support, Relift has none. | Test images with known keys; password/recovery-key entry; fail closed without credentials; no key extraction or bypass; read-only scan after unlock. |
 | P0-4 | **Bootable rescue media** | 5 | 3 | System-drive recovery is common; EaseUS, MiniTool, Stellar, and R-Studio document bootable workflows. | Reproducible WinPE and Linux ISO builds; signed hashes; network-free operation; source/destination separation; UEFI and legacy BIOS tests. |
@@ -436,7 +441,7 @@ Digler is Go, not Rust, but belongs in the same modern open-source cohort becaus
 | Case | Best-documented options | Relift position |
 |---|---|---|
 | Deleted files with names on FAT/exFAT/NTFS/ext4 | TestDisk, ntfs-3g, ext4magic, Relift | **Strong**, if the filesystem is fixture-covered and the media is not encrypted. |
-| Deleted photos/videos after format | PhotoRec, Ghost Recover, OpenRecover, Relift | **Competitive on validation**, behind on format breadth and real-media evidence. |
+| Deleted photos/videos after format | PhotoRec, Ghost Recover, Open Recovr, OpenRecover, Relift | **Validator-gated outputs**; format breadth leads, while Relift public-corpus evidence remains one NTFS Quick run. |
 | Failing HDD/SSD, repeated read errors | GNU ddrescue, Relift, Disk Drill, GetDataBack | **Good conceptual parity**; ddrescue remains the reference, and Relift needs real-map validation. |
 | Lost partition table | TestDisk, DMDE, R-Studio, UFS | **Partial**: Relift finds and scans, but does not repair. |
 | RAID 0/1/5/6 recovery | R-Studio, UFS, ReclaiMe Pro, GetDataBack + RAID Reconstructor, TestDisk, Ghost Recover | **Limited**: MD-only, no hardware metadata, no encrypted members. |
@@ -447,7 +452,8 @@ Digler is Go, not Rust, but belongs in the same modern open-source cohort becaus
 
 ## Open questions and unresolved evidence
 
-- No product in this review has published a shared-corpus accuracy study. The numbers that exist are vendor claims, project self-tests, or personal runs.
+- RELIC provides five CC0 images and file-level ground truth. This review independently ran Relift Quick on the NTFS deleted-file image using the official scorer; it is one image and one run, not a broad bake-off. Open Recovr and PhotoRec figures remain project-published single runs [S58].
+- No public-corpus result has yet been repeated across Relift modes, seeds, or all five RELIC images. The wider competitor matrix remains desk research, not a hands-on cross-tool bake-off.
 - Commercial feature pages are marketing artifacts. Omission is not evidence of absence; this is why the matrices use "not established."
 - Relift's HFS+ status conflict was resolved on 2026-12-05: README, support matrix, claims ledger, and validation documents now agree that catalog-B-tree slack recovery is fixture-validated and real-media validation is pending [S31][S32][S33].
 - PhotoRec's "480+" is an extension count across families, not 480 independent format validators [S1][S2].
@@ -518,3 +524,7 @@ displayed on the review date.
 - [S54] Full Recovery repository: https://github.com/snb-dev/Full-recovery
 - [S55] SectorRec project site and source links: https://geo-tp.github.io/SectorRec/
 - [S56] recovery-qt repository: https://github.com/sinanislekdemir/recovery-qt
+- [S57] Open Recovr repository: https://github.com/jlerouge/open-recovr
+- [S58] RELIC public dataset and benchmark: https://github.com/jlerouge/relic-dataset
+- [S59] SectorForge repository: https://github.com/terraseraph/sectorforge
+- [S60] Trace Recovery repository: https://github.com/RedTeamMatrix/trace-recovery

@@ -19,9 +19,9 @@ a fixture count, or a generated percentage as proof of real-media reliability.
    10/44 respectively. Deep emitted duplicates and unexpected outputs. This is
    one small deterministic run, not physical-media validation or a statistical
    recovery rate. The artifact is retained for 30 days.
-3. **Public corpus tested** — CFReDS, DFRWS, Digital Corpora, or another
-   redistributable corpus with independently documented ground truth. Not done;
-   no corpus has been downloaded, licensed, or scored.
+3. **Public corpus tested** — RELIC v1.0's CC0 NTFS deleted-file image has
+   been scored with its published ground truth; see the result below. This is
+   one image and one Relift run, not a general recovery-rate estimate.
 4. **Physical-media tested** — real drives or volumes. Not done and not
    attempted by the autonomous agent.
 
@@ -113,7 +113,43 @@ harness extracts only recognized version lines in those cases. The latest
 complete matrix above used schema v1; a full matrix has not yet been run with
 the v3 report format.
 
+The v3 report fields were verified in a focused one-case run at code revision
+`42981d9` ([run 47978551533](https://github.com/ShahabAhmed01/relift/actions/runs/47978551533)). Its selected matrix was ext4 / simple-delete / Relift Quick, seed `10000`; the sanitized formatter command was `mkfs.ext4 -q -F -b 1024 -I 256 $IMAGE`. The run recovered all 10 deleted ground-truth files byte-exactly, with no missing, duplicate, known-live, or unexpected output. Relift was 1.0.0 and `mkfs.ext4` was mke2fs 1.47.2. The report records the full commit, run ID/attempt, image hash, and v3 schema. Its JSON SHA-256 is `F4FAF753BE7BE706B6BA13B032B8F89AC164789CF79D1F503BCB9F0B01EA974`. This is a focused schema check, not a full-matrix accuracy result.
+
 One ext4/simple-delete v2 workflow run ([47976997846](https://github.com/ShahabAhmed01/relift/actions/runs/47976997846)) completed, but artifact review found that `sudo` had dropped its workflow identifiers and dosfstools/exfatprogs' version banners were incorrectly treated as failures. That run is harness-debugging evidence only and is not included in recovery results; schema v3 records explicit `LAB_*` provenance variables and extracts the recognized version lines.
+
+### RELIC v1.0 public corpus: NTFS deleted files — 2026-12-08
+
+Relift 1.0.0 was built from code revision `42981d9` and run against the
+dataset's `ntfs-deleted.vhd`, a fixed 2 GiB virtual disk. The expected image
+SHA-256 was
+`eb5fde2bbb57c958b88fc897d73633e4a70449b32dbb8cff57aeca243d60fb9e`; it
+matched before and after scanning/recovery. The image was stored on `D:` and
+the session and recovery output on `C:`. No physical device was opened.
+
+The official [RELIC scorer](https://github.com/jlerouge/relic-dataset) was
+used against the dataset's file-level truth. Relift Quick identified 315
+deleted candidates and the dry run planned 744,501,109 bytes before recovery.
+The scorer found 198 byte-exact files among 270 deleted files whose content
+remained intact, one damaged deleted file, and no junk files. The dataset has
+771 deleted files in total. The official metrics were 73.3% recall of intact
+deleted files and 84.6% F1. Its 100.0% precision figure includes 75 known-live
+files among Relift's outputs, so it must not be read as deleted-file-only
+precision. The run also produced 40 extra copies. This is one NTFS image, one
+Quick run, and one scorer; it is not a statistical estimate or evidence for
+physical media.
+
+The public README reports, for its own single runs on one PC, 219 exact files
+and 81.1% recall for Open Recovr 0.4.0, and 222 exact files and 87.4% recall
+for PhotoRec 7.2. Those project-published results are useful context, not
+independent reruns or a controlled ranking. Relift Quick's lower recall shows
+that metadata-only Quick mode is not a replacement for a carver when content
+coverage is the priority.
+
+The `--mode deep --jobs 1` attempt was interrupted after more than 14 minutes;
+it is excluded from scoring. A separate `--mode deep --jobs 8` run is still
+pending and is not included here until it completes and its outputs are scored.
+The source image remained hash-identical after the completed Quick run.
 
 ### Latest complete matrix — 2026-12-08
 
