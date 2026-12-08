@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import platform
 import random
+import re
 import shutil
 import sqlite3
 import struct
@@ -440,6 +441,15 @@ def tool_version(command: str) -> str:
                                 stderr=subprocess.STDOUT, timeout=15, check=False)
         output = result.stdout.decode("utf-8", "replace")[:4096].strip()
         if result.returncode != 0:
+            version_patterns = {
+                "mkfs.fat": r"(?m)^mkfs\.fat\s+\d+(?:\.\d+)+[^\r\n]*$",
+                "mkfs.exfat": r"(?mi)^exfatprogs version\s*:\s*\d+(?:\.\d+)*[^\r\n]*$",
+            }
+            pattern = version_patterns.get(Path(command).name)
+            if pattern:
+                match = re.search(pattern, output)
+                if match:
+                    return match.group(0).strip()
             return f"unavailable (version command exited {result.returncode}): {output}"
         return output
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -534,16 +544,17 @@ def run_tool(tool: str, relift: Path, image: Path, records: list[dict], root: Pa
 
 
 def write_report(report_path: Path, cases: list[dict], relift: Path, tools: list[str],
-                 matrix_complete: bool = False) -> None:
+                 matrix_complete: bool = False, selection: dict | None = None) -> None:
     """Atomically preserve partial evidence after every attempted case."""
     report = {
-        "schema": "relift-realfs-v2",
+        "schema": "relift-realfs-v3",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "matrix_complete": matrix_complete,
         "case_count": len(cases),
-        "code_revision": os.environ.get("GITHUB_SHA"),
-        "workflow_run_id": os.environ.get("GITHUB_RUN_ID"),
-        "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        "selection": selection,
+        "code_revision": os.environ.get("LAB_CODE_REVISION", os.environ.get("GITHUB_SHA")),
+        "workflow_run_id": os.environ.get("LAB_RUN_ID", os.environ.get("GITHUB_RUN_ID")),
+        "workflow_run_attempt": os.environ.get("LAB_RUN_ATTEMPT", os.environ.get("GITHUB_RUN_ATTEMPT")),
         "host": {
             "os": platform.platform(), "python": platform.python_version(),
             "machine": platform.machine(),
@@ -594,6 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     filesystems = args.filesystems.split(",")
     scenarios = args.scenarios.split(",")
     tools = args.tools.split(",")
+    selection = {"filesystems": filesystems, "scenarios": scenarios, "tools": tools}
     if not set(filesystems) <= set(FILESYSTEMS) or not set(scenarios) <= set(SCENARIOS) or not set(tools) <= set(TOOLS):
         parser.error("unknown filesystem, scenario, or tool")
     required = ["mount", "umount", "losetup", "mkfs.ext4", "mkfs.fat", "mkfs.exfat", "mkfs.ntfs"]
@@ -613,7 +625,7 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = 0
     # Create a valid empty report immediately so even a first-case timeout
     # leaves machine-readable evidence for the artifact uploader.
-    write_report(report_path, cases, relift, tools)
+    write_report(report_path, cases, relift, tools, selection=selection)
     try:
         with LoopLab(work) as lab:
             for fs_index, filesystem in enumerate(filesystems):
@@ -634,7 +646,7 @@ def main(argv: list[str] | None = None) -> int:
                             "preparation_error": str(error), "tools": [],
                         })
                         exit_code = 1
-                        write_report(report_path, cases, relift, tools)
+                        write_report(report_path, cases, relift, tools, selection=selection)
                         continue
                     case_results = []
                     for tool in tools:
@@ -651,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
                         "image_sha256": image_hash, "image_size": image.stat().st_size,
                         "ground_truth": records, "tools": case_results,
                     })
-                    write_report(report_path, cases, relift, tools)
+                    write_report(report_path, cases, relift, tools, selection=selection)
                     print(case_name + ": " + "; ".join(
                         f"{r['tool']}={r['byte_exact']}/{r['deleted_ground_truth']}" for r in case_results
                     ), flush=True)
@@ -660,7 +672,8 @@ def main(argv: list[str] | None = None) -> int:
                         # this case's outputs so false-positive floods cannot
                         # exhaust the shared tmpfs before later cases run.
                         shutil.rmtree(lab.output / case_name, ignore_errors=True)
-        write_report(report_path, cases, relift, tools, matrix_complete=True)
+        write_report(report_path, cases, relift, tools, matrix_complete=True,
+                     selection=selection)
         print(f"Report: {report_path}")
     finally:
         if not args.keep:

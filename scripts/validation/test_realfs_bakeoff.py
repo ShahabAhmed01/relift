@@ -18,6 +18,9 @@ SPEC.loader.exec_module(lab)
 
 
 class CorpusTests(unittest.TestCase):
+    def setUp(self):
+        lab.tool_version.cache_clear()
+
     def test_corpus_hashes_and_containers_are_independent(self):
         with tempfile.TemporaryDirectory() as directory:
             records = lab.make_corpus(Path(directory), False, 42)
@@ -86,6 +89,19 @@ class CorpusTests(unittest.TestCase):
                 lab.tool_version("mkfs.fat"),
                 "unavailable (version command exited 2): unknown option",
             )
+
+    def test_dosfstools_version_is_extracted_from_nonzero_version_output(self):
+        completed = mock.Mock(
+            returncode=1,
+            stdout=b"mkfs.fat: unrecognized option '--version'\nmkfs.fat 4.2 (2021-01-31)",
+        )
+        with mock.patch.object(lab.subprocess, "run", return_value=completed):
+            self.assertEqual(lab.tool_version("mkfs.fat"), "mkfs.fat 4.2 (2021-01-31)")
+
+    def test_exfatprogs_version_is_extracted_from_nonzero_version_output(self):
+        completed = mock.Mock(returncode=1, stdout=b"exfatprogs version : 1.3.2\n")
+        with mock.patch.object(lab.subprocess, "run", return_value=completed):
+            self.assertEqual(lab.tool_version("mkfs.exfat"), "exfatprogs version : 1.3.2")
 
 
 class FragmentationAndToolTests(unittest.TestCase):
@@ -206,15 +222,22 @@ class FragmentationAndToolTests(unittest.TestCase):
             cases = [{"case": "completed-case", "tools": []}]
             with mock.patch.object(lab, "tool_version", return_value="test-version"), \
                  mock.patch.dict(lab.os.environ, {
-                     "GITHUB_SHA": "abc123",
-                     "GITHUB_RUN_ID": "42",
-                     "GITHUB_RUN_ATTEMPT": "2",
+                     "LAB_CODE_REVISION": "abc123",
+                     "LAB_RUN_ID": "42",
+                     "LAB_RUN_ATTEMPT": "2",
                  }):
-                lab.write_report(path, cases, Path("relift"), ["photorec"])
+                lab.write_report(
+                    path, cases, Path("relift"), ["photorec"],
+                    selection={"filesystems": ["ext4"], "scenarios": ["simple-delete"],
+                               "tools": ["photorec"]},
+                )
             document = json.loads(path.read_text(encoding="utf-8"))
             self.assertFalse(document["matrix_complete"])
-            self.assertEqual(document["schema"], "relift-realfs-v2")
+            self.assertEqual(document["schema"], "relift-realfs-v3")
             self.assertEqual(document["case_count"], 1)
+            self.assertEqual(document["selection"]["filesystems"], ["ext4"])
+            self.assertEqual(document["selection"]["scenarios"], ["simple-delete"])
+            self.assertEqual(document["selection"]["tools"], ["photorec"])
             self.assertEqual(document["code_revision"], "abc123")
             self.assertEqual(document["workflow_run_id"], "42")
             self.assertEqual(document["workflow_run_attempt"], "2")

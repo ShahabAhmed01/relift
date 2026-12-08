@@ -73,8 +73,11 @@ jobs:
           LAB_FILESYSTEMS: ${{ inputs.filesystems || 'ext4,fat32,exfat,ntfs' }}
           LAB_SCENARIOS: ${{ inputs.scenarios || 'simple-delete,quick-format,fragmented' }}
           LAB_TOOLS: ${{ inputs.tools || 'relift-quick,relift-deep,photorec,tsk' }}
+          LAB_CODE_REVISION: ${{ github.sha }}
+          LAB_RUN_ID: ${{ github.run_id }}
+          LAB_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          sudo --preserve-env=PATH,HOME,CARGO_HOME,RUSTUP_HOME,LAB_FILESYSTEMS,LAB_SCENARIOS,LAB_TOOLS \
+          sudo --preserve-env=PATH,HOME,CARGO_HOME,RUSTUP_HOME,LAB_FILESYSTEMS,LAB_SCENARIOS,LAB_TOOLS,LAB_CODE_REVISION,LAB_RUN_ID,LAB_RUN_ATTEMPT \
             python3 scripts/validation/realfs_bakeoff.py \
             --relift "$GITHUB_WORKSPACE/target/release/relift" \
             --filesystems "$LAB_FILESYSTEMS" \

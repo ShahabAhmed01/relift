@@ -103,12 +103,17 @@ filesystem/scenario/tool selectors. Run 47654191332 additionally exposed
 PhotoRec's numeric sibling output directories and tmpfs exhaustion from earlier
 cases. Both harnesses now harvest only `recovered` and numeric `recovered.N`
 siblings, and recovered outputs are removed after scoring unless `--keep` is
-set. Eighteen root-free tests cover these harness behaviors. No recovery-accuracy
+set. Twenty root-free tests cover these harness behaviors. No recovery-accuracy
 result is claimed from failed preparation or timed-out runs. The harness now
-emits report schema v2 with the source commit and workflow run, filesystem
-formatter versions, per-case generation seed, and exact formatter commands
-with the image path replaced by `$IMAGE`. The latest complete matrix above used
-schema v1; a full matrix has not yet been run with the new report format.
+emits report schema v3 with the selected matrix, source commit and workflow run,
+filesystem formatter versions, per-case generation seed, and exact formatter
+commands with the image path replaced by `$IMAGE`. Some filesystem formatter
+version commands return a nonzero status while still printing a version; the
+harness extracts only recognized version lines in those cases. The latest
+complete matrix above used schema v1; a full matrix has not yet been run with
+the v3 report format.
+
+One ext4/simple-delete v2 workflow run ([47976997846](https://github.com/ShahabAhmed01/relift/actions/runs/47976997846)) completed, but artifact review found that `sudo` had dropped its workflow identifiers and dosfstools/exfatprogs' version banners were incorrectly treated as failures. That run is harness-debugging evidence only and is not included in recovery results; schema v3 records explicit `LAB_*` provenance variables and extracts the recognized version lines.
 
 ### Latest complete matrix — 2026-12-08
 
