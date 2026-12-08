@@ -116,6 +116,30 @@ hundreds to thousands of separately counted unexpected outputs. Deep-scan
 precision and the FAT32 fragmented miss remain open. These are disposable
 loopback images, not physical-media or statistical accuracy evidence.
 
+### Latest complete OS-created matrix (2026-12-08)
+
+[Run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384)
+tested code revision `7dd08ca` across 12 disposable ext4, FAT32, exFAT, and NTFS
+cases. It completed with `matrix_complete: true`; the raw report artifact is
+available from the workflow run for 30 days. Tool versions were Relift 1.0.0,
+PhotoRec 7.2, and Sleuth Kit 4.12.1.
+
+| Tool | Simple delete | Quick format | Fragmented |
+|---|---:|---:|---:|
+| Relift Quick | 40/40 | 0/44 | 43/44 |
+| Relift Deep | 40/40 | 10/44 | 43/44 |
+| PhotoRec 7.2 | 20/40 | 10/44 | 19/44 |
+| Sleuth Kit 4.12.1 | 30/40 | 22/44 | 31/44 |
+
+These are byte-exact target counts from one deterministic small-image run, not
+statistical rates or a general ranking. The fragmented miss was the deliberate
+7 MiB fragmented PNG on FAT32. Quick scans preserved original paths for exact
+matches on FAT32, exFAT, and NTFS; ext4 returned inode-derived names. Deep mode
+emitted 19 duplicate outputs on simple-delete cases and 19 on fragmented cases,
+plus 1 and 59 unexpected outputs respectively; quick-format Deep emitted 1
+unexpected output. Unexpected outputs are reported separately and are not
+automatically false positives. No physical device was accessed.
+
 ## Earlier local audit run (2026-12-05)
 
 On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
@@ -181,7 +205,7 @@ unverified.
 | Gate | Requirement | Status | Evidence or remaining work |
 |---|---|---|---|
 | G1 | Linux, macOS, and Windows CI | PASS | [GitHub Actions run 47729869660](https://github.com/ShahabAhmed01/relift/actions/runs/47729869660) passed on Linux, macOS, and Windows with stable Rust and on Linux with MSRV 1.95 at commit `9367332`, including frontend, documentation, dependency, coverage, seeded fuzz replay, and release CLI gates. |
-| G2 | Metadata recall and precision targets | PARTIAL | Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. [OS-created run 47679537983](https://github.com/ShahabAhmed01/relift/actions/runs/47679537983) completed all 12 cases with strong quick-scan recall but a FAT32 fragmented miss and deep-scan precision work remaining. No representative real-media corpus or comparative accuracy study exists. |
+| G2 | Metadata recall and precision targets | PARTIAL | Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. [Current-code OS-created run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. No representative real-media corpus or comparative accuracy study exists. |
 | G3 | Carving recall and precision targets | PARTIAL | 329 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks; no physical-device before/after test |
 | G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change |

@@ -11,12 +11,14 @@ a fixture count, or a generated percentage as proof of real-media reliability.
    this tier. The 329 carve-registry identifiers are not 329 equally validated
    formats; fixture coverage varies by validator.
 2. **Operating-system-created loopback image tested** — a regular file is
-   formatted, populated, and modified by a real filesystem driver. Run
-   [47679537983](https://github.com/ShahabAhmed01/relift/actions/runs/47679537983)
-   completed 12 cases at commit `b18a1a2` and uploaded a raw report. Later engine
-   changes have not been re-run through the full matrix, so this result is
-   evidence for that tested revision, not a validation claim for current HEAD.
-   Loopback testing is not physical-media validation.
+   formatted, populated, and modified by a real filesystem driver. The latest
+   complete matrix, [run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384),
+   tested code revision `7dd08ca` across 12 cases and uploaded its raw JSON
+   report. Relift Quick recovered 40/40 simple-delete targets, 43/44 fragmented
+   targets, and 0/44 quick-format targets; Deep recovered 40/40, 43/44, and
+   10/44 respectively. Deep emitted duplicates and unexpected outputs. This is
+   one small deterministic run, not physical-media validation or a statistical
+   recovery rate. The artifact is retained for 30 days.
 3. **Public corpus tested** — CFReDS, DFRWS, Digital Corpora, or another
    redistributable corpus with independently documented ground truth. Not done;
    no corpus has been downloaded, licensed, or scored.
@@ -104,20 +106,56 @@ siblings, and recovered outputs are removed after scoring unless `--keep` is
 set. Fifteen root-free tests cover these harness behaviors. No recovery-accuracy
 result is claimed from failed preparation or timed-out runs.
 
+### Latest complete matrix — 2026-12-08
+
+[Run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384)
+tested code revision `7dd08ca` on disposable OS-created ext4, FAT32, exFAT, and
+NTFS images. It completed 12 filesystem/scenario cases for Relift Quick, Relift
+Deep, PhotoRec, and `tsk_recover` (Sleuth Kit). Relift reported version 1.0.0;
+PhotoRec was 7.2 and Sleuth Kit was 4.12.1. The workflow report recorded
+`matrix_complete: true`, generated at `2026-12-08T02:54:11Z`; its downloaded
+JSON SHA-256 was
+`e455fba682b9be6a3f8029ccd745ad1cf20f64e59be2c25b9d08bcad3f11f6dc`.
+
+Byte-exact target counts from this single deterministic run:
+
+| Tool | Simple delete | Quick format | Fragmented |
+|---|---:|---:|---:|
+| Relift Quick | 40/40 | 0/44 | 43/44 |
+| Relift Deep | 40/40 | 10/44 | 43/44 |
+| PhotoRec 7.2 | 20/40 | 10/44 | 19/44 |
+| Sleuth Kit 4.12.1 | 30/40 | 22/44 | 31/44 |
+
+The fragmented miss was the deliberately fragmented 7 MiB PNG on FAT32. Quick
+recovery preserved original paths for exact matches on FAT32, exFAT, and NTFS;
+ext4 recovered exact bytes but returned inode-derived names. Deep mode reported
+19 duplicate outputs in simple-delete cases and 19 in fragmented cases, plus
+1 and 59 unexpected outputs respectively; quick-format Deep reported 1
+unexpected output. The lab counts unexpected outputs separately and does not
+assume they are false positives. PhotoRec emitted thousands of unmatched
+outputs across the matrix. These counts describe this fixture and these tool
+versions only; they do not establish a general ranking or recovery rate.
+
+The raw run artifact is retained for 30 days. It includes full tool output and
+runner paths; the summary above is the durable record without runner-local
+paths. The lab
+verified source-image hashes before and after each case. No physical device was
+accessed.
+
+### Earlier complete matrix — 2026-12-06
+
 At commit `b18a1a2`, [run 47679537983](https://github.com/ShahabAhmed01/relift/actions/runs/47679537983)
 completed all 12 cases and uploaded `matrix_complete: true` evidence. Relift
-quick scans recovered every baseline deleted file byte-exactly (10/10) and every
-fragmented-case file (11/11) on ext4, exFAT, and NTFS; FAT32 fragmented was
-10/11, missing only the deliberately fragmented 7 MiB PNG. FAT32, exFAT, and
-NTFS quick scans preserved all original paths. PhotoRec recovered 4–6 exact
-files per non-empty case but also emitted hundreds to thousands of unexpected
-outputs, which remain separate from exact matches. Deep-scan precision remains
-a work item. This is one deterministic small-image run, not a comparative rate
-or real-device claim. Follow-up run 47729873448 measured the M2TS/E01 validator
-fixes: NTFS simple-delete unexpected outputs fell from 67 to 1 while retaining
-10/10 exact recoveries, and quick-format unexpected outputs fell from 65 to 0.
-Seeded CI run 47729869660 also completed the exact XFS timeout replay without a
-hang.
+quick scans recovered every baseline target byte-exactly (10/10) and every
+fragmented-case target (11/11) on ext4, exFAT, and NTFS; FAT32 fragmented was
+10/11. FAT32, exFAT, and NTFS quick scans preserved original paths. PhotoRec
+recovered 4–6 exact files per non-empty case with hundreds to thousands of
+separately counted unexpected outputs. The newer run above supersedes this
+result for current-source evidence. Follow-up run 47729873448 measured the
+M2TS/E01 validator fixes: NTFS simple-delete unexpected outputs fell from 67 to
+1 while retaining 10/10 exact recoveries, and quick-format unexpected outputs
+fell from 65 to 0. Seeded CI run 47729869660 also completed the exact XFS
+timeout replay without a hang.
 
 ## Scoring and publication requirements
 

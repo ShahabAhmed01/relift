@@ -316,10 +316,12 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
   professional service.
 - **Fragmented files:** May be partial; confidence score reflects this.
 - **Validation scope:** Recovery evidence includes deterministic fixtures and
-  a small OS-created loopback bake-off. The completed bake-off covers 12 cases
-  at commit `b18a1a2`; later engine changes have not been re-run through the full
-  matrix. No physical drive or independent public corpus has been validated.
-  See `docs/VALIDATION/README.md` for exact results and limits.
+  a 12-case OS-created loopback bake-off at code revision `7dd08ca` (run
+  `47973692384`). Quick scan recovered 40/40 simple-delete targets, 43/44
+  fragmented targets, and 0/44 quick-format targets; deep scan recovered
+  40/40, 43/44, and 10/44 respectively, with duplicate and unexpected outputs.
+  This is one deterministic small-image run, not physical-drive or public-
+  corpus validation. See `docs/VALIDATION/README.md` for per-tool results.
 
 ## Example agent prompt
 

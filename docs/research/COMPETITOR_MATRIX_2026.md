@@ -28,7 +28,7 @@ Relift is GPL-3.0-or-later, Rust 1.95+, with CLI, Tauri/Svelte GUI, local HTTP A
 - **Commercial suites win on breadth, not transparency.** R-Studio and UFS Explorer document dozens of filesystems, RAID layouts, LVM/Storage Spaces, and credentialed encryption that no open-source tool here matches end-to-end [S36][S38].
 - **The 2025–2026 open-source cohort is converging:** read-only engines, filesystem-aware undelete, signature carving, bad-sector imaging, and AI/MCP interfaces (Unearth, Relift). Reclaim, OpenRecover, and Unlost target narrower consumer niches [S25][S26][S29][S30].
 - **Relift's defensible differentiators are safety, validator evidence, rescue workflow, and automation** — not format count, real-world accuracy, or commercial-grade RAID/encryption coverage [S31][S32].
-- **The biggest credibility gap is evidence, not features.** Relift has deterministic fixtures and one small 12-case OS-created loopback run on an older revision; Ghost Recover has 88 synthetic checks; OpenRecover cites a 268,000-file personal run. None is a shared, reproducible accuracy study [S23][S25][S31].
+- **The biggest credibility gap is evidence, not features.** Relift has deterministic fixtures and one 12-case OS-created loopback run at code revision `7dd08ca`; Ghost Recover has 88 synthetic checks; OpenRecover cites a 268,000-file personal run. None is a shared, reproducible accuracy study [S23][S25][S31].
 
 ### Selected live-source updates — 2026-12-08
 
@@ -56,7 +56,9 @@ READMEs; this review did not install the tools or verify their recovery claims.
 
 Relift now presents Quick and Deep scan choices directly on the desktop start
 screen and has added an opt-in photo grid that reads up to six bounded,
-read-only thumbnails per page. The strongest remaining adoption lessons are
+read-only thumbnails per page. The latest complete small-image matrix ran at
+`7dd08ca`; Quick-format recovery and Deep-mode candidate precision remain
+limited. The strongest remaining adoption lessons are
 localization, accessibility, and a Windows snapshot workflow. Snapshot access
 is platform-specific and privileged, so it needs a separate safety and
 provenance design before implementation.
@@ -84,7 +86,7 @@ provenance design before implementation.
 | **afro 0.1.0** | GPL-3.0 [S28] | Python; APFS [S28] | APFS NXSB/APSB/node parsing; deleted-file recovery; requires partition offset [S28] | APFS node carving; no general format carver [S28] | Works on images; no imager [S28] | APFS only; snapshots/encryption/compression not documented [S28] | CLI [S28] | B/D |
 | **Unearth 0.4.1** | MIT [S29] | Rust: cross-platform [S29] | FAT/exFAT/NTFS/ext/HFS+ undelete with names, paths, timestamps [S29] | 150+ formats; per-scan custom carvers; bounds-checked sizing [S29] | Bad-sector-tolerant imaging; lost-partition recovery [S29] | Lost partitions; no RAID/encryption documented [S29] | CLI + MCP [S29] | A/B |
 | **Unlost** | MIT [S30] | Windows 10/11 [S30] | NTFS `$MFT`; Recycle Bin `$I/$R`; existing VSS; honest file states [S30] | None yet (roadmap) [S30] | Planned, not implemented [S30] | No RAID; BitLocker-locked drives rated, not unlocked [S30] | WinUI [S30] | A/B |
-| **Relift 1.0.0** | GPL-3.0+ [S31] | Windows, macOS, Linux [S31] | FAT/exFAT/NTFS/ext2-4 and HFS+ catalog slack fixture-validated; Btrfs tree-layout parser fixtures without extent/chunk mapping; experimental APFS/XFS partial recovery [S31][S32][S33] | 329 identifiers (incl. marker-only), validator-gated, plus Foremost-style custom signature DBs; 22 MCP tools [S31] | Raw imaging, resume, retries, ddrescue mapfile, rescue state machine; `partitions-scan --deep`; `fs-check`; LVM2/MD RAID [S31][S32] | Read-only LVM2/MD RAID linear/0/1/4/5/6/10; no encryption unlock; no in-place repair [S33] | CLI, GUI, HTTP, MCP [S31] | A (fixtures + small loopback run on older revision; no physical-media evidence) |
+| **Relift 1.0.0** | GPL-3.0+ [S31] | Windows, macOS, Linux [S31] | FAT/exFAT/NTFS/ext2-4 and HFS+ catalog slack fixture-validated; Btrfs tree-layout parser fixtures without extent/chunk mapping; experimental APFS/XFS partial recovery [S31][S32][S33] | 329 identifiers (incl. marker-only), validator-gated, plus Foremost-style custom signature DBs; 22 MCP tools [S31] | Raw imaging, resume, retries, ddrescue mapfile, rescue state machine; `partitions-scan --deep`; `fs-check`; LVM2/MD RAID [S31][S32] | Read-only LVM2/MD RAID linear/0/1/4/5/6/10; no encryption unlock; no in-place repair [S33] | CLI, GUI, HTTP, MCP [S31] | A (fixtures + 12-case loopback at `7dd08ca`; no physical-media evidence) |
 
 ## Capability matrix: commercial products
 
@@ -107,7 +109,7 @@ provenance design before implementation.
 
 | Project | Status at review | License | Niche | What is genuinely new | Evidence |
 |---|---|---|---|---|---|
-| **Relift** | v1.0.0 | GPL-3.0+ | Integrated safety-first suite | GUI/CLI/HTTP/MCP, validator-gated carving, rescue imaging, `fs-check`, lost-partition sub-sessions | A, fixtures + a small loopback run on an older revision; no physical-media evidence [S31] |
+| **Relift** | v1.0.0 | GPL-3.0+ | Integrated safety-first suite | GUI/CLI/HTTP/MCP, validator-gated carving, rescue imaging, `fs-check`, lost-partition sub-sessions | A, fixtures + 12-case loopback at `7dd08ca`; no physical-media evidence [S31] |
 | **Unearth** | v0.4.1, Oct 2026 | MIT | CLI/MCP carving + undelete | 150+ carvers, per-scan custom carvers, bad-sector imaging, MCP | A/B, no shared corpus [S29] |
 | **Reclaim** | v0.2.8, Dec 2026 | MIT | Consumer free-space carving | Rust/Slint GUI, 10 languages, preview, small binary | B, limited formats [S26] |
 | **OpenRecover** | v0.2.1, Dec 2026 | MIT | Windows NTFS/exFAT/FAT32 recovery | Pure Rust/egui, lost partitions, VSS browsing, thumbnail review | B, self-reported 268k files [S25] |

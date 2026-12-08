@@ -56,7 +56,7 @@ Per the master prompt (Section 10.3), a stable release requires:
 | Resolved P0/P1 issues | PARTIAL | Image-file output volume checks and GUI preflight are locally tested. Release workflow now rejects non-tag dispatches, source/tag version mismatches, and overwriting published releases; the existing v1.0.0 version drift remains unresolved |
 | Current documentation | PASS | README, docs, llms files reconciled |
 | Accurate support matrix | PASS | Corrected to reflect probe-tested experimental parsers |
-| Safe end-to-end validation | PARTIAL | Deterministic fixtures plus a 12-case OS-created loopback run at `b18a1a2`; later engine changes have not been re-run through the full matrix. No physical-media or independent public-corpus validation. See [`VALIDATION/README.md`](VALIDATION/README.md) |
+| Safe end-to-end validation | PARTIAL | Current code revision `7dd08ca` completed the 12-case OS-created loopback matrix: Quick 40/40 simple-delete, 43/44 fragmented, 0/44 quick-format; Deep 40/40, 43/44, 10/44, with duplicate/unexpected outputs. No physical-media or independent public-corpus validation. See [`VALIDATION/README.md`](VALIDATION/README.md) |
 | Tested clean installs | NOT DONE | Installer testing not performed |
 | Verified artifacts | PARTIAL | v1.0.0 has checksums but no SBOM, attestations, or signatures. The release workflow now adds CLI and GUI SBOMs and checksums them for future releases; attestations and signing remain absent |
 | Release notes with limitations | PASS | v1.0.0 notes are honest about limitations |
