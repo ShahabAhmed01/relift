@@ -52,12 +52,40 @@ class CorpusTests(unittest.TestCase):
         command = runner.call_args.args[0]
         self.assertEqual(command[command.index("-c") + 1], "4096")
 
+    def test_format_command_is_reproducible_without_a_runner_path(self):
+        self.assertEqual(
+            lab.mkfs_command("fat32", "$IMAGE"),
+            ["mkfs.fat", "-F", "32", "-S", "512", "-s", "4", "$IMAGE"],
+        )
+        commands = lab.case_format_commands("ntfs", "quick-format")
+        self.assertEqual(len(commands), 2)
+        self.assertTrue(all(command[-1] == "$IMAGE" for command in commands))
+        self.assertEqual(len(lab.case_format_commands("ntfs", "simple-delete")), 1)
+        with self.assertRaisesRegex(ValueError, "unsupported filesystem"):
+            lab.mkfs_command("unknown", "$IMAGE")
+
     def test_tsk_uses_its_short_version_flag(self):
-        completed = mock.Mock()
+        completed = mock.Mock(returncode=0)
         completed.stdout = b"TSK 4.14.0"
         with mock.patch.object(lab.subprocess, "run", return_value=completed) as runner:
             self.assertEqual(lab.tool_version("tsk_recover"), "TSK 4.14.0")
         self.assertEqual(runner.call_args.args[0], ["tsk_recover", "-V"])
+
+    def test_ext4_formatter_uses_its_short_version_flag(self):
+        completed = mock.Mock()
+        completed.returncode = 0
+        completed.stdout = b"mke2fs 1.47.2"
+        with mock.patch.object(lab.subprocess, "run", return_value=completed) as runner:
+            self.assertEqual(lab.tool_version("mkfs.ext4"), "mke2fs 1.47.2")
+        self.assertEqual(runner.call_args.args[0], ["mkfs.ext4", "-V"])
+
+    def test_failed_version_command_is_not_reported_as_a_version(self):
+        completed = mock.Mock(returncode=2, stdout=b"unknown option")
+        with mock.patch.object(lab.subprocess, "run", return_value=completed):
+            self.assertEqual(
+                lab.tool_version("mkfs.fat"),
+                "unavailable (version command exited 2): unknown option",
+            )
 
 
 class FragmentationAndToolTests(unittest.TestCase):
@@ -176,12 +204,23 @@ class FragmentationAndToolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "evidence/report.json"
             cases = [{"case": "completed-case", "tools": []}]
-            with mock.patch.object(lab, "tool_version", return_value="test-version"):
+            with mock.patch.object(lab, "tool_version", return_value="test-version"), \
+                 mock.patch.dict(lab.os.environ, {
+                     "GITHUB_SHA": "abc123",
+                     "GITHUB_RUN_ID": "42",
+                     "GITHUB_RUN_ATTEMPT": "2",
+                 }):
                 lab.write_report(path, cases, Path("relift"), ["photorec"])
             document = json.loads(path.read_text(encoding="utf-8"))
             self.assertFalse(document["matrix_complete"])
+            self.assertEqual(document["schema"], "relift-realfs-v2")
+            self.assertEqual(document["case_count"], 1)
+            self.assertEqual(document["code_revision"], "abc123")
+            self.assertEqual(document["workflow_run_id"], "42")
+            self.assertEqual(document["workflow_run_attempt"], "2")
             self.assertEqual(document["cases"], cases)
             self.assertEqual(document["tool_versions"]["photorec"], "test-version")
+            self.assertEqual(document["tool_versions"]["mkfs.exfat"], "test-version")
             self.assertFalse(path.with_name(path.name + ".tmp").exists())
 
 

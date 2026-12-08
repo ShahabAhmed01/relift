@@ -103,8 +103,12 @@ filesystem/scenario/tool selectors. Run 47654191332 additionally exposed
 PhotoRec's numeric sibling output directories and tmpfs exhaustion from earlier
 cases. Both harnesses now harvest only `recovered` and numeric `recovered.N`
 siblings, and recovered outputs are removed after scoring unless `--keep` is
-set. Fifteen root-free tests cover these harness behaviors. No recovery-accuracy
-result is claimed from failed preparation or timed-out runs.
+set. Eighteen root-free tests cover these harness behaviors. No recovery-accuracy
+result is claimed from failed preparation or timed-out runs. The harness now
+emits report schema v2 with the source commit and workflow run, filesystem
+formatter versions, per-case generation seed, and exact formatter commands
+with the image path replaced by `$IMAGE`. The latest complete matrix above used
+schema v1; a full matrix has not yet been run with the new report format.
 
 ### Latest complete matrix — 2026-12-08
 

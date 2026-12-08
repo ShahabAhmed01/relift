@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -257,14 +258,31 @@ class LoopLab:
         self.close()
 
 
-def mkfs(filesystem: str, image: Path) -> None:
+def mkfs_command(filesystem: str, image: str | Path) -> list[str]:
+    image_path = str(image)
     commands = {
-        "ext4": ["mkfs.ext4", "-q", "-F", "-b", "1024", "-I", "256", str(image)],
-        "fat32": ["mkfs.fat", "-F", "32", "-S", "512", "-s", "4", str(image)],
-        "exfat": ["mkfs.exfat", "-c", "4096", str(image)],
-        "ntfs": ["mkfs.ntfs", "-F", "-c", "4096", str(image)],
+        "ext4": ["mkfs.ext4", "-q", "-F", "-b", "1024", "-I", "256", image_path],
+        "fat32": ["mkfs.fat", "-F", "32", "-S", "512", "-s", "4", image_path],
+        "exfat": ["mkfs.exfat", "-c", "4096", image_path],
+        "ntfs": ["mkfs.ntfs", "-F", "-c", "4096", image_path],
     }
-    run(commands[filesystem], timeout=600)
+    try:
+        return commands[filesystem]
+    except KeyError as error:
+        raise ValueError(f"unsupported filesystem for mkfs: {filesystem}") from error
+
+
+def mkfs(filesystem: str, image: Path) -> list[str]:
+    command = mkfs_command(filesystem, image)
+    run(command, timeout=600)
+    return command
+
+
+def case_format_commands(filesystem: str, scenario: str) -> list[list[str]]:
+    commands = [mkfs_command(filesystem, "$IMAGE")]
+    if scenario == "quick-format":
+        commands.append(mkfs_command(filesystem, "$IMAGE"))
+    return commands
 
 
 def verify_fragmentation(image: Path, originals: Path) -> int:
@@ -414,12 +432,16 @@ def score_recovery(records: list[dict], outputs: list[dict]) -> dict:
     }
 
 
+@lru_cache(maxsize=64)
 def tool_version(command: str) -> str:
     try:
-        version_flag = "-V" if Path(command).name == "tsk_recover" else "--version"
+        version_flag = "-V" if Path(command).name in {"tsk_recover", "mkfs.ext4"} else "--version"
         result = subprocess.run([command, version_flag], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=15, check=False)
-        return result.stdout.decode("utf-8", "replace")[:4096].strip()
+        output = result.stdout.decode("utf-8", "replace")[:4096].strip()
+        if result.returncode != 0:
+            return f"unavailable (version command exited {result.returncode}): {output}"
+        return output
     except (OSError, subprocess.TimeoutExpired) as error:
         return f"unavailable: {error}"
 
@@ -515,14 +537,24 @@ def write_report(report_path: Path, cases: list[dict], relift: Path, tools: list
                  matrix_complete: bool = False) -> None:
     """Atomically preserve partial evidence after every attempted case."""
     report = {
-        "schema": "relift-realfs-v1",
+        "schema": "relift-realfs-v2",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "matrix_complete": matrix_complete,
+        "case_count": len(cases),
+        "code_revision": os.environ.get("GITHUB_SHA"),
+        "workflow_run_id": os.environ.get("GITHUB_RUN_ID"),
+        "workflow_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
         "host": {
             "os": platform.platform(), "python": platform.python_version(),
             "machine": platform.machine(),
         },
-        "tool_versions": {"relift": tool_version(str(relift))}
+        "tool_versions": {
+            "relift": tool_version(str(relift)),
+            "mkfs.ext4": tool_version("mkfs.ext4"),
+            "mkfs.fat": tool_version("mkfs.fat"),
+            "mkfs.exfat": tool_version("mkfs.exfat"),
+            "mkfs.ntfs": tool_version("mkfs.ntfs"),
+        }
         | {
             name: tool_version(name)
             for name in ("photorec", "tsk_recover")
@@ -588,13 +620,17 @@ def main(argv: list[str] | None = None) -> int:
                 for sc_index, scenario in enumerate(scenarios):
                     case_name = f"{filesystem}-{scenario}"
                     originals = work / "originals" / case_name
+                    generation_seed = 10_000 + fs_index * 100 + sc_index
+                    format_commands = case_format_commands(filesystem, scenario)
                     try:
                         image, records, image_hash = prepare_case(
-                            lab, filesystem, scenario, 10_000 + fs_index * 100 + sc_index, originals,
+                            lab, filesystem, scenario, generation_seed, originals,
                         )
                     except Exception as error:
                         cases.append({
                             "case": case_name, "filesystem": filesystem, "scenario": scenario,
+                            "generation_seed": generation_seed,
+                            "format_commands": format_commands,
                             "preparation_error": str(error), "tools": [],
                         })
                         exit_code = 1
@@ -610,6 +646,8 @@ def main(argv: list[str] | None = None) -> int:
                         raise RuntimeError(f"source image changed while testing {case_name}")
                     cases.append({
                         "case": case_name, "filesystem": filesystem, "scenario": scenario,
+                        "generation_seed": generation_seed,
+                        "format_commands": format_commands,
                         "image_sha256": image_hash, "image_size": image.stat().st_size,
                         "ground_truth": records, "tools": case_results,
                     })
