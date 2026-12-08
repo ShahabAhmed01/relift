@@ -8,7 +8,7 @@
 
 Relift scans disk images and raw devices without writing to them, records what it finds in a session directory, and recovers validated byte ranges only to a separate destination. Unsupported filesystems and unvalidated carves are reported, never silently presented as recovered.
 
-> **Release: v1.0.0 stable.** Validation is limited to deterministic synthetic fixtures. No real drive, deleted volume, or representative recovery corpus has been validated. Release binaries are unsigned and not notarized. The release tag is `v1.0.0`, while the packaged application metadata still reports `0.1.0`. Do not rely on Relift as the only copy or recovery method for important data.
+> **Release: v1.0.0 stable.** Published recovery evidence includes deterministic fixtures and a small OS-created loopback bake-off; no physical drive or independent public corpus has been validated. The loopback results are narrow and do not predict physical-media recovery. Release binaries are unsigned and not notarized. The published v1.0.0 bundles still report application version `0.1.0`; current source metadata is aligned at `1.0.0` for a future release. Do not rely on Relift as the only copy or recovery method for important data.
 
 > **Safety first.** Never write to the source device. Always recover to a different physical volume than the one you are scanning. Use `--dry-run` before writing any recovered files. Stop using the drive immediately after deletion — continued use overwrites deleted data.
 
@@ -231,7 +231,7 @@ powershell -File docs/assets/demo/scripts/run-demo.ps1 `
 
 ## GUI
 
-The desktop app uses Tauri 2 and Svelte 5. It supports source selection, quick and deep scans with real progress events, checkpoint resume after interruption, result filtering and preview, JSON/CSV/HTML/DFXML report export, destination selection, and recovery with hash verification. Imaging remains CLI-only, and a running scan cannot be paused live.
+The desktop app uses Tauri 2 and Svelte 5. Its start screen explains Quick metadata scans and Deep scans with validated carving. It supports source selection, scan progress, checkpoint resume after interruption, result filtering, individual previews, a bounded photo-review grid, JSON/CSV/HTML/DFXML report export, destination selection, and recovery with hash verification. The photo grid reads up to six images per batch, capped at 16 MiB per image (96 MiB total). Imaging remains CLI-only, and a running scan cannot be paused live.
 
 Legacy images under `docs/assets/screenshots/` have not been verified as captures
 of the application. The separate `verified-2026-11-28/` capture set is documented

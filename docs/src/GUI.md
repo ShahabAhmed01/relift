@@ -22,13 +22,16 @@ cannot identify the volumes. The image check does not determine whether two
 volumes share one physical disk. If the source is failing, consider
 professional recovery or image it before scanning.
 
-Advanced options currently include:
+The two scan strategies are shown before the main scan button. **Quick scan**
+reads filesystem metadata and is the recommended first choice for recent
+deletions when names and folders matter. **Deep scan** also runs validated
+signature carving; it can find content after formatting or filesystem damage,
+but takes longer and carved results may have no original name or may include
+extra matches. Both strategies inspect the source read-only.
 
-- Quick scan: filesystem metadata.
-- Deep scan: metadata plus validated signature carving, with optional format selection.
-- Include files that are still allocated.
-- Choose a session output folder on a separate volume.
-- Run a read-only FAT32/exFAT/NTFS boot-sector redundancy check.
+Advanced options include listing files that are still allocated, selecting
+carve formats for a deep scan, choosing a session output folder on a separate
+volume, and running a read-only FAT32/exFAT/NTFS boot-sector redundancy check.
 
 Formatted-partition recovery, lost-partition recovery, and worker-thread
 controls are not implemented in the GUI.
@@ -62,6 +65,13 @@ selection exceptions.
 The preview shows candidate metadata and validator notes plus bounded content
 read directly from the source: image thumbnails, text, PDF/media information,
 or a hex fallback. Strict byte and decoder limits apply.
+
+When the image type filter is active, **Photo grid** shows image candidates as
+thumbnails six at a time. Opening the grid reads previews directly from the
+source only after the user chooses that view; reads are capped at 16 MiB per
+image and 96 MiB per six-image batch. Larger images are skipped with an
+explanation. The existing individual preview remains available from the grid
+and list.
 
 The user selects a destination folder and starts recovery. Every write begins
 with a dry run, and the actual write uses the exact immutable destination and

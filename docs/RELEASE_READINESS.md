@@ -1,6 +1,6 @@
 # Release Readiness — Relift
 
-**Last checked:** 2026-11-28
+**Last checked:** 2026-12-08 for validation evidence; artifact inventory remains a dated 2026-11-27 audit
 **Branch:** main  
 **Current release:** v1.0.0 (stable, published)  
 **Previous release:** v0.1.0 Preview (prerelease, unsigned)
@@ -56,7 +56,7 @@ Per the master prompt (Section 10.3), a stable release requires:
 | Resolved P0/P1 issues | PARTIAL | Image-file output volume checks and GUI preflight are locally tested. Release workflow now rejects non-tag dispatches, source/tag version mismatches, and overwriting published releases; the existing v1.0.0 version drift remains unresolved |
 | Current documentation | PASS | README, docs, llms files reconciled |
 | Accurate support matrix | PASS | Corrected to reflect probe-tested experimental parsers |
-| Safe end-to-end validation | PARTIAL | Synthetic fixtures only; no real-media validation |
+| Safe end-to-end validation | PARTIAL | Deterministic fixtures plus a 12-case OS-created loopback run at `b18a1a2`; later engine changes have not been re-run through the full matrix. No physical-media or independent public-corpus validation. See [`VALIDATION/README.md`](VALIDATION/README.md) |
 | Tested clean installs | NOT DONE | Installer testing not performed |
 | Verified artifacts | PARTIAL | v1.0.0 has checksums but no SBOM, attestations, or signatures. The release workflow now adds CLI and GUI SBOMs and checksums them for future releases; attestations and signing remain absent |
 | Release notes with limitations | PASS | v1.0.0 notes are honest about limitations |

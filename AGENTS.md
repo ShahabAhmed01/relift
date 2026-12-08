@@ -315,9 +315,11 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 - **Physical damage:** Clicking/beeping drives — stop, image first, consider
   professional service.
 - **Fragmented files:** May be partial; confidence score reflects this.
-- **Synthetic validation only:** All recovery evidence comes from deterministic
-  synthetic fixtures. No real disk image or physical drive has been validated
-  yet.
+- **Validation scope:** Recovery evidence includes deterministic fixtures and
+  a small OS-created loopback bake-off. The completed bake-off covers 12 cases
+  at commit `b18a1a2`; later engine changes have not been re-run through the full
+  matrix. No physical drive or independent public corpus has been validated.
+  See `docs/VALIDATION/README.md` for exact results and limits.
 
 ## Example agent prompt
 

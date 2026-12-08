@@ -1,5 +1,17 @@
 # Test Results — Relift
 
+## Latest resumable-imaging run (2026-12-08)
+
+Command: `cargo test --workspace --lib --bins --tests --examples --locked`
+(Windows 11 x86_64). The run passed **545 tests**: 448 core, 27 CLI unit,
+21 CLI contract, 3 MCP stdio, 21 GUI, 6 testkit, and 19 benchmark tests. No
+test failed or was ignored. New coverage exercises persistent bad-range resume,
+recovery after a retry patch is interrupted, retrying ranges that become
+readable, and schema-1 checkpoint migration. Formatting, Clippy with warnings
+denied, and Rustdoc also passed. No physical device was accessed; raw-device
+power-loss behavior remains unvalidated. See the dated follow-up in
+[`VERIFICATION.md`](src/VERIFICATION.md) for the full command record.
+
 ## Current safety-consolidation run (2026-12-07)
 
 Command: `cargo test --workspace --lib --bins --tests --examples` (Windows 11 x86_64).

@@ -1,6 +1,6 @@
 # 2026 Data-Recovery Competitor Matrix
 
-**Reviewed:** 2026-12-04; Relift status corrected 2026-12-05  
+**Baseline reviewed:** 2026-12-04; Relift status corrected 2026-12-05; selected competitor releases and project documentation rechecked 2026-12-08.
 **Scope:** Desk research on 20 open-source/free tools and 10 commercial products, plus the 2025–2026 Rust recovery cohort. This extends, and does not replace, [`COMPETITIVE_ANALYSIS.md`](COMPETITIVE_ANALYSIS.md) (reviewed 2026-11-28).  
 **Bottom line:** Relift has a credible safety-first, cross-platform core and an unusual automation surface. It does not have the filesystem breadth, encryption handling, field evidence, or consumer polish of the mature commercial suites. No overall winner is declared.
 
@@ -28,7 +28,38 @@ Relift is GPL-3.0-or-later, Rust 1.95+, with CLI, Tauri/Svelte GUI, local HTTP A
 - **Commercial suites win on breadth, not transparency.** R-Studio and UFS Explorer document dozens of filesystems, RAID layouts, LVM/Storage Spaces, and credentialed encryption that no open-source tool here matches end-to-end [S36][S38].
 - **The 2025–2026 open-source cohort is converging:** read-only engines, filesystem-aware undelete, signature carving, bad-sector imaging, and AI/MCP interfaces (Unearth, Relift). Reclaim, OpenRecover, and Unlost target narrower consumer niches [S25][S26][S29][S30].
 - **Relift's defensible differentiators are safety, validator evidence, rescue workflow, and automation** — not format count, real-world accuracy, or commercial-grade RAID/encryption coverage [S31][S32].
-- **The biggest credibility gap is evidence, not features.** Relift has synthetic fixtures; Ghost Recover has 88 synthetic checks; OpenRecover cites a 268,000-file personal run. None is a shared, reproducible accuracy study [S23][S25][S31].
+- **The biggest credibility gap is evidence, not features.** Relift has deterministic fixtures and one small 12-case OS-created loopback run on an older revision; Ghost Recover has 88 synthetic checks; OpenRecover cites a 268,000-file personal run. None is a shared, reproducible accuracy study [S23][S25][S31].
+
+### Selected live-source updates — 2026-12-08
+
+These are capabilities described by the projects' own release pages or
+READMEs; this review did not install the tools or verify their recovery claims.
+
+- **OpenRecover v0.2.1** (released Dec 7) now documents Windows Shadow Copy
+  browsing, save/open and resumable scans, a photo thumbnail view, per-file
+  verification reports, and bad-sector-aware imaging. Its README also reports
+  Linux as experimental. This makes snapshot browsing and visual review clear
+  consumer-workflow gaps for Relift; they do not establish independent recovery
+  accuracy [S25].
+- **Reclaim v0.2.8** (released Dec 2) documents 10 languages, keyboard and
+  reduced-motion support, a short “what to do first” guide, and a plain-language
+  drive-health verdict. Its documented recovery scope remains narrower and
+  free-space carving does not preserve original paths [S26].
+- **RecovMe v0.3.3** (released Nov 19) describes a default Quick-then-Deep
+  workflow, photo organization using capture dates, and Android/iPhone backup
+  recovery built around separately attributed tools and data sources. These
+  are useful workflow and packaging ideas; they are not native-engine parity
+  [S27].
+- **Unearth v0.4.1** remains the closest small Rust CLI/MCP peer in this review;
+  its project documentation describes filesystem undelete, custom carvers,
+  carving, and bad-sector imaging [S29].
+
+Relift now presents Quick and Deep scan choices directly on the desktop start
+screen and has added an opt-in photo grid that reads up to six bounded,
+read-only thumbnails per page. The strongest remaining adoption lessons are
+localization, accessibility, and a Windows snapshot workflow. Snapshot access
+is platform-specific and privileged, so it needs a separate safety and
+provenance design before implementation.
 
 ## Capability matrix: open-source and free tools
 
@@ -47,13 +78,13 @@ Relift is GPL-3.0-or-later, Rust 1.95+, with CLI, Tauri/Svelte GUI, local HTTP A
 | **hfsutils 3.2.6** | GPL-2.0+ [S22] | Unix, Windows/DOS ports [S22] | HFS only (not HFS+); CLI/X/Tcl/C library; read/write/manipulate [S22] | None | None | None | CLI, X, Tcl [S22] | B |
 | **Ghost Recover** | MIT [S23] | Linux [S23] | 44 filesystems; raw metadata walks; FAT LFN checksum, directory slack, orphan chains [S23] | 315 formats across 14 categories [S23] | Clones failing drives; RAID 0/1/5/6/10/linear; repairs ext/FAT/NTFS boot regions and GPT headers from backups [S23] | RAID assembly; repair; no encryption documented [S23] | Web UI, CLI, HTTP API [S23] | A/B |
 | **Digler 0.1.0** | MIT [S24] | Go: cross-platform [S24] | Carving-first; no filesystem-aware undelete documented [S24] | Plugin scanners; DFXML reports; FUSE mount on Linux; early development [S24] | Works on images/raw devices; no imager documented [S24] | None documented [S24] | CLI + desktop + FUSE [S24] | B |
-| **OpenRecover 0.1.5** | MIT [S25] | Windows [S25] | NTFS `$MFT` (ATTRIBUTE_LIST, resident, dataruns, sparse/LZNT1), exFAT deleted entries, FAT32 `0xE5`+LFN; deleted-folder tree; overwrite/TRIM states [S25] | Multi-core signature carving for photos, video/audio, documents [S25] | Imaging; lost-partition search via boot sectors/backups and `$MFTMirr` [S25] | Lost partitions; no RAID/encryption [S25] | egui GUI + CLI [S25] | B |
-| **Reclaim 0.2.8** | MIT [S26] | Windows, macOS, Linux [S26] | Free-space carving only; no original names/folders [S26] | Content-based; 64 MiB buffer cap for some formats; MP4/MOV not in documented list [S26] | Opens disk images; no imager [S26] | No RAID/encryption; internal APFS not supported [S26] | Slint GUI, 7 languages, preview [S26] | B |
-| **RecovMe** | GPL-3.0+ [S27] | macOS 11+ Apple silicon, Windows 10/11 [S27] | TSK `tsk_recover` for FAT/exFAT/NTFS with names/folders [S27] | PhotoRec, 480+ types [S27] | Orchestrates engines; source read-only, destination must differ; Android trash and iPhone backups [S27] | No RAID; BitLocker volumes must be unlocked first [S27] | Tauri GUI + CLI [S27] | B |
+| **OpenRecover 0.2.1** | MIT [S25] | Windows; Linux described as experimental [S25] | NTFS `$MFT` (ATTRIBUTE_LIST, resident, dataruns, sparse/LZNT1), exFAT deleted entries, FAT32 `0xE5`+LFN; deleted-folder tree; overwrite/TRIM states [S25] | Multi-core signature carving for photos, video/audio, documents [S25] | Bad-sector imaging; lost-partition search via boot sectors/backups and `$MFTMirr`; Windows Shadow Copies [S25] | Lost partitions; no RAID/encryption documented [S25] | egui GUI + CLI; photo thumbnails, scan resume, per-file verification reports [S25] | B |
+| **Reclaim 0.2.8** | MIT [S26] | Windows, macOS, Linux [S26] | Free-space carving only; no original names/folders [S26] | Content-based; 64 MiB buffer cap for some formats; MP4/MOV not in documented list [S26] | Opens disk images; no imager [S26] | No RAID/encryption; internal APFS not supported [S26] | Slint GUI, 10 languages, preview, keyboard/reduced-motion support [S26] | B |
+| **RecovMe 0.3.3** | GPL-3.0+ [S27] | macOS 11+ Apple silicon, Windows 10/11 [S27] | TSK `tsk_recover` for FAT/exFAT/NTFS with names/folders [S27] | PhotoRec, 480+ types [S27] | Quick-then-Deep orchestration; source read-only, destination must differ; Android trash and iPhone backups [S27] | No RAID; BitLocker volumes must be unlocked first [S27] | Tauri GUI + CLI; photo outputs organized by capture date [S27] | B |
 | **afro 0.1.0** | GPL-3.0 [S28] | Python; APFS [S28] | APFS NXSB/APSB/node parsing; deleted-file recovery; requires partition offset [S28] | APFS node carving; no general format carver [S28] | Works on images; no imager [S28] | APFS only; snapshots/encryption/compression not documented [S28] | CLI [S28] | B/D |
 | **Unearth 0.4.1** | MIT [S29] | Rust: cross-platform [S29] | FAT/exFAT/NTFS/ext/HFS+ undelete with names, paths, timestamps [S29] | 150+ formats; per-scan custom carvers; bounds-checked sizing [S29] | Bad-sector-tolerant imaging; lost-partition recovery [S29] | Lost partitions; no RAID/encryption documented [S29] | CLI + MCP [S29] | A/B |
 | **Unlost** | MIT [S30] | Windows 10/11 [S30] | NTFS `$MFT`; Recycle Bin `$I/$R`; existing VSS; honest file states [S30] | None yet (roadmap) [S30] | Planned, not implemented [S30] | No RAID; BitLocker-locked drives rated, not unlocked [S30] | WinUI [S30] | A/B |
-| **Relift 1.0.0** | GPL-3.0+ [S31] | Windows, macOS, Linux [S31] | FAT/exFAT/NTFS/ext2-4 and HFS+ catalog slack fixture-validated; Btrfs tree-layout parser fixtures without extent/chunk mapping; experimental APFS/XFS partial recovery [S31][S32][S33] | 329 identifiers (incl. marker-only), validator-gated, plus Foremost-style custom signature DBs; 22 MCP tools [S31] | Raw imaging, resume, retries, ddrescue mapfile, rescue state machine; `partitions-scan --deep`; `fs-check`; LVM2/MD RAID [S31][S32] | Read-only LVM2/MD RAID linear/0/1/4/5/6/10; no encryption unlock; no in-place repair [S33] | CLI, GUI, HTTP, MCP [S31] | A (synthetic only) |
+| **Relift 1.0.0** | GPL-3.0+ [S31] | Windows, macOS, Linux [S31] | FAT/exFAT/NTFS/ext2-4 and HFS+ catalog slack fixture-validated; Btrfs tree-layout parser fixtures without extent/chunk mapping; experimental APFS/XFS partial recovery [S31][S32][S33] | 329 identifiers (incl. marker-only), validator-gated, plus Foremost-style custom signature DBs; 22 MCP tools [S31] | Raw imaging, resume, retries, ddrescue mapfile, rescue state machine; `partitions-scan --deep`; `fs-check`; LVM2/MD RAID [S31][S32] | Read-only LVM2/MD RAID linear/0/1/4/5/6/10; no encryption unlock; no in-place repair [S33] | CLI, GUI, HTTP, MCP [S31] | A (fixtures + small loopback run on older revision; no physical-media evidence) |
 
 ## Capability matrix: commercial products
 
@@ -76,10 +107,10 @@ Relift is GPL-3.0-or-later, Rust 1.95+, with CLI, Tauri/Svelte GUI, local HTTP A
 
 | Project | Status at review | License | Niche | What is genuinely new | Evidence |
 |---|---|---|---|---|---|
-| **Relift** | v1.0.0 | GPL-3.0+ | Integrated safety-first suite | GUI/CLI/HTTP/MCP, validator-gated carving, rescue imaging, `fs-check`, lost-partition sub-sessions | A, synthetic only [S31] |
+| **Relift** | v1.0.0 | GPL-3.0+ | Integrated safety-first suite | GUI/CLI/HTTP/MCP, validator-gated carving, rescue imaging, `fs-check`, lost-partition sub-sessions | A, fixtures + a small loopback run on an older revision; no physical-media evidence [S31] |
 | **Unearth** | v0.4.1, Oct 2026 | MIT | CLI/MCP carving + undelete | 150+ carvers, per-scan custom carvers, bad-sector imaging, MCP | A/B, no shared corpus [S29] |
-| **Reclaim** | v0.2.8, Dec 2026 | MIT | Consumer free-space carving | Rust/Slint GUI, 7 languages, preview, small binary | B, limited formats [S26] |
-| **OpenRecover** | v0.1.5 | MIT | Windows NTFS/exFAT/FAT32 recovery | Pure Rust/egui, lost partitions, TRIM/overwrite states | B, self-reported 268k files [S25] |
+| **Reclaim** | v0.2.8, Dec 2026 | MIT | Consumer free-space carving | Rust/Slint GUI, 10 languages, preview, small binary | B, limited formats [S26] |
+| **OpenRecover** | v0.2.1, Dec 2026 | MIT | Windows NTFS/exFAT/FAT32 recovery | Pure Rust/egui, lost partitions, VSS browsing, thumbnail review | B, self-reported 268k files [S25] |
 | **Unlost** | early | MIT | Windows NTFS-only undelete | Recycle Bin/VSS first, honest per-file states, read-only by construction | A/B, narrow scope [S30] |
 
 Digler is Go, not Rust, but belongs in the same modern open-source cohort because of its plugin carvers, DFXML, and FUSE mount [S24]. Ghost Recover is the most feature-dense new open-source engine in this review [S23].

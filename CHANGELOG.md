@@ -6,6 +6,11 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Clearer desktop scan choice**: quick metadata recovery and deep signature
+  carving are now visible before scan start, with plain-language guidance on
+  names, scan time, and the limits of carved results.
+- **Photo review grid**: image candidates can be reviewed as bounded thumbnails
+  six at a time, using read-only source previews with a 16 MiB per-image cap.
 - **Priority rescue and safety consolidation**: `relift rescue-domain` exports
   filtered candidate extents and optional boot regions as a GNU ddrescue domain
   map, with source revalidation, sector alignment, overlap merging, and explicit

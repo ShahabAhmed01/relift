@@ -11,10 +11,12 @@ a fixture count, or a generated percentage as proof of real-media reliability.
    this tier. The 329 carve-registry identifiers are not 329 equally validated
    formats; fixture coverage varies by validator.
 2. **Operating-system-created loopback image tested** — a regular file is
-   formatted, populated, and modified by a real filesystem driver. The lab is
-   implemented at `scripts/validation/realfs_bakeoff.py`, but no result is
-   claimed until a CI/manual run publishes a raw report. This still is not
-   physical-media validation.
+   formatted, populated, and modified by a real filesystem driver. Run
+   [47679537983](https://github.com/ShahabAhmed01/relift/actions/runs/47679537983)
+   completed 12 cases at commit `b18a1a2` and uploaded a raw report. Later engine
+   changes have not been re-run through the full matrix, so this result is
+   evidence for that tested revision, not a validation claim for current HEAD.
+   Loopback testing is not physical-media validation.
 3. **Public corpus tested** — CFReDS, DFRWS, Digital Corpora, or another
    redistributable corpus with independently documented ground truth. Not done;
    no corpus has been downloaded, licensed, or scored.

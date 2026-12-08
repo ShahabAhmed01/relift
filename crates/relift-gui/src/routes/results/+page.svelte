@@ -84,6 +84,11 @@
     truncated: boolean;
   }
 
+  type GalleryPreviewState =
+    | { status: 'loading' }
+    | { status: 'ready'; preview: CandidatePreview }
+    | { status: 'error'; message: string };
+
   interface RecoveryProgress {
     index: number;
     total: number;
@@ -153,6 +158,12 @@
   let previewLoading = $state(false);
   let previewError = $state('');
   let previewGeneration = 0;
+  let galleryView = $state(false);
+  let galleryPage = $state(0);
+  let galleryGeneration = 0;
+  const GALLERY_PAGE_SIZE = 6;
+  const GALLERY_MAX_PREVIEW_BYTES = 16 * 1024 * 1024;
+  const galleryPreviews = new SvelteMap<number, GalleryPreviewState>();
   let destination = $state('');
   let recovering = $state(false);
   let planning = $state(false);
@@ -196,6 +207,10 @@
   let totalSelectedSize = $derived(selectionBytes);
 
   let filteredCandidates = $derived(candidates);
+  let imageCandidates = $derived(candidates.filter((candidate) => candidate.category === 'image'));
+  let visibleGalleryCandidates = $derived(
+    imageCandidates.slice(galleryPage * GALLERY_PAGE_SIZE, (galleryPage + 1) * GALLERY_PAGE_SIZE)
+  );
 
   let selectAllState = $derived.by<'none' | 'all' | 'partial'>(() => {
     if (filteredCandidates.length === 0) return 'none';
@@ -366,6 +381,10 @@
     targetPage = 1
   ) {
     const version = ++requestVersion;
+    galleryGeneration += 1;
+    galleryPreviews.clear();
+    galleryPage = 0;
+    if (selectedType !== 'image') galleryView = false;
     loading = true;
     try {
       const sessionDir = sessionStorage.getItem('relift_session');
@@ -402,7 +421,12 @@
       beforeCursor = null;
       afterCursor = null;
     } finally {
-      if (version === requestVersion) loading = false;
+      if (version === requestVersion) {
+        loading = false;
+        if (galleryView && selectedType === 'image' && imageCandidates.length > 0) {
+          void loadGalleryPreviews();
+        }
+      }
     }
   }
 
@@ -563,13 +587,18 @@
     previewLoading = false;
   }
 
-  async function previewFile(candidate: Candidate) {
+  async function previewFile(candidate: Candidate, existingPreview?: CandidatePreview) {
     const generation = ++previewGeneration;
     previewCandidate = candidate;
     previewData = null;
     previewError = '';
     showPreview = true;
     previewLoading = true;
+    if (existingPreview) {
+      previewData = existingPreview;
+      previewLoading = false;
+      return;
+    }
     try {
       const session = sessionInfo();
       const confirmed = await ensureRawConfirmed();
@@ -595,6 +624,109 @@
     } finally {
       // A newer preview owns the loading indicator once generations differ.
       if (generation === previewGeneration) previewLoading = false;
+    }
+  }
+
+  async function openPhotoGrid() {
+    galleryView = true;
+    galleryPage = 0;
+    await loadGalleryPreviews();
+  }
+
+  async function moveGalleryPage(delta: number) {
+    const pageCount = Math.ceil(imageCandidates.length / GALLERY_PAGE_SIZE);
+    const nextPage = Math.max(0, Math.min(pageCount - 1, galleryPage + delta));
+    if (nextPage === galleryPage) return;
+    galleryGeneration += 1;
+    galleryPreviews.clear();
+    galleryPage = nextPage;
+    await loadGalleryPreviews();
+  }
+
+  function showResultsTable() {
+    galleryView = false;
+    galleryGeneration += 1;
+    for (const candidate of visibleGalleryCandidates) {
+      if (galleryPreviews.get(candidate.id)?.status === 'loading') {
+        galleryPreviews.delete(candidate.id);
+      }
+    }
+  }
+
+  async function loadGalleryPreviews() {
+    const generation = ++galleryGeneration;
+    const targets = [...visibleGalleryCandidates].filter((candidate) => !galleryPreviews.has(candidate.id));
+    if (targets.length === 0) return;
+
+    let confirmed: boolean;
+    try {
+      confirmed = await ensureRawConfirmed();
+    } catch (error) {
+      if (generation !== galleryGeneration || !galleryView) return;
+      for (const candidate of targets) {
+        galleryPreviews.set(candidate.id, { status: 'error', message: String(error) });
+      }
+      return;
+    }
+    if (generation !== galleryGeneration || !galleryView) return;
+    if (!confirmed) {
+      for (const candidate of targets) {
+        galleryPreviews.set(candidate.id, { status: 'error', message: 'Preview cancelled.' });
+      }
+      return;
+    }
+
+    const eligible: Candidate[] = [];
+    for (const candidate of targets) {
+      if (candidate.size > GALLERY_MAX_PREVIEW_BYTES) {
+        galleryPreviews.set(candidate.id, {
+          status: 'error',
+          message: 'Over the 16 MiB thumbnail read limit.'
+        });
+      } else {
+        galleryPreviews.set(candidate.id, { status: 'loading' });
+        eligible.push(candidate);
+      }
+    }
+
+    if (eligible.length === 0) return;
+
+    try {
+      const session = sessionInfo();
+      let nextIndex = 0;
+      const worker = async () => {
+        while (nextIndex < eligible.length) {
+          if (generation !== galleryGeneration || !galleryView) return;
+          const candidate = eligible[nextIndex++];
+          try {
+            const preview = await invoke<CandidatePreview>('candidate_preview_cmd', {
+              request: {
+                session_dir: session.session_dir,
+                candidate_id: candidate.id,
+                max_bytes: GALLERY_MAX_PREVIEW_BYTES,
+                allow_raw_device: rawConfirmed
+              }
+            });
+            if (generation !== galleryGeneration || !galleryView) return;
+            if (preview.kind !== 'image' || typeof preview.data.data_base64 !== 'string') {
+              galleryPreviews.set(candidate.id, { status: 'error', message: 'No image thumbnail is available.' });
+            } else {
+              galleryPreviews.set(candidate.id, { status: 'ready', preview });
+            }
+          } catch (error) {
+            if (generation !== galleryGeneration || !galleryView) return;
+            galleryPreviews.set(candidate.id, { status: 'error', message: String(error) });
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(2, eligible.length) }, () => worker()));
+    } catch (error) {
+      if (generation !== galleryGeneration || !galleryView) return;
+      for (const candidate of eligible) {
+        if (galleryPreviews.get(candidate.id)?.status === 'loading') {
+          galleryPreviews.set(candidate.id, { status: 'error', message: String(error) });
+        }
+      }
     }
   }
 
@@ -850,6 +982,21 @@
           Select all {candidateTotal.toLocaleString()} matching
         </button>
         <div class="flex-1"></div>
+        {#if selectedType === 'image'}
+          <div class="flex items-center gap-1" role="group" aria-label="Image results view">
+            <button
+              class="btn-ghost text-xs"
+              aria-pressed={!galleryView}
+              onclick={showResultsTable}
+            >List</button>
+            <button
+              class="btn-ghost text-xs"
+              aria-pressed={galleryView}
+              onclick={openPhotoGrid}
+              disabled={loading || imageCandidates.length === 0 || galleryView}
+            ><Image class="w-3 h-3" /> Photo grid</button>
+          </div>
+        {/if}
       </div>
 
       <!-- Results Table -->
@@ -859,6 +1006,88 @@
             <Loader2 class="w-8 h-8 animate-spin mx-auto mb-2 text-accent" />
             <p>Loading candidates…</p>
           </div>
+        {:else if galleryView}
+          {#if imageCandidates.length === 0}
+            <div class="p-8 text-center text-text-muted">
+              <Image class="w-12 h-12 mx-auto mb-2 text-text-subtle" />
+              <p>No images are on this results page.</p>
+            </div>
+          {:else}
+            <section class="p-4" aria-labelledby="photo-grid-heading">
+              <div class="flex flex-wrap items-start justify-between gap-3 mb-4">
+                <div>
+                  <h2 id="photo-grid-heading" class="font-medium text-text">Photo review</h2>
+                  <p class="text-xs text-text-muted mt-1">
+                    Read-only thumbnails load from the source, six at a time. Each image read is capped at 16 MiB (up to 96 MiB per batch).
+                  </p>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="text-xs text-text-muted">
+                    {galleryPage * GALLERY_PAGE_SIZE + 1}–{Math.min((galleryPage + 1) * GALLERY_PAGE_SIZE, imageCandidates.length)} of {imageCandidates.length} images on this results page
+                  </span>
+                  <button
+                    class="btn-ghost p-2"
+                    onclick={() => void moveGalleryPage(-1)}
+                    disabled={galleryPage === 0}
+                    aria-label="Previous photo thumbnails"
+                  ><ChevronRight class="w-4 h-4 rotate-180" /></button>
+                  <button
+                    class="btn-ghost p-2"
+                    onclick={() => void moveGalleryPage(1)}
+                    disabled={(galleryPage + 1) * GALLERY_PAGE_SIZE >= imageCandidates.length}
+                    aria-label="Next photo thumbnails"
+                  ><ChevronRight class="w-4 h-4" /></button>
+                </div>
+              </div>
+
+              <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3" role="list" aria-label="Image candidates">
+                {#each visibleGalleryCandidates as candidate (candidate.id)}
+                  {@const thumbnailState = galleryPreviews.get(candidate.id)}
+                  <article class="card p-3 min-w-0" role="listitem">
+                    <button
+                      type="button"
+                      class="w-full aspect-[4/3] rounded bg-bg border border-border flex items-center justify-center overflow-hidden focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+                      onclick={() => previewFile(candidate, thumbnailState?.status === 'ready' ? thumbnailState.preview : undefined)}
+                      aria-label={`Open preview for ${candidate.name}`}
+                    >
+                      {#if thumbnailState?.status === 'ready'}
+                        <img
+                          class="max-w-full max-h-full object-contain"
+                          src={`data:image/png;base64,${thumbnailState.preview.data.data_base64}`}
+                          alt={`Thumbnail of ${candidate.name}`}
+                          loading="lazy"
+                        />
+                      {:else if thumbnailState?.status === 'loading'}
+                        <span class="text-xs text-text-muted flex items-center gap-2"><Loader2 class="w-4 h-4 animate-spin" /> Loading thumbnail…</span>
+                      {:else if thumbnailState?.status === 'error'}
+                        <span class="text-xs text-text-muted px-3 text-center">{thumbnailState.message}</span>
+                      {:else}
+                        <span class="text-xs text-text-muted flex items-center gap-2"><Image class="w-5 h-5" /> Waiting for thumbnail…</span>
+                      {/if}
+                    </button>
+                    <div class="mt-3 flex items-start gap-2">
+                      <input
+                        type="checkbox"
+                        checked={isCandidateSelected(candidate)}
+                        onchange={() => toggleSelect(candidate.id)}
+                        disabled={selectionBusy || loading}
+                        class="mt-1 w-4 h-4 accent-accent"
+                        aria-label={`Select ${candidate.name} for recovery`}
+                      />
+                      <div class="min-w-0 flex-1">
+                        <p class="text-sm font-medium text-text truncate" title={candidate.name}>{candidate.name}</p>
+                        <p class="text-xs text-text-muted truncate" title={candidate.path}>{candidate.path || '/'}</p>
+                        <div class="flex items-center gap-2 mt-2">
+                          <span class="text-xs text-text-muted">{candidate.size_human}</span>
+                          <span class={getConfidenceBadge(candidate.confidence)}>{candidate.confidence}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                {/each}
+              </div>
+            </section>
+          {/if}
         {:else if filteredCandidates.length === 0}
           <div class="p-8 text-center text-text-muted">
             <Search class="w-12 h-12 mx-auto mb-2 text-text-subtle" />
@@ -1032,7 +1261,7 @@
               <p class="text-xs text-text-muted">{previewCandidate.path}</p>
             </div>
           </div>
-          <button class="btn-ghost p-2" onclick={() => { showPreview = false; previewCandidate = null; }}>
+          <button class="btn-ghost p-2" onclick={closePreview} aria-label="Close preview">
             <X class="w-5 h-5" />
           </button>
         </div>

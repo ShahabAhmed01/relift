@@ -319,6 +319,52 @@
       </div>
     </section>
 
+    <!-- Scan strategy -->
+    <section class="mb-6" aria-labelledby="scan-strategy-heading">
+      <div class="mb-3">
+        <h2 id="scan-strategy-heading" class="text-base font-medium text-text">Choose a scan</h2>
+        <p class="text-xs text-text-muted mt-1">
+          Start with file-system records for recent deletions, or search file contents when those records may be gone.
+        </p>
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2" role="group" aria-label="Scan strategy">
+        <button
+          type="button"
+          class="card card-elevated p-4 text-left transition-all duration-120"
+          class:ring-2={scanMode === 'quick'}
+          class:ring-accent={scanMode === 'quick'}
+          class:bg-surface-hover={scanMode === 'quick'}
+          aria-pressed={scanMode === 'quick'}
+          onclick={() => scanMode = 'quick'}
+        >
+          <span class="flex items-center justify-between gap-2">
+            <span class="font-medium text-text">Quick scan</span>
+            <span class="badge badge-success">Recommended first</span>
+          </span>
+          <span class="block text-sm text-text-muted mt-2">
+            Reads file-system records. Usually faster and more likely to retain original names and folders when those records survive.
+          </span>
+        </button>
+        <button
+          type="button"
+          class="card card-elevated p-4 text-left transition-all duration-120"
+          class:ring-2={scanMode === 'deep'}
+          class:ring-accent={scanMode === 'deep'}
+          class:bg-surface-hover={scanMode === 'deep'}
+          aria-pressed={scanMode === 'deep'}
+          onclick={() => scanMode = 'deep'}
+        >
+          <span class="flex items-center justify-between gap-2">
+            <span class="font-medium text-text">Deep scan</span>
+            <span class="badge badge-unverified">Takes longer</span>
+          </span>
+          <span class="block text-sm text-text-muted mt-2">
+            Adds validated file-signature carving. Useful after formatting or file-system damage; carved results may lack names and include extra matches.
+          </span>
+        </button>
+      </div>
+    </section>
+
     <!-- Advanced Options -->
     {#if showAdvanced}
       <section class="mb-6 card p-4 animate-fade-in">
@@ -327,13 +373,6 @@
           Advanced scan options
         </h3>
         <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <label class="label" for="scan-mode">Scan mode</label>
-            <select id="scan-mode" bind:value={scanMode} class="input">
-              <option value="quick">Quick (metadata only)</option>
-              <option value="deep">Deep (metadata + carving)</option>
-            </select>
-          </div>
           <div>
             <label class="label" for="include-live">Include live files</label>
             <label class="flex items-center gap-2 cursor-pointer">
@@ -439,7 +478,7 @@
           </svg>
           Scanning…
         {:else}
-          Scan for deleted files
+          Start {scanMode === 'quick' ? 'quick' : 'deep'} scan
         {/if}
       </button>
     </div>
