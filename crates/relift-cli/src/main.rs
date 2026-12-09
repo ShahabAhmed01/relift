@@ -65,6 +65,7 @@ use serde::Serialize;
 
 mod config;
 mod mcp;
+mod tui;
 
 /// Stable process exit codes. These are part of the CLI contract and are
 /// documented in `docs/CLI.md`.
@@ -115,6 +116,8 @@ enum Command {
     Doctor(DoctorArgs),
     /// List the registered carve formats usable with --carve-format.
     Formats,
+    /// Launch the terminal user interface (TUI).
+    Tui(TuiArgs),
     /// Extract printable strings from a source (ASCII and UTF-16LE).
     Strings(StringsArgs),
     /// Extract indicators (emails, URLs, IPs, cards, keys) from a source.
@@ -428,6 +431,16 @@ struct CompletionsArgs {
     /// Shell to generate completions for.
     #[arg(value_enum)]
     shell: Shell,
+}
+
+#[derive(Debug, Args)]
+struct TuiArgs {
+    /// Source image or device to scan (optional; can be selected in the TUI).
+    #[arg(long, value_name = "PATH")]
+    source: Option<PathBuf>,
+    /// Session directory to open (optional; can be created in the TUI).
+    #[arg(long, value_name = "DIR")]
+    session: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1319,6 +1332,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Devices(args) => cmd_devices(args, cli.json),
         Command::Doctor(args) => cmd_doctor(args, cli.json),
         Command::Formats => cmd_formats(cli.json),
+        Command::Tui(args) => cmd_tui(args, cli.json),
         Command::Strings(args) => cmd_strings(args, cli.json),
         Command::Artifacts(args) => cmd_artifacts(args, cli.json),
         Command::Hex(args) => cmd_hex(args, cli.json),
@@ -2134,6 +2148,11 @@ fn cmd_formats(json: bool) -> anyhow::Result<u8> {
             println!("  {f}");
         }
     }
+    Ok(EXIT_OK)
+}
+
+fn cmd_tui(args: TuiArgs, _json: bool) -> anyhow::Result<u8> {
+    tui::run(args.source, args.session)?;
     Ok(EXIT_OK)
 }
 

@@ -62,6 +62,7 @@ pub use candidate::{
 };
 pub use encryption::{
     unlock as unlock_volume, Credentials, DecryptedSource, EncryptionKind, UnlockedVolume,
+    VolumeKey,
 };
 pub use error::{Error, Result};
 pub use partitions::{

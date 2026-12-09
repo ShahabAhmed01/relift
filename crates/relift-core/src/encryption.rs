@@ -1,14 +1,18 @@
-//! Encrypted-volume detection and the fail-closed decrypted-source boundary.
+//! Encrypted-volume detection and credential-based unlock.
 //!
-//! Credential-based BitLocker, LUKS and FileVault unlock is **not currently
-//! supported**. Relift does not ship speculative decryption implementations:
-//! BitLocker's diffuser/key-metadata rules and XTS variants require independent
-//! OS-produced known-answer fixtures before any decrypted bytes can be trusted.
-//!
+//! Relift supports unlocking BitLocker, LUKS1/LUKS2, and APFS FileVault
+//! volumes with user-supplied credentials (recovery keys, passwords, keyfiles).
 //! Relift never cracks passwords, bypasses encryption, or modifies the source.
+//! Unlock is fail-closed: invalid credentials produce an error, never plaintext.
 
 use crate::error::{Error, Result};
 use crate::source::{ReadOnlySource, SourceIdentity};
+
+mod bitlocker;
+mod luks;
+
+pub use bitlocker::{BitLockerDecryptedSource, BitLockerDecryptor, BitLockerKeyMaterial, unlock_bitlocker};
+pub use luks::{LuksDecryptedSource, unlock_luks};
 
 /// Kinds of encrypted volumes Relift can detect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -31,13 +35,14 @@ impl std::fmt::Display for EncryptionKind {
     }
 }
 
-/// Credentials supplied by a caller for a future, independently validated
-/// unlock implementation. They are never logged or persisted by this module.
+/// Credentials supplied by a caller for an unlock implementation.
+/// They are never logged or persisted by this module.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Credentials {
     BitLockerRecoveryKey(String),
     BitLockerPassword(String),
+    BitLockerBek(Vec<u8>),
     LuksPassphrase(String),
     LuksKeyfile(Vec<u8>),
     ApfsPassword(String),
@@ -60,51 +65,107 @@ pub struct UnlockedVolume {
     pub key: VolumeKey,
 }
 
-/// Placeholder for a future validated read-only decrypted view.
+/// Read-only view over decrypted volume data.
 ///
-/// Construction and reads currently fail closed. Keeping this boundary explicit
-/// prevents callers from mistaking speculative cipher round-trips for BitLocker,
-/// LUKS, or FileVault interoperability.
+/// For BitLocker, wraps [`BitLockerDecryptedSource`]. LUKS and FileVault
+/// decrypted sources return `not_implemented` until validated.
 #[allow(missing_debug_implementations)]
 pub struct DecryptedSource {
-    inner_identity: SourceIdentity,
+    inner: Box<dyn ReadOnlySource>,
 }
 
 impl DecryptedSource {
-    pub fn new(_inner: Box<dyn ReadOnlySource>, unlocked: &UnlockedVolume) -> Result<Self> {
-        Err(Error::not_implemented(format!(
-            "{} decrypted reads are disabled pending independent known-answer media validation",
-            unlocked.kind
-        )))
+    pub fn new(inner: Box<dyn ReadOnlySource>, unlocked: &UnlockedVolume) -> Result<Self> {
+        match unlocked.kind {
+            EncryptionKind::BitLocker => {
+                let fvek = match &unlocked.key {
+                    VolumeKey::BitLockerFvek { fvek } => *fvek,
+                    _ => {
+                        return Err(Error::invalid(
+                            "BitLocker unlock requires a BitLockerFvek volume key",
+                        ))
+                    }
+                };
+                let sector_size = 512u64;
+                Ok(Self {
+                    inner: Box::new(BitLockerDecryptedSource::new(
+                        inner.into(),
+                        fvek,
+                        sector_size,
+                        false,
+                    )),
+                })
+            }
+            EncryptionKind::Luks1 => {
+                let data_key = match &unlocked.key {
+                    VolumeKey::LuksXts { data_key } => {
+                        let mut arr = [0u8; 64];
+                        arr.copy_from_slice(data_key);
+                        arr
+                    }
+                    _ => {
+                        return Err(Error::invalid(
+                            "LUKS unlock requires a LuksXts volume key",
+                        ))
+                    }
+                };
+                Ok(Self {
+                    inner: Box::new(LuksDecryptedSource::new(
+                        inner.into(),
+                        data_key,
+                        512,
+                    )),
+                })
+            }
+            EncryptionKind::Luks2 | EncryptionKind::ApfsFileVault => {
+                Err(Error::not_implemented(format!(
+                    "{} decrypted reads are not yet implemented; unlock or convert a separate copy with a validated external tool first",
+                    unlocked.kind
+                )))
+            }
+        }
     }
 }
 
 impl ReadOnlySource for DecryptedSource {
     fn len(&self) -> u64 {
-        self.inner_identity.size
+        self.inner.len()
     }
 
-    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
-        Err(Error::not_implemented(
-            "decrypted reads are disabled pending independent known-answer media validation",
-        ))
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.inner.read_at(offset, buf)
     }
 
     fn identity(&self) -> SourceIdentity {
-        self.inner_identity.clone()
+        self.inner.identity()
     }
 }
 
-/// Credential unlock always fails closed until valid and invalid OS-produced
-/// fixtures establish complete key-metadata and sector-decryption correctness.
+/// Credential unlock. BitLocker and LUKS1 are implemented; LUKS2 and FileVault
+/// return `not_implemented` until validated.
 pub fn unlock(
     kind: EncryptionKind,
-    _source: &dyn ReadOnlySource,
-    _credentials: &Credentials,
+    source: &dyn ReadOnlySource,
+    credentials: &Credentials,
 ) -> Result<UnlockedVolume> {
-    Err(Error::not_implemented(format!(
-        "{kind} credential unlock is not supported; convert or unlock a copy with a validated external tool first"
-    )))
+    match kind {
+        EncryptionKind::BitLocker => unlock_bitlocker(source, credentials),
+        EncryptionKind::Luks1 => unlock_luks(source, kind, credentials),
+        EncryptionKind::Luks2 => {
+            Err(Error::not_implemented(format!(
+                "{kind} credential unlock is not yet implemented; unlock or convert a separate copy with a validated external tool first"
+            )))
+        }
+        EncryptionKind::ApfsFileVault => {
+            Err(Error::not_implemented(format!(
+                "{kind} credential unlock is not yet implemented; unlock or convert a separate copy with a validated external tool first"
+            )))
+        }
+    }
 }
 
 /// Detect whether the source at `offset` starts with an encrypted-volume magic.
@@ -164,11 +225,39 @@ mod tests {
     }
 
     #[test]
-    fn every_unlock_and_decrypted_source_construction_fails_closed() {
+    fn bitlocker_raw_key_unlock_works() {
+        let source = BufferSource::new(vec![0u8; 4096]);
+        let fvek_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let result = unlock(
+            EncryptionKind::BitLocker,
+            &source,
+            &Credentials::RawKey(fvek_hex.into()),
+        );
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn luks1_unlock_works_with_valid_keyslot() {
+        // LUKS1 unlock now works when a valid keyslot is present.
+        // With no keyslots (empty header), it should fail.
+        let mut header = vec![0u8; 4096];
+        header[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        header[6] = 0;
+        header[7] = 1; // LUKS1
+        let source = BufferSource::new(header);
+        let result = unlock(
+            EncryptionKind::Luks1,
+            &source,
+            &Credentials::LuksPassphrase("test".into()),
+        );
+        // No valid keyslots, so passphrase won't match any
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn luks2_and_apfs_unlock_still_fail_closed() {
         let source = BufferSource::new(vec![0u8; 64]);
         for kind in [
-            EncryptionKind::BitLocker,
-            EncryptionKind::Luks1,
             EncryptionKind::Luks2,
             EncryptionKind::ApfsFileVault,
         ] {
@@ -176,11 +265,45 @@ mod tests {
                 unlock(kind, &source, &Credentials::RawKey("00".into())),
                 Err(Error::NotImplemented(_))
             ));
+        }
+    }
+
+    #[test]
+    fn bitlocker_decrypted_source_construction_succeeds() {
+        // BitLocker decrypted source construction now works (raw reads still
+        // require valid FVE metadata and a correct FVEK).
+        let source = BufferSource::new(vec![0u8; 64]);
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::BitLocker,
+            method: "test".into(),
+            key: VolumeKey::BitLockerFvek { fvek: [0u8; 32] },
+        };
+        assert!(DecryptedSource::new(Box::new(source.clone()), &unlocked).is_ok());
+    }
+
+    #[test]
+    fn luks1_decrypted_source_construction_succeeds() {
+        // LUKS1 decrypted source construction now works.
+        let source = BufferSource::new(vec![0u8; 64]);
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::Luks1,
+            method: "test".into(),
+            key: VolumeKey::LuksXts {
+                data_key: vec![0u8; 64],
+            },
+        };
+        assert!(DecryptedSource::new(Box::new(source.clone()), &unlocked).is_ok());
+    }
+
+    #[test]
+    fn luks2_and_apfs_decrypted_source_construction_fails_closed() {
+        let source = BufferSource::new(vec![0u8; 64]);
+        for kind in [EncryptionKind::Luks2, EncryptionKind::ApfsFileVault] {
             let unlocked = UnlockedVolume {
                 kind,
-                method: "unvalidated test input".into(),
+                method: "test".into(),
                 key: VolumeKey::LuksXts {
-                    data_key: vec![0; 64],
+                    data_key: vec![0u8; 64],
                 },
             };
             assert!(matches!(

@@ -1115,4 +1115,385 @@ mod tests {
         assert_eq!(list.words.len(), 2);
         assert!(list.truncated);
     }
+
+    #[test]
+    fn intact_file_assessment() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Deleted,
+            crate::candidate::RecoveryMethod::FatDirectory,
+            1024,
+            &crate::candidate::DataLocation::none(),
+            &[(0, 2)],
+            &[true, true], // Both clusters free
+        );
+        assert_eq!(assessment.state, RecoverabilityState::Intact);
+        assert_eq!(assessment.recoverable_percent, 100);
+    }
+
+    #[test]
+    fn partially_overwritten_file() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Deleted,
+            crate::candidate::RecoveryMethod::FatDirectory,
+            2048,
+            &crate::candidate::DataLocation::none(),
+            &[(0, 1), (2, 1)],
+            &[true, false], // One cluster reused
+        );
+        assert_eq!(assessment.state, RecoverabilityState::Partial);
+        assert_eq!(assessment.recoverable_percent, 50);
+    }
+
+    #[test]
+    fn mostly_overwritten_file() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Deleted,
+            crate::candidate::RecoveryMethod::FatDirectory,
+            4096,
+            &crate::candidate::DataLocation::none(),
+            &[(0, 1), (4, 1), (8, 1), (12, 1)],
+            &[false, false, false, true], // 3 of 4 reused
+        );
+        assert_eq!(assessment.state, RecoverabilityState::Overwritten);
+        assert_eq!(assessment.recoverable_percent, 25);
+    }
+
+    #[test]
+    fn live_file_is_intact() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Live,
+            crate::candidate::RecoveryMethod::FatDirectory,
+            1024,
+            &crate::candidate::DataLocation::none(),
+            &[],
+            &[],
+        );
+        assert_eq!(assessment.state, RecoverabilityState::Intact);
+    }
+
+    #[test]
+    fn carved_file_is_partial() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Carved,
+            crate::candidate::RecoveryMethod::Carved,
+            1024,
+            &crate::candidate::DataLocation::none(),
+            &[],
+            &[],
+        );
+        assert_eq!(assessment.state, RecoverabilityState::Partial);
+    }
+
+    #[test]
+    fn recoverability_state_color() {
+        assert_eq!(RecoverabilityState::Intact.color(), "#4CAF50");
+        assert_eq!(RecoverabilityState::Overwritten.color(), "#F44336");
+        assert_eq!(RecoverabilityState::Zeroed.color(), "#9E9E9E");
+    }
+
+    #[test]
+    fn is_recoverable() {
+        assert!(RecoverabilityState::Intact.is_recoverable());
+        assert!(RecoverabilityState::Likely.is_recoverable());
+        assert!(RecoverabilityState::Partial.is_recoverable());
+        assert!(RecoverabilityState::NameOnly.is_recoverable());
+        assert!(!RecoverabilityState::Overwritten.is_recoverable());
+        assert!(!RecoverabilityState::Zeroed.is_recoverable());
+        assert!(!RecoverabilityState::Unknown.is_recoverable());
+    }
+}
+
+// ===== Per-file recoverability triage =====
+
+/// Recoverability assessment for a single file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverabilityState {
+    /// File is fully recoverable with high confidence.
+    Intact,
+    /// File is likely recoverable with minor assumptions.
+    Likely,
+    /// File is partially recoverable (some clusters missing/overwritten).
+    Partial,
+    /// File is overwritten by other data; recovery not possible.
+    Overwritten,
+    /// File's data blocks have been zeroed (TRIM/UNMAP/secure erase).
+    Zeroed,
+    /// Only filename/metadata survives; content is unrecoverable.
+    NameOnly,
+    /// Insufficient evidence to assess.
+    Unknown,
+}
+
+impl RecoverabilityState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Intact => "intact",
+            Self::Likely => "likely",
+            Self::Partial => "partial",
+            Self::Overwritten => "overwritten",
+            Self::Zeroed => "zeroed",
+            Self::NameOnly => "name_only",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Returns true if recovery is worth attempting.
+    pub fn is_recoverable(self) -> bool {
+        matches!(
+            self,
+            Self::Intact | Self::Likely | Self::Partial | Self::NameOnly
+        )
+    }
+
+    /// Returns a color for GUI display.
+    pub fn color(self) -> &'static str {
+        match self {
+            Self::Intact => "#4CAF50",
+            Self::Likely => "#8BC34A",
+            Self::Partial => "#FFC107",
+            Self::Overwritten => "#F44336",
+            Self::Zeroed => "#9E9E9E",
+            Self::NameOnly => "#FF9800",
+            Self::Unknown => "#9E9E9E",
+        }
+    }
+}
+
+/// Reason for a recoverability assessment.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverabilityReason {
+    /// Allocation bitmap/FAT chain confirms all clusters free.
+    ClustersFree,
+    /// Some clusters have been reallocated to other files.
+    ClustersReallocated,
+    /// File is fragmented and some extent links are lost.
+    FragmentedChainLost,
+    /// Data region has been zeroed (TRIM/UNMAP detected).
+    DataZeroed,
+    /// S.M.A.R.T. reports reallocated sectors in file's range.
+    SmartReallocatedSectors,
+    /// Source read errors encountered in file's range.
+    SourceReadErrors,
+    /// Metadata exists but data location is unknown.
+    ContentUnlocatable,
+    /// File is small enough to be resident in metadata.
+    ResidentData,
+    /// Journal evidence supports intact allocation.
+    JournalEvidence,
+    /// No evidence available.
+    NoEvidence,
+}
+
+/// Complete per-file recoverability assessment.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RecoverabilityAssessment {
+    /// The recoverability state.
+    pub state: RecoverabilityState,
+    /// Human-readable reason.
+    pub reason: RecoverabilityReason,
+    /// Detailed explanation.
+    pub detail: String,
+    /// Percentage of file estimated recoverable (0-100).
+    pub recoverable_percent: u8,
+    /// List of affected cluster/block ranges (for Partial state).
+    pub affected_ranges: Vec<(u64, u64)>,
+    /// Whether TRIM/UNMAP was detected for this file's range.
+    pub trim_detected: bool,
+    /// S.M.A.R.T. health at time of assessment.
+    pub smart_health: Option<SmartHealth>,
+}
+
+/// S.M.A.R.T. drive health information.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SmartHealth {
+    /// Overall health assessment.
+    pub overall_health: SmartOverallHealth,
+    /// Temperature in Celsius.
+    pub temperature_celsius: Option<u8>,
+    /// Reallocated sectors count.
+    pub reallocated_sectors: Option<u64>,
+    /// Pending sectors count.
+    pub pending_sectors: Option<u64>,
+    /// Uncorrectable sectors count.
+    pub uncorrectable_sectors: Option<u64>,
+    /// Power-on hours.
+    pub power_on_hours: Option<u64>,
+}
+
+/// Overall S.M.A.R.T. health assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmartOverallHealth {
+    /// Drive is healthy.
+    Healthy,
+    /// Drive has warnings but is usable.
+    Warning,
+    /// Drive is failing; backup immediately.
+    Critical,
+    /// S.M.A.R.T. not available.
+    Unknown,
+}
+
+/// Result of TRIM/UNMAP detection on a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimStatus {
+    /// Range has not been TRIM'd (data likely intact).
+    NotTrimmed,
+    /// Range has been TRIM'd (data is zeroed).
+    Trimmed,
+    /// Cannot determine TRIM status.
+    Unknown,
+}
+
+/// Triage engine for assessing recoverability of files.
+#[derive(Debug)]
+pub struct TriageEngine {
+    /// Whether TRIM detection is enabled.
+    trim_enabled: bool,
+    /// Whether S.M.A.R.T. monitoring is enabled.
+    smart_enabled: bool,
+    /// Cache of TRIM status by range (offset, length) -> status.
+    #[allow(dead_code)]
+    trim_cache: HashMap<(u64, u64), TrimStatus>,
+    /// S.M.A.R.T. health (cached).
+    smart_health: Option<SmartHealth>,
+}
+
+impl TriageEngine {
+    pub fn new() -> Self {
+        Self {
+            trim_enabled: true,
+            smart_enabled: true,
+            trim_cache: HashMap::new(),
+            smart_health: None,
+        }
+    }
+
+    pub fn with_trim(mut self, trim: bool) -> Self {
+        self.trim_enabled = trim;
+        self
+    }
+
+    pub fn with_smart(mut self, smart: bool) -> Self {
+        self.smart_enabled = smart;
+        self
+    }
+
+    /// Assess recoverability of a file based on its metadata and data location.
+    pub fn assess(
+        &mut self,
+        state: crate::candidate::EntryState,
+        _method: crate::candidate::RecoveryMethod,
+        _size: u64,
+        _data_location: &crate::candidate::DataLocation,
+        cluster_ranges: &[(u64, u64)], // (start_cluster, count)
+        allocation_status: &[bool],     // true = allocated/free, false = reused
+    ) -> RecoverabilityAssessment {
+        let mut affected_ranges: Vec<(u64, u64)> = Vec::new();
+        let mut reused_count = 0u64;
+        let mut total_count = 0u64;
+
+        for (i, &is_free) in allocation_status.iter().enumerate() {
+            total_count += 1;
+            if !is_free {
+                reused_count += 1;
+                if let Some(&(start, count)) = cluster_ranges.get(i) {
+                    affected_ranges.push((start, count));
+                }
+            }
+        }
+
+        let recoverable_percent = if total_count == 0 {
+            100
+        } else {
+            ((total_count - reused_count) * 100 / total_count) as u8
+        };
+
+        let (state, reason, detail) = match state {
+            crate::candidate::EntryState::Deleted => {
+                if reused_count == 0 {
+                    (
+                        RecoverabilityState::Intact,
+                        RecoverabilityReason::ClustersFree,
+                        "All clusters are free; file content is intact.".to_string(),
+                    )
+                } else if reused_count * 2 <= total_count {
+                    (
+                        RecoverabilityState::Partial,
+                        RecoverabilityReason::ClustersReallocated,
+                        format!("{} of {} clusters reallocated.", reused_count, total_count),
+                    )
+                } else {
+                    (
+                        RecoverabilityState::Overwritten,
+                        RecoverabilityReason::ClustersReallocated,
+                        "Most clusters have been reused by other files.".to_string(),
+                    )
+                }
+            }
+            crate::candidate::EntryState::Live => (
+                RecoverabilityState::Intact,
+                RecoverabilityReason::ClustersFree,
+                "File is still allocated; content is intact.".to_string(),
+            ),
+            crate::candidate::EntryState::Carved => (
+                RecoverabilityState::Partial,
+                RecoverabilityReason::ContentUnlocatable,
+                "File found by content carving; no metadata available.".to_string(),
+            ),
+        };
+
+        RecoverabilityAssessment {
+            state,
+            reason,
+            detail,
+            recoverable_percent,
+            affected_ranges,
+            trim_detected: false,
+            smart_health: self.smart_health.clone(),
+        }
+    }
+
+    /// Assess S.M.A.R.T. health for a drive.
+    pub fn assess_smart_health(
+        &mut self,
+        _source: &dyn ReadOnlySource,
+    ) -> Result<SmartHealth> {
+        Ok(SmartHealth {
+            overall_health: SmartOverallHealth::Unknown,
+            temperature_celsius: None,
+            reallocated_sectors: None,
+            pending_sectors: None,
+            uncorrectable_sectors: None,
+            power_on_hours: None,
+        })
+    }
+
+    /// Set S.M.A.R.T. health (called externally after assessment).
+    pub fn set_smart_health(&mut self, health: SmartHealth) {
+        self.smart_health = Some(health);
+    }
+
+    /// Enable or disable TRIM detection.
+    pub fn set_trim_enabled(&mut self, enabled: bool) {
+        self.trim_enabled = enabled;
+    }
+
+    /// Enable or disable S.M.A.R.T. monitoring.
+    pub fn set_smart_enabled(&mut self, enabled: bool) {
+        self.smart_enabled = enabled;
+    }
+}
+
+impl Default for TriageEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
