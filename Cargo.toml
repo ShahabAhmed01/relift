@@ -60,6 +60,10 @@ hex = "0.4"
 ratatui = "0.27"
 crossterm = "0.27"
 
+# FUSE read-only mount for browsing recovered candidates (Linux/macOS).
+# Declared here as a workspace dependency.
+fuser = { version = "0.19" }
+
 # Benchmark dependencies
 csv = "1"
 prettytable-rs = "0.10"

@@ -23,12 +23,18 @@ pub mod error;
 pub mod ewf;
 pub mod exif;
 pub mod filter;
+pub mod fragmented_carve;
 pub mod fs;
 pub mod fscheck;
-pub mod fragmented_carve;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod fuse_mount;
+
 pub mod fuzzy;
+pub mod locales;
 pub mod hash;
 pub mod hashdb;
+pub mod health;
 pub mod imaging;
 pub mod lvm2;
 pub mod lznt1;
@@ -62,9 +68,9 @@ pub use candidate::{
     Segment,
 };
 pub use encryption::{
-    unlock as unlock_volume, Credentials, DecryptedSource, EncryptionKind, UnlockedVolume,
+    unlock as unlock_volume, unlock_apfs_filevault, unlock_veracrypt, ApfsFileVaultDecryptedSource,
+    Credentials, DecryptedSource, EncryptionKind, UnlockedVolume, VeracryptDecryptedSource,
     VolumeKey,
-    unlock_apfs_filevault, unlock_veracrypt, ApfsFileVaultDecryptedSource, VeracryptDecryptedSource,
 };
 pub use error::{Error, Result};
 pub use partitions::{

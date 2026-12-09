@@ -11,12 +11,12 @@ use std::sync::Arc;
 
 use aes::cipher::{Block, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes256Dec, Aes256Enc};
-use argon2::{Argon2, Algorithm, Params, Version};
+use argon2::{Algorithm, Argon2, Params, Version};
 use sha2::{Digest, Sha256};
 
+use crate::encryption::{Credentials, EncryptionKind, UnlockedVolume, VolumeKey};
 use crate::error::{Error, Result};
 use crate::source::{ReadOnlySource, SourceIdentity};
-use crate::encryption::{Credentials, EncryptionKind, UnlockedVolume, VolumeKey};
 
 /// LUKS magic signature.
 const LUKS_MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
@@ -111,9 +111,8 @@ fn argon2id_derive(
     let argon2 = Argon2::new(
         Algorithm::Argon2id,
         Version::V0x13,
-        Params::new(memory_kib, cost, parallelism, Some(out_len)).map_err(|e| {
-            Error::invalid(format!("Argon2 parameter error: {e}"))
-        })?,
+        Params::new(memory_kib, cost, parallelism, Some(out_len))
+            .map_err(|e| Error::invalid(format!("Argon2 parameter error: {e}")))?,
     );
     let mut out = vec![0u8; out_len];
     argon2
@@ -123,10 +122,7 @@ fn argon2id_derive(
 }
 
 /// Decrypt a LUKS1 keyslot to recover the volume master key.
-fn decrypt_luks1_keyslot(
-    passphrase: &str,
-    keyslot_data: &[u8],
-) -> Result<[u8; 64]> {
+fn decrypt_luks1_keyslot(passphrase: &str, keyslot_data: &[u8]) -> Result<[u8; 64]> {
     if keyslot_data.len() < LUKS1_KEYSLOT_SIZE {
         return Err(Error::invalid("LUKS1 keyslot too small"));
     }
@@ -144,10 +140,8 @@ fn decrypt_luks1_keyslot(
 
     let iterations = u32::from_be_bytes(keyslot_data[4..8].try_into().unwrap());
     let salt = &keyslot_data[8..40];
-    let key_material_offset =
-        u32::from_be_bytes(keyslot_data[40..44].try_into().unwrap()) as usize;
-    let key_material_size =
-        u32::from_be_bytes(keyslot_data[44..48].try_into().unwrap()) as usize;
+    let key_material_offset = u32::from_be_bytes(keyslot_data[40..44].try_into().unwrap()) as usize;
+    let key_material_size = u32::from_be_bytes(keyslot_data[44..48].try_into().unwrap()) as usize;
 
     if key_material_offset + key_material_size > LUKS1_KEYSLOT_SIZE {
         return Err(Error::invalid("LUKS1 key material out of bounds"));
@@ -192,10 +186,8 @@ pub fn unlock_luks(
 ) -> Result<UnlockedVolume> {
     let passphrase = match credentials {
         Credentials::LuksPassphrase(p) => p.as_str(),
-        Credentials::LuksKeyfile(k) => {
-            std::str::from_utf8(k)
-                .map_err(|_| Error::invalid("LUKS keyfile must be valid UTF-8"))?
-        }
+        Credentials::LuksKeyfile(k) => std::str::from_utf8(k)
+            .map_err(|_| Error::invalid("LUKS keyfile must be valid UTF-8"))?,
         _ => {
             return Err(Error::invalid(
                 "LUKS requires --luks-passphrase or --luks-keyfile",
@@ -217,12 +209,8 @@ pub fn unlock_luks(
 
     let version = u16::from_be_bytes([header[6], header[7]]);
     match kind {
-        EncryptionKind::Luks1 if version == 1 => {
-            unlock_luks1(source, passphrase)
-        }
-        EncryptionKind::Luks2 => {
-            unlock_luks2(source, passphrase, &header)
-        }
+        EncryptionKind::Luks1 if version == 1 => unlock_luks1(source, passphrase),
+        EncryptionKind::Luks2 => unlock_luks2(source, passphrase, &header),
         _ => Err(Error::invalid(format!(
             "LUKS version {version} not supported for {kind}"
         ))),
@@ -324,20 +312,21 @@ fn unlock_luks2_from_header(
         };
 
         // Get keyslot data area offset and size
-        let key_slot_offset = slot_value
-            .get("areas")
-            .and_then(|v| v.as_array())
-            .and_then(|areas| {
-                areas.iter().find_map(|a| {
-                    if a.get("type").and_then(|t| t.as_str()) == Some("key-material") {
-                        let offset = a.get("offset").and_then(|o| o.as_u64())?;
-                        let size = a.get("size").and_then(|s| s.as_u64())?;
-                        Some((offset as usize, size as usize))
-                    } else {
-                        None
-                    }
-                })
-            });
+        let key_slot_offset =
+            slot_value
+                .get("areas")
+                .and_then(|v| v.as_array())
+                .and_then(|areas| {
+                    areas.iter().find_map(|a| {
+                        if a.get("type").and_then(|t| t.as_str()) == Some("key-material") {
+                            let offset = a.get("offset").and_then(|o| o.as_u64())?;
+                            let size = a.get("size").and_then(|s| s.as_u64())?;
+                            Some((offset as usize, size as usize))
+                        } else {
+                            None
+                        }
+                    })
+                });
 
         if let Some((offset, size)) = key_slot_offset {
             let offset = offset as usize;
@@ -400,7 +389,9 @@ fn unlock_luks2_from_header(
         }
     }
 
-    Err(Error::invalid("no LUKS2 keyslot matched the provided passphrase"))
+    Err(Error::invalid(
+        "no LUKS2 keyslot matched the provided passphrase",
+    ))
 }
 
 /// Decode a base64 string.
@@ -428,10 +419,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
 }
 
 /// Unlock LUKS1 volume by trying each keyslot.
-fn unlock_luks1(
-    source: &dyn ReadOnlySource,
-    passphrase: &str,
-) -> Result<UnlockedVolume> {
+fn unlock_luks1(source: &dyn ReadOnlySource, passphrase: &str) -> Result<UnlockedVolume> {
     for slot in 0..LUKS1_KEYSLOT_COUNT {
         let slot_offset = LUKS1_KEYSLOT_OFFSET + slot * LUKS1_KEYSLOT_SIZE as u64;
         if let Ok(keyslot_data) = source.read_vec(slot_offset, LUKS1_KEYSLOT_SIZE as u64) {
@@ -450,7 +438,9 @@ fn unlock_luks1(
         }
     }
 
-    Err(Error::invalid("no LUKS1 keyslot matched the provided passphrase"))
+    Err(Error::invalid(
+        "no LUKS1 keyslot matched the provided passphrase",
+    ))
 }
 
 /// Read-only wrapper that decrypts LUKS ciphertext on the fly.
@@ -471,11 +461,7 @@ impl std::fmt::Debug for LuksDecryptedSource {
 }
 
 impl LuksDecryptedSource {
-    pub fn new(
-        inner: Arc<dyn ReadOnlySource>,
-        master_key: [u8; 64],
-        sector_size: u64,
-    ) -> Self {
+    pub fn new(inner: Arc<dyn ReadOnlySource>, master_key: [u8; 64], sector_size: u64) -> Self {
         let identity = inner.identity();
         Self {
             inner,
@@ -498,7 +484,8 @@ impl ReadOnlySource for LuksDecryptedSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let sector_size = self.sector_size;
         let sector_start = offset / sector_size * sector_size;
-        let sector_end = ((offset + buf.len() as u64 + sector_size - 1) / sector_size) * sector_size;
+        let sector_end =
+            ((offset + buf.len() as u64 + sector_size - 1) / sector_size) * sector_size;
         let num_sectors = ((sector_end - sector_start) / sector_size) as usize;
 
         let total_bytes = num_sectors * sector_size as usize;
@@ -695,7 +682,11 @@ mod tests {
         header[7] = 1; // LUKS1
         let source = BufferSource::new(header.to_vec());
         // Wrong passphrase should fail (no valid keyslots)
-        let result = unlock_luks(&source, EncryptionKind::Luks1, &Credentials::LuksPassphrase("wrong".into()));
+        let result = unlock_luks(
+            &source,
+            EncryptionKind::Luks1,
+            &Credentials::LuksPassphrase("wrong".into()),
+        );
         assert!(result.is_err());
     }
 }

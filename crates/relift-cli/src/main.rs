@@ -36,6 +36,10 @@ use relift_core::fs::VolumeRef;
 use relift_core::fuzzy::{self};
 use relift_core::hash::{hash_file_with, HashAlgorithm};
 use relift_core::hashdb::HashDb;
+use relift_core::health::{
+    hint_for_candidate, read_device_health, HealthReadout, RecoverabilityHint, RecoveryPriority,
+    TrimState,
+};
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::mapfile::load_mapfile;
 use relift_core::partitions::{read_partition_table, scan_lost_partitions};
@@ -157,6 +161,16 @@ enum Command {
     Triage(TriageArgs),
     /// Manage and inspect recovery sessions.
     Session(SessionArgs),
+    /// Unlock an encrypted volume and test the credential without scanning.
+    /// Prints the decryption method on success; fails closed on invalid
+    /// credentials. Useful for validating a BitLocker recovery key, LUKS
+    /// passphrase, APFS FileVault password, or VeraCrypt password before
+    /// running a full scan.
+    Unlock(UnlockArgs),
+    /// Mount a recovery session as a read-only FUSE filesystem.
+    /// Browse recovered candidates at their original paths without extraction.
+    /// Linux and macOS only (requires fuse/libfuse or macFUSE/osxfuse).
+    Mount(MountArgs),
     /// Check for and apply updates from GitHub releases.
     SelfUpdate(SelfUpdateArgs),
     /// Run a read-only MCP server exposing recovery tools.
@@ -181,6 +195,8 @@ enum Command {
     FsCheck(FsCheckArgs),
     /// Map block-level entropy (compressed/encrypted vs text/zero regions).
     Entropy(EntropyArgs),
+    /// Read device health (SMART/NVMe) and emit per-file recoverability hints.
+    Health(HealthArgs),
     /// Carve Windows deletion artifacts ($Recycle.Bin $I, $UsnJrnl:$J).
     WinArtifacts(WinArtifactsArgs),
     /// Serve a local read-only HTTP API over a session directory.
@@ -287,6 +303,12 @@ struct ScanArgs {
     #[arg(long)]
     unallocated: bool,
 
+    /// Also run fragmented carving (IntelliRAW-style fragment stitching) for
+    /// JPEG and MP4 after signature carving. Searches unallocated space for
+    /// continuation fragments and stitches them into partial candidates.
+    #[arg(long)]
+    fragmented: bool,
+
     /// Skip carved candidates whose content SHA-256 was already emitted
     /// (content deduplication).
     #[arg(long)]
@@ -307,18 +329,41 @@ struct ScanArgs {
     #[arg(long)]
     no_journal: bool,
 
-    /// Reserved encrypted-volume unlock option.
-    #[arg(long, value_enum, hide = true)]
+    /// Encrypted-volume unlock scheme. When set, Relift derives the volume
+    /// key from the supplied credential and scans the decrypted volume.
+    /// Supported: bitlocker, luks1, luks2, apfs-fv, veracrypt.
+    #[arg(long, value_enum)]
     unlock: Option<UnlockKind>,
 
-    /// Credential string for the encrypted volume (recovery key, password,
-    /// or passphrase depending on the scheme).
-    #[arg(long, requires = "unlock")]
+    /// Credential string (recovery key, password, or passphrase depending on
+    /// the scheme). Mutually exclusive with --unlock-cred-file.
+    #[arg(long, requires = "unlock", conflicts_with = "unlock_cred_file")]
     unlock_cred: Option<String>,
 
     /// Read the credential from a file (one line; trailing newline stripped).
+    /// For BitLocker .BEK startup keys, provide the raw 32-byte file.
     #[arg(long, requires = "unlock", conflicts_with = "unlock_cred")]
     unlock_cred_file: Option<PathBuf>,
+
+    /// Credential type hint. Selects how --unlock-cred is interpreted:
+    /// recovery-key / password / bek (BitLocker), passphrase / keyfile
+    /// (LUKS), password (APFS FileVault), password (VeraCrypt).
+    #[arg(long, value_enum, requires = "unlock")]
+    unlock_cred_type: Option<UnlockCredType>,
+}
+
+/// Type of credential supplied for an encrypted-volume unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+enum UnlockCredType {
+    /// 48-digit BitLocker recovery key (clear-key protector).
+    RecoveryKey,
+    /// User password (BitLocker password protector, LUKS passphrase,
+    /// APFS FileVault password, VeraCrypt password).
+    Password,
+    /// BitLocker .BEK startup key file (raw 32 bytes).
+    Bek,
+    /// LUKS keyfile.
+    Keyfile,
 }
 
 /// Reserved encryption-kind values accepted for CLI compatibility.
@@ -774,6 +819,22 @@ struct EntropyArgs {
     /// Print at most this many per-block rows (0 means all).
     #[arg(long, default_value_t = 200, value_name = "N")]
     limit: usize,
+}
+
+/// Read device health (SMART/NVMe via smartctl) for a source, and emit
+/// per-file recoverability hints from a session's candidates.
+#[derive(Debug, Args)]
+struct HealthArgs {
+    /// Disk image or raw device to read health from.
+    source: PathBuf,
+
+    /// Consent to run smartctl on the device for health readings.
+    #[arg(long)]
+    consent: bool,
+
+    /// Session directory whose candidates should receive recoverability hints.
+    #[arg(long, value_name = "DIR")]
+    session: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1232,6 +1293,48 @@ struct SelfUpdateArgs {
     repo: String,
 }
 
+/// Mount a recovery session as a read-only FUSE filesystem.
+#[derive(Debug, Args)]
+struct MountArgs {
+    /// Recovery session directory to mount.
+    #[arg(long, value_name = "DIR")]
+    session: PathBuf,
+
+    /// Source image or device (overrides the session's recorded path).
+    #[arg(long, value_name = "PATH")]
+    source: Option<PathBuf>,
+
+    /// FUSE mountpoint (empty directory).
+    mountpoint: PathBuf,
+
+    /// Run in the foreground (do not daemonize).
+    #[arg(long)]
+    foreground: bool,
+}
+
+/// Unlock an encrypted volume and test the credential without scanning.
+#[derive(Debug, Args)]
+struct UnlockArgs {
+    /// Encrypted volume image or device path.
+    source: PathBuf,
+
+    /// Unlock scheme: bitlocker, luks1, luks2, apfs-fv, veracrypt.
+    #[arg(long, value_enum)]
+    unlock: UnlockKind,
+
+    /// Credential string (recovery key, password, or passphrase).
+    #[arg(long, conflicts_with = "unlock_cred_file")]
+    unlock_cred: Option<String>,
+
+    /// Read the credential from a file (one line; trailing newline stripped).
+    #[arg(long, conflicts_with = "unlock_cred")]
+    unlock_cred_file: Option<PathBuf>,
+
+    /// Credential type hint: recovery-key / password / bek / keyfile.
+    #[arg(long, value_enum)]
+    unlock_cred_type: Option<UnlockCredType>,
+}
+
 #[derive(Debug, Args)]
 struct McpArgs {
     /// Transport: stdio (default) or tcp.
@@ -1366,6 +1469,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Identify(args) => cmd_identify(args),
         Command::Triage(args) => cmd_triage(args),
         Command::Session(args) => cmd_session(args, cli.json),
+        Command::Unlock(args) => cmd_unlock(args, cli.json),
+        Command::Mount(args) => cmd_mount(args),
         Command::SelfUpdate(args) => cmd_self_update(args, cli.json),
         Command::Mcp(args) => cmd_mcp(args, cli.json),
         Command::Mapfile(args) => cmd_mapfile(args, cli.json),
@@ -1379,6 +1484,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Sqlite(args) => cmd_sqlite(args, cli.json),
         Command::Salvage(args) => cmd_salvage(args, cli.json),
         Command::Entropy(args) => cmd_entropy(args, cli.json),
+        Command::Health(args) => cmd_health(args, cli.json),
         Command::FsCheck(args) => cmd_fs_check(args, cli.json),
         Command::WinArtifacts(args) => cmd_winartifacts(args, cli.json),
         Command::Serve(args) => cmd_serve(args, cli.json),
@@ -1451,32 +1557,43 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     // Handle encrypted-volume credential unlock.
     if args.unlock.is_some() {
         let unlock_kind = args.unlock.unwrap();
+        let cred_type = args.unlock_cred_type;
         let cred = if let Some(cred) = &args.unlock_cred {
             match unlock_kind {
-                UnlockKind::BitLocker => Credentials::BitLockerRecoveryKey(cred.clone()),
-                UnlockKind::Luks1 | UnlockKind::Luks2 => {
-                    Credentials::LuksPassphrase(cred.clone())
-                }
+                UnlockKind::BitLocker => match cred_type {
+                    Some(UnlockCredType::Password) => Credentials::BitLockerPassword(cred.clone()),
+                    _ => Credentials::BitLockerRecoveryKey(cred.clone()),
+                },
+                UnlockKind::Luks1 | UnlockKind::Luks2 => match cred_type {
+                    Some(UnlockCredType::Keyfile) => {
+                        Credentials::LuksKeyfile(cred.as_bytes().to_vec())
+                    }
+                    _ => Credentials::LuksPassphrase(cred.clone()),
+                },
                 UnlockKind::ApfsFv => Credentials::ApfsPassword(cred.clone()),
                 UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred.as_bytes().to_vec()),
             }
         } else if let Some(cred_file) = &args.unlock_cred_file {
-            let cred_bytes = std::fs::read(cred_file)
-                .with_context(|| format!("could not read credential file {}", cred_file.display()))?;
+            let cred_bytes = std::fs::read(cred_file).with_context(|| {
+                format!("could not read credential file {}", cred_file.display())
+            })?;
             match unlock_kind {
-                UnlockKind::BitLocker => {
-                    // .BEK file: raw 32-byte key material
-                    Credentials::BitLockerBek(cred_bytes)
-                }
-                UnlockKind::Luks1 | UnlockKind::Luks2 => {
-                    Credentials::LuksKeyfile(cred_bytes)
-                }
-                UnlockKind::ApfsFv => {
-                    Credentials::ApfsPassword(String::from_utf8_lossy(&cred_bytes).trim().to_string())
-                }
-                UnlockKind::Veracrypt => {
-                    Credentials::VeracryptPassword(cred_bytes)
-                }
+                UnlockKind::BitLocker => match cred_type {
+                    Some(UnlockCredType::Password) => Credentials::BitLockerPassword(
+                        String::from_utf8_lossy(&cred_bytes).trim().to_string(),
+                    ),
+                    _ => Credentials::BitLockerBek(cred_bytes),
+                },
+                UnlockKind::Luks1 | UnlockKind::Luks2 => match cred_type {
+                    Some(UnlockCredType::Password) => Credentials::LuksPassphrase(
+                        String::from_utf8_lossy(&cred_bytes).trim().to_string(),
+                    ),
+                    _ => Credentials::LuksKeyfile(cred_bytes),
+                },
+                UnlockKind::ApfsFv => Credentials::ApfsPassword(
+                    String::from_utf8_lossy(&cred_bytes).trim().to_string(),
+                ),
+                UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred_bytes),
             }
         } else {
             anyhow::bail!("--unlock requires --unlock-cred or --unlock-cred-file");
@@ -1495,12 +1612,14 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         src = Box::new(decrypted);
     }
 
-    if let Some((det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
-        eprintln!(
-            "warning: {} appears to be {note}. Relift cannot currently unlock it; unlock or convert a separate copy with a validated external tool first.",
-            args.source.display()
-        );
-        return Ok(EXIT_USAGE);
+    if args.unlock.is_none() {
+        if let Some((det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
+            eprintln!(
+                "warning: {} appears to be {note}. Use --unlock {det_kind} with --unlock-cred to scan the decrypted volume, or unlock/convert a separate copy with a validated external tool first.",
+                args.source.display()
+            );
+            return Ok(EXIT_USAGE);
+        }
     }
 
     let mut request = ScanRequest::new(&args.session);
@@ -1554,6 +1673,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     }
     request.resume = args.resume;
     request.unallocated = args.unallocated;
+    request.fragmented = args.fragmented;
     request.dedup = args.dedup || config.scan.dedup.unwrap_or(false);
     request.jobs = args.jobs.or(config.scan.jobs).unwrap_or(1);
     request.recursive_depth = args
@@ -3216,6 +3336,98 @@ fn cmd_info(args: InfoArgs, json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
+fn cmd_health(args: HealthArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let identity = src.identity();
+
+    let health = read_device_health(Path::new(&identity.path), args.consent);
+
+    let mut hints: Vec<RecoverabilityHint> = Vec::new();
+    if let Some(session_dir) = &args.session {
+        let header = relift_core::session::load_header(session_dir)
+            .with_context(|| format!("could not read session {}", session_dir.display()))?;
+        let candidates = relift_core::session::load_candidates(session_dir)?;
+        for cand in &candidates {
+            let hint = hint_for_candidate(
+                cand.id,
+                cand.confidence.likelihood,
+                cand.confidence.assessment,
+                cand.entropy.unwrap_or(0.0).clamp(0.0, 8.0) / 8.0,
+                &health,
+            );
+            hints.push(hint);
+        }
+        hints.sort_by(|a, b| {
+            let rank = |p: RecoveryPriority| match p {
+                RecoveryPriority::High => 3u8,
+                RecoveryPriority::Standard => 2,
+                RecoveryPriority::Low => 1,
+            };
+            rank(b.priority).cmp(&rank(a.priority))
+        });
+    }
+
+    let payload = serde_json::json!({
+        "source": identity.path,
+        "kind": identity.kind,
+        "size": identity.size,
+        "health": health,
+        "hints": hints,
+        "hint_count": hints.len(),
+    });
+
+    if json {
+        print_json(&payload)?;
+    } else {
+        println!("source: {}", identity.path);
+        println!("kind:   {:?}", identity.kind);
+        println!("size:   {} ({})", identity.size, human_bytes(identity.size));
+        println!("health source: {:?}", health.source);
+        if let Some(m) = &health.model {
+            println!("model:    {m}");
+        }
+        if let Some(s) = &health.serial {
+            println!("serial:   {s}");
+        }
+        match health.overall_health {
+            Some(h) => println!("overall:  {:?}", h),
+            None => println!("overall:  not reported"),
+        }
+        if let Some(t) = health.temperature_celsius {
+            println!("temp:     {t} °C");
+        }
+        if let Some(h) = health.power_on_hours {
+            println!("power on: {h} hours");
+        }
+        if let Some(r) = health.reallocated_sectors {
+            println!("reallocated sectors: {r}");
+        }
+        if let Some(p) = health.pending_sectors {
+            println!("pending sectors: {p}");
+        }
+        println!();
+        println!("health summary: {}", health.summary);
+        if hints.is_empty() {
+            println!("no session supplied; pass --session DIR for per-file recoverability hints");
+        } else {
+            println!();
+            println!("per-file recoverability hints ({}):", hints.len());
+            for h in &hints {
+                println!(
+                    "  id={:>5} priority={:?} best_case={:?} zeroed={:.0}%  {}",
+                    h.candidate_id,
+                    h.priority,
+                    h.best_case,
+                    h.zeroed_fraction * 100.0,
+                    h.summary
+                );
+            }
+        }
+    }
+    Ok(EXIT_OK)
+}
+
 fn cmd_verify(args: VerifyArgs, json: bool) -> anyhow::Result<u8> {
     let header = relift_core::session::load_header(&args.session)
         .with_context(|| format!("could not read session {}", args.session.display()))?;
@@ -3447,6 +3659,371 @@ fn cmd_session(args: SessionArgs, json: bool) -> anyhow::Result<u8> {
         }
     }
     Ok(EXIT_OK)
+}
+
+fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+
+    let cred_type = args.unlock_cred_type;
+    let cred = if let Some(cred) = &args.unlock_cred {
+        match args.unlock {
+            UnlockKind::BitLocker => match cred_type {
+                Some(UnlockCredType::Password) => Credentials::BitLockerPassword(cred.clone()),
+                _ => Credentials::BitLockerRecoveryKey(cred.clone()),
+            },
+            UnlockKind::Luks1 | UnlockKind::Luks2 => match cred_type {
+                Some(UnlockCredType::Keyfile) => Credentials::LuksKeyfile(cred.as_bytes().to_vec()),
+                _ => Credentials::LuksPassphrase(cred.clone()),
+            },
+            UnlockKind::ApfsFv => Credentials::ApfsPassword(cred.clone()),
+            UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred.as_bytes().to_vec()),
+        }
+    } else if let Some(cred_file) = &args.unlock_cred_file {
+        let cred_bytes = std::fs::read(cred_file)
+            .with_context(|| format!("could not read credential file {}", cred_file.display()))?;
+        match args.unlock {
+            UnlockKind::BitLocker => match cred_type {
+                Some(UnlockCredType::Password) => Credentials::BitLockerPassword(
+                    String::from_utf8_lossy(&cred_bytes).trim().to_string(),
+                ),
+                _ => Credentials::BitLockerBek(cred_bytes),
+            },
+            UnlockKind::Luks1 | UnlockKind::Luks2 => match cred_type {
+                Some(UnlockCredType::Password) => Credentials::LuksPassphrase(
+                    String::from_utf8_lossy(&cred_bytes).trim().to_string(),
+                ),
+                _ => Credentials::LuksKeyfile(cred_bytes),
+            },
+            UnlockKind::ApfsFv => {
+                Credentials::ApfsPassword(String::from_utf8_lossy(&cred_bytes).trim().to_string())
+            }
+            UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred_bytes),
+        }
+    } else {
+        anyhow::bail!("--unlock-cred or --unlock-cred-file is required");
+    };
+
+    let unlocked = unlock_volume(args.unlock.into(), src.as_ref(), &cred)
+        .with_context(|| format!("failed to unlock {:?} volume", args.unlock))?;
+
+    let result = serde_json::json!({
+        "source": args.source.to_string_lossy(),
+        "kind": unlocked.kind,
+        "method": unlocked.method,
+        "unlocked": true,
+    });
+
+    if json {
+        print_json(&result)?;
+    } else {
+        println!("unlocked {} volume", unlocked.kind);
+        println!("method: {}", unlocked.method);
+        println!("status: success (fail-closed: invalid credentials produce no plaintext)");
+    }
+    Ok(EXIT_OK)
+}
+
+/// Mount a recovery session as a read-only FUSE filesystem.
+///
+/// On non-Unix platforms, this returns a clear error.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cmd_mount(_args: MountArgs) -> anyhow::Result<u8> {
+    anyhow::bail!("FUSE mount is only supported on Linux and macOS (requires fuse/libfuse or macFUSE/osxfuse)");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cmd_mount(args: MountArgs) -> anyhow::Result<u8> {
+    use relift_core::fuse_mount::open_session;
+
+    let fs = open_session(&args.session, args.source.as_deref())?;
+
+    let mountpoint = args.mountpoint.clone();
+    let foreground = args.foreground;
+
+    // Mount the filesystem using fuser.
+    let fuser_fs = ReliftFuseFs::new(fs);
+    let mut session = fuser::Session::new(fuser_fs, &mountpoint, &[])?;
+    session.mount()?;
+
+    if foreground {
+        eprintln!(
+            "relift mount: mounted session at {} (foreground)",
+            mountpoint.display()
+        );
+        session.run()?;
+    } else {
+        eprintln!(
+            "relift mount: mounted session at {} (background). Unmount with fusermount -U {}",
+            mountpoint.display(),
+            mountpoint.display()
+        );
+        session.run()?;
+    }
+
+    Ok(EXIT_OK)
+}
+
+/// FUSE filesystem adapter wrapping our read-only session filesystem.
+///
+/// Uses inode-based lookups: root is inode 1, and every directory/file in the
+/// tree has a unique inode assigned by [`FuseFilesystem`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ReliftFuseFs {
+    fs: Arc<relift_core::fuse_mount::FuseFilesystem>,
+    /// Open file handles: fh -> inode.
+    open_files: std::collections::HashMap<u64, u64>,
+    next_fh: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ReliftFuseFs {
+    fn new(fs: Arc<relift_core::fuse_mount::FuseFilesystem>) -> Self {
+        Self {
+            fs,
+            open_files: std::collections::HashMap::new(),
+            next_fh: 1,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl fuser::Filesystem for ReliftFuseFs {
+    fn init(&mut self, _req: &fuser::Request<'_>, _cap: &fuser::Capacity, reply: fuser::ReplyInit) {
+        reply.init(&fuser::InitReply {
+            max_readahead: 1 << 20,
+            flags: fuser::InitFlags::DO_READDIRPLUS,
+            max_background: 0,
+            congestion_threshold: 0,
+            time_gran: 0,
+            max_write: 1 << 20,
+            max_pages: 0,
+            max_lock: 0,
+            max_read: 1 << 20,
+        });
+    }
+
+    fn statfs(&mut self, _req: &fuser::Request<'_>, _ino: u64, reply: fuser::ReplyStatfs) {
+        reply.statfs(&fuser::StatfsAttr {
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: self.fs.nodes.len() as u64,
+            ffree: 0,
+            bsize: 4096,
+            namelen: 255,
+            frsize: 4096,
+        });
+    }
+
+    fn lookup(
+        &mut self,
+        _req: &fuser::Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        reply: fuser::ReplyEntry,
+    ) {
+        let name = name.to_string_lossy();
+
+        let (ino, node) = match self.fs.nodes.get(&parent) {
+            Some(relift_core::fuse_mount::Node::Dir { children, .. }) => {
+                children.iter().find_map(|&child_inode| {
+                    self.fs.nodes.get(&child_inode).and_then(|child| {
+                        let child_name = match child {
+                            relift_core::fuse_mount::Node::Dir { name, .. }
+                            | relift_core::fuse_mount::Node::File { name, .. } => name.clone(),
+                        };
+                        if child_name == name {
+                            Some((child_inode, child))
+                        } else {
+                            None
+                        }
+                    })
+                })
+            }
+            _ => None,
+        };
+
+        match (ino, node) {
+            Some((ino, relift_core::fuse_mount::Node::File { size, .. })) => {
+                let attr = fuser::FileAttr {
+                    ino,
+                    generation: 0,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    flags: 0,
+                    size: *size,
+                    blocks: (*size + 511) / 512,
+                    atime: 0,
+                    mtime: 0,
+                    ctime: 0,
+                    crtime: 0,
+                    kind: fuser::FileType::RegularFile,
+                    perm: 0o444, // read-only
+                    nlink: 1,
+                };
+                reply.entry(&fuser::TTL_ATTR, &attr, 0);
+            }
+            Some((ino, relift_core::fuse_mount::Node::Dir { .. })) => {
+                let attr = fuser::FileAttr {
+                    ino,
+                    generation: 0,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    flags: 0,
+                    size: 0,
+                    blocks: 0,
+                    atime: 0,
+                    mtime: 0,
+                    ctime: 0,
+                    crtime: 0,
+                    kind: fuser::FileType::Directory,
+                    perm: 0o555,
+                    nlink: 2,
+                };
+                reply.entry(&fuser::TTL_ATTR, &attr, 0);
+            }
+            None => reply.error(2), // ENOENT
+        }
+    }
+
+    fn getattr(&mut self, _req: &fuser::Request<'_>, ino: u64, reply: fuser::ReplyAttr) {
+        match self.fs.nodes.get(&ino) {
+            Some(relift_core::fuse_mount::Node::File { size, .. }) => {
+                reply.attr(
+                    &fuser::TTL_ATTR,
+                    &fuser::FileAttr {
+                        ino,
+                        generation: 0,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                        flags: 0,
+                        size: *size,
+                        blocks: (*size + 511) / 512,
+                        atime: 0,
+                        mtime: 0,
+                        ctime: 0,
+                        crtime: 0,
+                        kind: fuser::FileType::RegularFile,
+                        perm: 0o444,
+                        nlink: 1,
+                    },
+                );
+            }
+            Some(relift_core::fuse_mount::Node::Dir { .. }) => {
+                reply.attr(
+                    &fuser::TTL_ATTR,
+                    &fuser::FileAttr {
+                        ino,
+                        generation: 0,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                        flags: 0,
+                        size: 0,
+                        blocks: 0,
+                        atime: 0,
+                        mtime: 0,
+                        ctime: 0,
+                        crtime: 0,
+                        kind: fuser::FileType::Directory,
+                        perm: 0o555,
+                        nlink: 2,
+                    },
+                );
+            }
+            None => reply.error(2), // ENOENT
+        }
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &fuser::Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        mut reply: fuser::ReplyDirectory,
+    ) {
+        reply.add(".", ino, fuser::FileType::Directory);
+        reply.add("..", 1, fuser::FileType::Directory);
+
+        let entries = self.fs.read_dir(ino);
+        let start = offset.max(0) as usize;
+        for (i, (name, child_ino)) in entries.into_iter().enumerate().skip(start) {
+            let kind = match self.fs.nodes.get(&child_ino) {
+                Some(relift_core::fuse_mount::Node::Dir { .. }) => fuser::FileType::Directory,
+                Some(relift_core::fuse_mount::Node::File { .. }) => fuser::FileType::RegularFile,
+                None => fuser::FileType::Unknown,
+            };
+            if !reply.add(&name, (i + 1) as i64, kind) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn open(&mut self, _req: &fuser::Request<'_>, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
+        if matches!(
+            self.fs.nodes.get(&ino),
+            Some(relift_core::fuse_mount::Node::File { .. })
+        ) {
+            let fh = self.next_fh;
+            self.next_fh += 1;
+            self.open_files.insert(fh, ino);
+            reply.opened(fh, 0);
+        } else {
+            reply.error(21); // EISDIR
+        }
+    }
+
+    fn read(
+        &mut self,
+        _req: &fuser::Request<'_>,
+        _ino: u64,
+        fh: u64,
+        offset: i64,
+        size: u32,
+        reply: fuser::ReplyData,
+    ) {
+        let ino = match self.open_files.get(&fh) {
+            Some(&ino) => ino,
+            None => {
+                reply.error(6); // ENXIO
+                return;
+            }
+        };
+
+        let node = match self.fs.nodes.get(&ino) {
+            Some(relift_core::fuse_mount::Node::File { .. }) => node,
+            _ => {
+                reply.error(6); // ENXIO
+                return;
+            }
+        };
+
+        let mut buf = vec![0u8; size as usize];
+        match self.fs.read_file(node, offset as u64, &mut buf) {
+            Ok(n) => {
+                reply.data(&buf[..n]);
+            }
+            Err(_) => reply.error(5), // EIO
+        }
+    }
+
+    fn release(
+        &mut self,
+        _req: &fuser::Request<'_>,
+        _ino: u64,
+        fh: u64,
+        _flags: i32,
+        reply: fuser::ReplyRelease,
+    ) {
+        self.open_files.remove(&fh);
+        reply.ok();
+    }
 }
 
 fn cmd_self_update(args: SelfUpdateArgs, json: bool) -> anyhow::Result<u8> {

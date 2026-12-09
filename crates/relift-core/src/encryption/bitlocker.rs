@@ -18,17 +18,17 @@ use aes::cipher::{Block, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128Dec, Aes128Enc, Aes256Dec};
 use sha2::{Digest, Sha256};
 
+use crate::encryption::{Credentials, EncryptionKind, UnlockedVolume, VolumeKey};
 use crate::error::{Error, Result};
 use crate::source::{ReadOnlySource, SourceIdentity};
-use crate::encryption::{Credentials, EncryptionKind, UnlockedVolume, VolumeKey};
 
 /// BitLocker volume metadata block signature.
 const FVE_MAGIC: &[u8; 8] = b"-FVE-FS-";
 
 /// BitLocker boot sector: FVE metadata block pointers at documented offsets.
-const FVE_BLOCK1_OFFSET: u64 = 0x4000;   // 16 KiB
-const FVE_BLOCK2_OFFSET: u64 = 0x4200;   // after block 1 header
-const FVE_BLOCK3_OFFSET: u64 = 0x8000;   // 32 KiB alternate
+const FVE_BLOCK1_OFFSET: u64 = 0x4000; // 16 KiB
+const FVE_BLOCK2_OFFSET: u64 = 0x4200; // after block 1 header
+const FVE_BLOCK3_OFFSET: u64 = 0x8000; // 32 KiB alternate
 
 /// AES block size in bytes.
 #[allow(dead_code)]
@@ -89,7 +89,9 @@ fn unwrap_fvek_recovery_key(
 
     // AES-256-CBC decrypt: each block = AES-ECB-decrypt(ciphertext_block) XOR previous_ciphertext_block
     if wrapped_fvek.len() < 32 || wrapped_fvek.len() % 16 != 0 {
-        return Err(Error::invalid("wrapped FVEK length must be a multiple of 16"));
+        return Err(Error::invalid(
+            "wrapped FVEK length must be a multiple of 16",
+        ));
     }
 
     let mut prev = *iv;
@@ -120,26 +122,21 @@ pub fn unlock_bitlocker(
     credentials: &Credentials,
 ) -> Result<UnlockedVolume> {
     match credentials {
-        Credentials::BitLockerRecoveryKey(k) => {
-            unlock_bitlocker_recovery_key(source, k)
-        }
-        Credentials::BitLockerPassword(p) => {
-            unlock_bitlocker_password(source, p)
-        }
-        Credentials::BitLockerBek(bek) => {
-            unlock_bitlocker_bek(source, bek)
-        }
+        Credentials::BitLockerRecoveryKey(k) => unlock_bitlocker_recovery_key(source, k),
+        Credentials::BitLockerPassword(p) => unlock_bitlocker_password(source, p),
+        Credentials::BitLockerBek(bek) => unlock_bitlocker_bek(source, bek),
         Credentials::RawKey(k) => {
             let hex = k.trim();
-            let bytes = hex_decode(hex)
-                .ok_or_else(|| Error::invalid("invalid FVEK hex"))?;
+            let bytes = hex_decode(hex).ok_or_else(|| Error::invalid("invalid FVEK hex"))?;
             if bytes.len() != 32 {
                 return Err(Error::invalid("FVEK must be 32 bytes for AES-128-XTS"));
             }
             return Ok(UnlockedVolume {
                 kind: EncryptionKind::BitLocker,
                 method: "raw-fvek".into(),
-                key: VolumeKey::BitLockerFvek { fvek: bytes.try_into().unwrap() },
+                key: VolumeKey::BitLockerFvek {
+                    fvek: bytes.try_into().unwrap(),
+                },
             });
         }
         _ => {
@@ -178,7 +175,9 @@ fn unlock_bitlocker_recovery_key(
     }
 
     if candidates.is_empty() {
-        return Err(Error::invalid("no BitLocker FVE metadata block found on volume"));
+        return Err(Error::invalid(
+            "no BitLocker FVE metadata block found on volume",
+        ));
     }
 
     // Try each candidate block, extract the recovery-key-protected FVEK.
@@ -233,7 +232,9 @@ fn unlock_bitlocker_password(
     }
 
     if candidates.is_empty() {
-        return Err(Error::invalid("no BitLocker FVE metadata block found on volume"));
+        return Err(Error::invalid(
+            "no BitLocker FVE metadata block found on volume",
+        ));
     }
 
     // Derive the password wrapping key: SHA-256 over the UTF-8 password bytes.
@@ -265,12 +266,11 @@ fn unlock_bitlocker_password(
 }
 
 /// Unlock BitLocker using a .BEK startup key file (raw 32-byte key material).
-fn unlock_bitlocker_bek(
-    source: &dyn ReadOnlySource,
-    bek_bytes: &[u8],
-) -> Result<UnlockedVolume> {
+fn unlock_bitlocker_bek(source: &dyn ReadOnlySource, bek_bytes: &[u8]) -> Result<UnlockedVolume> {
     if bek_bytes.len() != 32 {
-        return Err(Error::invalid("BitLocker .BEK file must contain exactly 32 bytes"));
+        return Err(Error::invalid(
+            "BitLocker .BEK file must contain exactly 32 bytes",
+        ));
     }
 
     // Read FVE metadata block candidates from documented offsets.
@@ -295,7 +295,9 @@ fn unlock_bitlocker_bek(
     }
 
     if candidates.is_empty() {
-        return Err(Error::invalid("no BitLocker FVE metadata block found on volume"));
+        return Err(Error::invalid(
+            "no BitLocker FVE metadata block found on volume",
+        ));
     }
 
     let mut last_error: Option<Error> = None;
@@ -351,9 +353,9 @@ fn extract_fvek_from_bek(block: &[u8], bek: &[u8]) -> Result<[u8; 32]> {
     if block.len() < 64 {
         return Err(Error::invalid("FVE block too small"));
     }
-    let bek_arr: &[u8; 32] = bek.try_into().map_err(|_| {
-        Error::invalid("BitLocker .BEK key must be exactly 32 bytes")
-    })?;
+    let bek_arr: &[u8; 32] = bek
+        .try_into()
+        .map_err(|_| Error::invalid("BitLocker .BEK key must be exactly 32 bytes"))?;
 
     for i in 0..block.len().saturating_sub(48) {
         let mut iv = [0u8; 16];
@@ -481,13 +483,20 @@ impl BitLockerDecryptor {
     }
 
     /// Decrypt one sector (512 bytes typically) of ciphertext using AES-XTS.
-    pub fn decrypt_sector(&self, sector_index: u64, ciphertext: &[u8], out: &mut [u8]) -> Result<()> {
+    pub fn decrypt_sector(
+        &self,
+        sector_index: u64,
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<()> {
         if ciphertext.len() != out.len() {
             return Err(Error::invalid("ciphertext and output lengths must match"));
         }
         let sector_size = self.sector_size as usize;
         if ciphertext.len() != sector_size {
-            return Err(Error::invalid(format!("expected {sector_size} byte sector")));
+            return Err(Error::invalid(format!(
+                "expected {sector_size} byte sector"
+            )));
         }
 
         // XTS tweak: E(key2, sector_index) as 16 bytes
@@ -561,7 +570,8 @@ impl ReadOnlySource for BitLockerDecryptedSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let sector_size = self.sector_size;
         let sector_start = offset / sector_size * sector_size;
-        let sector_end = ((offset + buf.len() as u64 + sector_size - 1) / sector_size) * sector_size;
+        let sector_end =
+            ((offset + buf.len() as u64 + sector_size - 1) / sector_size) * sector_size;
         let num_sectors = ((sector_end - sector_start) / sector_size) as usize;
 
         let total_bytes = num_sectors * sector_size as usize;
@@ -617,7 +627,9 @@ mod tests {
         let source = BufferSource::new(vec![0u8; 4096]);
         let result = unlock_bitlocker(
             &source,
-            &Credentials::BitLockerRecoveryKey("123456789012345678901234567890123456789012345678".into()),
+            &Credentials::BitLockerRecoveryKey(
+                "123456789012345678901234567890123456789012345678".into(),
+            ),
         );
         assert!(result.is_err());
     }

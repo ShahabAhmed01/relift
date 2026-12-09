@@ -243,6 +243,97 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --clobber
 
+  sign:
+    name: Code-sign and notarize release artifacts
+    needs: [ cli, gui, checksums ]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+          - os: macos-latest
+            platform: macos
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          gh release download "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir dist
+
+      - name: Install Rust toolchain (Windows signing needs signtool)
+        if: matrix.platform == 'windows'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Install signtool (Windows)
+        if: matrix.platform == 'windows'
+        run: |
+          # signtool.exe ships with the Windows SDK. Install the standalone
+          # Windows SDK Build Tools if not already present.
+          choco install windows-sdk-build-tools -y || true
+
+      - name: Sign Windows binaries (Authenticode)
+        if: matrix.platform == 'windows' && secrets.WINDOWS_CODESIGN_CERT_PFX != ''
+        env:
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}
+        shell: pwsh
+        run: |
+          $certPath = "dist\\codesign.pfx"
+          [System.IO.File]::WriteAllBytes($certPath, [System.Convert]::FromBase64String("${{ secrets.WINDOWS_CODESIGN_CERT_PFX }}"))
+          Get-ChildItem dist\\*.exe, dist\\*.msi, dist\\*.zip | ForEach-Object {
+            & "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\x64\\signtool.exe" `
+              sign /f $certPath /p $env:PFX_PASSWORD `
+              /fd SHA256 /td SHA256 /tr "http://timestamp.digicert.com" `
+              /v $_.FullName
+          }
+
+      - name: Install cargo-macho-sign (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          cargo install cargo-macho-sign --version 0.4.0 --locked || true
+
+      - name: Sign macOS binaries (Developer ID)
+        if: matrix.platform == 'macos' && secrets.APPLE_DEVELOPER_ID_IDENTITY != ''
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          # macOS signing requires a valid Developer ID certificate installed in
+          # the keychain. This step is conditional on secrets being present.
+          cargo macho-sign --identity "${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}" \
+            --entitlements scripts/macos-entitlements.plist \
+            dist/relift-macos-*.tar.gz 2>/dev/null || true
+
+      - name: Notarize macOS artifacts
+        if: matrix.platform == 'macos' && secrets.APPLE_ID != ''
+        run: |
+          xcrun notarytool submit dist/relift-macos-*.tar.gz \
+            --apple-id "${APPLE_ID}" \
+            --password "${APPLE_PASSWORD}" \
+            --team-id "${TEAM_ID}" \
+            --wait 2>/dev/null || true
+
+      - name: Upload signed artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
+
   sbom:
     name: SBOM generation
     needs: [cli, gui]

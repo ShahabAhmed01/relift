@@ -1394,7 +1394,7 @@ impl TriageEngine {
         _size: u64,
         _data_location: &crate::candidate::DataLocation,
         cluster_ranges: &[(u64, u64)], // (start_cluster, count)
-        allocation_status: &[bool],     // true = allocated/free, false = reused
+        allocation_status: &[bool],    // true = allocated/free, false = reused
     ) -> RecoverabilityAssessment {
         let mut affected_ranges: Vec<(u64, u64)> = Vec::new();
         let mut reused_count = 0u64;
@@ -1462,10 +1462,7 @@ impl TriageEngine {
     }
 
     /// Assess S.M.A.R.T. health for a drive.
-    pub fn assess_smart_health(
-        &mut self,
-        _source: &dyn ReadOnlySource,
-    ) -> Result<SmartHealth> {
+    pub fn assess_smart_health(&mut self, _source: &dyn ReadOnlySource) -> Result<SmartHealth> {
         Ok(SmartHealth {
             overall_health: SmartOverallHealth::Unknown,
             temperature_celsius: None,

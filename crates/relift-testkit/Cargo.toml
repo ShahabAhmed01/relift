@@ -11,5 +11,9 @@ description = "Deterministic filesystem image builders and fixture helpers for R
 [dependencies]
 sha2.workspace = true
 
+[dev-dependencies]
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+
 [lints]
 workspace = true

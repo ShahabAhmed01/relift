@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::candidate::{Candidate, Confidence, DataLocation, RecoveryMethod, Segment};
 use crate::carve::{scan_volume, CarveOptions, CarveSummary, CustomCarver};
 use crate::error::{Error, Result};
-use crate::fs::{probe, scan_metadata, FsScanOptions, FsSummary, VolumeRef};
+use crate::fragmented_carve::FragmentedCarver;
+use crate::fs::{probe, scan_metadata, CandidateSink, FsInfo, FsScanOptions, FsSummary, VolumeRef};
 use crate::partitions::{read_partition_table, PartitionTable, Volume};
 use crate::session::{
-    load_header, now_iso, FilesystemReport, ManualVolume, Session, SessionHeader, SessionOptions,
-    SessionStatus,
+    load_candidates, load_header, now_iso, FilesystemReport, ManualVolume, Session, SessionHeader,
+    SessionOptions, SessionStatus,
 };
 use crate::source::{ensure_raw_device_identified, ensure_same_source, ReadOnlySource};
 
@@ -38,6 +40,10 @@ pub struct ScanRequest {
     pub unallocated: bool,
     /// Skip carved candidates whose content SHA-256 was already emitted.
     pub dedup: bool,
+    /// Also run fragmented carving (IntelliRAW-style fragment stitching) for
+    /// JPEG and MP4 after signature carving. Opt-in; searches unallocated
+    /// space for continuation fragments and stitches them into partial files.
+    pub fragmented: bool,
     /// Worker threads used for the signature scan; `0` and `1` are sequential.
     pub jobs: usize,
     /// Container nesting levels descended during carving; `0` disables.
@@ -64,6 +70,7 @@ impl ScanRequest {
             resume: false,
             unallocated: false,
             dedup: false,
+            fragmented: false,
             jobs: 1,
             recursive_depth: 0,
             embed_max_bytes: crate::session::default_embed_max_bytes(),
@@ -118,6 +125,7 @@ fn create_scan(
         embed_max_bytes: request.embed_max_bytes,
         unallocated: request.unallocated,
         journal: request.journal,
+        fragmented: request.fragmented,
         custom_carvers: request.custom_carvers.clone(),
     };
     let identity = src.identity();
@@ -194,6 +202,7 @@ fn resume_scan(
         recursive_depth: stored.recursive_depth,
         embed_max_bytes: stored.embed_max_bytes,
         journal: stored.journal,
+        fragmented: stored.fragmented,
     };
     finish_scan(src, &effective, &mut session, progress)
 }
@@ -395,6 +404,18 @@ fn scan_inner(
                 report.carving = Some(carving);
             }
         }
+
+        if request.fragmented && !request.is_cancelled() {
+            if let Err(e) =
+                run_fragmented_carving(src, &vol_ref, volume, info.as_ref(), session, request)
+            {
+                push_warning(
+                    &mut session.header_mut().warnings,
+                    &format!("fragmented carving skipped: {e}"),
+                );
+            }
+        }
+
         if request.is_cancelled() {
             // The volume is incomplete: do not publish its report and do not
             // advance the checkpoint. Its candidates remain in the file for a
@@ -539,6 +560,142 @@ fn resolve_volumes(
         volumes = selected;
     }
     Ok((table, volumes))
+}
+
+/// Run IntelliRAW-style fragmented carving for one volume.
+///
+/// Collects the JPEG/MP4 headers carved during signature carving, derives the
+/// unallocated (free) byte ranges from the filesystem allocation bitmap, and
+/// stitches continuation fragments into partial candidates. New candidates are
+/// emitted directly into the session.
+fn run_fragmented_carving(
+    src: &dyn ReadOnlySource,
+    vol_ref: &VolumeRef,
+    volume: &Volume,
+    info: Option<&FsInfo>,
+    session: &mut Session,
+    request: &ScanRequest,
+) -> Result<()> {
+    // Flush so candidates carved this volume are durable before we read them
+    // back as fragment seeds.
+    session.flush()?;
+    let candidates = load_candidates(&request.session_dir)?;
+
+    let vol_start = volume.offset;
+    let vol_end = volume.offset.saturating_add(volume.length);
+
+    // Collect carved JPEG/MP4 headers within this volume as fragment seeds.
+    let mut headers: Vec<(u64, String)> = Vec::new();
+    for cand in &candidates {
+        if cand.method != RecoveryMethod::Carved {
+            continue;
+        }
+        if cand.format != "jpeg" && cand.format != "mp4" {
+            continue;
+        }
+        let offset = match &cand.data {
+            DataLocation::Raw { offset, .. } => *offset,
+            _ => continue,
+        };
+        if offset < vol_start || offset >= vol_end {
+            continue;
+        }
+        headers.push((offset, cand.format.clone()));
+    }
+    headers.sort_unstable();
+    headers.dedup();
+
+    if headers.is_empty() {
+        return Ok(());
+    }
+
+    // Derive unallocated search ranges from the allocation bitmap where the
+    // filesystem supports it; otherwise search the whole volume range.
+    let unallocated_ranges: Vec<(u64, u64)> = match info {
+        Some(info) => match crate::fs::allocation_bitmap(src, vol_ref, info.kind)? {
+            Some((bitmap, block_size, block_offset)) => {
+                bitmap_free_ranges(&bitmap, block_size, block_offset, vol_start, vol_end)
+            }
+            None => vec![(vol_start, vol_end)],
+        },
+        None => vec![(vol_start, vol_end)],
+    };
+
+    let carver = FragmentedCarver::new();
+    let results = carver.carve_fragmented(src, &headers, &unallocated_ranges)?;
+
+    let mut emitted = 0u64;
+    let budget = remaining_candidates(request, session) as u64;
+    for result in &results {
+        if emitted >= budget {
+            break;
+        }
+        let mut segments: Vec<Segment> = Vec::new();
+        for f in &result.fragments {
+            segments.push(Segment::Data {
+                offset: vol_start + f.offset,
+                length: f.length,
+            });
+        }
+        let confidence = Confidence::new(
+            result.confidence,
+            if result.complete { 80 } else { 50 },
+            vec![result.reason.clone()],
+        );
+        let mut candidate = Candidate::new(
+            format!("fragmented_{}_{}", result.format, vol_start),
+            result.total_size,
+            result.format.clone(),
+            DataLocation::Segments { segments },
+            RecoveryMethod::Carved,
+            confidence,
+            "carved",
+        );
+        candidate.complete = result.complete;
+        session.emit(candidate)?;
+        emitted += 1;
+    }
+    Ok(())
+}
+
+/// Convert an allocation bitmap into a list of free (unallocated) byte ranges
+/// clipped to `[volume_start, volume_end)`. Each bitmap byte covers
+/// `block_size` bytes starting at `block_offset`; a zero byte means free.
+fn bitmap_free_ranges(
+    bitmap: &[u8],
+    block_size: u64,
+    block_offset: u64,
+    volume_start: u64,
+    volume_end: u64,
+) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut in_free = false;
+    let mut free_start = 0u64;
+    for (i, byte) in bitmap.iter().enumerate() {
+        let block_start = block_offset.saturating_add(i as u64 * block_size);
+        let block_end = block_start.saturating_add(block_size);
+        if block_start >= volume_end {
+            break;
+        }
+        let is_free = *byte == 0;
+        if is_free && !in_free {
+            in_free = true;
+            free_start = block_start.max(volume_start);
+        } else if !is_free && in_free {
+            in_free = false;
+            let range_end = block_end.min(volume_end);
+            if range_end > free_start {
+                ranges.push((free_start, range_end));
+            }
+        }
+    }
+    if in_free {
+        let range_end = volume_end;
+        if range_end > free_start {
+            ranges.push((free_start, range_end));
+        }
+    }
+    ranges
 }
 
 #[cfg(test)]

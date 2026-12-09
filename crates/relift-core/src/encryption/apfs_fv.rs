@@ -15,9 +15,9 @@ use aes::cipher::{Block, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128Dec, Aes128Enc};
 use sha2::{Digest, Sha512};
 
+use crate::encryption::{Credentials, EncryptionKind, UnlockedVolume, VolumeKey};
 use crate::error::{Error, Result};
 use crate::source::{ReadOnlySource, SourceIdentity};
-use crate::encryption::{Credentials, EncryptionKind, UnlockedVolume, VolumeKey};
 
 /// APFS container superblock magic ("NXSB").
 const APFS_CONTAINER_MAGIC: &[u8; 4] = b"NXSB";
@@ -82,13 +82,20 @@ impl ApfsFileVaultDecryptor {
         }
     }
 
-    pub fn decrypt_sector(&self, sector_index: u64, ciphertext: &[u8], out: &mut [u8]) -> Result<()> {
+    pub fn decrypt_sector(
+        &self,
+        sector_index: u64,
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<()> {
         if ciphertext.len() != out.len() {
             return Err(Error::invalid("ciphertext and output lengths must match"));
         }
         let sector_size = self.sector_size as usize;
         if ciphertext.len() != sector_size {
-            return Err(Error::invalid(format!("expected {sector_size} byte sector")));
+            return Err(Error::invalid(format!(
+                "expected {sector_size} byte sector"
+            )));
         }
 
         // XTS tweak: E(tweak_key2, sector_index) as 16 bytes
@@ -154,11 +161,7 @@ pub struct ApfsFileVaultDecryptedSource {
 }
 
 impl ApfsFileVaultDecryptedSource {
-    pub fn new(
-        inner: Arc<dyn ReadOnlySource>,
-        vek: [u8; 32],
-        tweak_key: [u8; 32],
-    ) -> Self {
+    pub fn new(inner: Arc<dyn ReadOnlySource>, vek: [u8; 32], tweak_key: [u8; 32]) -> Self {
         let identity = inner.identity();
         Self {
             inner,
@@ -181,7 +184,8 @@ impl ReadOnlySource for ApfsFileVaultDecryptedSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let sector_size = self.sector_size;
         let sector_start = offset / sector_size * sector_size;
-        let sector_end = ((offset + buf.len() as u64 + sector_size - 1) / sector_size) * sector_size;
+        let sector_end =
+            ((offset + buf.len() as u64 + sector_size - 1) / sector_size) * sector_size;
         let num_sectors = ((sector_end - sector_start) / sector_size) as usize;
 
         let total_bytes = num_sectors * sector_size as usize;
@@ -215,7 +219,12 @@ impl ReadOnlySource for ApfsFileVaultDecryptedSource {
 ///
 /// APFS uses PBKDF2-HMAC-SHA512 with a per-volume salt and iteration count
 /// stored in the APFS crypto object. The derived key unwraps the VEK.
-fn apfs_pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) -> Result<()> {
+fn apfs_pbkdf2_hmac_sha512(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    out: &mut [u8],
+) -> Result<()> {
     const HASH_SIZE: usize = 64; // SHA-512 output size
     let num_blocks = (out.len() + HASH_SIZE - 1) / HASH_SIZE;
 
@@ -342,10 +351,12 @@ pub fn unlock_apfs_filevault(
         Credentials::RawKey(k) => {
             // Raw key: hex-encoded 64-byte (VEK || tweak_key)
             let hex = k.trim();
-            let bytes = hex_decode(hex)
-                .ok_or_else(|| Error::invalid("invalid APFS raw key hex"))?;
+            let bytes =
+                hex_decode(hex).ok_or_else(|| Error::invalid("invalid APFS raw key hex"))?;
             if bytes.len() != 64 {
-                return Err(Error::invalid("APFS raw key must be 64 bytes (VEK || tweak_key)"));
+                return Err(Error::invalid(
+                    "APFS raw key must be 64 bytes (VEK || tweak_key)",
+                ));
             }
             let mut vek = [0u8; 32];
             let mut tweak_key = [0u8; 32];
@@ -354,7 +365,10 @@ pub fn unlock_apfs_filevault(
             return Ok(UnlockedVolume {
                 kind: EncryptionKind::ApfsFileVault,
                 method: "raw-key".into(),
-                key: VolumeKey::ApfsXts { key: vek, tweak_key },
+                key: VolumeKey::ApfsXts {
+                    key: vek,
+                    tweak_key,
+                },
             });
         }
         _ => {
@@ -428,7 +442,12 @@ pub fn unlock_apfs_filevault(
 
     // Derive the wrapping key from the password using PBKDF2-HMAC-SHA512
     let mut wrapping_key_material = [0u8; 64];
-    apfs_pbkdf2_hmac_sha512(password.as_bytes(), salt, key_iterations, &mut wrapping_key_material)?;
+    apfs_pbkdf2_hmac_sha512(
+        password.as_bytes(),
+        salt,
+        key_iterations,
+        &mut wrapping_key_material,
+    )?;
     let mut wrapping_key = [0u8; 16];
     wrapping_key.copy_from_slice(&wrapping_key_material[0..16]);
 
@@ -448,7 +467,10 @@ pub fn unlock_apfs_filevault(
     Ok(UnlockedVolume {
         kind: EncryptionKind::ApfsFileVault,
         method: "password-pbkdf2-sha512".into(),
-        key: VolumeKey::ApfsXts { key: vek, tweak_key },
+        key: VolumeKey::ApfsXts {
+            key: vek,
+            tweak_key,
+        },
     })
 }
 
@@ -524,7 +546,9 @@ mod tests {
         // Encrypt manually (XTS is symmetric: same structure for encrypt/decrypt
         // with AES-ECB swap). We test that decrypt produces deterministic output.
         let mut decrypted = [0x00u8; 512];
-        decryptor.decrypt_sector(0, &ciphertext, &mut decrypted).unwrap();
+        decryptor
+            .decrypt_sector(0, &ciphertext, &mut decrypted)
+            .unwrap();
         assert_eq!(decrypted.len(), 512);
     }
 

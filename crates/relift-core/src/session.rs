@@ -83,6 +83,9 @@ pub struct SessionOptions {
     /// Whether ext3/ext4 journal recovery was enabled.
     #[serde(default = "default_journal_enabled")]
     pub journal: bool,
+    /// Whether fragmented carving (IntelliRAW-style fragment stitching) ran.
+    #[serde(default)]
+    pub fragmented: bool,
     /// Custom carver definitions required to reproduce the scan on resume.
     #[serde(default)]
     pub custom_carvers: Option<Vec<crate::carve::CustomCarver>>,
@@ -112,6 +115,7 @@ impl Default for SessionOptions {
             embed_max_bytes: default_embed_max_bytes(),
             unallocated: false,
             journal: true,
+            fragmented: false,
             custom_carvers: None,
         }
     }

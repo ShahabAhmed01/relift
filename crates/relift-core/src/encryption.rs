@@ -14,8 +14,10 @@ mod luks;
 mod veracrypt;
 
 pub use apfs_fv::{unlock_apfs_filevault, ApfsFileVaultDecryptedSource};
-pub use bitlocker::{BitLockerDecryptedSource, BitLockerDecryptor, BitLockerKeyMaterial, unlock_bitlocker};
-pub use luks::{LuksDecryptedSource, unlock_luks};
+pub use bitlocker::{
+    unlock_bitlocker, BitLockerDecryptedSource, BitLockerDecryptor, BitLockerKeyMaterial,
+};
+pub use luks::{unlock_luks, LuksDecryptedSource};
 pub use veracrypt::{unlock_veracrypt, VeracryptDecryptedSource};
 
 /// Kinds of encrypted volumes Relift can detect.
@@ -111,18 +113,10 @@ impl DecryptedSource {
                         arr.copy_from_slice(data_key);
                         arr
                     }
-                    _ => {
-                        return Err(Error::invalid(
-                            "LUKS unlock requires a LuksXts volume key",
-                        ))
-                    }
+                    _ => return Err(Error::invalid("LUKS unlock requires a LuksXts volume key")),
                 };
                 Ok(Self {
-                    inner: Box::new(LuksDecryptedSource::new(
-                        inner.into(),
-                        data_key,
-                        512,
-                    )),
+                    inner: Box::new(LuksDecryptedSource::new(inner.into(), data_key, 512)),
                 })
             }
             EncryptionKind::ApfsFileVault => {
@@ -152,10 +146,7 @@ impl DecryptedSource {
                     }
                 };
                 Ok(Self {
-                    inner: Box::new(VeracryptDecryptedSource::new(
-                        inner.into(),
-                        key,
-                    )),
+                    inner: Box::new(VeracryptDecryptedSource::new(inner.into(), key)),
                 })
             }
         }
@@ -189,9 +180,7 @@ pub fn unlock(
 ) -> Result<UnlockedVolume> {
     match kind {
         EncryptionKind::BitLocker => unlock_bitlocker(source, credentials),
-        EncryptionKind::Luks1 | EncryptionKind::Luks2 => {
-            unlock_luks(source, kind, credentials)
-        }
+        EncryptionKind::Luks1 | EncryptionKind::Luks2 => unlock_luks(source, kind, credentials),
         EncryptionKind::ApfsFileVault => unlock_apfs_filevault(source, credentials),
         EncryptionKind::Veracrypt => unlock_veracrypt(source, credentials),
     }
@@ -220,7 +209,8 @@ pub fn detect(source: &dyn ReadOnlySource, volume_offset: u64) -> Option<(Encryp
         }
     }
     // VeraCrypt / TrueCrypt volume header magic at offset 0 or 512
-    if head.len() >= 4 && (head.get(0..4) == Some(VERA_MAGIC) || head.get(0..4) == Some(TRUE_MAGIC)) {
+    if head.len() >= 4 && (head.get(0..4) == Some(VERA_MAGIC) || head.get(0..4) == Some(TRUE_MAGIC))
+    {
         return Some((
             EncryptionKind::Veracrypt,
             "VeraCrypt/TrueCrypt-encrypted volume".into(),
@@ -368,5 +358,153 @@ mod tests {
             },
         };
         assert!(DecryptedSource::new(Box::new(source.clone()), &unlocked).is_ok());
+    }
+
+    /// End-to-end: unlock BitLocker with a raw FVEK, wrap in DecryptedSource,
+    /// and verify read_at returns decrypted (XTS-transformed) bytes.
+    #[test]
+    fn bitlocker_decrypted_source_reads_decrypted_bytes() {
+        let inner = BufferSource::new(vec![0u8; 4096]);
+        let fvek = [0x42u8; 32];
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::BitLocker,
+            method: "raw-fvek".into(),
+            key: VolumeKey::BitLockerFvek { fvek },
+        };
+        let decrypted = DecryptedSource::new(Box::new(inner), &unlocked).unwrap();
+        let mut buf = [0u8; 512];
+        let n = decrypted.read_at(0, &mut buf).unwrap();
+        assert_eq!(n, 512);
+        // XTS-decrypting zeros produces deterministic non-trivial output
+        assert!(
+            buf.iter().any(|&b| b != 0),
+            "XTS decryption should transform zeros"
+        );
+    }
+
+    /// End-to-end: decrypting the same sector twice yields identical output.
+    #[test]
+    fn bitlocker_decrypted_source_is_deterministic() {
+        let inner = BufferSource::new(vec![0u8; 4096]);
+        let fvek = [0x42u8; 32];
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::BitLocker,
+            method: "raw-fvek".into(),
+            key: VolumeKey::BitLockerFvek { fvek },
+        };
+        let decrypted = DecryptedSource::new(Box::new(inner), &unlocked).unwrap();
+        let mut buf1 = [0u8; 512];
+        let mut buf2 = [0u8; 512];
+        decrypted.read_at(0, &mut buf1).unwrap();
+        decrypted.read_at(0, &mut buf2).unwrap();
+        assert_eq!(buf1, buf2);
+    }
+
+    /// End-to-end: unlock LUKS1 with a raw key, wrap in DecryptedSource, read.
+    #[test]
+    fn luks_decrypted_source_reads_decrypted_bytes() {
+        let inner = BufferSource::new(vec![0u8; 4096]);
+        let master_key = [0x24u8; 64];
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::Luks1,
+            method: "raw-key".into(),
+            key: VolumeKey::LuksXts {
+                data_key: master_key.to_vec(),
+            },
+        };
+        let decrypted = DecryptedSource::new(Box::new(inner), &unlocked).unwrap();
+        let mut buf = [0u8; 512];
+        let n = decrypted.read_at(0, &mut buf).unwrap();
+        assert_eq!(n, 512);
+        assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    /// End-to-end: unlock VeraCrypt with a raw key, wrap in DecryptedSource, read.
+    #[test]
+    fn veracrypt_decrypted_source_reads_decrypted_bytes() {
+        let inner = BufferSource::new(vec![0u8; 4096]);
+        let master_key = [0x24u8; 64];
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::Veracrypt,
+            method: "raw-key".into(),
+            key: VolumeKey::VeracryptXts { master_key },
+        };
+        let decrypted = DecryptedSource::new(Box::new(inner), &unlocked).unwrap();
+        let mut buf = [0u8; 512];
+        let n = decrypted.read_at(0, &mut buf).unwrap();
+        assert_eq!(n, 512);
+        assert!(buf.iter().any(|&b| b != 0));
+    }
+
+    /// Encryption detection returns the correct kind for each magic.
+    #[test]
+    fn detect_bitlocker_magic() {
+        let mut head = vec![0u8; 64];
+        head[3..11].copy_from_slice(b"-FVE-FS-");
+        let source = BufferSource::new(head);
+        let result = detect(&source, 0).unwrap();
+        assert_eq!(result.0, EncryptionKind::BitLocker);
+    }
+
+    #[test]
+    fn detect_luks1_magic() {
+        let mut head = vec![0u8; 64];
+        head[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        head[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let source = BufferSource::new(head);
+        let result = detect(&source, 0).unwrap();
+        assert_eq!(result.0, EncryptionKind::Luks1);
+    }
+
+    #[test]
+    fn detect_luks2_magic() {
+        let mut head = vec![0u8; 64];
+        head[0..6].copy_from_slice(b"LUKS\xba\xbe");
+        head[6..8].copy_from_slice(&2u16.to_be_bytes());
+        let source = BufferSource::new(head);
+        let result = detect(&source, 0).unwrap();
+        assert_eq!(result.0, EncryptionKind::Luks2);
+    }
+
+    #[test]
+    fn detect_veracrypt_magic() {
+        let mut head = vec![0u8; 64];
+        head[0..4].copy_from_slice(b"VERA");
+        let source = BufferSource::new(head);
+        let result = detect(&source, 0).unwrap();
+        assert_eq!(result.0, EncryptionKind::Veracrypt);
+    }
+
+    #[test]
+    fn detect_apfs_magic_is_not_encryption() {
+        let mut head = vec![0u8; 64];
+        head[0..4].copy_from_slice(b"APSB");
+        let source = BufferSource::new(head);
+        assert!(detect(&source, 0).is_none());
+    }
+
+    /// Invalid credentials fail closed: no plaintext is produced.
+    #[test]
+    fn bitlocker_wrong_recovery_key_fails_closed() {
+        let source = BufferSource::new(vec![0u8; 4096]);
+        let result = unlock(
+            EncryptionKind::BitLocker,
+            &source,
+            &Credentials::BitLockerRecoveryKey(
+                "000000000000000000000000000000000000000000000000".into(),
+            ),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn luks_wrong_passphrase_fails_closed() {
+        let source = BufferSource::new(vec![0u8; 4096]);
+        let result = unlock(
+            EncryptionKind::Luks2,
+            &source,
+            &Credentials::LuksPassphrase("wrong".into()),
+        );
+        assert!(result.is_err());
     }
 }

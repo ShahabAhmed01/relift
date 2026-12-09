@@ -22,9 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::candidate::{
-    Confidence, ConfidenceLabel, DataLocation, RecoveryMethod, Segment,
-};
+use crate::candidate::{Confidence, ConfidenceLabel, DataLocation, RecoveryMethod, Segment};
 use crate::error::Result;
 use crate::fs::{CandidateSink, VolumeRef};
 use crate::source::ReadOnlySource;
@@ -122,7 +120,12 @@ impl FragmentedFormat for JpegFormat {
         Ok(None)
     }
 
-    fn find_end(&self, source: &dyn ReadOnlySource, start: u64, max_len: u64) -> Result<Option<u64>> {
+    fn find_end(
+        &self,
+        source: &dyn ReadOnlySource,
+        start: u64,
+        max_len: u64,
+    ) -> Result<Option<u64>> {
         let mut pos = start + 2; // Skip SOI
         let end = (start + max_len).min(source.len());
 
@@ -263,7 +266,12 @@ impl FragmentedFormat for Mp4Format {
         Ok(None)
     }
 
-    fn find_end(&self, source: &dyn ReadOnlySource, start: u64, max_len: u64) -> Result<Option<u64>> {
+    fn find_end(
+        &self,
+        source: &dyn ReadOnlySource,
+        start: u64,
+        max_len: u64,
+    ) -> Result<Option<u64>> {
         let mut pos = start;
         let end = (start + max_len).min(source.len());
 
@@ -407,13 +415,13 @@ impl FragmentedCarver {
                                 sequence += 1;
                                 fragments.push(f);
                             }
-                            last_offset = fragments.last().unwrap().offset
-                                + fragments.last().unwrap().length;
+                            last_offset =
+                                fragments.last().unwrap().offset + fragments.last().unwrap().length;
 
                             if format.name() == "jpeg" {
                                 let frag = &fragments[fragments.len() - 1];
-                                let end_marker =
-                                    source.read_vec(frag.offset + frag.length.saturating_sub(2), 2)?;
+                                let end_marker = source
+                                    .read_vec(frag.offset + frag.length.saturating_sub(2), 2)?;
                                 if end_marker.len() >= 2
                                     && end_marker[0] == 0xFF
                                     && end_marker[1] == 0xD9

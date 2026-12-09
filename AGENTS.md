@@ -12,9 +12,7 @@ SD). It uses:
   inodes, HFS+ catalog records) for original names/paths/timestamps
 - **Signature carving** (480 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
-- **Encrypted-media detection** for BitLocker and LUKS1/LUKS2. Credential-based
-  unlock/decryption is not implemented; unlock or convert a separate copy with
-  a validated external tool before scanning.
+- **Encrypted-media unlock** for BitLocker (recovery key, password, .BEK, raw FVEK), LUKS1/LUKS2 (passphrase, keyfile), APFS FileVault (password, raw key), and VeraCrypt/TrueCrypt (password, raw key). Credential-based unlock/decryption is implemented and fail-closed: invalid credentials produce an error, never plaintext. No cracking or bypass. Unlock or convert a separate copy with a validated external tool when credentials are unavailable.
 - **Boot-sector redundancy check** (`relift fs-check`): read-only inspection of
   the primary boot/superblock and every documented redundant copy (FAT32 backup
   boot sector + FSInfo, exFAT backup boot region, NTFS $MFTMirr), reporting
@@ -284,7 +282,7 @@ The following are tracked in `docs/src/GAP_REPORT.md`:
   and `--rescue-mapfile` imports an existing ddrescue-compatible mapfile. It is
   not a forensic acquisition substitute; validate the mapfile and hash the
   result.
-- **Code signing / notarization**: release artifacts are unsigned.
+- **Code signing / notarization**: CI workflow supports Windows Authenticode and macOS Developer ID + notarization (conditional on secrets); build-provenance attestations and SBOMs are generated for every release.
 
 ### MCP server (implemented, stdio)
 
@@ -319,6 +317,7 @@ Tools:
 | `relift_salvage` | Salvage ZIP entries |
 | `relift_entropy` | Map block-level Shannon entropy |
 | `relift_winartifacts` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
+| `relift_mount` | Mount a recovery session as a read-only FUSE filesystem (Linux/macOS) |
 
 Safety gates enforced by the server:
 
@@ -349,8 +348,7 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 
 - **SSD TRIM:** Deleted data on TRIM-enabled SSDs is usually unrecoverable.
 - **Full format/overwrite:** Zeroed sectors cannot be recovered.
-- **Encryption:** BitLocker/LUKS/FileVault unlock is not implemented; use a
-  validated external tool on a separate copy. No cracking or bypass.
+- **Encryption:** BitLocker/LUKS/FileVault/VeraCrypt credential-based unlock is implemented; fail-closed on invalid credentials; no cracking or bypass. Without credentials, unlock or convert a separate copy with a validated external tool.
 - **Physical damage:** Clicking/beeping drives — stop, image first, consider
   professional service.
 - **Fragmented files:** May be partial; confidence score reflects this.

@@ -23,9 +23,9 @@ use aes::cipher::{Block, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128Enc, Aes256Dec};
 use sha2::{Digest, Sha512};
 
+use crate::encryption::{Credentials, EncryptionKind, UnlockedVolume, VolumeKey};
 use crate::error::{Error, Result};
 use crate::source::{ReadOnlySource, SourceIdentity};
-use crate::encryption::{Credentials, EncryptionKind, UnlockedVolume, VolumeKey};
 
 /// VeraCrypt volume header magic.
 const VERA_MAGIC: &[u8; 4] = b"VERA";
@@ -107,13 +107,20 @@ impl VeracryptDecryptor {
         }
     }
 
-    pub fn decrypt_sector(&self, sector_index: u64, ciphertext: &[u8], out: &mut [u8]) -> Result<()> {
+    pub fn decrypt_sector(
+        &self,
+        sector_index: u64,
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<()> {
         if ciphertext.len() != out.len() {
             return Err(Error::invalid("ciphertext and output lengths must match"));
         }
         let sector_size = self.sector_size as usize;
         if ciphertext.len() != sector_size {
-            return Err(Error::invalid(format!("expected {sector_size} byte sector")));
+            return Err(Error::invalid(format!(
+                "expected {sector_size} byte sector"
+            )));
         }
 
         // XTS tweak: E(key2, sector_index) as 16 bytes
@@ -179,10 +186,7 @@ pub struct VeracryptDecryptedSource {
 }
 
 impl VeracryptDecryptedSource {
-    pub fn new(
-        inner: Arc<dyn ReadOnlySource>,
-        master_key: [u8; 64],
-    ) -> Self {
+    pub fn new(inner: Arc<dyn ReadOnlySource>, master_key: [u8; 64]) -> Self {
         let identity = inner.identity();
         Self {
             inner,
@@ -205,7 +209,8 @@ impl ReadOnlySource for VeracryptDecryptedSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let sector_size = self.sector_size;
         let sector_start = offset / sector_size * sector_size;
-        let sector_end = ((offset + buf.len() as u64 + sector_size - 1) / sector_size) * sector_size;
+        let sector_end =
+            ((offset + buf.len() as u64 + sector_size - 1) / sector_size) * sector_size;
         let num_sectors = ((sector_end - sector_start) / sector_size) as usize;
 
         let total_bytes = num_sectors * sector_size as usize;
@@ -400,10 +405,12 @@ fn try_decrypt_header(
     //   64..96   primary key (secondary keys)
     //   96..160  volume master key (for XTS: key1 || key2)
     // The exact layout varies by version; we read the master key from offset 96.
-    let master_key_offset = u32::from_le_bytes(decrypted_header[36..40].try_into().unwrap()) as usize;
+    let master_key_offset =
+        u32::from_le_bytes(decrypted_header[36..40].try_into().unwrap()) as usize;
     let master_key_size = u32::from_le_bytes(decrypted_header[40..44].try_into().unwrap()) as usize;
 
-    let master_key = if master_key_offset + master_key_size <= HEADER_SIZE && master_key_size >= 64 {
+    let master_key = if master_key_offset + master_key_size <= HEADER_SIZE && master_key_size >= 64
+    {
         let mut mk = [0u8; 64];
         mk.copy_from_slice(&decrypted_header[master_key_offset..master_key_offset + 64]);
         mk
@@ -462,7 +469,10 @@ pub fn unlock_veracrypt(
                         if mode != MODE_XTS {
                             continue; // only XTS mode is supported
                         }
-                        if encryption != ECB_AES && encryption != ECB_SERPENT && encryption != ECB_TWOFISH {
+                        if encryption != ECB_AES
+                            && encryption != ECB_SERPENT
+                            && encryption != ECB_TWOFISH
+                        {
                             continue; // only AES, Serpent, Twofish
                         }
 
@@ -478,7 +488,9 @@ pub fn unlock_veracrypt(
         }
     }
 
-    Err(Error::invalid("VeraCrypt password did not decrypt any volume header"))
+    Err(Error::invalid(
+        "VeraCrypt password did not decrypt any volume header",
+    ))
 }
 
 /// Decode a hex string into bytes.
