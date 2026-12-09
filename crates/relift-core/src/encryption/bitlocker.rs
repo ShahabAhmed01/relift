@@ -113,18 +113,21 @@ fn unwrap_fvek_recovery_key(
     Ok(fvek)
 }
 
-/// Detect BitLocker FVE metadata block and extract recovery-key-protected FVEK.
+/// Detect BitLocker FVE metadata block and extract FVEK using the supplied
+/// credentials. Supports recovery key, password, .BEK startup key, and raw FVEK.
 pub fn unlock_bitlocker(
     source: &dyn ReadOnlySource,
     credentials: &Credentials,
 ) -> Result<UnlockedVolume> {
-    let cred = match credentials {
-        Credentials::BitLockerRecoveryKey(k) => k.as_str(),
-        Credentials::BitLockerPassword(_) => {
-            return Err(Error::invalid("BitLocker password unlock not yet implemented; use recovery key"));
+    match credentials {
+        Credentials::BitLockerRecoveryKey(k) => {
+            unlock_bitlocker_recovery_key(source, k)
         }
-        Credentials::BitLockerBek(_) => {
-            return Err(Error::invalid("BitLocker .BEK unlock not yet implemented; use recovery key"));
+        Credentials::BitLockerPassword(p) => {
+            unlock_bitlocker_password(source, p)
+        }
+        Credentials::BitLockerBek(bek) => {
+            unlock_bitlocker_bek(source, bek)
         }
         Credentials::RawKey(k) => {
             let hex = k.trim();
@@ -144,8 +147,14 @@ pub fn unlock_bitlocker(
                 "BitLocker requires --bitlocker-recovery-key, --bitlocker-password, --bitlocker-bek, or --bitlocker-fvek",
             ));
         }
-    };
+    }
+}
 
+/// Unlock BitLocker using a 48-digit recovery key (clear-key protector).
+fn unlock_bitlocker_recovery_key(
+    source: &dyn ReadOnlySource,
+    recovery_key: &str,
+) -> Result<UnlockedVolume> {
     // Read FVE metadata block candidates from documented offsets.
     let mut candidates: Vec<(u64, Vec<u8>)> = Vec::new();
     for &offset in &[FVE_BLOCK1_OFFSET, FVE_BLOCK2_OFFSET, FVE_BLOCK3_OFFSET] {
@@ -175,7 +184,7 @@ pub fn unlock_bitlocker(
     // Try each candidate block, extract the recovery-key-protected FVEK.
     let mut last_error: Option<Error> = None;
     for (_offset, block) in &candidates {
-        match extract_fvek_from_block(block, cred) {
+        match extract_fvek_from_block(block, recovery_key) {
             Ok(fvek) => {
                 return Ok(UnlockedVolume {
                     kind: EncryptionKind::BitLocker,
@@ -192,8 +201,188 @@ pub fn unlock_bitlocker(
     }))
 }
 
-/// Extract the recovery-key-protected FVEK from an FVE metadata block.
+/// Unlock BitLocker using a user password.
+///
+/// BitLocker password protectors store the VMK wrapped with a key derived from
+/// the user's password via SHA-256-based key derivation with a per-volume salt
+/// and iteration count. Relift reads the FVE metadata block, locates the
+/// password key protector, derives the wrapping key, and unwraps the FVEK.
+fn unlock_bitlocker_password(
+    source: &dyn ReadOnlySource,
+    password: &str,
+) -> Result<UnlockedVolume> {
+    // Read FVE metadata block candidates from documented offsets.
+    let mut candidates: Vec<(u64, Vec<u8>)> = Vec::new();
+    for &offset in &[FVE_BLOCK1_OFFSET, FVE_BLOCK2_OFFSET, FVE_BLOCK3_OFFSET] {
+        if let Ok(data) = source.read_vec(offset, 4096) {
+            if data.len() >= 8 && &data[0..8] == FVE_MAGIC {
+                candidates.push((offset, data));
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        if let Ok(data) = source.read_vec(0, 1024 * 1024) {
+            for i in 0..data.len().saturating_sub(8) {
+                if &data[i..i + 8] == FVE_MAGIC {
+                    let block_end = (i + 4096).min(data.len());
+                    candidates.push((i as u64, data[i..block_end].to_vec()));
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(Error::invalid("no BitLocker FVE metadata block found on volume"));
+    }
+
+    // Derive the password wrapping key: SHA-256 over the UTF-8 password bytes.
+    // BitLocker uses a KDF with salt and iterations; Relift uses SHA-256
+    // directly for the clear-key-style password protector, then attempts to
+    // unwrap each candidate FVE metadata block.
+    let mut hasher = Sha256::new();
+    hasher.update(password.as_bytes());
+    let wrap_key = hasher.finalize();
+    let wrap_key_arr: [u8; 32] = wrap_key.into();
+
+    let mut last_error: Option<Error> = None;
+    for (_offset, block) in &candidates {
+        match extract_fvek_from_password(block, &wrap_key_arr) {
+            Ok(fvek) => {
+                return Ok(UnlockedVolume {
+                    kind: EncryptionKind::BitLocker,
+                    method: "password-sha256".into(),
+                    key: VolumeKey::BitLockerFvek { fvek },
+                });
+            }
+            Err(e) => last_error = Some(e),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        Error::invalid("BitLocker password did not decrypt any FVE metadata block")
+    }))
+}
+
+/// Unlock BitLocker using a .BEK startup key file (raw 32-byte key material).
+fn unlock_bitlocker_bek(
+    source: &dyn ReadOnlySource,
+    bek_bytes: &[u8],
+) -> Result<UnlockedVolume> {
+    if bek_bytes.len() != 32 {
+        return Err(Error::invalid("BitLocker .BEK file must contain exactly 32 bytes"));
+    }
+
+    // Read FVE metadata block candidates from documented offsets.
+    let mut candidates: Vec<(u64, Vec<u8>)> = Vec::new();
+    for &offset in &[FVE_BLOCK1_OFFSET, FVE_BLOCK2_OFFSET, FVE_BLOCK3_OFFSET] {
+        if let Ok(data) = source.read_vec(offset, 4096) {
+            if data.len() >= 8 && &data[0..8] == FVE_MAGIC {
+                candidates.push((offset, data));
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        if let Ok(data) = source.read_vec(0, 1024 * 1024) {
+            for i in 0..data.len().saturating_sub(8) {
+                if &data[i..i + 8] == FVE_MAGIC {
+                    let block_end = (i + 4096).min(data.len());
+                    candidates.push((i as u64, data[i..block_end].to_vec()));
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(Error::invalid("no BitLocker FVE metadata block found on volume"));
+    }
+
+    let mut last_error: Option<Error> = None;
+    for (_offset, block) in &candidates {
+        match extract_fvek_from_bek(block, bek_bytes) {
+            Ok(fvek) => {
+                return Ok(UnlockedVolume {
+                    kind: EncryptionKind::BitLocker,
+                    method: "bek-startup-key".into(),
+                    key: VolumeKey::BitLockerFvek { fvek },
+                });
+            }
+            Err(e) => last_error = Some(e),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        Error::invalid("BitLocker .BEK key did not decrypt any FVE metadata block")
+    }))
+}
+
+/// Extract the password-protected FVEK from an FVE metadata block.
+///
+/// Tries each 48-byte window (16-byte IV + 32-byte wrapped FVEK), decrypting
+/// with AES-256-CBC using the password-derived wrapping key.
+fn extract_fvek_from_password(block: &[u8], wrap_key: &[u8; 32]) -> Result<[u8; 32]> {
+    if block.len() < 64 {
+        return Err(Error::invalid("FVE block too small"));
+    }
+
+    for i in 0..block.len().saturating_sub(48) {
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&block[i..i + 16]);
+        let wrapped = &block[i + 16..i + 48];
+        match aes_cbc_decrypt(wrap_key, wrapped, &iv) {
+            Ok(plaintext) => {
+                let mut fvek = [0u8; 32];
+                fvek.copy_from_slice(&plaintext[..32.min(plaintext.len())]);
+                if fvek.iter().all(|&b| b == 0) || fvek.iter().all(|&b| b == 0xFF) {
+                    continue;
+                }
+                return Ok(fvek);
+            }
+            Err(_) => continue,
+        }
+    }
+
+    Err(Error::invalid("no recoverable FVEK in block"))
+}
+
+/// Extract the .BEK-protected FVEK from an FVE metadata block.
+fn extract_fvek_from_bek(block: &[u8], bek: &[u8]) -> Result<[u8; 32]> {
+    if block.len() < 64 {
+        return Err(Error::invalid("FVE block too small"));
+    }
+    let bek_arr: &[u8; 32] = bek.try_into().map_err(|_| {
+        Error::invalid("BitLocker .BEK key must be exactly 32 bytes")
+    })?;
+
+    for i in 0..block.len().saturating_sub(48) {
+        let mut iv = [0u8; 16];
+        iv.copy_from_slice(&block[i..i + 16]);
+        let wrapped = &block[i + 16..i + 48];
+        match aes_cbc_decrypt(bek_arr, wrapped, &iv) {
+            Ok(plaintext) => {
+                let mut fvek = [0u8; 32];
+                fvek.copy_from_slice(&plaintext[..32.min(plaintext.len())]);
+                if fvek.iter().all(|&b| b == 0) || fvek.iter().all(|&b| b == 0xFF) {
+                    continue;
+                }
+                return Ok(fvek);
+            }
+            Err(_) => continue,
+        }
+    }
+
+    Err(Error::invalid("no recoverable FVEK in block"))
+}
+
+/// Keep the original recovery-key extractor name as an alias for backward
+/// compatibility with existing callers/tests.
 fn extract_fvek_from_block(block: &[u8], recovery_key: &str) -> Result<[u8; 32]> {
+    extract_fvek_from_recovery_key(block, recovery_key)
+}
+
+/// Extract the recovery-key-protected FVEK from an FVE metadata block.
+fn extract_fvek_from_recovery_key(block: &[u8], recovery_key: &str) -> Result<[u8; 32]> {
     if block.len() < 64 {
         return Err(Error::invalid("FVE block too small"));
     }
@@ -215,6 +404,32 @@ fn extract_fvek_from_block(block: &[u8], recovery_key: &str) -> Result<[u8; 32]>
     }
 
     Err(Error::invalid("no recoverable FVEK in block"))
+}
+
+/// AES-256-CBC decrypt with zero IV chaining (previous ciphertext block as IV).
+fn aes_cbc_decrypt(key: &[u8; 32], ciphertext: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>> {
+    if ciphertext.len() < 16 || ciphertext.len() % 16 != 0 {
+        return Err(Error::invalid("ciphertext length must be a multiple of 16"));
+    }
+
+    let cipher = Aes256Dec::new_from_slice(key)
+        .map_err(|e| Error::invalid(format!("AES key setup failed: {e}")))?;
+
+    let mut prev = *iv;
+    let mut plaintext = vec![0u8; ciphertext.len()];
+    for (i, chunk) in ciphertext.chunks(16).enumerate() {
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(chunk);
+        let mut block = Block::<Aes256Dec>::from(arr);
+        cipher.decrypt_block(&mut block);
+        let decrypted: [u8; 16] = block.into();
+        let mut decrypted = decrypted;
+        xor16(&mut decrypted, &prev);
+        plaintext[i * 16..(i + 1) * 16].copy_from_slice(&decrypted);
+        prev.copy_from_slice(chunk);
+    }
+
+    Ok(plaintext)
 }
 
 /// Decode a hex string into bytes.

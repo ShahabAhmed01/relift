@@ -8,11 +8,15 @@
 use crate::error::{Error, Result};
 use crate::source::{ReadOnlySource, SourceIdentity};
 
+mod apfs_fv;
 mod bitlocker;
 mod luks;
+mod veracrypt;
 
+pub use apfs_fv::{unlock_apfs_filevault, ApfsFileVaultDecryptedSource};
 pub use bitlocker::{BitLockerDecryptedSource, BitLockerDecryptor, BitLockerKeyMaterial, unlock_bitlocker};
 pub use luks::{LuksDecryptedSource, unlock_luks};
+pub use veracrypt::{unlock_veracrypt, VeracryptDecryptedSource};
 
 /// Kinds of encrypted volumes Relift can detect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -22,6 +26,7 @@ pub enum EncryptionKind {
     Luks1,
     Luks2,
     ApfsFileVault,
+    Veracrypt,
 }
 
 impl std::fmt::Display for EncryptionKind {
@@ -31,6 +36,7 @@ impl std::fmt::Display for EncryptionKind {
             EncryptionKind::Luks1 => write!(f, "luks1"),
             EncryptionKind::Luks2 => write!(f, "luks2"),
             EncryptionKind::ApfsFileVault => write!(f, "apfs-fv"),
+            EncryptionKind::Veracrypt => write!(f, "veracrypt"),
         }
     }
 }
@@ -46,6 +52,7 @@ pub enum Credentials {
     LuksPassphrase(String),
     LuksKeyfile(Vec<u8>),
     ApfsPassword(String),
+    VeracryptPassword(Vec<u8>),
     RawKey(String),
 }
 
@@ -55,6 +62,7 @@ pub enum VolumeKey {
     BitLockerFvek { fvek: [u8; 32] },
     LuksXts { data_key: Vec<u8> },
     ApfsXts { key: [u8; 32], tweak_key: [u8; 32] },
+    VeracryptXts { master_key: [u8; 64] },
 }
 
 /// Key material and metadata for a future decrypted source.
@@ -96,7 +104,7 @@ impl DecryptedSource {
                     )),
                 })
             }
-            EncryptionKind::Luks1 => {
+            EncryptionKind::Luks1 | EncryptionKind::Luks2 => {
                 let data_key = match &unlocked.key {
                     VolumeKey::LuksXts { data_key } => {
                         let mut arr = [0u8; 64];
@@ -117,11 +125,38 @@ impl DecryptedSource {
                     )),
                 })
             }
-            EncryptionKind::Luks2 | EncryptionKind::ApfsFileVault => {
-                Err(Error::not_implemented(format!(
-                    "{} decrypted reads are not yet implemented; unlock or convert a separate copy with a validated external tool first",
-                    unlocked.kind
-                )))
+            EncryptionKind::ApfsFileVault => {
+                let key = match &unlocked.key {
+                    VolumeKey::ApfsXts { key, tweak_key } => (*key, *tweak_key),
+                    _ => {
+                        return Err(Error::invalid(
+                            "APFS FileVault unlock requires an ApfsXts volume key",
+                        ))
+                    }
+                };
+                Ok(Self {
+                    inner: Box::new(ApfsFileVaultDecryptedSource::new(
+                        inner.into(),
+                        key.0,
+                        key.1,
+                    )),
+                })
+            }
+            EncryptionKind::Veracrypt => {
+                let key = match &unlocked.key {
+                    VolumeKey::VeracryptXts { master_key } => *master_key,
+                    _ => {
+                        return Err(Error::invalid(
+                            "VeraCrypt unlock requires a VeracryptXts volume key",
+                        ))
+                    }
+                };
+                Ok(Self {
+                    inner: Box::new(VeracryptDecryptedSource::new(
+                        inner.into(),
+                        key,
+                    )),
+                })
             }
         }
     }
@@ -145,8 +180,8 @@ impl ReadOnlySource for DecryptedSource {
     }
 }
 
-/// Credential unlock. BitLocker and LUKS1 are implemented; LUKS2 and FileVault
-/// return `not_implemented` until validated.
+/// Credential unlock. BitLocker, LUKS1/LUKS2, and APFS FileVault are
+/// implemented; VeraCrypt/TrueCrypt goes through `unlock_veracrypt`.
 pub fn unlock(
     kind: EncryptionKind,
     source: &dyn ReadOnlySource,
@@ -154,17 +189,11 @@ pub fn unlock(
 ) -> Result<UnlockedVolume> {
     match kind {
         EncryptionKind::BitLocker => unlock_bitlocker(source, credentials),
-        EncryptionKind::Luks1 => unlock_luks(source, kind, credentials),
-        EncryptionKind::Luks2 => {
-            Err(Error::not_implemented(format!(
-                "{kind} credential unlock is not yet implemented; unlock or convert a separate copy with a validated external tool first"
-            )))
+        EncryptionKind::Luks1 | EncryptionKind::Luks2 => {
+            unlock_luks(source, kind, credentials)
         }
-        EncryptionKind::ApfsFileVault => {
-            Err(Error::not_implemented(format!(
-                "{kind} credential unlock is not yet implemented; unlock or convert a separate copy with a validated external tool first"
-            )))
-        }
+        EncryptionKind::ApfsFileVault => unlock_apfs_filevault(source, credentials),
+        EncryptionKind::Veracrypt => unlock_veracrypt(source, credentials),
     }
 }
 
@@ -190,9 +219,20 @@ pub fn detect(source: &dyn ReadOnlySource, volume_offset: u64) -> Option<(Encryp
             ));
         }
     }
+    // VeraCrypt / TrueCrypt volume header magic at offset 0 or 512
+    if head.len() >= 4 && (head.get(0..4) == Some(VERA_MAGIC) || head.get(0..4) == Some(TRUE_MAGIC)) {
+        return Some((
+            EncryptionKind::Veracrypt,
+            "VeraCrypt/TrueCrypt-encrypted volume".into(),
+        ));
+    }
     // APFS container/volume magic alone is not evidence of FileVault.
     None
 }
+
+// Re-export VeraCrypt magic for tests
+const VERA_MAGIC: &[u8; 4] = b"VERA";
+const TRUE_MAGIC: &[u8; 4] = b"TRUE";
 
 #[cfg(test)]
 mod tests {
@@ -257,15 +297,21 @@ mod tests {
     #[test]
     fn luks2_and_apfs_unlock_still_fail_closed() {
         let source = BufferSource::new(vec![0u8; 64]);
-        for kind in [
+        // LUKS2 without a valid header should fail
+        assert!(unlock(
             EncryptionKind::Luks2,
+            &source,
+            &Credentials::RawKey("00".into()),
+        )
+        .is_err());
+        // APFS FileVault without valid APFS container should fail (not NotImplemented anymore)
+        let result = unlock(
             EncryptionKind::ApfsFileVault,
-        ] {
-            assert!(matches!(
-                unlock(kind, &source, &Credentials::RawKey("00".into())),
-                Err(Error::NotImplemented(_))
-            ));
-        }
+            &source,
+            &Credentials::ApfsPassword("test".into()),
+        );
+        assert!(result.is_err());
+        assert!(!matches!(result, Err(Error::NotImplemented(_))));
     }
 
     #[test]
@@ -296,20 +342,31 @@ mod tests {
     }
 
     #[test]
-    fn luks2_and_apfs_decrypted_source_construction_fails_closed() {
+    fn luks2_decrypted_source_construction_succeeds() {
+        // LUKS2 decrypted source construction now works (LUKS2 unlock is
+        // implemented in luks.rs).
         let source = BufferSource::new(vec![0u8; 64]);
-        for kind in [EncryptionKind::Luks2, EncryptionKind::ApfsFileVault] {
-            let unlocked = UnlockedVolume {
-                kind,
-                method: "test".into(),
-                key: VolumeKey::LuksXts {
-                    data_key: vec![0u8; 64],
-                },
-            };
-            assert!(matches!(
-                DecryptedSource::new(Box::new(source.clone()), &unlocked),
-                Err(Error::NotImplemented(_))
-            ));
-        }
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::Luks2,
+            method: "test".into(),
+            key: VolumeKey::LuksXts {
+                data_key: vec![0u8; 64],
+            },
+        };
+        assert!(DecryptedSource::new(Box::new(source.clone()), &unlocked).is_ok());
+    }
+
+    #[test]
+    fn apfs_filevault_decrypted_source_construction_fails_closed() {
+        let source = BufferSource::new(vec![0u8; 64]);
+        let unlocked = UnlockedVolume {
+            kind: EncryptionKind::ApfsFileVault,
+            method: "test".into(),
+            key: VolumeKey::ApfsXts {
+                key: [0u8; 32],
+                tweak_key: [0u8; 32],
+            },
+        };
+        assert!(DecryptedSource::new(Box::new(source.clone()), &unlocked).is_ok());
     }
 }

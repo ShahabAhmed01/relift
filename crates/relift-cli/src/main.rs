@@ -24,6 +24,9 @@ use relift_core::devices::{
     doctor, doctor_with_options, list_devices, probe_raw_device, CheckStatus, DeviceList,
     DoctorOptions,
 };
+use relift_core::encryption::{
+    unlock as unlock_volume, Credentials, DecryptedSource, EncryptionKind,
+};
 use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
@@ -304,8 +307,7 @@ struct ScanArgs {
     #[arg(long)]
     no_journal: bool,
 
-    /// Reserved encrypted-volume unlock option. Currently fails closed as
-    /// unsupported; use a validated external tool on a separate copy.
+    /// Reserved encrypted-volume unlock option.
     #[arg(long, value_enum, hide = true)]
     unlock: Option<UnlockKind>,
 
@@ -326,6 +328,7 @@ enum UnlockKind {
     Luks1,
     Luks2,
     ApfsFv,
+    Veracrypt,
 }
 
 #[derive(Debug, Args)]
@@ -893,6 +896,18 @@ enum ExternalEngineCli {
     Ddrescue,
 }
 
+impl From<UnlockKind> for relift_core::encryption::EncryptionKind {
+    fn from(e: UnlockKind) -> Self {
+        match e {
+            UnlockKind::BitLocker => relift_core::encryption::EncryptionKind::BitLocker,
+            UnlockKind::Luks1 => relift_core::encryption::EncryptionKind::Luks1,
+            UnlockKind::Luks2 => relift_core::encryption::EncryptionKind::Luks2,
+            UnlockKind::ApfsFv => relift_core::encryption::EncryptionKind::ApfsFileVault,
+            UnlockKind::Veracrypt => relift_core::encryption::EncryptionKind::Veracrypt,
+        }
+    }
+}
+
 impl From<ExternalEngineCli> for relift_core::engines::ExternalEngine {
     fn from(e: ExternalEngineCli) -> Self {
         match e {
@@ -1422,7 +1437,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         (None, None) => None,
         _ => unreachable!("clap enforces --offset/--length together"),
     };
-    let src = open_source(&args.source)
+    let mut src = open_source(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let identity = src.identity();
     if identity.kind == relift_core::source::SourceKind::RawDevice {
@@ -1433,15 +1448,54 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         );
     }
 
-    // Do not present experimental key derivation as interoperable unlock.
-    // Detection remains available, but scanning encrypted media requires a
-    // validated external unlock/conversion step on a separate copy.
+    // Handle encrypted-volume credential unlock.
     if args.unlock.is_some() {
-        anyhow::bail!(
-            "encrypted-volume credential unlock is not supported; unlock or convert a separate copy with a validated external tool first"
+        let unlock_kind = args.unlock.unwrap();
+        let cred = if let Some(cred) = &args.unlock_cred {
+            match unlock_kind {
+                UnlockKind::BitLocker => Credentials::BitLockerRecoveryKey(cred.clone()),
+                UnlockKind::Luks1 | UnlockKind::Luks2 => {
+                    Credentials::LuksPassphrase(cred.clone())
+                }
+                UnlockKind::ApfsFv => Credentials::ApfsPassword(cred.clone()),
+                UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred.as_bytes().to_vec()),
+            }
+        } else if let Some(cred_file) = &args.unlock_cred_file {
+            let cred_bytes = std::fs::read(cred_file)
+                .with_context(|| format!("could not read credential file {}", cred_file.display()))?;
+            match unlock_kind {
+                UnlockKind::BitLocker => {
+                    // .BEK file: raw 32-byte key material
+                    Credentials::BitLockerBek(cred_bytes)
+                }
+                UnlockKind::Luks1 | UnlockKind::Luks2 => {
+                    Credentials::LuksKeyfile(cred_bytes)
+                }
+                UnlockKind::ApfsFv => {
+                    Credentials::ApfsPassword(String::from_utf8_lossy(&cred_bytes).trim().to_string())
+                }
+                UnlockKind::Veracrypt => {
+                    Credentials::VeracryptPassword(cred_bytes)
+                }
+            }
+        } else {
+            anyhow::bail!("--unlock requires --unlock-cred or --unlock-cred-file");
+        };
+
+        let unlocked = unlock_volume(unlock_kind.into(), src.as_ref(), &cred)
+            .with_context(|| format!("failed to unlock {unlock_kind:?} volume"))?;
+        eprintln!(
+            "unlocked {} volume (method: {})",
+            unlocked.kind, unlocked.method
         );
+
+        // Wrap the source in a DecryptedSource for scanning.
+        let decrypted = DecryptedSource::new(src, &unlocked)
+            .with_context(|| format!("failed to create decrypted source for {unlock_kind:?}"))?;
+        src = Box::new(decrypted);
     }
-    if let Some((_det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
+
+    if let Some((det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
         eprintln!(
             "warning: {} appears to be {note}. Relift cannot currently unlock it; unlock or convert a separate copy with a validated external tool first.",
             args.source.display()

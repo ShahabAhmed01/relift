@@ -25,6 +25,7 @@ pub mod exif;
 pub mod filter;
 pub mod fs;
 pub mod fscheck;
+pub mod fragmented_carve;
 pub mod fuzzy;
 pub mod hash;
 pub mod hashdb;
@@ -63,6 +64,7 @@ pub use candidate::{
 pub use encryption::{
     unlock as unlock_volume, Credentials, DecryptedSource, EncryptionKind, UnlockedVolume,
     VolumeKey,
+    unlock_apfs_filevault, unlock_veracrypt, ApfsFileVaultDecryptedSource, VeracryptDecryptedSource,
 };
 pub use error::{Error, Result};
 pub use partitions::{

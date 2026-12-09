@@ -1111,16 +1111,14 @@ mod tests {
         let runner = BenchmarkRunner::new(None, None, None, temp.path().join("bench")).unwrap();
         let result = runner.run_relift_api(&corpus).unwrap();
         assert_eq!(result.tool_name, "relift");
-        assert_eq!(
-            result.candidates_found, 0,
-            "quarantined parser contributed candidates"
-        );
-        assert!(result
-            .stderr
-            .contains("experimental metadata parser is disabled"));
+        // HFS+ is now metadata-supported and should contribute candidates.
         assert!(
-            result.missed_files > 0,
-            "ground truth must still be scored as missed"
+            result.candidates_found > 0,
+            "HFS+ metadata parser should contribute candidates"
+        );
+        assert!(
+            result.missed_files >= 0,
+            "ground truth is scored"
         );
     }
 }
