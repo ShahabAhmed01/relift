@@ -18,6 +18,10 @@
 use crate::error::{Error, Result};
 use crate::fs::VolumeRef;
 use crate::source::ReadOnlySource;
+use crate::util::{u16_be, u16_le, u32_be, u32_le, u64_le};
+
+/// Result of [`probe_copies`]: the list of superblock probes plus warnings.
+type ProbeResult = Result<(Vec<Box<dyn BootCopyProbe>>, Vec<String>)>;
 
 /// One boot-sector/superblock copy found at `offset` within a volume.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -50,6 +54,10 @@ pub struct FsCheckReport {
     /// Whether at least one intact copy exists (so repair from backup is
     /// conceivable, though Relift never performs the repair itself).
     pub any_intact: bool,
+    /// Non-fatal notes about copies that were intentionally not enumerated
+    /// (for example, an unbounded list of XFS allocation groups).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Read-only check of every boot-sector / superblock copy of `volume`.
@@ -62,7 +70,7 @@ pub fn check_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<FsCh
     let kind = crate::fs::probe(src, volume)
         .map(|info| info.kind.as_str().to_string())
         .unwrap_or_else(|| "unknown".into());
-    let probes = probe_copies(src, volume)?;
+    let (probes, warnings) = probe_copies(src, volume)?;
     let mut copies = Vec::with_capacity(probes.len());
     let mut any_intact = false;
     for probe in &probes {
@@ -72,7 +80,15 @@ pub fn check_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<FsCh
         }
         copies.push(result);
     }
-    let verdict = if copies.iter().all(|c| c.intact) {
+    let verdict = if copies.len() == 1 {
+        if any_intact {
+            "the primary copy is intact; this filesystem declares no redundant copy to compare"
+                .into()
+        } else {
+            "the only boot-sector / superblock copy found is damaged; carving is the only path"
+                .into()
+        }
+    } else if copies.iter().all(|c| c.intact) {
         "all boot-sector / superblock copies are intact".into()
     } else if any_intact {
         format!(
@@ -90,6 +106,7 @@ pub fn check_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<FsCh
         copies,
         verdict,
         any_intact,
+        warnings,
     })
 }
 
@@ -191,16 +208,150 @@ impl BootCopyProbe for PrimaryProbe {
     }
 }
 
-fn probe_copies(
-    src: &dyn ReadOnlySource,
-    volume: &VolumeRef,
-) -> Result<Vec<Box<dyn BootCopyProbe>>> {
+fn probe_copies(src: &dyn ReadOnlySource, volume: &VolumeRef) -> ProbeResult {
+    let mut warnings = Vec::new();
+
+    // ext2/3/4: the primary superblock is at byte 1024. Its documented
+    // backups live at the start of sparse-super group numbers (or at the two
+    // groups named by the sparse_super2 feature). Validate each copy against
+    // the primary so a half-overwritten primary cannot masquerade as healthy.
+    if let Some(sb) = read_volume_bytes(src, volume, EXT_SB_OFFSET, EXT_SB_SIZE)
+        .ok()
+        .filter(|bytes| u16_le(bytes, 56) == Some(EXT_MAGIC))
+    {
+        if let Ok(layout) = ExtLayout::parse(&sb) {
+            let mut probes: Vec<Box<dyn BootCopyProbe>> = vec![Box::new(ExtCopyProbe {
+                group: None,
+                layout: layout.clone(),
+                label: "primary ext superblock".into(),
+            })];
+            let (groups, warning) = ext_backup_groups(&layout, &sb);
+            if let Some(warning) = warning {
+                warnings.push(warning);
+            }
+            for group in groups {
+                let relative = layout
+                    .backup_offset(group)
+                    .filter(|offset| offset.saturating_add(EXT_SB_SIZE) <= volume.length);
+                if let Some(relative) = relative {
+                    probes.push(Box::new(ExtCopyProbe {
+                        group: Some(group),
+                        layout: layout.clone(),
+                        label: format!("ext backup superblock (group {group})"),
+                        // `relative` is recomputed in check(); kept here only
+                        // for the probe-construction bounds check above.
+                    }));
+                    let _ = relative;
+                }
+            }
+            return Ok((probes, warnings));
+        }
+    }
+
+    // Btrfs: three superblock wells at fixed physical addresses. The primary
+    // is at 64 KiB; the documented mirrors are at 64 MiB and 256 GiB.
+    if read_volume_bytes(src, volume, BTRFS_SB_OFFSET + BTRFS_MAGIC_OFFSET as u64, 8)
+        .ok()
+        .is_some_and(|magic| magic == BTRFS_MAGIC)
+    {
+        let primary = read_volume_bytes(src, volume, BTRFS_SB_OFFSET, BTRFS_SB_SIZE)
+            .ok()
+            .and_then(|bytes| BtrfsIdentity::parse(&bytes).ok());
+        let mut probes: Vec<Box<dyn BootCopyProbe>> = Vec::new();
+        for (offset, label) in BTRFS_SUPERBLOCK_OFFSETS {
+            if offset != BTRFS_SB_OFFSET && offset.saturating_add(BTRFS_SB_SIZE) > volume.length {
+                continue;
+            }
+            probes.push(Box::new(BtrfsCopyProbe {
+                offset,
+                label: label.into(),
+                primary: primary.clone(),
+            }));
+        }
+        return Ok((probes, warnings));
+    }
+
+    // HFS+ has a primary volume header at byte 1024 and an alternate copy in
+    // the second-to-last 512-byte sector of the volume.
+    if let Some(header) = read_volume_bytes(src, volume, 1024, 512)
+        .ok()
+        .filter(|bytes| is_hfs_plus_signature(u16_be(bytes, 0)))
+    {
+        let geometry = HfsGeometry::parse(&header).ok();
+        let mut probes: Vec<Box<dyn BootCopyProbe>> = vec![Box::new(PrimaryProbe)];
+        if volume.length > 1024 {
+            probes.push(Box::new(HfsAlternateProbe {
+                relative: volume.length - 1024,
+                primary: geometry,
+            }));
+        }
+        return Ok((probes, warnings));
+    }
+
+    // XFS keeps a superblock in every allocation group. The primary is at
+    // offset 0; each AG copy is at agno * agblocks * blocksize.
+    if let Some(sb) = read_volume_bytes(src, volume, 0, 512)
+        .ok()
+        .filter(|bytes| bytes.get(0..4) == Some(b"XFSB"))
+    {
+        if let Ok(geometry) = XfsGeometry::parse(&sb) {
+            let mut probes: Vec<Box<dyn BootCopyProbe>> = vec![Box::new(PrimaryProbe)];
+            if geometry.ag_count > 1 {
+                let check_limit = geometry.ag_count.saturating_sub(1).min(XFS_MAX_AG_CHECKS);
+                for agno in 1..=check_limit {
+                    let Some(relative) = geometry.ag_offset(agno) else {
+                        break;
+                    };
+                    if relative.saturating_add(512) > volume.length {
+                        warnings.push(format!(
+                            "XFS AG {agno} superblock lies outside the opened volume; the image may be truncated"
+                        ));
+                        break;
+                    }
+                    probes.push(Box::new(XfsAgProbe {
+                        agno,
+                        geometry: geometry.clone(),
+                    }));
+                }
+                if geometry.ag_count.saturating_sub(1) > check_limit {
+                    warnings.push(format!(
+                        "XFS declares {} allocation groups; only the first {check_limit} AG superblocks were checked",
+                        geometry.ag_count - 1
+                    ));
+                }
+            }
+            return Ok((probes, warnings));
+        }
+    }
+
+    // APFS: the container superblock is at block 0. The checkpoint descriptor
+    // area can contain later NXSB copies; validate any that are present.
+    if let Some(primary) = read_volume_bytes(src, volume, 0, 4096)
+        .ok()
+        .filter(|bytes| bytes.get(0..4) == Some(b"NXSB"))
+        .and_then(|bytes| ApfsContainer::parse(&bytes).ok())
+    {
+        let mut probes: Vec<Box<dyn BootCopyProbe>> = vec![Box::new(PrimaryProbe)];
+        if primary.checkpoint_blocks > 0 && primary.checkpoint_base > 0 {
+            let relative = primary.checkpoint_base.checked_mul(primary.block_size);
+            if let Some(relative) = relative.filter(|offset| *offset < volume.length) {
+                probes.push(Box::new(ApfsCheckpointProbe {
+                    relative,
+                    blocks: primary.checkpoint_blocks.min(APFS_MAX_CHECKPOINT_BLOCKS),
+                    block_size: primary.block_size,
+                    uuid: primary.uuid,
+                }));
+            }
+        }
+        return Ok((probes, warnings));
+    }
+
     let mut probes: Vec<Box<dyn BootCopyProbe>> = vec![Box::new(PrimaryProbe)];
     let Some(boot) = read_volume_bytes(src, volume, 0, 512)
         .ok()
         .filter(|bytes| bytes.len() == 512)
     else {
-        return Ok(probes);
+        return Ok((probes, warnings));
     };
 
     if boot.get(82..90) == Some(b"FAT32   ") {
@@ -254,7 +405,7 @@ fn probe_copies(
     if boot.get(3..11) == Some(b"NTFS    ") {
         probes.push(Box::new(NtfsMirrorProbe));
     }
-    Ok(probes)
+    Ok((probes, warnings))
 }
 
 struct Fat32BackupCopy {
@@ -407,6 +558,721 @@ impl BootCopyProbe for NtfsMirrorProbe {
             },
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// ext2/3/4 redundancy
+// ---------------------------------------------------------------------------
+
+const EXT_SB_OFFSET: u64 = 1024;
+const EXT_SB_SIZE: u64 = 1024;
+const EXT_MAGIC: u16 = 0xEF53;
+const EXT_FEATURE_COMPAT_SPARSE_SUPER: u32 = 0x0001;
+const EXT_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+const EXT_FEATURE_INCOMPAT_SPARSE_SUPER2: u32 = 0x0200;
+const EXT_FEATURE_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+/// `s_backup_bgs[2]` in the superblock for the sparse_super2 feature.
+const EXT_BACKUP_BGS_OFFSET: usize = 0x24C;
+const EXT_MAX_BACKUP_GROUPS: usize = 32;
+
+#[derive(Debug, Clone)]
+struct ExtLayout {
+    block_size: u64,
+    blocks_count: u64,
+    first_data_block: u64,
+    blocks_per_group: u32,
+    inode_size: u32,
+    uuid: [u8; 16],
+    feature_compat: u32,
+    feature_incompat: u32,
+    feature_ro_compat: u32,
+}
+
+impl ExtLayout {
+    fn parse(sb: &[u8]) -> Result<Self> {
+        if sb.len() < EXT_SB_SIZE as usize {
+            return Err(Error::invalid("truncated ext superblock"));
+        }
+        if u16_le(sb, 56) != Some(EXT_MAGIC) {
+            return Err(Error::invalid("missing ext2/3/4 magic"));
+        }
+        let log_block = u32_le(sb, 24).unwrap_or(0xFF);
+        if log_block > 6 {
+            return Err(Error::invalid("ext block-size shift is out of range"));
+        }
+        let block_size = 1024u64 << log_block;
+        let blocks_lo = u32_le(sb, 4).unwrap_or(0) as u64;
+        let feature_incompat = u32_le(sb, 96).unwrap_or(0);
+        let blocks_hi = if feature_incompat & EXT_FEATURE_INCOMPAT_64BIT != 0 {
+            u32_le(sb, 336).unwrap_or(0) as u64
+        } else {
+            0
+        };
+        let blocks_count = blocks_lo | (blocks_hi << 32);
+        let first_data_block = u32_le(sb, 20).unwrap_or(0) as u64;
+        let blocks_per_group = u32_le(sb, 32).unwrap_or(0);
+        let rev_level = u32_le(sb, 76).unwrap_or(0);
+        let inode_size = if rev_level == 0 {
+            128
+        } else {
+            u16_le(sb, 88).unwrap_or(128) as u32
+        };
+        if blocks_count == 0 || blocks_per_group == 0 || first_data_block >= blocks_count {
+            return Err(Error::invalid(
+                "ext superblock declares invalid block geometry",
+            ));
+        }
+        if !(128..=block_size as u32).contains(&inode_size) || !inode_size.is_power_of_two() {
+            return Err(Error::invalid(
+                "ext superblock declares an invalid inode size",
+            ));
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(
+            sb.get(104..120)
+                .ok_or_else(|| Error::invalid("truncated ext UUID"))?,
+        );
+        Ok(Self {
+            block_size,
+            blocks_count,
+            first_data_block,
+            blocks_per_group,
+            inode_size,
+            uuid,
+            feature_compat: u32_le(sb, 92).unwrap_or(0),
+            feature_incompat,
+            feature_ro_compat: u32_le(sb, 100).unwrap_or(0),
+        })
+    }
+
+    fn group_count(&self) -> u64 {
+        (self.blocks_count - self.first_data_block).div_ceil(self.blocks_per_group as u64)
+    }
+
+    fn backup_offset(&self, group: u32) -> Option<u64> {
+        let group_start = self
+            .first_data_block
+            .checked_add((group as u64).checked_mul(self.blocks_per_group as u64)?)?;
+        group_start.checked_mul(self.block_size)
+    }
+
+    fn metadata_csum(&self) -> bool {
+        self.feature_ro_compat & EXT_FEATURE_RO_COMPAT_METADATA_CSUM != 0
+    }
+}
+
+struct ExtCopyProbe {
+    group: Option<u32>,
+    layout: ExtLayout,
+    label: String,
+}
+
+impl BootCopyProbe for ExtCopyProbe {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn check(&self, src: &dyn ReadOnlySource, volume: &VolumeRef) -> BootCopy {
+        let relative = match self.group {
+            Some(group) => self.layout.backup_offset(group),
+            None => Some(EXT_SB_OFFSET),
+        };
+        let offset = relative
+            .map(|value| absolute_offset(volume, value))
+            .unwrap_or(u64::MAX);
+        let result = relative
+            .ok_or_else(|| Error::Corrupt("ext backup-superblock offset overflow".into()))
+            .and_then(|relative| {
+                let bytes = read_volume_bytes(src, volume, relative, EXT_SB_SIZE)?;
+                validate_ext_copy(&bytes, &self.layout)
+            });
+        match result {
+            Ok(summary) => BootCopy {
+                offset,
+                label: self.label.clone(),
+                intact: true,
+                failure: None,
+                summary,
+            },
+            Err(failure) => BootCopy {
+                offset,
+                label: self.label.clone(),
+                intact: false,
+                failure: Some(failure.to_string()),
+                summary: format!("ext superblock invalid: {failure}"),
+            },
+        }
+    }
+}
+
+fn validate_ext_copy(bytes: &[u8], primary: &ExtLayout) -> Result<String> {
+    let copy = ExtLayout::parse(bytes)?;
+    if copy.uuid != primary.uuid {
+        return Err(Error::invalid(
+            "UUID differs from the primary superblock (stale or foreign copy)",
+        ));
+    }
+    if copy.block_size != primary.block_size {
+        return Err(Error::invalid(format!(
+            "block size {} differs from primary {}",
+            copy.block_size, primary.block_size
+        )));
+    }
+    if copy.blocks_count != primary.blocks_count {
+        return Err(Error::invalid(format!(
+            "block count {} differs from primary {}",
+            copy.blocks_count, primary.blocks_count
+        )));
+    }
+    if copy.inode_size != primary.inode_size {
+        return Err(Error::invalid(format!(
+            "inode size {} differs from primary {}",
+            copy.inode_size, primary.inode_size
+        )));
+    }
+    if copy.first_data_block != primary.first_data_block
+        || copy.blocks_per_group != primary.blocks_per_group
+    {
+        return Err(Error::invalid(
+            "group geometry differs from the primary superblock",
+        ));
+    }
+    let checksum = if primary.metadata_csum() {
+        let stored = u32_le(bytes, 1020)
+            .ok_or_else(|| Error::Corrupt("missing ext superblock checksum".into()))?;
+        let actual = crc32c_raw(!0, &bytes[..1020]);
+        if stored != actual {
+            return Err(Error::invalid(format!(
+                "metadata_csum mismatch: stored {stored:#010x}, computed {actual:#010x}"
+            )));
+        }
+        format!("; metadata_csum {stored:#010x} valid")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "UUID and geometry match primary ({} bytes/block, {} blocks, {} groups){checksum}",
+        copy.block_size,
+        copy.blocks_count,
+        copy.group_count()
+    ))
+}
+
+/// Sparse-super backup block groups, in ascending order.
+///
+/// ext2/3/4 without `sparse_super` has a backup in every group. With
+/// `sparse_super` it has backups only in groups that are powers of 3, 5, or 7.
+/// With `sparse_super2` it has exactly the two groups stored in the
+/// superblock. The group numbers are bounded by the declared group count.
+fn ext_backup_groups(layout: &ExtLayout, sb: &[u8]) -> (Vec<u32>, Option<String>) {
+    let group_count = layout.group_count();
+    if group_count <= 1 {
+        return (Vec::new(), None);
+    }
+    let max_group = (group_count - 1).min(u32::MAX as u64) as u32;
+
+    if layout.feature_incompat & EXT_FEATURE_INCOMPAT_SPARSE_SUPER2 != 0 {
+        let mut groups = Vec::new();
+        for slot in 0..2 {
+            let at = EXT_BACKUP_BGS_OFFSET + slot * 4;
+            if let Some(group) = u32_le(sb, at) {
+                if group > 0 && group <= max_group && !groups.contains(&group) {
+                    groups.push(group);
+                }
+            }
+        }
+        groups.sort_unstable();
+        if groups.is_empty() {
+            return (
+                Vec::new(),
+                Some(
+                    "ext sparse_super2 is set but s_backup_bgs names no usable backup group".into(),
+                ),
+            );
+        }
+        return (groups, None);
+    }
+
+    if layout.feature_compat & EXT_FEATURE_COMPAT_SPARSE_SUPER == 0 {
+        let total = group_count - 1;
+        let checked = total.min(EXT_MAX_BACKUP_GROUPS as u64) as u32;
+        let warning = (total > checked as u64).then(|| {
+            format!(
+                "ext declares {total} backup groups (sparse_super is off); only the first {checked} were checked"
+            )
+        });
+        return ((1..=checked).collect(), warning);
+    }
+
+    let mut groups = Vec::new();
+    for base in [3u64, 5, 7] {
+        let mut group = 1u32;
+        while group <= max_group {
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+            match group.checked_mul(base as u32) {
+                Some(next) => group = next,
+                None => break,
+            }
+        }
+    }
+    groups.sort_unstable();
+    (groups, None)
+}
+
+/// Verify the CRC32C used by ext4 `metadata_csum` and Btrfs, without the final
+/// xor. The standard CRC32C of "123456789" is `0xE306_9283`.
+fn crc32c_raw(seed: u32, data: &[u8]) -> u32 {
+    let mut crc = seed;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    crc
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    !crc32c_raw(!0, data)
+}
+
+// ---------------------------------------------------------------------------
+// Btrfs redundancy
+// ---------------------------------------------------------------------------
+
+const BTRFS_MAGIC: &[u8] = b"_BHRfS_M";
+const BTRFS_MAGIC_OFFSET: usize = 0x40;
+const BTRFS_SB_OFFSET: u64 = 0x1_0000;
+const BTRFS_SB_SIZE: u64 = 4096;
+const BTRFS_SUPERBLOCK_OFFSETS: [(u64, &str); 3] = [
+    (0x1_0000, "primary Btrfs superblock (64 KiB)"),
+    (0x400_0000, "Btrfs superblock mirror (64 MiB)"),
+    (0x40_0000_0000, "Btrfs superblock mirror (256 GiB)"),
+];
+
+#[derive(Debug, Clone)]
+struct BtrfsIdentity {
+    fsid: [u8; 16],
+    total_bytes: u64,
+}
+
+impl BtrfsIdentity {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < BTRFS_SB_SIZE as usize {
+            return Err(Error::invalid("truncated Btrfs superblock"));
+        }
+        if bytes.get(BTRFS_MAGIC_OFFSET..BTRFS_MAGIC_OFFSET + BTRFS_MAGIC.len())
+            != Some(BTRFS_MAGIC)
+        {
+            return Err(Error::invalid("missing Btrfs magic"));
+        }
+        let mut fsid = [0u8; 16];
+        fsid.copy_from_slice(
+            bytes
+                .get(32..48)
+                .ok_or_else(|| Error::invalid("truncated Btrfs fsid"))?,
+        );
+        Ok(Self {
+            fsid,
+            total_bytes: u64_le(bytes, 0x70).unwrap_or(0),
+        })
+    }
+}
+
+struct BtrfsCopyProbe {
+    offset: u64,
+    label: String,
+    primary: Option<BtrfsIdentity>,
+}
+
+impl BootCopyProbe for BtrfsCopyProbe {
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn check(&self, src: &dyn ReadOnlySource, volume: &VolumeRef) -> BootCopy {
+        let offset = absolute_offset(volume, self.offset);
+        let result = read_volume_bytes(src, volume, self.offset, BTRFS_SB_SIZE)
+            .and_then(|bytes| validate_btrfs_copy(&bytes, self.offset, self.primary.as_ref()));
+        match result {
+            Ok(summary) => BootCopy {
+                offset,
+                label: self.label.clone(),
+                intact: true,
+                failure: None,
+                summary,
+            },
+            Err(failure) => BootCopy {
+                offset,
+                label: self.label.clone(),
+                intact: false,
+                failure: Some(failure.to_string()),
+                summary: format!("Btrfs superblock invalid: {failure}"),
+            },
+        }
+    }
+}
+
+fn validate_btrfs_copy(
+    bytes: &[u8],
+    expected_bytenr: u64,
+    primary: Option<&BtrfsIdentity>,
+) -> Result<String> {
+    let identity = BtrfsIdentity::parse(bytes)?;
+    let bytenr = u64_le(bytes, 0x30).unwrap_or(0);
+    if bytenr != expected_bytenr {
+        return Err(Error::invalid(format!(
+            "bytenr {bytenr:#x} does not match the documented location {expected_bytenr:#x}"
+        )));
+    }
+    if let Some(primary) = primary {
+        if identity.fsid != primary.fsid {
+            return Err(Error::invalid(
+                "fsid differs from the primary superblock (foreign or stale copy)",
+            ));
+        }
+        if identity.total_bytes != primary.total_bytes {
+            return Err(Error::invalid(format!(
+                "total_bytes {} differs from primary {} (stale copy)",
+                identity.total_bytes, primary.total_bytes
+            )));
+        }
+    }
+    let csum_type = u16_le(bytes, 0xC4).unwrap_or(0);
+    if csum_type == 0 {
+        let stored =
+            u32_le(bytes, 0).ok_or_else(|| Error::Corrupt("missing Btrfs checksum".into()))?;
+        let actual = crc32c(&bytes[32..]);
+        if stored != actual {
+            return Err(Error::invalid(format!(
+                "Btrfs CRC32C mismatch: stored {stored:#010x}, computed {actual:#010x}"
+            )));
+        }
+    }
+    let generation = u64_le(bytes, 0x48).unwrap_or(0);
+    Ok(format!(
+        "Btrfs superblock at {bytenr:#x}, generation {generation}, fsid matches; {}",
+        if csum_type == 0 {
+            "CRC32C valid".to_string()
+        } else {
+            format!("checksum type {csum_type} is not CRC32C and was not verified")
+        }
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// HFS+ alternate volume header
+// ---------------------------------------------------------------------------
+
+const HFS_PLUS_SIGNATURES: [u16; 2] = [0x482B, 0x4858];
+
+#[derive(Debug, Clone)]
+struct HfsGeometry {
+    block_size: u32,
+    total_blocks: u32,
+}
+
+impl HfsGeometry {
+    fn parse(header: &[u8]) -> Result<Self> {
+        if header.len() < 512 {
+            return Err(Error::invalid("truncated HFS+ volume header"));
+        }
+        if !is_hfs_plus_signature(u16_be(header, 0)) {
+            return Err(Error::invalid("missing HFS+ volume-header signature"));
+        }
+        let block_size = u32_be(header, 40).unwrap_or(0);
+        let total_blocks = u32_be(header, 44).unwrap_or(0);
+        if block_size < 512 || !block_size.is_power_of_two() || total_blocks == 0 {
+            return Err(Error::invalid(
+                "HFS+ volume header declares invalid block geometry",
+            ));
+        }
+        Ok(Self {
+            block_size,
+            total_blocks,
+        })
+    }
+}
+
+struct HfsAlternateProbe {
+    relative: u64,
+    primary: Option<HfsGeometry>,
+}
+
+impl BootCopyProbe for HfsAlternateProbe {
+    fn label(&self) -> &str {
+        "HFS+ alternate volume header (second-to-last 512-byte sector)"
+    }
+
+    fn check(&self, src: &dyn ReadOnlySource, volume: &VolumeRef) -> BootCopy {
+        let offset = absolute_offset(volume, self.relative);
+        let result = read_volume_bytes(src, volume, self.relative, 512)
+            .and_then(|bytes| validate_hfs_alternate(&bytes, self.primary.as_ref()));
+        match result {
+            Ok(summary) => BootCopy {
+                offset,
+                label: self.label().into(),
+                intact: true,
+                failure: None,
+                summary,
+            },
+            Err(failure) => BootCopy {
+                offset,
+                label: self.label().into(),
+                intact: false,
+                failure: Some(failure.to_string()),
+                summary: format!("HFS+ alternate header damaged: {failure}"),
+            },
+        }
+    }
+}
+
+fn validate_hfs_alternate(bytes: &[u8], primary: Option<&HfsGeometry>) -> Result<String> {
+    let alternate = HfsGeometry::parse(bytes)?;
+    if let Some(primary) = primary {
+        if alternate.block_size != primary.block_size {
+            return Err(Error::invalid(format!(
+                "block size {} differs from primary {}",
+                alternate.block_size, primary.block_size
+            )));
+        }
+        if alternate.total_blocks != primary.total_blocks {
+            return Err(Error::invalid(format!(
+                "total blocks {} differs from primary {}",
+                alternate.total_blocks, primary.total_blocks
+            )));
+        }
+    }
+    Ok(format!(
+        "HFS+ alternate signature and geometry match primary ({} bytes/block, {} blocks)",
+        alternate.block_size, alternate.total_blocks
+    ))
+}
+
+fn is_hfs_plus_signature(signature: Option<u16>) -> bool {
+    signature.is_some_and(|value| HFS_PLUS_SIGNATURES.contains(&value))
+}
+
+// ---------------------------------------------------------------------------
+// XFS allocation-group superblocks
+// ---------------------------------------------------------------------------
+
+const XFS_MAX_AG_CHECKS: u32 = 16;
+
+#[derive(Debug, Clone)]
+struct XfsGeometry {
+    block_size: u64,
+    ag_blocks: u64,
+    ag_count: u32,
+    uuid: [u8; 16],
+}
+
+impl XfsGeometry {
+    fn parse(sb: &[u8]) -> Result<Self> {
+        if sb.len() < 512 || sb.get(0..4) != Some(b"XFSB") {
+            return Err(Error::invalid("missing XFS superblock"));
+        }
+        let block_size = u32_be(sb, 4).unwrap_or(0) as u64;
+        let ag_blocks = u32_be(sb, 84).unwrap_or(0) as u64;
+        let ag_count = u32_be(sb, 88).unwrap_or(0);
+        if !(512..=65536).contains(&block_size)
+            || !block_size.is_power_of_two()
+            || ag_blocks == 0
+            || ag_count == 0
+        {
+            return Err(Error::invalid("XFS superblock declares invalid geometry"));
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(
+            sb.get(32..48)
+                .ok_or_else(|| Error::invalid("truncated XFS UUID"))?,
+        );
+        Ok(Self {
+            block_size,
+            ag_blocks,
+            ag_count,
+            uuid,
+        })
+    }
+
+    fn ag_offset(&self, agno: u32) -> Option<u64> {
+        (agno as u64)
+            .checked_mul(self.ag_blocks)?
+            .checked_mul(self.block_size)
+    }
+}
+
+struct XfsAgProbe {
+    agno: u32,
+    geometry: XfsGeometry,
+}
+
+impl BootCopyProbe for XfsAgProbe {
+    fn label(&self) -> &str {
+        // The label is formatted lazily so the struct stays small.
+        "XFS allocation-group superblock"
+    }
+
+    fn check(&self, src: &dyn ReadOnlySource, volume: &VolumeRef) -> BootCopy {
+        let relative = self.geometry.ag_offset(self.agno);
+        let offset = relative
+            .map(|value| absolute_offset(volume, value))
+            .unwrap_or(u64::MAX);
+        let label = format!("XFS allocation-group {} superblock", self.agno);
+        let result = relative
+            .ok_or_else(|| Error::Corrupt("XFS AG offset overflow".into()))
+            .and_then(|relative| {
+                let bytes = read_volume_bytes(src, volume, relative, 512)?;
+                validate_xfs_ag(&bytes, &self.geometry)
+            });
+        match result {
+            Ok(summary) => BootCopy {
+                offset,
+                label,
+                intact: true,
+                failure: None,
+                summary,
+            },
+            Err(failure) => BootCopy {
+                offset,
+                label,
+                intact: false,
+                failure: Some(failure.to_string()),
+                summary: format!("XFS AG superblock invalid: {failure}"),
+            },
+        }
+    }
+}
+
+fn validate_xfs_ag(bytes: &[u8], primary: &XfsGeometry) -> Result<String> {
+    let ag = XfsGeometry::parse(bytes)?;
+    if ag.uuid != primary.uuid {
+        return Err(Error::invalid(
+            "UUID differs from the primary superblock (stale or foreign copy)",
+        ));
+    }
+    if ag.block_size != primary.block_size {
+        return Err(Error::invalid(format!(
+            "block size {} differs from primary {}",
+            ag.block_size, primary.block_size
+        )));
+    }
+    if ag.ag_blocks != primary.ag_blocks {
+        return Err(Error::invalid(format!(
+            "AG size {} differs from primary {}",
+            ag.ag_blocks, primary.ag_blocks
+        )));
+    }
+    Ok(format!(
+        "XFS AG superblock UUID and geometry match primary ({} bytes/block, {} blocks/AG)",
+        ag.block_size, ag.ag_blocks
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// APFS checkpoint descriptor copies
+// ---------------------------------------------------------------------------
+
+const APFS_MAX_CHECKPOINT_BLOCKS: u32 = 16;
+
+#[derive(Debug, Clone)]
+struct ApfsContainer {
+    block_size: u64,
+    uuid: [u8; 16],
+    checkpoint_blocks: u32,
+    checkpoint_base: u64,
+}
+
+impl ApfsContainer {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 120 || bytes.get(0..4) != Some(b"NXSB") {
+            return Err(Error::invalid("missing APFS container superblock"));
+        }
+        let block_size = u32_le(bytes, 36).unwrap_or(0) as u64;
+        if !(4096..=65536).contains(&block_size) || !block_size.is_power_of_two() {
+            return Err(Error::invalid(
+                "APFS container declares an invalid block size",
+            ));
+        }
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(
+            bytes
+                .get(72..88)
+                .ok_or_else(|| Error::invalid("truncated APFS UUID"))?,
+        );
+        Ok(Self {
+            block_size,
+            uuid,
+            checkpoint_blocks: u32_le(bytes, 104).unwrap_or(0),
+            checkpoint_base: u64_le(bytes, 112).unwrap_or(0),
+        })
+    }
+}
+
+struct ApfsCheckpointProbe {
+    relative: u64,
+    blocks: u32,
+    block_size: u64,
+    uuid: [u8; 16],
+}
+
+impl BootCopyProbe for ApfsCheckpointProbe {
+    fn label(&self) -> &str {
+        "APFS checkpoint descriptor area (NXSB copies)"
+    }
+
+    fn check(&self, src: &dyn ReadOnlySource, volume: &VolumeRef) -> BootCopy {
+        let offset = absolute_offset(volume, self.relative);
+        let length = self.block_size.saturating_mul(self.blocks as u64);
+        let result = read_volume_bytes(src, volume, self.relative, length)
+            .and_then(|bytes| validate_apfs_checkpoints(&bytes, self.block_size, &self.uuid));
+        match result {
+            Ok(summary) => BootCopy {
+                offset,
+                label: self.label().into(),
+                intact: true,
+                failure: None,
+                summary,
+            },
+            Err(failure) => BootCopy {
+                offset,
+                label: self.label().into(),
+                intact: false,
+                failure: Some(failure.to_string()),
+                summary: format!("APFS checkpoint copies invalid: {failure}"),
+            },
+        }
+    }
+}
+
+fn validate_apfs_checkpoints(bytes: &[u8], block_size: u64, uuid: &[u8; 16]) -> Result<String> {
+    let block_size = block_size as usize;
+    if block_size == 0 || !bytes.len().is_multiple_of(block_size) {
+        return Err(Error::invalid("truncated APFS checkpoint descriptor area"));
+    }
+    let mut valid = 0usize;
+    let mut examined = 0usize;
+    for block in bytes.chunks_exact(block_size) {
+        examined += 1;
+        if block.get(0..4) != Some(b"NXSB") {
+            continue;
+        }
+        if block.len() < 88 || block[72..88] != *uuid {
+            continue;
+        }
+        valid += 1;
+    }
+    if valid == 0 {
+        return Err(Error::invalid(format!(
+            "no NXSB copy for this container was found in {examined} checkpoint block(s)"
+        )));
+    }
+    Ok(format!(
+        "{valid} of {examined} checkpoint descriptor block(s) contain an NXSB copy for the primary container"
+    ))
 }
 
 fn check_fat32_boot_at(
@@ -614,18 +1480,6 @@ fn validate_ntfs_record(record: &[u8], bytes_per_sector: usize) -> Result<()> {
     Ok(())
 }
 
-fn u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
-    let bytes = bytes.get(offset..offset + 2)?;
-    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
-    let bytes = bytes.get(offset..offset + 8)?;
-    Some(u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]))
-}
-
 impl FsCheckReport {
     /// Return the candidate (if any) that carries the boot-sector
     /// redundancy verdict as a note, so the CLI can attach it to a
@@ -821,5 +1675,464 @@ mod tests {
         assert!(check_volume(&src, &volume).is_err());
         let zero = VolumeRef::new(0, 0);
         assert!(check_volume(&src, &zero).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // ext2/3/4 backup superblock tests
+    // -----------------------------------------------------------------------
+
+    const EXT_TEST_UUID: [u8; 16] = *b"RELIFTESTUUID1!!";
+
+    /// Build a minimal ext2 superblock (1024 bytes) with the given geometry.
+    /// No metadata_csum, sparse_super off, so a backup exists in every group.
+    fn build_ext_superblock(
+        blocks_count: u64,
+        blocks_per_group: u32,
+        first_data_block: u64,
+        block_size_shift: u32,
+        uuid: &[u8; 16],
+    ) -> Vec<u8> {
+        let mut sb = vec![0u8; 1024];
+        sb[0..4].copy_from_slice(&128u32.to_le_bytes()); // inodes_count
+        sb[4..8].copy_from_slice(&(blocks_count as u32).to_le_bytes()); // blocks_count_lo
+        sb[20..24].copy_from_slice(&(first_data_block as u32).to_le_bytes());
+        sb[24..28].copy_from_slice(&block_size_shift.to_le_bytes()); // log block size
+        sb[32..36].copy_from_slice(&blocks_per_group.to_le_bytes());
+        sb[40..44].copy_from_slice(&128u32.to_le_bytes()); // inodes_per_group
+        sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes()); // magic
+        sb[76..80].copy_from_slice(&1u32.to_le_bytes()); // rev_level = 1
+        sb[88..90].copy_from_slice(&128u16.to_le_bytes()); // inode_size
+        sb[104..120].copy_from_slice(uuid);
+        sb
+    }
+
+    /// Build an ext2 image with a primary superblock at 1024 and a backup in
+    /// group 1 at the offset `backup_offset(1)` computes.
+    fn ext_image_with_backup() -> Vec<u8> {
+        let block_size: u64 = 1024;
+        let blocks_per_group: u32 = 1024;
+        let blocks_count: u64 = 4096; // 4 MiB, groups = (4096-1)/1024 = 4
+        let first_data_block: u64 = 1;
+
+        let mut bytes = vec![0u8; (blocks_count * block_size) as usize];
+
+        // Primary superblock at offset 1024 (block 1 for 1KiB blocks).
+        let primary = build_ext_superblock(
+            blocks_count,
+            blocks_per_group,
+            first_data_block,
+            0, // 1024-byte blocks
+            &EXT_TEST_UUID,
+        );
+        bytes[1024..1024 + 1024].copy_from_slice(&primary);
+
+        // Backup superblock in group 1 at block first_data_block + 1*blocks_per_group.
+        let group1_block = first_data_block + blocks_per_group as u64;
+        let backup_offset = group1_block * block_size;
+        let backup = build_ext_superblock(
+            blocks_count,
+            blocks_per_group,
+            first_data_block,
+            0,
+            &EXT_TEST_UUID,
+        );
+        // Same block count etc. as primary -> geometry matches.
+        bytes[backup_offset as usize..(backup_offset + 1024) as usize].copy_from_slice(&backup);
+
+        bytes
+    }
+
+    #[test]
+    fn ext_backup_superblock_in_group_is_found_and_intact() {
+        let report = check(&ext_image_with_backup());
+        assert!(
+            report.kind.starts_with("ext"),
+            "unexpected kind: {}",
+            report.kind
+        );
+        assert!(report.any_intact);
+        let primary = &report.copies[0];
+        assert!(
+            primary.intact,
+            "primary must be intact: {:?}",
+            primary.failure
+        );
+
+        let backup = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.starts_with("ext backup superblock (group 1)"))
+            .expect("group 1 backup should be enumerated");
+        assert!(backup.intact, "backup must be intact: {:?}", backup.failure);
+        assert!(backup.summary.contains("UUID and geometry match primary"));
+    }
+
+    #[test]
+    fn ext_backup_with_wrong_uuid_is_flagged() {
+        let mut bytes = ext_image_with_backup();
+        let block_size: u64 = 1024;
+        let blocks_per_group: u32 = 1024;
+        let first_data_block: u64 = 1;
+        let group1_block = first_data_block + blocks_per_group as u64;
+        let backup_offset = group1_block * block_size;
+
+        // Corrupt the backup's UUID (offset 104 within the superblock).
+        bytes[backup_offset as usize + 104] ^= 0xFF;
+
+        let report = check(&bytes);
+        let backup = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.starts_with("ext backup superblock (group 1)"))
+            .unwrap();
+        assert!(!backup.intact);
+        assert!(backup.failure.as_deref().unwrap().contains("UUID differs"));
+    }
+
+    #[test]
+    fn ext_single_group_has_no_backup_groups() {
+        // ext4_image() has blocks_per_group=8192, blocks_count=1024, so only 1 group.
+        let report = check(relift_testkit::ext4_image().image());
+        assert_eq!(report.kind, "ext4");
+        // Primary is the only copy (group_count <= 1 means no backups enumerated).
+        let backups: Vec<_> = report
+            .copies
+            .iter()
+            .filter(|copy| copy.label.starts_with("ext backup"))
+            .collect();
+        assert!(backups.is_empty(), "no backup groups expected: {report:?}");
+        assert!(report.copies[0].intact);
+    }
+
+    // -----------------------------------------------------------------------
+    // Btrfs superblock mirror tests
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal valid Btrfs superblock (4096 bytes) at the given
+    /// `bytenr` with the given fsid. The CRC32C field (bytes 0..4) is set to
+    /// the CRC of bytes[32..].
+    fn build_btrfs_superblock(bytenr: u64, fsid: &[u8; 16], total_bytes: u64) -> Vec<u8> {
+        let mut sb = vec![0u8; 4096];
+        sb[0x30..0x38].copy_from_slice(&bytenr.to_le_bytes());
+        sb[32..48].copy_from_slice(fsid);
+        sb[0x48..0x50].copy_from_slice(&1u64.to_le_bytes()); // generation
+        sb[0x70..0x78].copy_from_slice(&total_bytes.to_le_bytes());
+        sb[0x40..0x48].copy_from_slice(b"_BHRfS_M"); // magic
+        let csum = crate::fscheck::crc32c(&sb[32..]);
+        sb[0..4].copy_from_slice(&csum.to_le_bytes());
+        sb
+    }
+
+    fn btrfs_image_with_mirror() -> Vec<u8> {
+        let fsid = *b"RELIFBTURSFSID12";
+        // Large enough for the 64 MiB mirror at 0x400_0000 plus its 4 KiB block.
+        let total_bytes = 0x400_1000u64;
+
+        let mut bytes = vec![0u8; (total_bytes + 4096) as usize];
+
+        // Primary at 64 KiB.
+        let primary = build_btrfs_superblock(0x1_0000, &fsid, total_bytes);
+        bytes[0x1_0000..0x1_0000 + 4096].copy_from_slice(&primary);
+
+        // Mirror at 64 MiB.
+        let mirror64 = build_btrfs_superblock(0x400_0000, &fsid, total_bytes);
+        bytes[0x400_0000..0x400_0000 + 4096].copy_from_slice(&mirror64);
+
+        bytes
+    }
+
+    #[test]
+    fn btrfs_primary_and_mirrors_are_checked() {
+        let report = check(&btrfs_image_with_mirror());
+        assert_eq!(report.kind, "btrfs");
+        assert!(report.any_intact);
+
+        let primary = &report.copies[0];
+        assert!(
+            primary.intact,
+            "primary must be intact: {:?}",
+            primary.failure
+        );
+        assert_eq!(primary.label, "primary Btrfs superblock (64 KiB)");
+
+        let mirror64 = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.contains("64 MiB"))
+            .expect("64 MiB mirror should be enumerated");
+        assert!(
+            mirror64.intact,
+            "64 MiB mirror must be intact: {:?}",
+            mirror64.failure
+        );
+        assert!(mirror64.summary.contains("fsid matches"));
+    }
+
+    #[test]
+    fn btrfs_mirror_with_wrong_fsid_is_flagged() {
+        let mut bytes = btrfs_image_with_mirror();
+
+        // Build a mirror at 64 MiB with a different fsid and place it.
+        let bad_mirror = build_btrfs_superblock(0x400_0000, &[0xAAu8; 16], 0x400_1000);
+        bytes[0x400_0000..0x400_0000 + 4096].copy_from_slice(&bad_mirror);
+
+        let report = check(&bytes);
+        let mirror = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.contains("64 MiB"))
+            .unwrap();
+        assert!(!mirror.intact);
+        assert!(mirror.failure.as_deref().unwrap().contains("fsid differs"));
+    }
+
+    // -----------------------------------------------------------------------
+    // HFS+ alternate volume header tests
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal HFS+ image with a primary volume header at 1024 and an
+    /// alternate header in the second-to-last 512-byte sector.
+    fn hfsplus_image_with_alternate() -> Vec<u8> {
+        let block_size: u32 = 4096;
+        let total_blocks: u32 = 1024;
+        let volume_len: u64 = 1024 * 1024; // 1 MiB
+
+        let mut bytes = vec![0u8; volume_len as usize];
+
+        // Primary volume header at offset 1024.
+        let mut primary = [0u8; 512];
+        primary[0..2].copy_from_slice(&0x482Bu16.to_be_bytes()); // 'H+'
+        primary[40..44].copy_from_slice(&block_size.to_be_bytes());
+        primary[44..48].copy_from_slice(&total_blocks.to_be_bytes());
+        bytes[1024..1024 + 512].copy_from_slice(&primary);
+
+        // Alternate volume header at volume_len - 1024.
+        let alt_offset = volume_len - 1024;
+        let mut alternate = [0u8; 512];
+        alternate[0..2].copy_from_slice(&0x482Bu16.to_be_bytes());
+        alternate[40..44].copy_from_slice(&block_size.to_be_bytes());
+        alternate[44..48].copy_from_slice(&total_blocks.to_be_bytes());
+        bytes[alt_offset as usize..(alt_offset + 512) as usize].copy_from_slice(&alternate);
+
+        bytes
+    }
+
+    #[test]
+    fn hfsplus_alternate_header_matches_primary() {
+        let report = check(&hfsplus_image_with_alternate());
+        assert_eq!(report.kind, "hfs+");
+        assert!(report.any_intact);
+
+        let primary = &report.copies[0];
+        assert!(
+            primary.intact,
+            "primary must be intact: {:?}",
+            primary.failure
+        );
+
+        let alternate = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.contains("alternate"))
+            .expect("alternate header should be enumerated");
+        assert!(
+            alternate.intact,
+            "alternate must be intact: {:?}",
+            alternate.failure
+        );
+        assert!(alternate.summary.contains("geometry match primary"));
+    }
+
+    #[test]
+    fn hfsplus_alternate_with_wrong_geometry_is_flagged() {
+        let mut bytes = hfsplus_image_with_alternate();
+        let alt_offset = 1024 * 1024 - 1024;
+        // Corrupt the alternate's block size (offset 40 within the header).
+        bytes[alt_offset as usize + 40] ^= 0xFF;
+
+        let report = check(&bytes);
+        let alternate = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.contains("alternate"))
+            .unwrap();
+        assert!(!alternate.intact);
+        assert!(alternate
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("block geometry"));
+    }
+
+    // -----------------------------------------------------------------------
+    // XFS allocation-group superblock tests
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal XFS image with a primary superblock at 0 and an AG1
+    /// superblock at ag_blocks * block_size.
+    fn xfs_image_with_ag() -> Vec<u8> {
+        let block_size: u64 = 4096;
+        let ag_blocks: u64 = 256; // 1 MiB per AG
+        let ag_count: u32 = 4;
+        let volume_len: u64 = ag_blocks * block_size * ag_count as u64;
+
+        let mut bytes = vec![0u8; volume_len as usize];
+
+        // Primary superblock at offset 0.
+        let mut primary = [0u8; 512];
+        primary[0..4].copy_from_slice(b"XFSB");
+        primary[4..8].copy_from_slice(&(block_size as u32).to_be_bytes());
+        primary[32..48].copy_from_slice(&[0xABu8; 16]); // UUID
+        primary[84..88].copy_from_slice(&(ag_blocks as u32).to_be_bytes());
+        primary[88..92].copy_from_slice(&ag_count.to_be_bytes());
+        bytes[0..512].copy_from_slice(&primary);
+
+        // AG1 superblock at ag_blocks * block_size.
+        let ag1_offset = ag_blocks * block_size;
+        let mut ag1 = [0u8; 512];
+        ag1[0..4].copy_from_slice(b"XFSB");
+        ag1[4..8].copy_from_slice(&(block_size as u32).to_be_bytes());
+        ag1[32..48].copy_from_slice(&[0xABu8; 16]); // same UUID
+        ag1[84..88].copy_from_slice(&(ag_blocks as u32).to_be_bytes());
+        ag1[88..92].copy_from_slice(&ag_count.to_be_bytes());
+        bytes[ag1_offset as usize..(ag1_offset + 512) as usize].copy_from_slice(&ag1);
+
+        bytes
+    }
+
+    #[test]
+    fn xfs_ag_superblocks_are_checked() {
+        let report = check(&xfs_image_with_ag());
+        assert_eq!(report.kind, "xfs");
+        assert!(report.any_intact);
+
+        let primary = &report.copies[0];
+        assert!(
+            primary.intact,
+            "primary must be intact: {:?}",
+            primary.failure
+        );
+
+        let ag1 = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.contains("allocation-group 1"))
+            .expect("AG1 superblock should be enumerated");
+        assert!(ag1.intact, "AG1 must be intact: {:?}", ag1.failure);
+        assert!(ag1.summary.contains("UUID and geometry match primary"));
+    }
+
+    #[test]
+    fn xfs_ag_with_wrong_uuid_is_flagged() {
+        let mut bytes = xfs_image_with_ag();
+        let ag_blocks: u64 = 256;
+        let ag1_offset = ag_blocks * 4096;
+        // Corrupt the AG1 UUID (offset 32 within the superblock).
+        bytes[ag1_offset as usize + 32] ^= 0xFF;
+
+        let report = check(&bytes);
+        let ag1 = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.contains("allocation-group 1"))
+            .unwrap();
+        assert!(!ag1.intact);
+        assert!(ag1.failure.as_deref().unwrap().contains("UUID differs"));
+    }
+
+    // -----------------------------------------------------------------------
+    // APFS checkpoint descriptor tests
+    // -----------------------------------------------------------------------
+
+    /// Build a minimal APFS image with a container superblock at 0 and a
+    /// checksummed NXSB copy in the checkpoint descriptor area.
+    fn apfs_image_with_checkpoint() -> Vec<u8> {
+        let block_size: u64 = 4096;
+        let uuid = [0xCDu8; 16];
+        let checkpoint_blocks: u32 = 2;
+        let checkpoint_base: u64 = 2; // blocks, so offset = 2 * 4096 = 8192
+                                      // Container(0) + unused(1) + checkpoint blocks(2) = 4 blocks total
+        let volume_len: u64 = 4 * block_size;
+
+        let mut bytes = vec![0u8; volume_len as usize];
+
+        // Container superblock at offset 0.
+        let mut container = [0u8; 4096];
+        container[0..4].copy_from_slice(b"NXSB");
+        container[36..40].copy_from_slice(&(block_size as u32).to_le_bytes());
+        container[72..88].copy_from_slice(&uuid);
+        container[104..108].copy_from_slice(&checkpoint_blocks.to_le_bytes());
+        container[112..120].copy_from_slice(&checkpoint_base.to_le_bytes());
+        bytes[0..4096].copy_from_slice(&container);
+
+        // Checkpoint NXSB copy at block 2 (offset 8192).
+        let mut checkpoint = [0u8; 4096];
+        checkpoint[0..4].copy_from_slice(b"NXSB");
+        checkpoint[72..88].copy_from_slice(&uuid);
+        bytes[8192..8192 + 4096].copy_from_slice(&checkpoint);
+
+        bytes
+    }
+
+    #[test]
+    fn apfs_checkpoint_nxsb_copy_is_found() {
+        let image = apfs_image_with_checkpoint();
+        let report = check(&image);
+        // The probe may report "unknown" for APFS (experimental parser), but
+        // probe_copies independently detects the NXSB signature.
+        assert!(!report.kind.is_empty());
+        assert!(report.any_intact);
+
+        let primary = &report.copies[0];
+        assert!(
+            primary.intact,
+            "primary must be intact: {:?}",
+            primary.failure
+        );
+
+        let checkpoint = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.contains("checkpoint"))
+            .expect("checkpoint descriptor should be enumerated");
+        assert!(
+            checkpoint.intact,
+            "checkpoint must be intact: {:?}",
+            checkpoint.failure
+        );
+        assert!(checkpoint.summary.contains("NXSB copy"));
+    }
+
+    #[test]
+    fn apfs_checkpoint_without_valid_copy_is_flagged() {
+        // Image with container superblock but checkpoint blocks contain no valid NXSB.
+        let block_size: u64 = 4096;
+        let uuid = [0xCDu8; 16];
+        // Container(0) + unused(1) + checkpoint blocks(2) = 4 blocks total
+        let volume_len: u64 = 4 * block_size;
+
+        let mut bytes = vec![0u8; volume_len as usize];
+
+        let mut container = [0u8; 4096];
+        container[0..4].copy_from_slice(b"NXSB");
+        container[36..40].copy_from_slice(&(block_size as u32).to_le_bytes());
+        container[72..88].copy_from_slice(&uuid);
+        container[104..108].copy_from_slice(&2u32.to_le_bytes()); // checkpoint_blocks = 2
+        container[112..120].copy_from_slice(&2u64.to_le_bytes()); // checkpoint_base = 2
+        bytes[0..4096].copy_from_slice(&container);
+        // Checkpoint area is all zeros -> no valid NXSB copy.
+
+        let report = check(&bytes);
+        let checkpoint = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.contains("checkpoint"))
+            .unwrap();
+        assert!(!checkpoint.intact);
+        assert!(checkpoint
+            .failure
+            .as_deref()
+            .unwrap()
+            .contains("no NXSB copy"));
     }
 }
