@@ -497,7 +497,7 @@ path must still be accessible and match the session.</p>
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SESSION&gt;</code></td><td>Session directory produced by <code>relift scan</code></td></tr>
-<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Report format: <code>json</code>, <code>html</code> or <code>csv</code> (default: <code>json</code>)</td></tr>
+<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Report format: <code>json</code>, <code>html</code>, <code>csv</code> or <code>dfxml</code> (default: <code>json</code>)</td></tr>
 <tr><td><code>--out &lt;FILE&gt;</code></td><td>Output file (defaults to <code>&lt;session&gt;/report.&lt;format&gt;</code>)</td></tr>
 <tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum candidates to list (0 means all) (default: 0)</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
@@ -678,8 +678,9 @@ unsupported; convert those to a raw image before scanning.</p>
 <code>relift_devices</code>, <code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>,
 <code>relift_list</code>, <code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>,
 <code>relift_partitions</code>, <code>relift_strings</code>, <code>relift_artifacts</code>, <code>relift_exif</code>,
-<code>relift_timeline</code>, <code>relift_hash</code>, <code>relift_fuzzy</code>, <code>relift_sqlite</code>,
-<code>relift_salvage</code>, <code>relift_entropy</code>, and <code>relift_winartifacts</code>.</p>
+<code>relift_timeline</code>, <code>relift_hash</code>, <code>relift_identify</code>, <code>relift_triage</code>,
+<code>relift_fuzzy</code>, <code>relift_sqlite</code>, <code>relift_salvage</code>, <code>relift_entropy</code>,
+and <code>relift_winartifacts</code>.</p>
 <pre><code class="language-json">{
   &quot;mcpServers&quot;: {
     &quot;relift&quot;: {

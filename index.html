@@ -183,7 +183,7 @@
 <li><strong>Read-only by construction</strong> – <code>ReadOnlySource</code> exposes no write method; the engine cannot modify the source device</li>
 <li><strong>Byte-for-byte recovery</strong> verified against synthetic fixtures with SHA-256</li>
 <li><strong>Filesystem metadata recovery</strong> – FAT32, exFAT, NTFS, and ext4 are fixture-validated; FAT12/16 and ext2/3 are shared-parser variants pending separate fixtures. HFS+, APFS, Btrfs, XFS, and other secondary parsers are quarantined from normal scans</li>
-<li><strong>Signature carving</strong> – 329 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in <a href="formats.html">Supported Formats</a>)</li>
+<li><strong>Signature carving</strong> – 480 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in <a href="formats.html">Supported Formats</a>)</li>
 <li><strong>Map-aware damaged-media recovery</strong> – ddrescue good/bad/untried coverage is enforced on every source read; optional zero-filled partial output is never marked verified</li>
 <li><strong>Consent-gated raw access</strong> – enumeration and default doctor do not open physical devices; exact-path raw operations require confirmation</li>
 <li><strong>Session-based workflow</strong> – scan → session → recover → report, with checkpoint resume</li>
