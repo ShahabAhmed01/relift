@@ -20,7 +20,7 @@
 
 ## A. Executive summary
 
-Relift is a free, open-source, cross-platform deleted-file recovery tool for raw disk images and drives. It combines filesystem metadata recovery (NTFS $MFT, FAT12/16/32, exFAT, ext2/3/4) with a registry of 153 carving identifiers, of which only a subset has structural validators. It uses read-only source access, refuses unsafe raw-device destinations, can verify recovered output with SHA-256, and keeps resumable scan sessions.
+Relift is a free, open-source, cross-platform deleted-file recovery tool for raw disk images and drives. It combines filesystem metadata recovery (NTFS $MFT, FAT12/16/32, exFAT, ext2/3/4) with a registry of 480 carving identifiers, of which only a subset has structural validators. It uses read-only source access, refuses unsafe raw-device destinations, can verify recovered output with SHA-256, and keeps resumable scan sessions.
 
 **What was wrong at the start of this session:**
 - The carver's scan note falsely claimed RAR5, OLE, FLAC, and ISO 9660 are not carved, although each has a registered structural validator (claim drift).

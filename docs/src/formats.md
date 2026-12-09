@@ -7,7 +7,7 @@ complete, uncorrupted, or openable in every application.
 
 The implementation is in
 [`crates/relift-core/src/carve.rs`](https://github.com/ShahabAhmed01/relift/blob/main/crates/relift-core/src/carve.rs).
-The 329 identifiers below are registered for carving; marker-only entries
+The 480 identifiers below are registered for carving; marker-only entries
 without a working validator are not emitted. Signatures are matched in a single
 pass over each chunk; when several formats share one start offset (ZIP/OOXML,
 RIFF subtypes, `ftyp` brands, OLE), every matching validator runs and the

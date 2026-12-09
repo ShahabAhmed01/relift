@@ -65,7 +65,7 @@ Notable changes to Relift are recorded here.
   source instead of carrying an unverified `PLACEHOLDER_SHA256`, and unused
   OpenSSL/CMake dependencies were removed. The Chocolatey description now
   matches the support matrix (NTFS/FAT/exFAT/ext metadata recovery; HFS+/APFS
-  parsers quarantined) and the current 329-format carving registry.
+  parsers quarantined) and the current 480-format carving registry.
 
 - **Portable recovery lists**: `relift list --selection-out FILE` exports the
   full filtered selection, and `relift recover --selection-file FILE` imports
@@ -92,7 +92,7 @@ Notable changes to Relift are recorded here.
   absolute offsets (not schema-aware history/cookie/download recovery), a read-only local HTTP
   API (`relift serve`), and session merge/diff (`relift session-merge`,
   `relift session-diff`).
-- **Expanded carving**: 329 registered format identifiers (some marker-only),
+- **Expanded carving**: 480 registered format identifiers (some marker-only),
   custom declarative carvers, foremost-style signature DB import/export, and
   recursive container carving (ZIP/gzip/tar).
 

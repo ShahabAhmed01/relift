@@ -1,7 +1,7 @@
 # S-Tier Session Plan (2026-12-01)
 
 Deep analysis complete. Baseline: Rust workspace (relift-core / cli / gui / testkit /
-bench), ~250 registered carve formats with validators, metadata recovery for
+bench), 480 registered carve formats with validators, metadata recovery for
 FAT/exFAT/NTFS/ext2-4, E01 + VHD/VHDX/VMDK/QCOW2/VDI readers, imaging with
 checkpoint resume + ddrescue-style rescue, MCP server, Tauri GUI, 190+ tests.
 

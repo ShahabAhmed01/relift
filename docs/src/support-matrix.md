@@ -77,7 +77,7 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 ## Carved format support
 
 Every emitted carve must pass a structural validator. The registry contains
-329 format identifiers, including marker-only entries that cannot emit
+480 format identifiers, including marker-only entries that cannot emit
 candidates yet. This count is not the number of equally mature, fixture-tested,
 or end-to-end-validated formats.
 

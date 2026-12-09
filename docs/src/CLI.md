@@ -402,7 +402,7 @@ relift report <SESSION> [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `<SESSION>` | Session directory produced by `relift scan` |
-| `--format <FORMAT>` | Report format: `json`, `html` or `csv` (default: `json`) |
+| `--format <FORMAT>` | Report format: `json`, `html`, `csv` or `dfxml` (default: `json`) |
 | `--out <FILE>` | Output file (defaults to `<session>/report.<format>`) |
 | `--limit <N>` | Maximum candidates to list (0 means all) (default: 0) |
 | `--json` | Machine-readable JSON output |
@@ -641,8 +641,9 @@ Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 `relift_devices`, `relift_doctor`, `relift_formats`, `relift_scan`,
 `relift_list`, `relift_session_info`, `relift_recover`, `relift_image`,
 `relift_partitions`, `relift_strings`, `relift_artifacts`, `relift_exif`,
-`relift_timeline`, `relift_hash`, `relift_fuzzy`, `relift_sqlite`,
-`relift_salvage`, `relift_entropy`, and `relift_winartifacts`.
+`relift_timeline`, `relift_hash`, `relift_identify`, `relift_triage`,
+`relift_fuzzy`, `relift_sqlite`, `relift_salvage`, `relift_entropy`,
+and `relift_winartifacts`.
 
 ```json
 {

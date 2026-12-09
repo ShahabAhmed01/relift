@@ -4,7 +4,7 @@
 
 **Goal**: Make Relift the #1 free/open-source data recovery tool on every platform — beating PhotoRec, TestDisk, ddrescue, Unearth, Retrova, breadcrumb-rs, and commercial suites (R-Studio, UFS Explorer, DMDE) in safety, format coverage, features, and trustworthiness.
 
-**Current state**: v1.0.0, 329 carve formats, 4 fixture-validated filesystems, read-only by construction, validator-gated carving, rescue imaging, RAID/LVM, MCP server, GUI (Tauri/Svelte), HTTP API, forensic tools (YARA, EVTX, SQLite, artifacts).
+**Current state**: v1.0.0, 480 carve formats, 4 fixture-validated filesystems, read-only by construction, validator-gated carving, rescue imaging, RAID/LVM, MCP server, GUI (Tauri/Svelte), HTTP API, forensic tools (YARA, EVTX, SQLite, artifacts).
 
 **Competitive gaps (P0)**:
 1. Encryption unlock (BitLocker, LUKS1/LUKS2, FileVault) — breadcrumb-rs, Retrova have this; Relift only detects
@@ -291,7 +291,7 @@ Add all PhotoRec 480+ extensions and breadcrumb-rs formats:
 | Real-media precision | Unknown | ≥90% FAT/NTFS/ext4 |
 | Real-media recall | Unknown | ≥85% FAT/NTFS/ext4 |
 | False positive rate | Unknown | <5% carved |
-| Carve formats | 329 | 600+ |
+| Carve formats | 480 | 600+ |
 | Filesystems (metadata) | 4 validated | 12+ validated |
 | Encryption unlock | Detection only | BitLocker + LUKS + FileVault |
 | Package managers | 0 accepted | 8/8 major |

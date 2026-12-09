@@ -427,7 +427,7 @@ unit/fixture tested:
 - **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
   `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
   threading, safe content types.
-- **Expanded carving**: 329 validator-gated formats plus custom carvers,
+- **Expanded carving**: 480 validator-gated formats plus custom carvers,
   foremost-style signature DB import/export, and recursive container carving.
 - **Encrypted-media detection:** BitLocker and LUKS1/LUKS2 signatures are
   detected. Credential unlock/decryption is not implemented. The former

@@ -14,7 +14,7 @@
 
 Relift is **already in the top 1% of open-source recovery tools**. It has:
 - **Read-only safety by construction** (trait-level enforcement, not convention)
-- **320 validator-gated carve formats** (structural validation, not magic bytes)
+- **480 validator-gated carve formats** (structural validation, not magic bytes)
 - **Fixture-validated metadata recovery** for FAT/exFAT/NTFS/ext2-4 with SHA-256 byte comparison
 - **Rescue imaging state machine** (copy→trim→sweep→scrape→retry) with ddrescue mapfiles
 - **RAID/LVM assembly** (Linux MD linear/0/1/4/5/6/10 + single-member parity)
@@ -32,7 +32,7 @@ Relift is **already in the top 1% of open-source recovery tools**. It has:
 | Capability | Relift | PhotoRec | TestDisk | TSK | Unearth | Ghost Recover |
 |------------|--------|----------|----------|-----|---------|---------------|
 | Read-only source API | ✅ Trait-level | ❌ | ❌ | ✅ | ✅ | ✅ |
-| Validator-gated carving | ✅ 320 formats | ⚠️ "paranoid" mode | N/A | ❌ | ✅ 150+ | ✅ 315 |
+| Validator-gated carving | ✅ 480 formats | ⚠️ "paranoid" mode | N/A | ❌ | ✅ 150+ | ✅ 315 |
 | Metadata undelete (FAT/NTFS/ext) | ✅ Fixture-validated | TestDisk only | ✅ | ✅ | ✅ | ✅ 44 FS |
 | Rescue imaging (ddrescue-style) | ✅ Full state machine | ❌ | ❌ | ❌ | ✅ Bad-sector | ✅ RAID + repair |
 | RAID assembly | ✅ MD linear/0/1/4/5/6/10 | ❌ | Detects only | ❌ | ❌ | ✅ 0/1/5/6/10 |
@@ -360,7 +360,7 @@ crates/
 |------|-------|
 | **Core safety** | `crates/relift-core/src/source.rs`, `safety.rs`, `session.rs` |
 | **Filesystems** | `crates/relift-core/src/fs/{fat,ntfs,ext,exfat,apfs,btrfs,xfs,hfs,identify}.rs` |
-| **Carving** | `crates/relift-core/src/carve.rs` (320 validators, recursive, custom) |
+| **Carving** | `crates/relift-core/src/carve.rs` (480 validators, recursive, custom) |
 | **Imaging/Rescue** | `crates/relift-core/src/{imaging,rescue,mapfile}.rs` |
 | **RAID/LVM** | `crates/relift-core/src/{raid,lvm2}.rs` |
 | **Encryption** | `crates/relift-core/src/encryption.rs` (BitLocker/LUKS/APFS skeleton) |

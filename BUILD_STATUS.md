@@ -21,7 +21,7 @@
 | Linux/macOS cross-check | BLOCKED LOCALLY: target C toolchain unavailable for `wasmtime`; CI run 47729869660 passed on both platforms and Linux MSRV 1.95 |
 | Markdown links | PASS: `node scripts/check-links.mjs` |
 | Text encoding | PASS: `node scripts/check-encoding.mjs` |
-| Documentation consistency | PASS: `node scripts/check-docs-consistency.mjs`, 329 registered carve identifiers |
+| Documentation consistency | PASS: `node scripts/check-docs-consistency.mjs`, 480 registered carve identifiers |
 | Candidate-page scale benchmark | PASS: generated 500k-row JSONL; page query 585 ms and global selection summary 542 ms median on this Windows host |
 | Release metadata check | PASS: Cargo, Tauri, npm, lockfile, and citation versions agree at 1.0.0; tag mismatch and branch-dispatch cases rejected |
 | Release-target safety tests | PASS: 6 Node tests cover new/draft/published tags, HTTP failures, malformed responses, and encoded tags |

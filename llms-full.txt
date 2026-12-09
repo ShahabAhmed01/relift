@@ -12,7 +12,7 @@ Sessions use a JSON header and JSONL records. A completed session can be reused.
 
 ## Evidence boundaries
 
-Normal FAT32, exFAT, NTFS, and ext4 recovery has deterministic synthetic fixture coverage with byte-exact SHA-256 checks; FAT12/16 and ext2/3 need separate variant fixtures. HFS+, APFS, Btrfs, XFS, and other secondary parsers are quarantined from normal scans pending independently produced real-format conformance media. Carving registers 329 format identifiers, including marker-only entries; only formats with structural validators can emit candidates, and their maturity varies. BitLocker and LUKS1/LUKS2 detection is implemented; credential unlock is not. See docs/src/formats.md. No real physical drive or representative real-media corpus has been validated.
+Normal FAT32, exFAT, NTFS, and ext4 recovery has deterministic synthetic fixture coverage with byte-exact SHA-256 checks; FAT12/16 and ext2/3 need separate variant fixtures. HFS+, APFS, Btrfs, XFS, and other secondary parsers are quarantined from normal scans pending independently produced real-format conformance media. Carving registers 480 format identifiers, including marker-only entries; only formats with structural validators can emit candidates, and their maturity varies. BitLocker and LUKS1/LUKS2 detection is implemented; credential unlock is not. See docs/src/formats.md. No real physical drive or representative real-media corpus has been validated.
 
 ## Operational safety
 

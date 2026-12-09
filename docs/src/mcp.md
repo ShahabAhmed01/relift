@@ -42,6 +42,18 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_recover` | `session`, `dest`, `source`, `dry_run`, `confirm`, `verify`, `ids`, `min_confidence`, `filter`, `mapfile`, `allow_map_partial`, `allow_raw_device` | Plan or perform recovery, optionally enforcing ddrescue map coverage |
 | `relift_image` | `source`, `dest`, `verify`, `retries`, `retry_passes`, `mapfile`, `allow_raw_device`, `confirm` | Create a verified image |
 | `relift_partitions` | `source`, `allow_raw_device` | Read MBR/GPT/APM and probe filesystems |
+| `relift_strings` | `source`, `offset`, `length`, `min_length`, `max_length`, `ascii_only`, `utf16_only`, `offsets`, `limit` | Extract ASCII and UTF-16LE strings |
+| `relift_artifacts` | `source`, `offset`, `length`, `type`, `min_length`, `limit`, `histogram`, `top`, `wordlist`, `word_min`, `word_max`, `word_limit`, `word_lowercase`, `out_dir` | Extract indicators (emails, URLs, cards, keys, etc.) |
+| `relift_exif` | `source`, `offset`, `length` | Read EXIF metadata from JPEG/TIFF |
+| `relift_timeline` | `session`, `format`, `out`, `include_undated` | Build a forensic timeline from a session |
+| `relift_hash` | `paths`, `algorithm`, `recursive`, `nsrl` | Hash files and match against NSRL |
+| `relift_identify` | `paths`, `json` | Identify file type from contents |
+| `relift_triage` | `dir`, `json` | Summarize a directory of recovered files |
+| `relift_fuzzy` | `source`, `offset`, `length`, `algorithm`, `compare`, `against`, `min_score`, `limit` | Compute or compare ssdeep/sdhash fuzzy hashes |
+| `relift_sqlite` | `source`, `offset`, `length`, `live`, `schema`, `include_wal`, `include_journal`, `table`, `max_records`, `max_payload`, `limit` | Carve deleted SQLite rows |
+| `relift_salvage` | `source`, `offset`, `length`, `dest`, `zip`, `allow_bad_crc`, `max_entry_bytes`, `max_entries` | Salvage ZIP entries |
+| `relift_entropy` | `source`, `offset`, `length`, `block_size`, `max_blocks`, `html`, `summary`, `limit` | Map block-level Shannon entropy |
+| `relift_winartifacts` | `source`, `offset`, `length`, `min_year`, `max_year`, `max_records` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
 
 Two resources are also available: `relift://capabilities` and
 `relift://formats`.

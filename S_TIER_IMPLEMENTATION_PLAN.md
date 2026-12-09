@@ -48,10 +48,10 @@
 ## Relift Current State
 - 4 fixture-validated filesystems (FAT, exFAT, NTFS, ext2/3/4)
 - 4 probe-only (HFS+, APFS, Btrfs, XFS), 5 identified-only (ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF)
-- 154 registered carve formats (marker-only for some)
+- 480 registered carve formats (marker-only for some)
 - CLI: scan, list, recover, image, devices, doctor, formats, strings, artifacts, hex, timeline, exif, hash, report, completions, version, partitions, partitions-scan, virtual-disk, forensic-image, info, verify, session, self-update, mcp
 - GUI: Tauri 2 + Svelte 5
-- MCP: stdio JSON-RPC 2.0, 10+ tools
+- MCP: stdio JSON-RPC 2.0, 22 tools
 - License: GPL-3.0-or-later
 
 ## S-Tier Targets (Beat Every Competitor)

@@ -58,7 +58,7 @@ the safety of the evidence over the speed of the recovery.
   by default. The check proves the destination bytes match what was read back;
   it does not prove they match an unknown original file.
 - **Carving requires structural validation.** A magic-byte match alone is never
-  emitted as a candidate. The registry has 329 format identifiers, including
+  emitted as a candidate. The registry has 480 format identifiers, including
   marker-only entries; candidates are emitted only when a format validator
   accepts their structure. Registry size is not a count of equally mature
   formats.
@@ -85,7 +85,7 @@ the safety of the evidence over the speed of the recovery.
 |---|---|---|
 | Filesystem metadata recovery | FAT32, exFAT, NTFS, ext4 | Fixture-validated end to end with SHA-256; FAT12/16 and ext2/3 are implemented variants without separate variant fixtures |
 | Filesystem detection with quarantined experimental parsers | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | Identification and warnings only in normal scans; experimental metadata recovery is disabled pending independently produced real-format conformance media |
-| Signature carving | 329 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
+| Signature carving | 480 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Encrypted-media detection | BitLocker and LUKS1/LUKS2 signature detection | Detection only; credential unlock/decryption is not implemented. Unlock or convert a separate copy with a validated external tool |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | Map-aware damaged-media recovery | Strict ddrescue map validation, per-candidate good/bad/untried coverage, blocked non-rescued reads, optional zero-filled partial output | Unit and recovery tests; no physical failing-drive validation |

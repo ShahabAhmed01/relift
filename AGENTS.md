@@ -10,7 +10,7 @@ SD). It uses:
 
 - **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext
   inodes, HFS+ catalog records) for original names/paths/timestamps
-- **Signature carving** (329 registered format identifiers; some are markers
+- **Signature carving** (480 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
 - **Encrypted-media detection** for BitLocker and LUKS1/LUKS2. Credential-based
   unlock/decryption is not implemented; unlock or convert a separate copy with
@@ -307,6 +307,18 @@ Tools:
 | `relift_recover` | Dry run by default; writing needs `dry_run:false` + `confirm:true` |
 | `relift_image` | Create a verified image; raw devices need `confirm:true` |
 | `relift_partitions` | MBR/GPT/APM table and filesystem probe |
+| `relift_strings` | Extract ASCII and UTF-16LE strings |
+| `relift_artifacts` | Extract indicators (emails, URLs, cards, keys, etc.) |
+| `relift_exif` | Read EXIF metadata from JPEG/TIFF |
+| `relift_timeline` | Build a forensic timeline from a session |
+| `relift_hash` | Hash files and match against NSRL |
+| `relift_identify` | Identify file type from contents |
+| `relift_triage` | Summarize a directory of recovered files |
+| `relift_fuzzy` | Compute or compare ssdeep/sdhash fuzzy hashes |
+| `relift_sqlite` | Carve deleted SQLite rows |
+| `relift_salvage` | Salvage ZIP entries |
+| `relift_entropy` | Map block-level Shannon entropy |
+| `relift_winartifacts` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
 
 Safety gates enforced by the server:
 

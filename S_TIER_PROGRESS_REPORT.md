@@ -11,7 +11,7 @@ Relift has been significantly upgraded from a preview-grade recovery tool to an 
 
 ## What Was Implemented
 
-### 1. Carving Format Expansion: 154 → 251 Formats
+### 1. Carving Format Expansion: 154 → 480 Formats
 Added 100+ new carve format registrations with structural validators, covering every major competitor's format set:
 
 **New images**: MNG, JNG, Sun Raster, JPEG 2000, glTF, USD Crate, ANI, KTX, KTX2, OpenEXR, QOI, farbfeld, ASTC, PVR, BLP, TIFF, and 20+ camera RAW formats (CR2, NEF, ARW, DNG, RWL, PEF, 3FR, BAY, CAP, CS1, DCR, DCS, K25, KDC, MDC, MOS, NRW, PTX, PXN, R3D, SR2, SRW)
@@ -96,7 +96,7 @@ Added `relift_identify` and `relift_triage` tools to the MCP server (16 tools to
 
 ## Remaining S-Tier Work (Prioritized)
 
-### P0 — Beat Ghost Recover's 315 formats (currently 251)
+### P0 — Beat Ghost Recover's 315 formats (currently 480)
 Add remaining formats: MJ2, JPX, ICNS (already have), more camera RAWs, additional video/audio containers.
 
 ### P0 — Content Deduplication + Entropy Screening (DONE)

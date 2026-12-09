@@ -8,7 +8,7 @@ a fixture count, or a generated percentage as proof of real-media reliability.
 
 1. **Byte-built synthetic fixture tested** — deterministic in-repo images with
    independent original SHA-256 hashes. Current metadata-recovery evidence is in
-   this tier. The 329 carve-registry identifiers are not 329 equally validated
+   this tier. The 480 carve-registry identifiers are not 480 equally validated
    formats; fixture coverage varies by validator.
 2. **Operating-system-created loopback image tested** — a regular file is
    formatted, populated, and modified by a real filesystem driver. The latest

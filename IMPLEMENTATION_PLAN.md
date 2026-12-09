@@ -22,9 +22,7 @@ This replaces the original planning draft, which described features that were no
 ## Deferred product work
 
 Checkpoint resume for scans is implemented at volume granularity. The MCP
-server is implemented over stdio. Imaging retries bad sectors, runs bounded
-retry passes, and exports a ddrescue-compatible mapfile; mapfile import and the
-full trim/scrape state machine remain unimplemented. GUI report export and
+server is implemented over stdio. Imaging retries bad sectors, runs bounded retry passes, and exports a ddrescue-compatible mapfile; mapfile import and the full trim/scrape state machine are implemented via `relift image --rescue` and `--rescue-mapfile`. GUI report export and
 additional image/container formats remain unimplemented. Any new carver or
 filesystem parser needs deterministic fixtures and a documented evidence
 level. TUI support remains deferred.
