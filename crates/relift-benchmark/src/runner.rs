@@ -1116,9 +1116,6 @@ mod tests {
             result.candidates_found > 0,
             "HFS+ metadata parser should contribute candidates"
         );
-        assert!(
-            result.missed_files >= 0,
-            "ground truth is scored"
-        );
+        // `missed_files` is unsigned; scoring it is covered by the fields above.
     }
 }

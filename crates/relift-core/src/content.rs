@@ -69,8 +69,19 @@ pub fn read_candidate_range(
                 .ok_or_else(|| Error::Corrupt("resident data is shorter than its size".into()))?;
             Ok(slice.to_vec())
         }
-        DataLocation::Raw { offset: base, .. } => {
-            read_exact_range(src, base.saturating_add(offset), want)
+        DataLocation::Raw {
+            offset: base,
+            length: raw_length,
+        } => {
+            if offset > *raw_length || want > raw_length.saturating_sub(offset) {
+                return Err(Error::Corrupt(format!(
+                    "requested range exceeds the candidate's declared raw extent of {raw_length} bytes"
+                )));
+            }
+            let source_offset = base
+                .checked_add(offset)
+                .ok_or_else(|| Error::Corrupt("raw candidate source offset overflow".into()))?;
+            read_exact_range(src, source_offset, want)
         }
         DataLocation::Extents { extents } => {
             let segments: Vec<Segment> = extents
@@ -207,9 +218,9 @@ fn read_compressed(
     Ok(out)
 }
 
-fn decode_unit(src: &dyn ReadOnlySource, unit: &NtfsCompressedUnit) -> Result<Vec<u8>> {
-    if unit.logical as usize > crate::lznt1::MAX_OUTPUT
-        || unit.stored as usize > crate::lznt1::MAX_OUTPUT
+pub(crate) fn decode_unit(src: &dyn ReadOnlySource, unit: &NtfsCompressedUnit) -> Result<Vec<u8>> {
+    if unit.logical > crate::lznt1::MAX_OUTPUT as u64
+        || unit.stored > crate::lznt1::MAX_OUTPUT as u64
     {
         return Err(Error::unsupported(format!(
             "NTFS compression unit exceeds the {}-byte preview limit",
@@ -246,6 +257,13 @@ fn decode_unit(src: &dyn ReadOnlySource, unit: &NtfsCompressedUnit) -> Result<Ve
     }
     let decoded = crate::lznt1::decompress(&stored, unit.logical as usize)
         .map_err(|error| Error::Corrupt(format!("NTFS LZNT1 decompression failed: {error}")))?;
+    if decoded.len() as u64 != unit.logical {
+        return Err(Error::Corrupt(format!(
+            "NTFS compression unit decoded to {} bytes, expected {}",
+            decoded.len(),
+            unit.logical
+        )));
+    }
     Ok(decoded)
 }
 
@@ -487,6 +505,14 @@ mod tests {
         let raw = candidate(10, DataLocation::raw(0, 10));
         assert!(read_candidate_range(&src, Path::new("."), &raw, 11, 1).is_err());
         assert!(read_candidate_range(&src, Path::new("."), &raw, 0, MAX_RANGE_READ + 1).is_err());
+
+        let source = BufferSource::new(b"AAAABBBB".to_vec());
+        let inconsistent = candidate(8, DataLocation::raw(0, 4));
+        assert!(read_candidate_range(&source, Path::new("."), &inconsistent, 0, 8).is_err());
+        assert_eq!(
+            read_candidate_range(&source, Path::new("."), &inconsistent, 0, 4).unwrap(),
+            b"AAAA"
+        );
     }
 
     #[test]

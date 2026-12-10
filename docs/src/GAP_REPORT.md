@@ -269,8 +269,9 @@ normal-support claims.
 
 ## Interface gaps
 
-- No TUI. The CLI, Tauri desktop GUI, and the read-only local HTTP API
-  (`relift serve`) are the supported interfaces.
+- `relift tui` exists, but its terminal rendering has no automated visual or
+  interaction tests. The CLI, Tauri desktop GUI, and the read-only local HTTP
+  API (`relift serve`) remain the primary supported interfaces.
 - GUI candidate results use keyset pagination with a 100-row page and a
   250-candidate backend heap cap. Search, type/confidence filters, and all
   supported sort columns apply globally; bulk selections use compact query

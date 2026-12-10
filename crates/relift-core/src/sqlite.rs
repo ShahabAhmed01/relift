@@ -370,8 +370,19 @@ pub fn carve(
         return Ok(scan);
     }
 
-    let mut seen_records: HashSet<(u32, u64)> = HashSet::new();
-    for offset in find_magic_offsets(source, base, end)? {
+    // Include the database offset: identical page/offset pairs in two
+    // different databases are distinct records and must not deduplicate.
+    // Bound offset discovery before allocating: a crafted window can place the
+    // 16-byte magic back-to-back, and the old code collected every hit first.
+    let max_offsets = options.max_records.saturating_mul(2).clamp(1_024, 65_536);
+    let (offsets, discovery_truncated) = find_magic_offsets(source, base, end, max_offsets)?;
+    if discovery_truncated {
+        scan.warnings.push(format!(
+            "SQLite database signature limit ({max_offsets}) reached; later offsets were not examined"
+        ));
+    }
+    let mut seen_records: HashSet<(u64, u32, u64)> = HashSet::new();
+    for offset in offsets {
         if scan.records.len() >= options.max_records {
             scan.warnings
                 .push(format!("record limit {} reached", options.max_records));
@@ -666,7 +677,10 @@ fn scan_journal(
             let checksum = source.read_vec(data_offset + page_size as u64, 4)?;
             let stored = be32(&checksum, 0);
             let computed = journal_checksum(&page, cksum_init);
-            if stored != 0 && stored != computed {
+            // A zero stored checksum is not a wildcard: treating it as one lets
+            // a damaged or crafted journal inject arbitrary pages past the
+            // integrity check. Every committed journal page carries its sum.
+            if stored != computed {
                 scan.warnings.push(format!(
                     "journal page at {data_offset:#x} has a bad checksum; stopping"
                 ));
@@ -754,21 +768,31 @@ fn align_up(value: u64, align: u64) -> u64 {
 const FIND_CHUNK: u64 = 1024 * 1024;
 const READ_BATCH: u64 = 1024 * 1024;
 
-fn find_magic_offsets(source: &dyn ReadOnlySource, base: u64, end: u64) -> Result<Vec<u64>> {
+fn find_magic_offsets(
+    source: &dyn ReadOnlySource,
+    base: u64,
+    end: u64,
+    max_offsets: usize,
+) -> Result<(Vec<u64>, bool)> {
     let mut offsets = BTreeSet::new();
+    let mut truncated = false;
     let mut pos = base;
     while pos < end {
         let take = (end - pos).min(FIND_CHUNK);
         let chunk = source.read_vec(pos, take)?;
         for hit in memchr::memmem::find_iter(&chunk, SQLITE_MAGIC) {
+            if offsets.len() >= max_offsets {
+                truncated = true;
+                break;
+            }
             offsets.insert(pos + hit as u64);
         }
-        if take <= SQLITE_MAGIC.len() as u64 {
+        if truncated || take <= SQLITE_MAGIC.len() as u64 {
             break;
         }
         pos += take - (SQLITE_MAGIC.len() as u64 - 1);
     }
-    Ok(offsets.into_iter().collect())
+    Ok((offsets.into_iter().collect(), truncated))
 }
 
 fn scan_database(
@@ -776,7 +800,7 @@ fn scan_database(
     offset: u64,
     window_end: u64,
     options: &SqliteOptions,
-    seen: &mut HashSet<(u32, u64)>,
+    seen: &mut HashSet<(u64, u32, u64)>,
 ) -> Result<Option<(SqliteDatabase, Vec<SqliteRecord>)>> {
     let available = window_end.saturating_sub(offset);
     if available < 100 {
@@ -989,7 +1013,7 @@ fn scan_page(
     db_offset: u64,
     source: SqliteSource,
     records: &mut Vec<SqliteRecord>,
-    seen: &mut HashSet<(u32, u64)>,
+    seen: &mut HashSet<(u64, u32, u64)>,
 ) {
     if page.len() < page_size {
         return;
@@ -1153,7 +1177,7 @@ fn scan_region(
     db_offset: u64,
     source: SqliteSource,
     records: &mut Vec<SqliteRecord>,
-    seen: &mut HashSet<(u32, u64)>,
+    seen: &mut HashSet<(u64, u32, u64)>,
 ) {
     let mut at = start;
     while at < end {
@@ -1183,7 +1207,7 @@ fn scan_region(
             continue;
         }
         let absolute = page_no as u64 * page_size as u64 + at as u64;
-        if seen.insert((page_no, absolute)) {
+        if seen.insert((db_offset, page_no, absolute)) {
             push_record(
                 page_no, absolute, cell.rowid, values, method, source, table, db_offset, records,
             );
@@ -1962,6 +1986,40 @@ mod tests {
     }
 
     #[test]
+    fn magic_discovery_is_bounded_before_allocation() {
+        let mut bytes = Vec::new();
+        for _ in 0..100 {
+            bytes.extend_from_slice(SQLITE_MAGIC);
+        }
+        let source = BufferSource::new(bytes);
+        let (offsets, truncated) = find_magic_offsets(&source, 0, source.len(), 8).unwrap();
+        assert_eq!(offsets.len(), 8);
+        assert!(truncated, "the discovery limit must be reported");
+    }
+
+    #[test]
+    fn identical_records_in_two_databases_are_not_deduplicated() {
+        let db = test_database();
+        let second_offset = db.len() as u64;
+        let mut bytes = db.clone();
+        bytes.extend_from_slice(&db);
+        let source = BufferSource::new(bytes);
+        let scan = carve(&source, 0, source.len(), &SqliteOptions::default()).unwrap();
+
+        assert_eq!(scan.databases.len(), 2);
+        assert!(
+            scan.records.iter().any(|r| r.database_offset == 0),
+            "first database lost its records"
+        );
+        assert!(
+            scan.records
+                .iter()
+                .any(|r| r.database_offset == second_offset),
+            "second database's identical page/offset records were deduplicated"
+        );
+    }
+
+    #[test]
     fn carves_deleted_rows_from_wal() {
         let database = database_context();
         let wal = build_wal(512, &[(2, 4, page_two_with_deleted("wal-row"))], true);
@@ -2087,6 +2145,29 @@ mod tests {
         let mut journal = build_journal(512, &[(2, page_two_with_deleted("journal-row"))]);
         let last = journal.len() - 1;
         journal[last] ^= 0xff;
+        let source = BufferSource::new(journal);
+        let companion = carve_companion(
+            &source,
+            0,
+            source.len(),
+            &database,
+            CompanionKind::Journal,
+            &SqliteOptions::default(),
+        )
+        .unwrap();
+        assert!(companion.records.is_empty());
+        assert!(companion
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("checksum")));
+    }
+
+    #[test]
+    fn journal_rejects_zero_checksum_instead_of_treating_it_as_a_wildcard() {
+        let database = database_context();
+        let mut journal = build_journal(512, &[(2, page_two_with_deleted("journal-row"))]);
+        let sum_at = journal.len() - 4;
+        journal[sum_at..].copy_from_slice(&0u32.to_be_bytes());
         let source = BufferSource::new(journal);
         let companion = carve_companion(
             &source,

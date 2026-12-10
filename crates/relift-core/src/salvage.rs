@@ -144,59 +144,52 @@ pub fn salvage_zip(
         return Ok(report);
     }
 
-    let headers = find_local_headers(source, base, end)?;
+    // Stream hits instead of collecting every local-header offset first. A
+    // crafted source can contain a signature every four bytes; materialising
+    // that list before `max_entries` is applied is an unbounded allocation.
     let mut covered_until = 0u64;
     let mut seen_offsets = HashSet::new();
-    for offset in headers {
-        if report.entries.len() >= options.max_entries {
-            report
-                .warnings
-                .push(format!("entry limit {} reached", options.max_entries));
-            break;
-        }
-        if offset < covered_until || !seen_offsets.insert(offset) {
-            continue;
-        }
-        let available = end - offset;
-        let take = available.min(MAX_ENTRY_READ);
-        let buf = match source.read_vec(offset, take) {
-            Ok(buf) => buf,
-            Err(err) => {
-                report.warnings.push(format!("read at {offset:#x}: {err}"));
-                continue;
-            }
-        };
-        match parse_entry(&buf, offset, options) {
-            Ok(Some((entry, consumed))) => {
-                covered_until = offset + consumed;
-                report.entries.push(entry);
-            }
-            Ok(None) => {}
-            Err(message) => report
-                .warnings
-                .push(format!("entry at {offset:#x}: {message}")),
-        }
-    }
-    Ok(report)
-}
-
-fn find_local_headers(source: &dyn ReadOnlySource, base: u64, end: u64) -> Result<Vec<u64>> {
-    let mut offsets = Vec::new();
     let mut pos = base;
-    while pos < end {
+    'scan: while pos < end {
         let take = (end - pos).min(FIND_CHUNK);
         let chunk = source.read_vec(pos, take)?;
         for hit in memmem::find_iter(&chunk, LOCAL_SIG) {
-            offsets.push(pos + hit as u64);
+            if report.entries.len() >= options.max_entries {
+                report
+                    .warnings
+                    .push(format!("entry limit {} reached", options.max_entries));
+                break 'scan;
+            }
+            let offset = pos + hit as u64;
+            if offset < covered_until || !seen_offsets.insert(offset) {
+                continue;
+            }
+            let available = end - offset;
+            let want = available.min(MAX_ENTRY_READ);
+            let buf = match source.read_vec(offset, want) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    report.warnings.push(format!("read at {offset:#x}: {err}"));
+                    continue;
+                }
+            };
+            match parse_entry(&buf, offset, options) {
+                Ok(Some((entry, consumed))) => {
+                    covered_until = offset + consumed;
+                    report.entries.push(entry);
+                }
+                Ok(None) => {}
+                Err(message) => report
+                    .warnings
+                    .push(format!("entry at {offset:#x}: {message}")),
+            }
         }
         if take <= LOCAL_SIG.len() as u64 {
             break;
         }
         pos += take - (LOCAL_SIG.len() as u64 - 1);
     }
-    offsets.sort_unstable();
-    offsets.dedup();
-    Ok(offsets)
+    Ok(report)
 }
 
 fn parse_entry(

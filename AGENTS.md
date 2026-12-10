@@ -12,7 +12,7 @@ SD). It uses:
   inodes, HFS+ catalog records) for original names/paths/timestamps
 - **Signature carving** (480 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
-- **Encrypted-media unlock** for BitLocker (recovery key, password, .BEK, raw FVEK), LUKS1/LUKS2 (passphrase, keyfile), APFS FileVault (password, raw key), and VeraCrypt/TrueCrypt (password, raw key). Credential-based unlock/decryption is implemented and fail-closed: invalid credentials produce an error, never plaintext. No cracking or bypass. Unlock or convert a separate copy with a validated external tool when credentials are unavailable.
+- **Encrypted-media detection** for BitLocker (`-FVE-FS-`) and LUKS1/LUKS2 headers. Credential-based unlock/decryption is **not implemented**: every unlock attempt fails closed with an unsupported error, and no key material is accepted. APFS/FileVault and VeraCrypt are not detected from short markers. No cracking or bypass. Unlock or convert a separate copy with a validated external tool, then scan the plaintext copy.
 - **Boot-sector redundancy check** (`relift fs-check`): read-only inspection of
   the primary boot/superblock and every documented redundant copy (FAT32 backup
   boot sector + FSInfo, exFAT backup boot region, NTFS $MFTMirr), reporting
@@ -265,7 +265,7 @@ relift completions powershell > relift.ps1
 
 The following are tracked in `docs/src/GAP_REPORT.md`:
 
-- **TUI**: no terminal user interface; CLI, GUI and MCP are the supported interfaces.
+- **TUI**: `relift tui` exists, but automated tests cover its data paths rather than terminal rendering; CLI, GUI, and MCP remain the primary supported interfaces.
 - **Self-update** (`relift self-update`): status stub; no update check or install.
 - **Scanning virtual/forensic images**: E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2,
   and VDI are experimental fixture-tested readers through `VirtualDiskReader`.
@@ -348,7 +348,7 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 
 - **SSD TRIM:** Deleted data on TRIM-enabled SSDs is usually unrecoverable.
 - **Full format/overwrite:** Zeroed sectors cannot be recovered.
-- **Encryption:** BitLocker/LUKS/FileVault/VeraCrypt credential-based unlock is implemented; fail-closed on invalid credentials; no cracking or bypass. Without credentials, unlock or convert a separate copy with a validated external tool.
+- **Encryption:** BitLocker/LUKS detection only. Credential-based unlock/decryption is not implemented and fails closed; no cracking or bypass. Unlock or convert a separate copy with a validated external tool before scanning.
 - **Physical damage:** Clicking/beeping drives — stop, image first, consider
   professional service.
 - **Fragmented files:** May be partial; confidence score reflects this.

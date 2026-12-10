@@ -603,9 +603,10 @@ fn recover_one(
         match hash_reader(&mut file) {
             Ok(actual) if actual == hash => {
                 read_back_matched = true;
-                // A matching hash of a zero-filled partial copy proves only
-                // destination integrity, never completeness of original data.
-                verified = !map_incomplete;
+                // Read-back equality proves destination-copy integrity. Keep
+                // the public `verified` flag false for every partial output;
+                // it never proves identity with an unknown original file.
+                verified = complete && !map_incomplete;
             }
             Ok(actual) => {
                 io_failed = true;
@@ -748,56 +749,19 @@ fn write_data(
                 if ctx.done() {
                     break;
                 }
-                let logical = unit.logical as usize;
-                if logical == 0 {
+                if unit.logical == 0 {
                     continue;
                 }
-                if logical > crate::lznt1::MAX_OUTPUT {
-                    return Err(Error::Corrupt(format!(
-                        "NTFS compression unit {index} is too large to decode ({logical} bytes)"
-                    )));
-                }
-                if unit.stored == 0 {
-                    write_zeros(ctx, unit.logical)?;
-                    continue;
-                }
-                if unit.stored > crate::lznt1::MAX_OUTPUT as u64 + 4098 {
-                    return Err(Error::Corrupt(format!(
-                        "NTFS compression unit {index} claims an implausible stored size ({})",
-                        unit.stored
-                    )));
-                }
-                let mut stored = Vec::with_capacity(unit.stored as usize);
-                for segment in &unit.segments {
-                    match segment {
-                        crate::candidate::Segment::Data { offset, length } => {
-                            let mut bytes = src.read_vec(*offset, *length)?;
-                            if bytes.len() as u64 != *length {
-                                return Err(Error::UnexpectedEof {
-                                    offset: *offset,
-                                    wanted: *length as usize,
-                                    got: bytes.len(),
-                                });
-                            }
-                            stored.append(&mut bytes);
-                        }
-                        crate::candidate::Segment::Zero { length } => {
-                            stored.resize(stored.len() + *length as usize, 0);
-                        }
-                    }
-                }
-                let decoded = crate::lznt1::decompress(&stored, logical).map_err(|error| {
+                // Preview and recovery share the same cumulative segment-total
+                // and allocation checks. A session is untrusted input: its
+                // declared `stored` size must bound every segment before any
+                // decompression buffer is grown.
+                let decoded = crate::content::decode_unit(src, unit).map_err(|error| {
                     Error::Corrupt(format!(
-                        "NTFS LZNT1 decompression failed for compression unit {index}: {error}"
+                        "NTFS compression unit {index} could not be decoded: {error}"
                     ))
                 })?;
-                if decoded.len() < logical {
-                    return Err(Error::Corrupt(format!(
-                        "NTFS compression unit {index} decoded to {} bytes, expected {logical}",
-                        decoded.len()
-                    )));
-                }
-                let take = logical.min((ctx.size - *ctx.written) as usize);
+                let take = decoded.len().min((ctx.size - *ctx.written) as usize);
                 ctx.out.write_all(&decoded[..take]).map_err(|e| Error::Io {
                     offset: 0,
                     source: e,
@@ -1617,6 +1581,72 @@ mod tests {
         let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
         assert_eq!(summary.attempted, 1);
         assert_eq!(summary.bytes_planned, 11);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn partial_output_is_not_marked_verified_even_when_readback_matches() {
+        let mut candidate = Candidate::new(
+            "partial.bin",
+            11,
+            "bin",
+            DataLocation::raw(0, 11),
+            RecoveryMethod::Carved,
+            Confidence::new(
+                ConfidenceLabel::Partial,
+                40,
+                vec!["incomplete extent".into()],
+            ),
+            "carved",
+        );
+        candidate.complete = false;
+        let (base, session) = setup_with_candidate(candidate);
+        let src = open_test_source(base.join("src.img"));
+        use_current_test_identity(&session, &src);
+        let options = RecoverOptions::new(base.join("out"));
+        let mut progress = |_p: RecoveryProgress| {};
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+
+        assert_eq!(summary.partial, 1);
+        assert_eq!(summary.results[0].status, RecoveryStatus::Partial);
+        assert!(!summary.results[0].verified);
+        assert_eq!(
+            fs::read(base.join("out/partial.bin")).unwrap(),
+            b"hello world"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn malicious_ntfs_segment_lengths_fail_before_allocation() {
+        let unit = crate::candidate::NtfsCompressedUnit {
+            segments: vec![crate::candidate::Segment::zero(u64::MAX)],
+            stored: 1,
+            logical: 128,
+        };
+        let mut candidate = Candidate::new(
+            "hostile-compressed.bin",
+            128,
+            "bin",
+            DataLocation::ntfs_compressed(vec![unit]),
+            RecoveryMethod::NtfsMftRuns,
+            Confidence::verified(90, "hostile session regression"),
+            "ntfs",
+        );
+        candidate.complete = true;
+        let (base, session) = setup_with_candidate(candidate);
+        let src = open_test_source(base.join("src.img"));
+        use_current_test_identity(&session, &src);
+        let options = RecoverOptions::new(base.join("out"));
+        let mut progress = |_p: RecoveryProgress| {};
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+
+        assert_eq!(summary.failed, 1);
+        assert!(summary.results[0]
+            .note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("declared stored size"));
         let _ = fs::remove_dir_all(&base);
     }
 

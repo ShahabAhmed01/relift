@@ -49,16 +49,10 @@ toml = "1.2"
 yara-x = { version = "1.25", default-features = false, features = ["string-module"] }
 # Compact base64 encoding for preview data URIs. MIT.
 base64 = "0.23"
-# Cryptography for encrypted-volume unlock (BitLocker AES-XTS/CBC/Elephant,
-# LUKS PBKDF2 keyslots, FileVault/APFS per-volume key unwrapping).
-# Pure Rust, no C toolchain needed.
-aes = "0.8"
-argon2 = "0.5"
-hex = "0.4"
 
 # TUI terminal interface (ratatui)
-ratatui = "0.27"
-crossterm = "0.27"
+ratatui = "0.30"
+crossterm = "0.29"
 
 # FUSE read-only mount for browsing recovered candidates (Linux/macOS).
 # Declared here as a workspace dependency.

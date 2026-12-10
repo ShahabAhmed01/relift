@@ -19,7 +19,7 @@ use relift_core::devices::{list_devices, DeviceInfo};
 use relift_core::recover::{run_recovery, RecoverOptions};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{load_candidates, load_header};
-use relift_core::source::{open_source, ReadOnlySource};
+use relift_core::source::open_source;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -107,7 +107,6 @@ struct App {
     recover_progress: String,
     recover_done: bool,
     recover_ok: bool,
-    recover_message: String,
     // channel receiver for worker progress
     rx: Option<mpsc::Receiver<WorkerMsg>>,
     worker_tx: Option<mpsc::Sender<WorkerMsg>>,
@@ -142,7 +141,6 @@ impl Default for App {
             recover_progress: String::new(),
             recover_done: false,
             recover_ok: false,
-            recover_message: String::new(),
             rx: None,
             worker_tx: None,
         }
@@ -156,7 +154,7 @@ impl App {
 
     fn draw(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
         terminal.draw(|f| {
-            let size = f.size();
+            let size = f.area();
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
@@ -285,11 +283,12 @@ impl App {
     }
 
     fn draw_scan_progress(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
-        let pct = if self.scan_progress.total > 0 {
-            (self.scan_progress.done * 100) / self.scan_progress.total
-        } else {
-            0
-        };
+        let pct = self
+            .scan_progress
+            .done
+            .saturating_mul(100)
+            .checked_div(self.scan_progress.total)
+            .unwrap_or(0);
         let bar_width = area.width.saturating_sub(4) as usize;
         let filled = (bar_width * pct as usize) / 100;
         let bar = format!(
@@ -771,7 +770,7 @@ fn start_scan(app: &mut App) -> Result<()> {
             let mut request = ScanRequest::new(&session_path);
             request.carve = carve;
             request.fragmented = fragmented;
-            let mut header = run_scan(src.as_ref(), &request, &mut |progress| {
+            let header = run_scan(src.as_ref(), &request, &mut |progress| {
                 let _ = tx_clone.send(WorkerMsg::Progress {
                     phase: progress.phase.to_string(),
                     done: progress.done,
@@ -793,7 +792,7 @@ fn start_scan(app: &mut App) -> Result<()> {
     app.scan_done = false;
     app.scan_ok = false;
     app.scan_progress = ScanProgress {
-        phase: "starting".into(),
+        phase: "starting",
         done: 0,
         total: 0,
     };
@@ -854,7 +853,7 @@ fn start_recovery(app: &mut App) -> Result<()> {
             options.dry_run = false;
             options.ids = ids;
             options.verify = true;
-            let mut summary = run_recovery(&session, src.as_ref(), &options, &mut |_| {})?;
+            let summary = run_recovery(&session, src.as_ref(), &options, &mut |_| {})?;
             Ok(summary)
         })();
         let (ok, message) = match result {

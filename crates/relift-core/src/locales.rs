@@ -45,9 +45,7 @@ static AR_CATALOG_STR: &str = include_str!("locales/ar.json");
 /// Parse a JSON catalog string into a `Catalog`.
 fn parse_catalog(text: &str) -> Catalog {
     let mut map = BTreeMap::new();
-    if let Ok(serde_json::Value::Object(obj)) =
-        serde_json::from_str::<serde_json::Value>(text)
-    {
+    if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(text) {
         for (k, v) in obj {
             if let serde_json::Value::String(s) = v {
                 map.insert(k, s);
@@ -72,15 +70,11 @@ const LOCALES: &[(&str, &str, bool)] = &[
 /// translation exists.
 pub fn t(msgid: &str) -> String {
     let locale = ACTIVE_LOCALE.get_or_init(init_locales);
-    locale
-        .catalog
-        .get(msgid)
-        .cloned()
-        .unwrap_or_else(|| {
-            // Fall back to English catalog.
-            let en = parse_catalog(EN_CATALOG_STR);
-            en.get(msgid).cloned().unwrap_or_else(|| msgid.to_string())
-        })
+    locale.catalog.get(msgid).cloned().unwrap_or_else(|| {
+        // Fall back to English catalog.
+        let en = parse_catalog(EN_CATALOG_STR);
+        en.get(msgid).cloned().unwrap_or_else(|| msgid.to_string())
+    })
 }
 
 /// Whether the active locale uses right-to-left text direction.

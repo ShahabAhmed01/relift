@@ -1410,11 +1410,11 @@ impl TriageEngine {
             }
         }
 
-        let recoverable_percent = if total_count == 0 {
-            100
-        } else {
-            ((total_count - reused_count) * 100 / total_count) as u8
-        };
+        let recoverable_percent = (total_count - reused_count)
+            .saturating_mul(100)
+            .checked_div(total_count)
+            .map(|percent| percent as u8)
+            .unwrap_or(100);
 
         let (state, reason, detail) = match state {
             crate::candidate::EntryState::Deleted => {

@@ -30,7 +30,7 @@
 
 use relift_testkit::validation::{measure, CandidateInfo, GroundTruthFile, ValidationResult};
 use relift_testkit::FixtureFile;
-use relift_testkit::{ext4_image, exfat_image, fat32_image, ntfs_image};
+use relift_testkit::{exfat_image, ext4_image, fat32_image, ntfs_image};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -145,7 +145,9 @@ fn run_recover(
     match status.code() {
         Some(3) => return Ok(None),
         Some(code) if !status.success() => {
-            return Err(anyhow::anyhow!("relift recover failed with exit code {code}"));
+            return Err(anyhow::anyhow!(
+                "relift recover failed with exit code {code}"
+            ));
         }
         _ => {}
     }
@@ -351,10 +353,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Overall (only count non-skipped)
-    let measured: Vec<&ValidationResult> = scenarios
-        .iter()
-        .filter_map(|s| s.result.as_ref())
-        .collect();
+    let measured: Vec<&ValidationResult> =
+        scenarios.iter().filter_map(|s| s.result.as_ref()).collect();
     let total_gt: usize = measured.iter().map(|r| r.total_ground_truth).sum();
     let total_rec: usize = measured.iter().map(|r| r.recovered_count).sum();
     let total_exact: usize = measured.iter().map(|r| r.exact_count).sum();
@@ -456,7 +456,10 @@ fn main() -> anyhow::Result<()> {
     report.push_str(&format!("| Byte-exact | {} |\n", total_exact));
     report.push_str(&format!("| False positives | {} |\n", total_fp));
     report.push_str(&format!("| Candidates emitted | {} |\n", total_cand));
-    report.push_str(&format!("| Precision | {:.1}% |\n", overall_precision * 100.0));
+    report.push_str(&format!(
+        "| Precision | {:.1}% |\n",
+        overall_precision * 100.0
+    ));
     report.push_str(&format!("| Recall | {:.1}% |\n", overall_recall * 100.0));
     report.push_str(&format!("| F1 | {:.1}% |\n", overall_f1 * 100.0));
 

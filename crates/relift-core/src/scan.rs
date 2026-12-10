@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::candidate::{Candidate, Confidence, DataLocation, RecoveryMethod, Segment};
+use crate::candidate::{DataLocation, RecoveryMethod, Segment};
 use crate::carve::{scan_volume, CarveOptions, CarveSummary, CustomCarver};
 use crate::error::{Error, Result};
 use crate::fragmented_carve::FragmentedCarver;
@@ -590,7 +590,9 @@ fn run_fragmented_carving(
         if cand.method != RecoveryMethod::Carved {
             continue;
         }
-        if cand.format != "jpeg" && cand.format != "mp4" {
+        // The registry emits `jpg`; accept the legacy `jpeg` alias too so an
+        // older session or external producer is not silently ignored.
+        if cand.format != "jpg" && cand.format != "jpeg" && cand.format != "mp4" {
             continue;
         }
         let offset = match &cand.data {
@@ -626,35 +628,42 @@ fn run_fragmented_carving(
 
     let mut emitted = 0u64;
     let budget = remaining_candidates(request, session) as u64;
-    for result in &results {
+    let mut next_id = 0;
+    let converted = carver.to_candidates(&results, vol_ref, &mut next_id);
+    for candidate in converted {
         if emitted >= budget {
             break;
         }
-        let mut segments: Vec<Segment> = Vec::new();
-        for f in &result.fragments {
-            segments.push(Segment::Data {
-                offset: vol_start + f.offset,
-                length: f.length,
-            });
+        // A complete contiguous result was already emitted by the primary
+        // carver. Do not create a second candidate with a different name.
+        let duplicate = candidates.iter().any(|existing| {
+            if existing.format != candidate.format {
+                return false;
+            }
+            match (&existing.data, &candidate.data) {
+                (DataLocation::Raw { offset, length }, DataLocation::Segments { segments })
+                    if segments.len() == 1 =>
+                {
+                    match segments[0] {
+                        Segment::Data {
+                            offset: fragment_offset,
+                            length: fragment_length,
+                        } => fragment_offset == *offset && fragment_length == *length,
+                        Segment::Zero { .. } => false,
+                    }
+                }
+                _ => false,
+            }
+        });
+        if duplicate {
+            continue;
         }
-        let confidence = Confidence::new(
-            result.confidence,
-            if result.complete { 80 } else { 50 },
-            vec![result.reason.clone()],
-        );
-        let mut candidate = Candidate::new(
-            format!("fragmented_{}_{}", result.format, vol_start),
-            result.total_size,
-            result.format.clone(),
-            DataLocation::Segments { segments },
-            RecoveryMethod::Carved,
-            confidence,
-            "carved",
-        );
-        candidate.complete = result.complete;
         session.emit(candidate)?;
         emitted += 1;
     }
+    // Exact contiguous ranges are already emitted by the primary carver, so
+    // this validation pass normally adds no candidates. Non-contiguous
+    // stitching is not implemented and must not invent associations.
     Ok(())
 }
 

@@ -24,9 +24,7 @@ use relift_core::devices::{
     doctor, doctor_with_options, list_devices, probe_raw_device, CheckStatus, DeviceList,
     DoctorOptions,
 };
-use relift_core::encryption::{
-    unlock as unlock_volume, Credentials, DecryptedSource, EncryptionKind,
-};
+use relift_core::encryption::{unlock as unlock_volume, Credentials, DecryptedSource};
 use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
@@ -37,8 +35,7 @@ use relift_core::fuzzy::{self};
 use relift_core::hash::{hash_file_with, HashAlgorithm};
 use relift_core::hashdb::HashDb;
 use relift_core::health::{
-    hint_for_candidate, read_device_health, HealthReadout, RecoverabilityHint, RecoveryPriority,
-    TrimState,
+    hint_for_candidate, read_device_health, RecoverabilityHint, RecoveryPriority,
 };
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::mapfile::load_mapfile;
@@ -161,11 +158,9 @@ enum Command {
     Triage(TriageArgs),
     /// Manage and inspect recovery sessions.
     Session(SessionArgs),
-    /// Unlock an encrypted volume and test the credential without scanning.
-    /// Prints the decryption method on success; fails closed on invalid
-    /// credentials. Useful for validating a BitLocker recovery key, LUKS
-    /// passphrase, APFS FileVault password, or VeraCrypt password before
-    /// running a full scan.
+    /// Reserved encrypted-volume unlock command. Decryption is not implemented;
+    /// every invocation fails closed with an unsupported error and no key
+    /// material is accepted.
     Unlock(UnlockArgs),
     /// Mount a recovery session as a read-only FUSE filesystem.
     /// Browse recovered candidates at their original paths without extraction.
@@ -303,9 +298,9 @@ struct ScanArgs {
     #[arg(long)]
     unallocated: bool,
 
-    /// Also run fragmented carving (IntelliRAW-style fragment stitching) for
-    /// JPEG and MP4 after signature carving. Searches unallocated space for
-    /// continuation fragments and stitches them into partial candidates.
+    /// Also run conservative fragmented-carving validation for JPEG and MP4
+    /// after signature carving. Only a single exact contiguous extent is
+    /// emitted; non-contiguous stitching is not implemented.
     #[arg(long)]
     fragmented: bool,
 
@@ -329,9 +324,9 @@ struct ScanArgs {
     #[arg(long)]
     no_journal: bool,
 
-    /// Encrypted-volume unlock scheme. When set, Relift derives the volume
-    /// key from the supplied credential and scans the decrypted volume.
-    /// Supported: bitlocker, luks1, luks2, apfs-fv, veracrypt.
+    /// Reserved encrypted-volume unlock selector. Decryption is not implemented;
+    /// any attempt fails closed before scanning. Values: bitlocker, luks1, luks2,
+    /// apfs-fv, veracrypt.
     #[arg(long, value_enum)]
     unlock: Option<UnlockKind>,
 
@@ -1315,10 +1310,11 @@ struct MountArgs {
 /// Unlock an encrypted volume and test the credential without scanning.
 #[derive(Debug, Args)]
 struct UnlockArgs {
-    /// Encrypted volume image or device path.
+    /// Encrypted volume image or device path (accepted for compatibility).
     source: PathBuf,
 
-    /// Unlock scheme: bitlocker, luks1, luks2, apfs-fv, veracrypt.
+    /// Reserved unlock scheme: bitlocker, luks1, luks2, apfs-fv, veracrypt.
+    /// Decryption is not implemented and this command always fails closed.
     #[arg(long, value_enum)]
     unlock: UnlockKind,
 
@@ -1555,8 +1551,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     }
 
     // Handle encrypted-volume credential unlock.
-    if args.unlock.is_some() {
-        let unlock_kind = args.unlock.unwrap();
+    if let Some(unlock_kind) = args.unlock {
         let cred_type = args.unlock_cred_type;
         let cred = if let Some(cred) = &args.unlock_cred {
             match unlock_kind {
@@ -3345,7 +3340,7 @@ fn cmd_health(args: HealthArgs, json: bool) -> anyhow::Result<u8> {
 
     let mut hints: Vec<RecoverabilityHint> = Vec::new();
     if let Some(session_dir) = &args.session {
-        let header = relift_core::session::load_header(session_dir)
+        let _header = relift_core::session::load_header(session_dir)
             .with_context(|| format!("could not read session {}", session_dir.display()))?;
         let candidates = relift_core::session::load_candidates(session_dir)?;
         for cand in &candidates {

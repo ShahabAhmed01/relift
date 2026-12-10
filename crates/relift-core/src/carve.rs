@@ -3902,8 +3902,16 @@ impl Validated {
             length,
             score,
             notes: Vec::new(),
-            complete: true,
+            // A header probe is not proof of a complete file. Validators must
+            // explicitly establish the exact logical extent before a candidate
+            // can inherit `Verified` confidence.
+            complete: false,
         }
+    }
+
+    fn complete_extent(mut self) -> Self {
+        self.complete = true;
+        self
     }
 
     fn partial(mut self) -> Self {
@@ -4949,7 +4957,7 @@ fn scan_volume_range(
                                 "custom-carve",
                             );
                             c.state = EntryState::Carved;
-                            c.complete = true;
+                            c.complete = validated.complete;
                             c.volume_offset = volume_offset;
                             c.record_id = Some(format!("custom-carve@{file_start:#x}"));
                             c.validation = vec![format!(
@@ -5378,13 +5386,100 @@ fn crc_range(src: &dyn ReadOnlySource, mut off: u64, len: u64, limit: u64) -> Op
     Some(hasher.finalize())
 }
 
+/// Formats for which every successful validator return establishes the exact
+/// logical file end (terminator, trailer, or validated total-size field).
+///
+/// Header probes and best-effort frame walks are intentionally absent: their
+/// candidates stay `Partial` instead of being promoted to `Verified`. A
+/// validator whose exactness depends on the data (E57, NIfTI, LZ4, RAR5) marks
+/// its own exact branch with `Validated::complete_extent()`.
+fn establishes_exact_extent(format: &str) -> bool {
+    matches!(
+        format,
+        "jpg"
+            | "png"
+            | "pdf"
+            | "zip"
+            | "zip64"
+            | "gif"
+            | "bmp"
+            | "mp4"
+            | "sqlite"
+            | "wav"
+            | "avi"
+            | "ogg"
+            | "gz"
+            | "7z"
+            | "rar"
+            | "docx"
+            | "xlsx"
+            | "pptx"
+            | "webp"
+            | "pages"
+            | "numbers"
+            | "keynote"
+            | "cab"
+            | "cdr"
+            | "aiff"
+            | "mng"
+            | "jng"
+            | "jp2"
+            | "glb"
+            | "usdc"
+            | "ani"
+            | "djvu"
+            | "rtf"
+            | "ar"
+            | "cpio"
+            | "uimage"
+            | "dtb"
+            | "trx"
+            | "icc"
+            | "shp"
+            | "gb"
+            | "wad"
+            | "iff"
+            | "sgi"
+            | "wasm"
+            | "parquet"
+            | "dxf"
+            | "cr3"
+            | "mrw"
+            | "dds"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "avifs"
+            | "epub"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "odg"
+            | "docm"
+            | "xlsm"
+            | "pptm"
+            | "xps"
+            | "oxps"
+            | "apk"
+            | "ipa"
+            | "xpi"
+            | "jar"
+            | "appx"
+            | "msix"
+            | "vsix"
+            | "mka"
+            | "ogv"
+            | "oga"
+    )
+}
+
 fn validate(
     src: &dyn ReadOnlySource,
     start: u64,
     limit: u64,
     marker: &Marker,
 ) -> Option<Validated> {
-    match marker.format {
+    let validated = match marker.format {
         "jpg" => validate_jpeg(src, start, limit),
         "png" => validate_png(src, start, limit),
         "pdf" => validate_pdf(src, start, limit),
@@ -5757,7 +5852,22 @@ fn validate(
         "nii" => validate_nii(src, start, limit),
         "zpaq" => validate_zpaq(src, start, limit),
         _ => None,
-    }
+    };
+
+    validated.map(|mut validated| {
+        if establishes_exact_extent(marker.format) {
+            validated.complete = true;
+        }
+        validated
+    })
+}
+
+/// Exact JPEG extent for the conservative fragmented-carving coordinator.
+/// Keeping this wrapper on the primary validator prevents the two scan paths
+/// from disagreeing about SOF, EOI, segment lengths, or truncation.
+pub(crate) fn jpeg_file_extent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
+    validate_jpeg(src, start, limit)
+        .and_then(|validated| validated.complete.then_some(validated.length))
 }
 
 fn validate_jpeg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -5787,7 +5897,8 @@ fn validate_jpeg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
                 return if saw_sof {
                     Some(
                         Validated::new(pos + 2 - start, 92)
-                            .note("JPEG SOI/segments/SOF/EOI validated"),
+                            .note("JPEG SOI/segments/SOF/EOI validated")
+                            .complete_extent(),
                     )
                 } else {
                     None
@@ -5820,7 +5931,8 @@ fn validate_jpeg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
                 return if saw_sof {
                     Some(
                         Validated::new(mpos + 2 - start, 92)
-                            .note("JPEG scan data and EOI validated"),
+                            .note("JPEG scan data and EOI validated")
+                            .complete_extent(),
                     )
                 } else {
                     None
@@ -6523,6 +6635,12 @@ fn u16_at(src: &dyn ReadOnlySource, off: u64, le: bool, limit: u64) -> Option<u1
     }
 }
 
+/// Exact MP4 extent for the conservative fragmented-carving coordinator.
+pub(crate) fn mp4_file_extent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
+    validate_mp4(src, start, limit)
+        .and_then(|validated| validated.complete.then_some(validated.length))
+}
+
 fn validate_mp4(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     let mut pos = start;
     let mut boxes = 0u32;
@@ -6566,7 +6684,11 @@ fn validate_mp4(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         }
     }
     if saw_ftyp && (saw_moov || saw_moof) && saw_mdat && pos > start {
-        Some(Validated::new(pos - start, 92).note("MP4 box chain validated from ftyp"))
+        Some(
+            Validated::new(pos - start, 92)
+                .note("MP4 box chain validated from ftyp")
+                .complete_extent(),
+        )
     } else {
         None
     }
@@ -7862,6 +7984,7 @@ fn validate_rar5(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     }
     let mut pos = start + 8;
     let mut blocks = 0u32;
+    let mut saw_last = false;
     while pos + 12 <= limit {
         if pos - start > MAX_RAR5 {
             return None;
@@ -7885,13 +8008,21 @@ fn validate_rar5(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
         }
         if block_flags & 0x8000 != 0 {
             // Last block marker.
+            saw_last = true;
             break;
         }
     }
     if blocks == 0 {
         return None;
     }
-    Some(Validated::new(pos - start, 87).note(format!("RAR5: {} blocks walked", blocks)))
+    let mut validated =
+        Validated::new(pos - start, 87).note(format!("RAR5: {} blocks walked", blocks));
+    if saw_last {
+        validated = validated.complete_extent();
+    } else {
+        validated = validated.partial();
+    }
+    Some(validated)
 }
 
 // ---------------------------------------------------------------------------
@@ -7917,32 +8048,66 @@ fn validate_iso9660(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<
 
 // ===== Additional document validators =====
 
+/// How far into a compound document to look for its stream directory names.
+/// Directory sectors normally sit near the start; a false negative falls back
+/// to the generic `ole` candidate rather than guessing a subtype.
+const OLE_STREAM_PROBE: u64 = 256 * 1024;
+
+fn ole_has_stream_name(src: &dyn ReadOnlySource, start: u64, limit: u64, name: &[u8]) -> bool {
+    let probe_end = start.saturating_add(OLE_STREAM_PROBE).min(limit);
+    find_from(src, start, probe_end, name).is_some()
+}
+
 fn validate_ole_doc(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    validate_ole(src, start, limit)
+    let base = validate_ole(src, start, limit)?;
+    // UTF-16LE "WordDocument" directory entry.
+    let name = b"W\0o\0r\0d\0D\0o\0c\0u\0m\0e\0n\0t\0";
+    ole_has_stream_name(src, start, limit, name).then(|| {
+        Validated::new(base.length, 94)
+            .note("OLE compound document with a WordDocument stream")
+            .partial()
+    })
 }
 
 fn validate_ole_xls(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    validate_ole(src, start, limit)
+    let base = validate_ole(src, start, limit)?;
+    // UTF-16LE "Workbook" directory entry.
+    let name = b"W\0o\0r\0k\0b\0o\0o\0k\0";
+    ole_has_stream_name(src, start, limit, name).then(|| {
+        Validated::new(base.length, 94)
+            .note("OLE compound document with a Workbook stream")
+            .partial()
+    })
 }
 
 fn validate_ole_ppt(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    validate_ole(src, start, limit)
+    let base = validate_ole(src, start, limit)?;
+    // UTF-16LE "PowerPoint Document" directory entry.
+    let name = b"P\0o\0w\0e\0r\0P\0o\0i\0n\0t\0 \0D\0o\0c\0u\0m\0e\0n\0t\0";
+    ole_has_stream_name(src, start, limit, name).then(|| {
+        Validated::new(base.length, 94)
+            .note("OLE compound document with a PowerPoint Document stream")
+            .partial()
+    })
 }
 
-fn validate_ole_pub(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    validate_ole(src, start, limit)
+fn validate_ole_pub(_src: &dyn ReadOnlySource, _start: u64, _limit: u64) -> Option<Validated> {
+    // The Publisher stream layout is not validated here. Returning `None`
+    // lets the generic `ole` validator emit a correctly labelled candidate
+    // instead of presenting every compound document as a Publisher file.
+    None
 }
 
-fn validate_ole_wps(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    validate_ole(src, start, limit)
+fn validate_ole_wps(_src: &dyn ReadOnlySource, _start: u64, _limit: u64) -> Option<Validated> {
+    None
 }
 
-fn validate_ole_xlr(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    validate_ole(src, start, limit)
+fn validate_ole_xlr(_src: &dyn ReadOnlySource, _start: u64, _limit: u64) -> Option<Validated> {
+    None
 }
 
-fn validate_ole_one(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    validate_ole(src, start, limit)
+fn validate_ole_one(_src: &dyn ReadOnlySource, _start: u64, _limit: u64) -> Option<Validated> {
+    None
 }
 
 fn validate_wpd(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -9301,7 +9466,10 @@ fn validate_ras(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     if width == 0 || height == 0 || depth > 32 {
         return None;
     }
-    let size = width as u64 * height as u64 * (depth as u64 / 8).max(1);
+    let row_bytes = (depth as u64 / 8).max(1);
+    let size = (width as u64)
+        .checked_mul(height as u64)?
+        .checked_mul(row_bytes)?;
     let end = start
         .checked_add(4)
         .and_then(|e| e.checked_add(12))?
@@ -9426,7 +9594,7 @@ fn validate_ff(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Valid
     if w == 0 || hgt == 0 {
         return None;
     }
-    let size = 16 + w as u64 * hgt as u64 * 8;
+    let size = 16u64.checked_add((w as u64).checked_mul(hgt as u64)?.checked_mul(8)?)?;
     let end = start.checked_add(size)?;
     if end > limit {
         return None;
@@ -9678,7 +9846,11 @@ fn validate_lz4(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         if end > limit {
             return None;
         }
-        return Some(Validated::new(end - start, 88).note("LZ4 frame with content size validated"));
+        return Some(
+            Validated::new(end - start, 88)
+                .note("LZ4 frame with content size validated")
+                .complete_extent(),
+        );
     }
     if hc {
         pos += 4;
@@ -10190,6 +10362,8 @@ fn validate_e57(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     let mut validated = Validated::new(length, 90).note("E57 header and bounds validated");
     if file_len > available {
         validated = validated.partial();
+    } else {
+        validated = validated.complete_extent();
     }
     Some(validated)
 }
@@ -10330,16 +10504,19 @@ fn validate_ogv(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 
 fn validate_opus(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     // Ogg Opus audio: OggS pages with an Opus ID header ("OpusHead").
-    let probe_end = (start + MAX_OGG).min(limit);
     let head = read_bounded(src, start, 8, limit)?;
     if &head[0..4] != b"OggS" {
         return None;
     }
-    // Find "OpusHead" within the first probe window.
-    let has_opus_head = (start + 8..probe_end)
-        .map(|pos| read_bounded(src, pos, 8, limit))
-        .any(|b| b.as_deref() == Some(b"OpusHead"));
-    if !has_opus_head {
+    // The ID header lives in the first Ogg page. A page is at most 65,307
+    // bytes, so searching one page (plus slack) is sufficient; the previous
+    // byte-at-a-time scan walked up to MAX_OGG and issued one read per byte.
+    let probe_end = start
+        .checked_add(65_536 + 8)
+        .unwrap_or(limit)
+        .min(limit)
+        .min(start.saturating_add(MAX_OGG));
+    if find_from(src, start + 4, probe_end, b"OpusHead").is_none() {
         return None;
     }
     Some(
@@ -11049,7 +11226,8 @@ fn validate_nii(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
             if end <= limit {
                 return Some(
                     Validated::new(end - start, 94)
-                        .note("NIfTI-1 header and voxel extent computed from dim/datatype"),
+                        .note("NIfTI-1 header and voxel extent computed from dim/datatype")
+                        .complete_extent(),
                 );
             }
         }
@@ -11111,12 +11289,23 @@ fn validate_xpi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 }
 
 fn validate_msi(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    // MSI: OLE compound document ("\xD0\xCF...") with a storage stream.
-    let h = read_bounded(src, start, 8, limit)?;
-    if h != b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1" {
-        return None;
+    // MSI is an OLE compound document, but so are Word, Excel, PowerPoint and
+    // many other formats. Require an installer-specific stream name instead of
+    // treating every compound file as an MSI package.
+    let base = validate_ole(src, start, limit)?;
+    let string_pool = b"!\0_\0S\0t\0r\0i\0n\0g\0P\0o\0o\0l\0";
+    let tables = b"!\0_\0T\0a\0b\0l\0e\0s\0";
+    if ole_has_stream_name(src, start, limit, string_pool)
+        || ole_has_stream_name(src, start, limit, tables)
+    {
+        Some(
+            Validated::new(base.length, 92)
+                .note("OLE compound document with MSI installer streams")
+                .partial(),
+        )
+    } else {
+        None
     }
-    Some(Validated::new(4096, 90).note("MSI OLE compound document validated"))
 }
 
 fn validate_crx(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
@@ -11542,7 +11731,14 @@ fn validate_custom_carver(
         }
     };
 
-    Some(Validated::new(total, 84).note(format!("custom carver '{}' validated", carver.name)))
+    // Every custom length strategy (`fixed`, `size_field`, `footer`) resolves
+    // to a declared or located end; the user's specification is the extent
+    // contract for their own format.
+    Some(
+        Validated::new(total, 84)
+            .note(format!("custom carver '{}' validated", carver.name))
+            .complete_extent(),
+    )
 }
 
 /// Find needle in haystack using memchr.
@@ -13037,6 +13233,67 @@ mod tests {
             .expect("magic at offset ten and footer across a 4 KiB boundary");
         assert_eq!(validated.length, 4100);
         assert!(validate_custom_carver(&src, 10, src.len(), &carver).is_none());
+    }
+
+    #[test]
+    fn msi_requires_msi_streams_and_does_not_outrank_generic_ole() {
+        let mut ole = vec![0u8; 512];
+        ole[..8].copy_from_slice(b"\xD0\xCF\x11\xE0\xA0\xB1\x19\xE1");
+
+        let src = crate::source::BufferSource::new(ole.clone());
+        assert!(validate_ole(&src, 0, src.len()).is_some());
+        assert!(
+            validate_msi(&src, 0, src.len()).is_none(),
+            "a bare OLE header is not evidence of an MSI package"
+        );
+        assert!(validate_ole_doc(&src, 0, src.len()).is_none());
+
+        let mut doc = ole.clone();
+        doc.extend_from_slice(b"W\0o\0r\0d\0D\0o\0c\0u\0m\0e\0n\0t\0");
+        let src = crate::source::BufferSource::new(doc);
+        assert!(validate_ole_doc(&src, 0, src.len()).is_some());
+        assert!(validate_msi(&src, 0, src.len()).is_none());
+
+        let mut msi = ole;
+        msi.extend_from_slice(b"!\0_\0S\0t\0r\0i\0n\0g\0P\0o\0o\0l\0");
+        let src = crate::source::BufferSource::new(msi);
+        assert!(validate_msi(&src, 0, src.len()).is_some());
+    }
+
+    #[test]
+    fn overflowing_raster_dimensions_are_rejected() {
+        let mut ras = vec![0u8; 32];
+        ras[..4].copy_from_slice(b"\x59\xA6\x6A\x95");
+        ras[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        ras[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        ras[12..16].copy_from_slice(&8u32.to_be_bytes());
+        let src = crate::source::BufferSource::new(ras);
+        assert!(validate_ras(&src, 0, src.len()).is_none());
+
+        let mut ff = vec![0u8; 32];
+        ff[..8].copy_from_slice(b"farbfeld");
+        ff[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        ff[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        let src = crate::source::BufferSource::new(ff);
+        assert!(validate_ff(&src, 0, src.len()).is_none());
+    }
+
+    #[test]
+    fn opus_header_search_is_bounded_to_the_first_page() {
+        let mut far = vec![0u8; 200_000];
+        far[..4].copy_from_slice(b"OggS");
+        far[100_000..100_008].copy_from_slice(b"OpusHead");
+        let src = crate::source::BufferSource::new(far);
+        assert!(
+            validate_opus(&src, 0, src.len()).is_none(),
+            "an OpusHead beyond the first page is not evidence of an Opus stream"
+        );
+
+        let mut near = vec![0u8; 8192];
+        near[..4].copy_from_slice(b"OggS");
+        near[1000..1008].copy_from_slice(b"OpusHead");
+        let src = crate::source::BufferSource::new(near);
+        assert!(validate_opus(&src, 0, src.len()).is_some());
     }
 
     #[test]

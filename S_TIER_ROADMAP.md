@@ -1,3 +1,14 @@
+> **⚠️ Historical / superseded planning document.** This file describes an earlier S-Tier
+> direction that is no longer current. As of the `audit/2026-12-10-hardening` branch:
+> - Encryption unlock/decryption is **detection-only and fail-closed**: BitLocker
+>   (`-FVE-FS-`) and LUKS1/LUKS2 headers are detected; APFS/FileVault and VeraCrypt are
+>   NOT detection evidence. No credentials are accepted and no decryption is implemented
+>   (`relift unlock` always fails closed). See `crates/relift-core/src/encryption.rs`.
+> - Fragmented carving is **conservative single-extent only**: one exact contiguous extent
+>   per candidate; IntelliRAW-style fragment stitching is NOT implemented.
+>   See `crates/relift-core/src/fragmented_carve.rs`.
+> See `docs/audit/` for the current audit findings and `AGENTS.md` for safety rules.
+>
 # Relift Recovery Tool Roadmap
 
 ## Executive Summary

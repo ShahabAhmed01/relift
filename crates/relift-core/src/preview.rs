@@ -346,9 +346,12 @@ fn probe_mp4_boxes(bytes: &[u8], depth: u8) -> Option<f64> {
 
 fn mvhd_duration(payload: &[u8]) -> Option<f64> {
     let version = *payload.first()?;
+    // FullBox offsets: version/flags are the first four bytes.
+    // v0: creation 4, modification 4, timescale 4, duration 4.
+    // v1: creation 8, modification 8, timescale 4, duration 8.
     let (timescale_offset, duration_offset, wide) = match version {
-        0 => (20usize, 24usize, false),
-        1 => (28usize, 32usize, true),
+        0 => (12usize, 16usize, false),
+        1 => (20usize, 24usize, true),
         _ => return None,
     };
     let timescale = u32_be(payload, timescale_offset)? as f64;
@@ -467,11 +470,11 @@ mod tests {
             let mut payload = vec![0u8; 40];
             payload[0] = version;
             if version == 0 {
-                payload[20..24].copy_from_slice(&timescale.to_be_bytes());
-                payload[24..28].copy_from_slice(&(duration as u32).to_be_bytes());
+                payload[12..16].copy_from_slice(&timescale.to_be_bytes());
+                payload[16..20].copy_from_slice(&(duration as u32).to_be_bytes());
             } else {
-                payload[28..32].copy_from_slice(&timescale.to_be_bytes());
-                payload[32..40].copy_from_slice(&duration.to_be_bytes());
+                payload[20..24].copy_from_slice(&timescale.to_be_bytes());
+                payload[24..32].copy_from_slice(&duration.to_be_bytes());
             }
             let mvhd = container(b"mvhd", &payload);
             let mut bytes = container(b"ftyp", b"isom");

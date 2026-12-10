@@ -31,11 +31,11 @@ pub mod fscheck;
 pub mod fuse_mount;
 
 pub mod fuzzy;
-pub mod locales;
 pub mod hash;
 pub mod hashdb;
 pub mod health;
 pub mod imaging;
+pub mod locales;
 pub mod lvm2;
 pub mod lznt1;
 pub mod map_recovery;
@@ -68,9 +68,8 @@ pub use candidate::{
     Segment,
 };
 pub use encryption::{
-    unlock as unlock_volume, unlock_apfs_filevault, unlock_veracrypt, ApfsFileVaultDecryptedSource,
-    Credentials, DecryptedSource, EncryptionKind, UnlockedVolume, VeracryptDecryptedSource,
-    VolumeKey,
+    unlock as unlock_volume, unlock_apfs_filevault, unlock_veracrypt, Credentials, DecryptedSource,
+    EncryptionKind, UnlockedVolume, VolumeKey,
 };
 pub use error::{Error, Result};
 pub use partitions::{
