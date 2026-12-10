@@ -2817,8 +2817,9 @@ media. Cross-platform runtime coverage for these checks remains needed.</li>
 </ul>
 <h2 id="interface-gaps"><a class="header" href="#interface-gaps">Interface gaps</a></h2>
 <ul>
-<li>No TUI. The CLI, Tauri desktop GUI, and the read-only local HTTP API
-(<code>relift serve</code>) are the supported interfaces.</li>
+<li><code>relift tui</code> exists, but its terminal rendering has no automated visual or
+interaction tests. The CLI, Tauri desktop GUI, and the read-only local HTTP
+API (<code>relift serve</code>) remain the primary supported interfaces.</li>
 <li>GUI candidate results use keyset pagination with a 100-row page and a
 250-candidate backend heap cap. Search, type/confidence filters, and all
 supported sort columns apply globally; bulk selections use compact query
