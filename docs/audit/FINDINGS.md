@@ -173,26 +173,32 @@ with proven terminators/totals are promoted to `Verified` confidence.
 
 ---
 
-### CORR-04: No fragment stitching; single exact extent only
+### CORR-04: Fragment stitching limited to RST-sequenced JPEGs
 
-**Status:** Verified (as a design limitation)
+**Status:** Verified (partially remediated 2026-12-11; general stitching still absent)
 
 **Evidence:**
-- `crates/relift-core/src/fragmented_carve.rs`: conservative engine emits only
-  a single exact contiguous extent; `to_candidates` rejects multi-fragment
-  guesses; preserves absolute offsets and sets `complete`.
-- CLI help: "Only a single exact contiguous extent is emitted; non-contiguous
-  stitching is not implemented."
-- Test: `ambiguous_or_out_of_bounds_fragments_are_not_emitted`,
-  `candidate_conversion_rejects_multi_fragment_guesses`,
-  `contiguous_jpeg_uses_the_registry_name_and_exact_extent`.
+- `crates/relift-core/src/fragmented_carve.rs`: the conservative engine still
+  emits complete contiguous JPEG/MP4 extents and rejects arbitrary
+  multi-fragment guesses. Since 2026-12-11, `reassemble_fragmented_jpeg`
+  additionally reassembles a JPEG split across free-space ranges only when a
+  DRI segment and continuous RST0–RST7 numbering prove order, each range is
+  claimed once, a real EOI closes the stream, and the assembled bytes pass the
+  ordinary `jpeg_file_extent` validator. These outputs are forced to `likely`,
+  never `verified`.
+- CLI help now describes this narrow exception and its limitations.
+- Tests: `rst_reassembly_reconstructs_a_fragmented_jpeg_byte_exactly`,
+  `rst_reassembly_fails_closed_on_broken_sequence_or_missing_eoi`,
+  `rst_reassembly_rejects_contiguous_complete_jpeg`, and the FAT32 integration
+  test `fragmented_pass_emits_rst_proven_jpeg_in_free_ranges`.
 
-**Impact:** Fragmented deleted files (common on FAT/exFAT/NTFS) are recovered
-only if contiguous; fragmented ones are not stitched. Recall for fragmented
-files is lower than tools that stitch (e.g., PhotoRec IntelliRAW).
+**Impact:** Recall improves for JPEGs written with restart markers, but MP4,
+ZIP, and JPEGs without restart markers are still recovered only when contiguous.
+Bytes lost in gaps are not restored, and the evidence is synthetic/loopback
+rather than real fragmented camera media.
 
-**Remediation:** None required by design (conservative fail-closed). See
-`REMAINING_GAPS.md`.
+**Remediation:** Narrow RST-JPEG support added. General IntelliRAW-style
+stitching remains deliberately unimplemented; see `REMAINING_GAPS.md`.
 
 ---
 

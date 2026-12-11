@@ -44,6 +44,7 @@ pub mod parallels;
 pub mod partitions;
 pub mod preview;
 pub mod raid;
+mod read_cache;
 pub mod recover;
 pub mod recovery_list;
 pub mod report;

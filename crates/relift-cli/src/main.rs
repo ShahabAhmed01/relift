@@ -298,9 +298,12 @@ struct ScanArgs {
     #[arg(long)]
     unallocated: bool,
 
-    /// Also run conservative fragmented-carving validation for JPEG and MP4
-    /// after signature carving. Only a single exact contiguous extent is
-    /// emitted; non-contiguous stitching is not implemented.
+    /// Also run conservative fragmented-carving validation after signature
+    /// carving. Emits complete contiguous JPEG/MP4 extents, plus JPEGs whose
+    /// fragments are ordered by a continuous restart-marker (RSTn) sequence
+    /// across free-space ranges and re-validate as one complete JPEG. Such
+    /// reconstructions are labeled "likely": fragment order is proven, but
+    /// bytes lost inside gaps are absent and byte-exactness is not guaranteed.
     #[arg(long)]
     fragmented: bool,
 

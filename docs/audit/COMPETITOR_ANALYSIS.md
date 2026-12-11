@@ -15,8 +15,12 @@ superseded. The truthful position:
 - **Encryption:** detection-only and fail-closed. BitLocker (`-FVE-FS-`) and
   LUKS1/LUKS2 headers are detected; APFS/FileVault and VeraCrypt are NOT
   detection evidence. No credentials accepted, no decryption implemented.
-- **Fragmented carving:** conservative single-extent only. No IntelliRAW-style
-  stitching; ambiguous multi-fragment associations fail closed.
+- **Fragmented carving:** conservative. Complete contiguous extents are emitted;
+  since 2026-12-11 JPEGs split across free-space ranges are reassembled when a
+  continuous RST0–RST7 sequence plus DRI+SOF, unique range claims, EOI, and
+  full-stream validation prove order, and are labeled `likely`. General
+  IntelliRAW-style multi-format stitching is not implemented; ambiguous
+  associations fail closed.
 - **Filesystems:** FAT/exFAT/NTFS/ext metadata recovery fixture-validated;
   HFS+/APFS/Btrfs/XFS probe-only or experimental; others identified-only.
 
@@ -35,7 +39,7 @@ exhaustively re-verified here; they are labeled accordingly.
 | Destination separation enforced | Yes (volume/disk, fail-closed) | Manual | Manual | User-managed | Yes |
 | Filesystem metadata undelete | FAT/exFAT/NTFS/ext (fixture-validated) | FAT/NTFS/exFAT/etc. | FAT/NTFS/ext/etc. | N/A (image tool) | Broad, incl. APFS/HFS+ |
 | Signature carving | 480 formats; validator-gated; complete opt-in | ~300 formats; carving | Limited | N/A | Broad |
-| Fragment stitching | **No** — single exact extent only | Yes (IntelliRAW-style) | Limited | N/A | Yes |
+| Fragment stitching | **Narrow**: RST-sequenced JPEG only, labeled `likely`; no general multi-format stitching | Yes (IntelliRAW-style) | Limited | N/A | Yes |
 | Encrypted-volume unlock | **No** — detection only, fail-closed | No | No | No | **Yes** (BitLocker/LUKS/FileVault/VeraCrypt with credentials) |
 | Encrypted-volume detection | BitLocker, LUKS1/2 (headers) | No | No | No | Yes |
 | Bad-sector-aware imaging | Yes (mapfile, retry, zero-fill) | No | No | **Yes** (reference tool) | Yes |
@@ -43,8 +47,8 @@ exhaustively re-verified here; they are labeled accordingly.
 | Forensic artifacts (histogram, wordlist, indicators) | Yes (18 indicator kinds) | No | No | No | Limited |
 | DFXML forensic report | Yes | No | No | No | Yes |
 | CLI + JSON + MCP + GUI + TUI | CLI+JSON+MCP+GUI; TUI exists (rendering untested) | CLI | CLI | CLI | GUI |
-| Automated test suite | 607 tests, 0 failures | Limited | Limited | Limited | Vendor |
-| Real-media precision/recall published | **No** — synthetic fixtures only | Limited | Limited | N/A | Vendor claims |
+| Automated test suite | 619 tests, 0 failures | Limited | Limited | Limited | Vendor |
+| Real-media precision/recall published | **Partial** — one physical NTFS SSD lab (metadata 8/8; live byte-exact; TRIM zeroed deleted content) plus RELIC and synthetic fixtures; no representative multi-device rate | Limited | Limited | N/A | Vendor claims |
 | SSD TRIM caveat documented | Yes | Yes | Yes | Yes | Yes |
 
 ## Honest assessment
@@ -80,15 +84,19 @@ exhaustively re-verified here; they are labeled accordingly.
    (no cracking/bypass), but it is a functional gap for encrypted-media cases.
    (FINDINGS SEC-01; REMAINING_GAPS)
 
-2. **No fragment stitching.** Unlike PhotoRec (IntelliRAW) and commercial
-   tools, Relift does not reassemble fragmented files from non-contiguous
-   extents. Fragmented deleted files are recovered only when contiguous.
-   Recall for fragmented files is lower. (FINDINGS CORR-04; REMAINING_GAPS)
+2. **Limited fragment reassembly.** Unlike PhotoRec (IntelliRAW) and commercial
+   tools, Relift only reassembles JPEGs whose fragment order is proven by a
+   continuous RST sequence; general non-contiguous stitching is absent. Other
+   fragmented deleted files are recovered only when contiguous, so recall is
+   lower. (FINDINGS CORR-04; REMAINING_GAPS)
 
-3. **No published real-media precision/recall.** Validation is on deterministic
-   synthetic fixtures (FAT32/exFAT/NTFS/ext4) and a 12-case OS-created loopback
-   bake-off at a prior code revision. No public-corpus or real-drive
-   precision/recall/F1 numbers exist. (REMAINING_GAPS)
+3. **No representative real-media precision/recall.** Validation includes
+   deterministic synthetic fixtures, a 12-case OS-created loopback bake-off at a
+   prior code revision, the RELIC v1.0 NTFS image, and one user-authorized
+   physical USB SSD lab. The SSD test confirmed 8/8 deleted NTFS metadata
+   records and byte-exact live-file recovery, but TRIM zeroed deleted content
+   within seconds. There is still no multi-device statistical estimate.
+   (REMAINING_GAPS; docs/VALIDATION/README.md)
 
 4. **Filesystem coverage uneven.** FAT/exFAT/NTFS/ext are fixture-validated;
    HFS+/APFS/Btrfs/XFS are probe-only or experimental; ReFS/F2FS/ZFS/ReiserFS/
@@ -103,6 +111,7 @@ Relift is best positioned as a **safe, open-source, validator-gated carving
 and metadata-undelete tool for unencrypted FAT/exFAT/NTFS/ext media**, with
 strong forensic artifact extraction and bad-sector-aware imaging. It is **not**
 a substitute for commercial encrypted-volume recovery (R-Studio/UFS Explorer)
-or for fragmented-file reassembly (PhotoRec IntelliRAW). Users with encrypted
-or heavily fragmented media should use the appropriate specialist tool, or
+or for general fragmented-file reassembly (PhotoRec IntelliRAW); its RST-JPEG
+reassembly is a narrow, `likely`-labeled exception. Users with encrypted or
+heavily fragmented media should use the appropriate specialist tool, or
 decrypt/ image first and scan the plaintext copy with Relift.

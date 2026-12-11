@@ -83,7 +83,8 @@ pub struct SessionOptions {
     /// Whether ext3/ext4 journal recovery was enabled.
     #[serde(default = "default_journal_enabled")]
     pub journal: bool,
-    /// Whether fragmented carving (IntelliRAW-style fragment stitching) ran.
+    /// Whether the fragmented-carving pass ran (contiguous JPEG/MP4 extents
+    /// plus RST-sequenced JPEG reassembly across free-space ranges).
     #[serde(default)]
     pub fragmented: bool,
     /// Custom carver definitions required to reproduce the scan on resume.

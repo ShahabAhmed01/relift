@@ -4,8 +4,9 @@
 >   (`-FVE-FS-`) and LUKS1/LUKS2 headers are detected; APFS/FileVault and VeraCrypt are
 >   NOT detection evidence. No credentials are accepted and no decryption is implemented
 >   (`relift unlock` always fails closed). See `crates/relift-core/src/encryption.rs`.
-> - Fragmented carving is **conservative single-extent only**: one exact contiguous extent
->   per candidate; IntelliRAW-style fragment stitching is NOT implemented.
+> - Fragmented carving is conservative: complete contiguous extents, plus
+>   **RST-sequenced JPEG reassembly across free-space ranges** (labeled `likely`);
+>   general IntelliRAW-style multi-format stitching is NOT implemented.
 >   See `crates/relift-core/src/fragmented_carve.rs`.
 > See `docs/audit/` for the current audit findings and `AGENTS.md` for safety rules.
 >

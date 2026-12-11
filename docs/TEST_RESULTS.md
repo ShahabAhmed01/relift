@@ -1,6 +1,21 @@
 # Test Results — Relift
 
-## Latest full-workspace run (2026-12-09)
+## Latest full-workspace run (2026-12-11)
+
+Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64).
+The run passed **619 tests**: 518 core, 28 CLI unit, 22 CLI contract,
+3 MCP stdio, 22 GUI, 6 testkit, and 20 benchmark tests. No test failed or was
+ignored. The same tree passed `cargo fmt --all -- --check`, workspace Clippy
+with warnings denied, and a release build. New coverage includes RST-sequenced
+JPEG reassembly, bit-packed allocation bitmaps, sector-aligned Windows raw
+reads, and the all-zero-content recovery note. One user-authorized physical
+NTFS USB SSD lab was also run; it recovered 8/8 deleted metadata records and
+live content byte-exactly, but TRIM zeroed deleted clusters between +3 s and
++15 s. That is one device, not a statistical recovery rate. See the dated
+sections in [`VERIFICATION.md`](src/VERIFICATION.md) and
+[`VALIDATION/README.md`](VALIDATION/README.md) for full evidence.
+
+## Previous full-workspace run (2026-12-09)
 
 Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64).
 The run passed **561 tests**: 460 core, 28 CLI unit, 22 CLI contract,

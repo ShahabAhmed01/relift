@@ -176,6 +176,23 @@ plus 1 and 59 unexpected outputs respectively; quick-format Deep emitted 1
 unexpected output. Unexpected outputs are reported separately and are not
 automatically false positives. No physical device was accessed.
 
+### Physical USB SSD on Windows (2026-12-11)
+
+One physical test was run with explicit operator authorization on a 128 GB USB
+3.0 SSD with a single NTFS volume. Relift scanned and recovered from the raw
+volume read-only; all sessions and output were written to internal `D:`. After
+an 8-file lab was created, `fsync`ed, and deleted, Quick scan recovered 8/8
+deleted metadata records with original names, sizes, and parent paths. Deleted
+content did not survive: sampled extents were byte-identical before deletion and
+at +3 s, then all zeros at +15 s and +45 s. Windows reported `NTFS
+DisableDeleteNotify = 0`; NTFS issued TRIM and the SSD erased the freed clusters
+asynchronously. A 200,126-byte probe recovered byte-exactly when recovery beat
+the zeroing window, and a 5,043-byte live control recovered byte-exactly.
+Testing also found and fixed a Windows raw-device defect where non-sector-aligned
+recovery reads failed with `os error 87`. This is one device and one
+deterministic lab, not a representative recovery-rate estimate; see
+`docs/VALIDATION/README.md` for the full method.
+
 ## Earlier local audit run (2026-12-05)
 
 On Windows 11 x86_64 with Rust stable 1.100.0 (MSRV 1.95), the working tree
@@ -241,10 +258,10 @@ unverified.
 | Gate | Requirement | Status | Evidence or remaining work |
 |---|---|---|---|
 | G1 | Linux, macOS, and Windows CI | FAIL ON COMMITTED MAIN; FIX AWAITS CI | [Run 47729869660](https://github.com/ShahabAhmed01/relift/actions/runs/47729869660) was the last fully green run at `9367332`. Current [run 47990217697](https://github.com/ShahabAhmed01/relift/actions/runs/47990217697) fails non-Windows Clippy/tests on an unused `ensure_raw_path_confirmed` import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred. |
-| G2 | Metadata recall and precision targets | PARTIAL | Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. [Current-code OS-created run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. No representative real-media corpus or comparative accuracy study exists. |
+| G2 | Metadata recall and precision targets | PARTIAL | Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. [Current-code OS-created run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. One physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records; TRIM erased the deleted content. No representative real-media corpus or comparative accuracy study exists. |
 | G3 | Carving recall and precision targets | PARTIAL | 480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
-| G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks; no physical-device before/after test |
-| G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes; no mounted-device or cross-platform runtime validation was performed for this change |
+| G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks, plus read-only physical scans/recoveries from a raw NTFS volume. A full-device before/after hash was not performed, so this is not proof against every firmware or platform write path. |
+| G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes. One physical cross-device recovery (raw `\\.\E:` source to internal `D:` destination) succeeded; physical same-device rejection was not exercised. |
 | G6 | Throughput targets | PARTIAL | Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet. |
 | G7 | Quick scan of 1 TB NTFS under 90 seconds | PENDING | Not measured on a representative image and documented hardware |
 | G8 | GUI cold start and large-result performance | PARTIAL | Generated JSONL Criterion run on Windows measured 500,000-row global page query at 585 ms median and global selection summary at 542 ms median (10 samples). UI pages cap at 100 and the backend heap at 250 candidates. Full Tauri response time, process RSS, cold start, and accessibility remain unmeasured |
@@ -289,9 +306,9 @@ The release workflow source last passed [GitHub Actions run 43701255160](https:/
 
 ## Recovery evidence and limits
 
-The normal recovery suite uses deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. Secondary experimental parsers are quarantined from normal scans, with isolated synthetic robustness tests retained only as research evidence. The carver registers 480 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity, and header probes are increasingly marked partial rather than verified. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. A synthetic validation corpus (`crates/relift-testkit::validation`) models named failure modes, but several fixtures need stronger independent ground truth and metric thresholds. These tests do not measure precision or recall on a representative real-media corpus and do not exercise physical drives.
+The normal recovery suite uses deterministic synthetic FAT32, exFAT, NTFS, and ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. Secondary experimental parsers are quarantined from normal scans, with isolated synthetic robustness tests retained only as research evidence. The carver registers 480 format identifiers, including marker-only entries; validators vary in fixture coverage and maturity, and header probes are increasingly marked partial rather than verified. Tests check source-image immutability, destination separation, path confinement, CLI JSON contracts, exit codes, Tauri DTO field names, and checkpointed image resume. A synthetic validation corpus (`crates/relift-testkit::validation`) models named failure modes, but several fixtures need stronger independent ground truth and metric thresholds. One user-authorized physical NTFS USB SSD lab recovered 8/8 deleted metadata records and byte-exact live content, but TRIM zeroed deleted clusters between +3 s and +15 s. These tests still do not measure precision or recall on a representative multi-device corpus.
 
-No physical device was accessed during this verification. macOS raw-device behavior remains untested, Windows raw-device enumeration requires elevation, and Linux destination ancestry tests are synthetic/CI-only.
+macOS raw-device behavior remains untested, Windows raw-device enumeration requires elevation, and Linux destination ancestry tests are synthetic/CI-only. The single physical test used Windows.
 
 ## Release state
 

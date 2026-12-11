@@ -1110,6 +1110,7 @@ mod raw {
     pub struct RawInner {
         handle: Handle,
         sector_size: u32,
+        len: u64,
     }
 
     // SAFETY: the handle refers to a kernel object that is safe to use from any
@@ -1244,6 +1245,7 @@ mod raw {
             RawInner {
                 handle,
                 sector_size,
+                len: len as u64,
             },
             len as u64,
             device_id,
@@ -1255,14 +1257,23 @@ mod raw {
             self.sector_size
         }
 
-        pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-            if buf.is_empty() {
-                return Ok(0);
-            }
+        /// Read sector-aligned bytes into `out`. Every `ReadFile` request must
+        /// be a multiple of the device sector size; Windows volume handles are
+        /// unbuffered and reject unaligned offsets/lengths with
+        /// `ERROR_INVALID_PARAMETER` (os error 87).
+        fn read_aligned(&self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+            let sector = (self.sector_size.max(1)) as usize;
             let mut total = 0usize;
-            while total < buf.len() {
+            while total < out.len() {
                 let at = offset + total as u64;
-                let chunk = (buf.len() - total).min(1 << 20) as u32;
+                let chunk = (out.len() - total).min(1 << 20);
+                let chunk = (chunk / sector) * sector;
+                if chunk == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "raw read window is smaller than one sector",
+                    ));
+                }
                 let mut ov = Overlapped::at(at);
                 let mut transferred = 0u32;
                 // SAFETY: the handle is valid, the buffer is writable for
@@ -1270,8 +1281,8 @@ mod raw {
                 let ok = unsafe {
                     ReadFile(
                         self.handle,
-                        buf[total..].as_mut_ptr(),
-                        chunk,
+                        out[total..].as_mut_ptr(),
+                        chunk as u32,
                         std::ptr::null_mut(),
                         &mut ov,
                     )
@@ -1295,6 +1306,102 @@ mod raw {
                 total += transferred as usize;
             }
             Ok(total)
+        }
+
+        pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() || offset >= self.len {
+                return Ok(0);
+            }
+            let sector = u64::from(self.sector_size.max(1));
+            // Only complete sectors are addressable on an unbuffered device.
+            let limit = self.len - self.len % sector;
+            if offset >= limit {
+                return Ok(0);
+            }
+            let want = (limit.min(offset + buf.len() as u64) - offset) as usize;
+            let start = offset - offset % sector;
+            let end = (offset + want as u64).div_ceil(sector) * sector;
+            if start == offset && want as u64 % sector == 0 {
+                // Fast path: the caller's range is already sector-aligned.
+                return self.read_aligned(offset, &mut buf[..want]);
+            }
+            // Unaligned window: read the enclosing sector range into a
+            // temporary buffer and copy out the requested bytes.
+            let mut tmp = vec![0u8; (end - start) as usize];
+            let read = self.read_aligned(start, &mut tmp)?;
+            let skip = (offset - start) as usize;
+            let available = read.saturating_sub(skip);
+            let n = available.min(want);
+            buf[..n].copy_from_slice(&tmp[skip..skip + n]);
+            Ok(n)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn open_test_file(path: &Path) -> RawInner {
+            let w = wide(path);
+            // SAFETY: `w` is NUL-terminated and valid for the call. The test
+            // handle is closed by RawInner::drop.
+            let handle = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            let len = std::fs::metadata(path).unwrap().len();
+            RawInner {
+                handle,
+                sector_size: 512,
+                len,
+            }
+        }
+
+        #[test]
+        fn raw_reads_align_every_underlying_request_to_the_sector_size() {
+            let dir = std::env::temp_dir().join(format!("relift-raw-align-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("pattern.bin");
+            let len = 2 * 1024 * 1024 + 300u64;
+            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) >> 3) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            let raw = open_test_file(&path);
+
+            assert_eq!(raw.read_at(0, &mut []).unwrap(), 0);
+            // Unaligned offset and length.
+            let mut buf = vec![0u8; 1000];
+            assert_eq!(raw.read_at(100, &mut buf).unwrap(), 1000);
+            assert_eq!(&buf[..], &data[100..1100]);
+            // Two bytes spanning a sector boundary.
+            let mut tiny = [0u8; 2];
+            assert_eq!(raw.read_at(511, &mut tiny).unwrap(), 2);
+            assert_eq!(&tiny, &data[511..513]);
+            // More than one internal 1 MiB chunk.
+            let mut big = vec![0u8; 1_500_001];
+            assert_eq!(raw.read_at(37, &mut big).unwrap(), big.len());
+            assert_eq!(&big[..], &data[37..37 + big.len()]);
+            // The non-sector-multiple tail is not addressable; only complete
+            // sectors are returned, and a read at the limit yields EOF.
+            let sector_len = len - len % 512;
+            let mut tail = vec![0u8; 4096];
+            assert_eq!(raw.read_at(sector_len - 10, &mut tail).unwrap(), 10);
+            assert_eq!(
+                &tail[..10],
+                &data[sector_len as usize - 10..sector_len as usize]
+            );
+            assert_eq!(raw.read_at(sector_len, &mut tail).unwrap(), 0);
+            assert_eq!(raw.read_at(len + 100, &mut tail).unwrap(), 0);
+
+            std::fs::remove_file(&path).ok();
+            std::fs::remove_dir_all(&dir).ok();
         }
     }
 }

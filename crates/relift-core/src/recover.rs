@@ -545,12 +545,14 @@ fn recover_one(
     })?;
     let mut hasher = Hasher::new();
     let mut written = 0u64;
+    let mut zero_bytes = 0u64;
     let map_incomplete = source_coverage.is_some_and(SourceCoverage::has_missing);
     let mut complete = candidate.complete && !map_incomplete;
     let write_result = {
         let mut ctx = CopyCtx {
             out: &mut file,
             written: &mut written,
+            zero_bytes: &mut zero_bytes,
             hasher: &mut hasher,
             cancelled,
             size: candidate.size,
@@ -653,6 +655,15 @@ fn recover_one(
         status = RecoveryStatus::Partial;
     }
 
+    if !io_failed && complete && written > 0 && zero_bytes >= written {
+        let msg = "all recovered bytes are zero; the source data may have been \
+                   trimmed (TRIM) by the storage device or overwritten";
+        note = Some(match note {
+            Some(existing) => format!("{existing}; {msg}"),
+            None => msg.into(),
+        });
+    }
+
     if let Some(coverage) = source_coverage.filter(|coverage| coverage.has_missing()) {
         let mut map_note = format!(
             "{}; non-rescued ranges were zero-filled; the output is partial and unverified against the original data",
@@ -690,6 +701,7 @@ fn recover_one(
 struct CopyCtx<'a> {
     out: &'a mut File,
     written: &'a mut u64,
+    zero_bytes: &'a mut u64,
     hasher: &'a mut Hasher,
     cancelled: &'a AtomicBool,
     size: u64,
@@ -703,6 +715,10 @@ impl CopyCtx<'_> {
     fn done(&self) -> bool {
         *self.written >= self.size || self.is_cancelled()
     }
+}
+
+fn count_zeros(buf: &[u8]) -> u64 {
+    buf.iter().filter(|&&b| b == 0).count() as u64
 }
 
 fn write_data(
@@ -742,6 +758,7 @@ fn write_data(
                 source: e,
             })?;
             ctx.hasher.update(&bytes[..take]);
+            *ctx.zero_bytes += count_zeros(&bytes[..take]);
             *ctx.written += take as u64;
         }
         DataLocation::NtfsCompressed { units } => {
@@ -767,6 +784,7 @@ fn write_data(
                     source: e,
                 })?;
                 ctx.hasher.update(&decoded[..take]);
+                *ctx.zero_bytes += count_zeros(&decoded[..take]);
                 *ctx.written += take as u64;
             }
         }
@@ -799,6 +817,7 @@ fn write_data(
                     source: e,
                 })?;
                 ctx.hasher.update(&buf[..n]);
+                *ctx.zero_bytes += count_zeros(&buf[..n]);
                 *ctx.written += n as u64;
                 left -= n as u64;
             }
@@ -844,6 +863,7 @@ fn copy_extent(
             source: e,
         })?;
         ctx.hasher.update(&buf[..n]);
+        *ctx.zero_bytes += count_zeros(&buf[..n]);
         *ctx.written += n as u64;
         at += n as u64;
         left -= n as u64;
@@ -864,6 +884,7 @@ fn write_zeros(ctx: &mut CopyCtx, length: u64) -> Result<()> {
             source: e,
         })?;
         ctx.hasher.update(&zeros[..n]);
+        *ctx.zero_bytes += n as u64;
         *ctx.written += n as u64;
         left -= n as u64;
     }
@@ -1071,6 +1092,39 @@ mod tests {
         assert_eq!(load_candidates(&session).unwrap().len(), 1);
         let log = fs::read_to_string(session.join(RECOVERED_FILE)).unwrap();
         assert!(log.contains("greeting.txt"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn all_zero_recovered_content_is_flagged_as_possibly_trimmed() {
+        let mut candidate = Candidate::new(
+            "zeros.bin",
+            4096,
+            "bin",
+            DataLocation::resident(vec![0u8; 4096]),
+            RecoveryMethod::FatDirectory,
+            Confidence::verified(98, "test"),
+            "fat32",
+        );
+        candidate.complete = true;
+        let (base, session) = setup_with_candidate(candidate);
+        let image = base.join("src.img");
+        let src = open_test_source(&image);
+        use_current_test_identity(&session, &src);
+        let dest = base.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let options = RecoverOptions::new(&dest);
+        let mut progress = |_p: RecoveryProgress| {};
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+        assert_eq!(summary.succeeded, 1);
+        let record = &summary.results[0];
+        assert!(record.verified);
+        assert_eq!(record.bytes_written, 4096);
+        let note = record.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("trimmed") && note.contains("zero"),
+            "all-zero content must be flagged honestly: {note}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

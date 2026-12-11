@@ -6,6 +6,25 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Bounded carving read cache**: deep carving now reuses source reads through a
+  bounded 1 MiB read-through window instead of re-reading small validation
+  ranges. On a 32 MiB random-image deep-scan microbenchmark the run fell from
+  0.91 s to 0.63 s with byte-identical candidates; this is one synthetic
+  microbenchmark, not a general throughput claim. Chunk scans bypass the cache.
+- **Restart-marker fragmented JPEG recovery**: `scan --fragmented` can now
+  reassemble a JPEG whose fragments live in separate free-space ranges when a
+  continuous RST0-RST7 restart-marker sequence proves fragment order. A DRI
+  segment and valid SOF are required, each free range is claimed at most once,
+  a real EOI must terminate the stream, and the assembled bytes are re-validated
+  as one complete JPEG. Results are always labeled `likely` (order is proven,
+  but bytes lost in gaps cannot be restored); ambiguous or broken sequences fail
+  closed. Covered by byte-exact and adversarial unit tests plus a FAT32
+  integration test that injects a fragmented JPEG into free clusters.
+- **Zero-content recovery warning**: when a complete recovered file consists
+  entirely of zero bytes, the recovery record explains that the source may have
+  been trimmed (TRIM) by the storage device or overwritten. This was prompted by
+  a physical TRIM-enabled SSD test where metadata survived but deleted content
+  was zeroed within seconds.
 - **Mapfile-enforced recovery**: `relift recover --mapfile` strictly validates
   full-source ddrescue coverage, computes per-candidate good/bad/untried bytes,
   and blocks every read from non-rescued ranges. Affected files are skipped by
@@ -236,6 +255,20 @@ Notable changes to Relift are recorded here.
 
 ### Fixed
 
+- **Windows raw-device unaligned reads**: recovery from a mounted volume or
+  physical drive failed with `os error 87` whenever a file length was not a
+  multiple of the device sector size, because unbuffered Windows volume handles
+  reject unaligned offsets and lengths. Raw reads now read a sector-aligned
+  window and copy out the exact requested bytes, with fast-path behavior for
+  already-aligned ranges. Found by physical-device testing; a Windows regression
+  test covers unaligned offsets, sector-boundary crossings, multi-chunk reads,
+  and end-of-device reads.
+- **Bit-packed allocation bitmap handling**: `scan --unallocated` interpreted
+  each bitmap byte as one allocation unit, but the allocation bitmaps Relift
+  reads are bit-packed LSB-first. Free runs also extended into the following
+  allocated block instead of ending at its start. Both are fixed and covered by
+  a regression test, so free-space carving no longer skips or includes the wrong
+  blocks.
 - Platform and lab reliability: Linux session directory synchronization now
   reopens the pinned capability directory through `/proc/self/fd` instead of
   calling `fsync` on an `O_PATH` descriptor; macOS raw-device identity uses the

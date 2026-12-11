@@ -9,6 +9,37 @@ committed, pushed, released, or published.
 
 ---
 
+## Update 2026-12-11 (after the audit commit)
+
+- **Fragmented JPEG reassembly (narrow):** `scan --fragmented` now reassembles
+  JPEGs split across free-space ranges when DRI+SOF, a continuous RST0–RST7
+  sequence, unique range claims, a real EOI, and full-stream JPEG validation
+  prove order. Outputs are always `likely`; general multi-format stitching
+  remains absent. Byte-exact/adversarial unit tests plus a FAT32 integration
+  test cover it.
+- **Windows raw-device reads:** recovery previously failed with `os error 87`
+  for any file length not divisible by the sector size because unbuffered
+  Windows volume handles reject unaligned reads. Raw reads now use
+  sector-aligned windows with an aligned fast path; a Windows regression test
+  covers unaligned offsets, sector-boundary crossings, multi-chunk reads, and
+  EOF. Found by physical-device testing.
+- **Bounded carving read cache:** deep carving reuses small validator reads
+  through a 1 MiB read-through window; a 32 MiB synthetic microbenchmark fell
+  from 0.91 s to 0.63 s with byte-identical candidates.
+- **Allocation bitmap correctness:** `bitmap_free_ranges` now reads bit-packed
+  LSB-first bitmaps and ends free runs at the allocated block's start.
+- **Zero-content warning:** recovery notes when every recovered byte is zero,
+  which usually indicates TRIM or overwrite rather than an originally empty
+  file.
+- **Physical media evidence:** a user-authorized NTFS USB SSD lab recovered 8/8
+  deleted metadata records and byte-exact live content, but TRIM zeroed deleted
+  clusters between +3 s and +15 s. See `docs/VALIDATION/README.md`.
+
+The table row below describing fragmented carving as single-extent only is the
+audit-time state; the narrow RST-JPEG exception above supersedes it.
+
+---
+
 ## Security and safety
 
 | Area | Before | After | Evidence |
@@ -62,7 +93,7 @@ committed, pushed, released, or published.
 
 | Check | Command | Result |
 |-------|---------|--------|
-| Tests | `cargo test --workspace --all-targets` | 607 passed, 0 failed |
+| Tests | `cargo test --workspace --all-targets` | 607 passed, 0 failed at audit; 619 passed, 0 failed after the 2026-12-11 follow-up |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | Clean |
 | Fmt | `cargo fmt --all -- --check` | Clean |
 | Deny | `cargo deny check` | Pass (warnings only) |

@@ -1,8 +1,9 @@
 # Validation evidence
 
 Relift separates reproducible regression tests from recovery-accuracy evidence.
-**No physical drives are tested by these tools.** Do not treat a passing build,
-a fixture count, or a generated percentage as proof of real-media reliability.
+**The automated tools in this directory do not test physical drives.** Do not
+treat a passing build, a fixture count, or a generated percentage as proof of
+real-media reliability.
 
 ## Evidence states
 
@@ -22,8 +23,9 @@ a fixture count, or a generated percentage as proof of real-media reliability.
 3. **Public corpus tested** — RELIC v1.0's CC0 NTFS deleted-file image has
    been scored with its published ground truth; see the result below. This is
    one image and one Relift run, not a general recovery-rate estimate.
-4. **Physical-media tested** — real drives or volumes. Not done and not
-   attempted by the autonomous agent.
+4. **Physical-media tested** — real drives or volumes. One user-authorized USB
+   SSD run exists (below); it is a single NTFS volume with a TRIM-limited result,
+   not a general recovery-rate estimate.
 
 ## Byte-built benchmark crate
 
@@ -161,6 +163,42 @@ source read for every `0x47` hit. Relift now checks those hits against the
 already-buffered scan chunk first. The focused four-test MPEG-TS suite passes,
 including a regression assertion that dense 2 MiB sync noise needs only one
 source read. A full-corpus Deep retest of this change remains outstanding.
+
+### Physical USB SSD on Windows — 2026-12-11
+
+One physical test was run with explicit operator authorization. The source was a
+128 GB USB 3.0 SSD containing a single ~128 GB NTFS volume; identifying serial
+and bus details are omitted. Sessions and recovered output were written to
+internal storage on `D:`, never to the source. Relift performed read-only scans
+and recoveries; the test harness created, `fsync`ed, and deleted its own files
+through normal filesystem APIs.
+
+- **Metadata:** after deleting 8 files (text, PDF, PNG, ZIP, WAV, RST JPEG, and
+  random binary), Quick scan identified 8/8 deleted records with original names,
+  sizes, and parent paths. This is real NTFS metadata recovery, not carving.
+- **Deleted content:** it did not survive. Sampling the same raw extents showed
+  byte-identical data before deletion and at +3 s, then all zeros at +15 s and
+  +45 s. Windows reported `NTFS DisableDeleteNotify = 0`, so NTFS issued TRIM on
+  delete and this SSD zeroed the freed clusters asynchronously. A
+  200,126-byte probe recovered byte-exactly when recovery ran before the
+  zeroing window; later recoveries produced all-zero files.
+- **Live control:** a 5,043-byte live file recovered byte-exactly from the raw
+  volume (SHA-256
+  `f8948f5e27f48aa38edb70334bf464065535ab1ab6a5dda4fb1ca5d0f345cb38`), and a
+  pre-delete raw-extent read matched the probe's file hash. This verifies the raw
+  read and recovery path independently of deletion.
+- **Defect found and fixed:** before this test, Windows raw-device recovery
+  failed with `os error 87` for any file whose length was not a multiple of the
+  sector size, because the unbuffered volume handle rejects unaligned reads. Raw
+  reads now use sector-aligned windows and copy out the requested bytes; the
+  live control and deleted probes above were recovered after that fix.
+
+Recovery now adds an explicit note when every recovered byte is zero, instead of
+presenting an all-zero output as an ordinary successful undelete. These results
+confirm the documented TRIM limitation rather than a Relift recovery rate:
+metadata can survive, but content on a TRIM-enabled SSD may disappear within
+seconds. Raw JSON and sessions remained in the local work directory and are not
+committed.
 
 ### Latest complete matrix — 2026-12-08
 

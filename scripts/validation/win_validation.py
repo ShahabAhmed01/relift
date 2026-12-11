@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """
-Windows-compatible recovery validation harness.
+Windows-compatible SYNTHETIC CARVING smoke test (not filesystem validation).
 
-Creates synthetic disk images with known files at known offsets,
-deletes some files (zeroes directory entries but leaves data),
-runs relift scan + recover, and scores by SHA-256 comparison.
+Builds a synthetic disk image with known file contents at known offsets. The
+image has NO real filesystem: the boot sector is a placeholder and the
+"directory" is a made-up table Relift does not parse. Consequently this
+harness exercises only signature carving (byte-exact content recovery), never
+metadata/path recovery. Results must not be cited as filesystem-recovery
+evidence; real-filesystem validation lives in realfs_bakeoff.py (Linux
+loopback) and in physical-drive labs on the authorized test SSD.
+
+Runs relift scan + recover and scores by SHA-256 of the files actually
+written to the recovery destination.
 
 Works on Windows without root/admin privileges or loop mounts.
-This validates the carving engine and metadata recovery end-to-end.
 """
 
 from __future__ import annotations
@@ -56,7 +62,8 @@ def png_bytes(width: int, height: int, seed: int) -> bytes:
 
 
 def pdf_bytes(title: str) -> bytes:
-    """Generate a minimal valid PDF."""
+    """Generate a minimal structurally valid PDF (>= 512 bytes so the default
+    carve min_size does not filter it)."""
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -64,6 +71,9 @@ def pdf_bytes(title: str) -> bytes:
         f"<< /Length {len(f'BT /F1 12 Tf 20 80 Td ({title}) Tj ET'.encode())} >>\nstream\nBT /F1 12 Tf 20 80 Td ({title}) Tj ET\nendstream".encode(),
     ]
     data = bytearray(b"%PDF-1.4\n")
+    # Comment padding: keeps the file above the carver's default 512-byte
+    # minimum without changing the structures the PDF validator checks.
+    data.extend(b"% " + title.encode() + b" " + b"x" * 600 + b"\n")
     offsets = [0]
     for index, obj in enumerate(objects, 1):
         offsets.append(len(data))
@@ -85,37 +95,55 @@ def wav_bytes() -> bytes:
 
 
 def jpg_bytes(seed: int) -> bytes:
-    """Generate a minimal valid JPEG."""
+    """Generate a structurally valid baseline JPEG that passes the carver's
+    SOI/segments/SOF/SOS/EOI validator (scan data contains no 0xFF bytes)."""
     rng = random.Random(seed)
-    # SOI marker
-    data = bytearray(b"\xff\xd8\xff\xe0")
-    # JFIF APP0 marker
+
+    def seg(marker: int, payload: bytes) -> bytes:
+        return bytes([0xFF, marker]) + struct.pack(">H", len(payload) + 2) + payload
+
+    data = bytearray(b"\xff\xd8")  # SOI
     jfif = b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
-    data += struct.pack(">H", len(jfif) + 2) + jfif
-    # SOF0 (baseline DCT)
-    sof = b"\x00\x08\x00\x01\x00\x01\x00\x01\x01\x01\x00"
-    data += struct.pack(">H", len(sof) + 2) + sof
-    # DHT (simplified)
-    dht = b"\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-    data += struct.pack(">H", len(dht) + 2) + dht
-    # SOS
-    sos = b"\x00\x03\x01\x00\x00\x00\x00\x00"
-    data += struct.pack(">H", len(sos) + 2) + sos
-    # Scan data (random compressed-looking bytes)
-    scan = rng.randbytes(512)
-    data.extend(scan)
-    # EOI
-    data += b"\xff\xd9"
+    data += seg(0xE0, jfif)  # APP0
+    dqt = bytes([0x00]) + bytes((i * 7 + 3) & 0xFF for i in range(64))
+    data += seg(0xDB, dqt)  # DQT
+    sof = struct.pack(">BHHB", 8, 16, 16, 1) + bytes([1, 0x11, 0x00])
+    data += seg(0xC0, sof)  # SOF0
+    dht = bytes([0x00]) + bytes(16) + bytes(8)
+    data += seg(0xC4, dht)  # DHT
+    sos = bytes([1, 1, 0x00, 0, 63, 0])
+    data += seg(0xDA, sos)  # SOS
+    # Entropy-coded data: avoid 0xFF so the next real marker is the EOI.
+    data += bytes(b for b in rng.randbytes(2048) if b != 0xFF)
+    data += b"\xff\xd9"  # EOI
     return bytes(data)
+
+
+def zip_bytes(seed: int) -> bytes:
+    """Generate a real ZIP archive with a valid central directory and EOCD."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "data/payload.bin", make_file_content(seed, 4096, b"relift zip payload\n")
+        )
+    return buf.getvalue()
 
 
 def build_test_image(image_path: Path, seed: int = 42) -> dict:
     """
     Build a synthetic disk image with known files at known offsets.
 
+    The image is NOT a real filesystem: the boot sector is a placeholder
+    ("REL" "IFT" + 0x55AA) and the "directory" at 0x1000 is an invented
+    layout that no filesystem parser (including Relift's) will read. Only
+    signature carving can find the payloads here.
+
     Layout (all offsets in bytes from image start):
-      - Offset 0x0000: Boot sector (FAT32-like, minimal)
-      - Offset 0x1000: File table area (simulated)
+      - Offset 0x0000: Placeholder boot sector (not FAT/NTFS)
+      - Offset 0x1000: Fake file table (not a real directory)
       - Offset 0x2000+: File data area
 
     Files placed:
@@ -142,33 +170,35 @@ def build_test_image(image_path: Path, seed: int = 42) -> dict:
     ft_offset = 0x1000
     ft_entries = []
 
-    # Define test files
+    # Define test files. Each entry is (relative_path, data, deleted, carvable).
+    # "carvable" means the payload carries a signature the carver can validate;
+    # signature-less payloads (plain text, random bytes) are controls that
+    # carving is NOT expected to find and are excluded from recall scoring.
     files = [
-        # (relative_path, data, deleted)
         ("documents/readme.txt",
          make_file_content(seed + 1, 200, b"Relift validation test\n"),
-         False),
+         False, False),
         ("docs/deleted_notes.txt",
          make_file_content(seed + 2, 300, b"Deleted notes content\n"),
-         True),
+         True, False),
         ("media/photo.jpg",
          jpg_bytes(seed + 3),
-         True),
+         True, True),
         ("media/snapshot.png",
          png_bytes(64, 64, seed + 4),
-         False),
+         False, True),
         ("data/report.pdf",
          pdf_bytes("Validation Report"),
-         True),
+         True, True),
         ("data/audio.wav",
          wav_bytes(),
-         False),
+         False, True),
         ("archive/backup.zip",
-         make_file_content(seed + 5, 5120, b"PK\x03\x04"),  # ZIP magic
-         True),
+         zip_bytes(seed + 5),
+         True, True),
         ("data/secret.bin",
          rng.randbytes(4096),
-         True),
+         True, False),
     ]
 
     # Place files at known offsets in the data area
@@ -176,7 +206,7 @@ def build_test_image(image_path: Path, seed: int = 42) -> dict:
     current_offset = data_offset
 
     expected = []
-    for rel_path, data, deleted in files:
+    for rel_path, data, deleted, carvable in files:
         # Align to sector boundary
         current_offset = (current_offset + SECTOR - 1) & ~(SECTOR - 1)
 
@@ -197,6 +227,7 @@ def build_test_image(image_path: Path, seed: int = 42) -> dict:
             "sha256": digest(data),
             "size": len(data),
             "deleted": deleted,
+            "carvable": carvable,
             "offset": current_offset,
         })
 
@@ -211,8 +242,8 @@ def build_test_image(image_path: Path, seed: int = 42) -> dict:
         "image_sha256": digest(bytes(image)),
         "expected": expected,
         "total_files": len(files),
-        "deleted_files": sum(1 for _, _, d in files if d),
-        "live_files": sum(1 for _, _, d in files if not d),
+        "deleted_files": sum(1 for _, _, d, _ in files if d),
+        "live_files": sum(1 for _, _, d, _ in files if not d),
     }
 
 
@@ -269,10 +300,31 @@ def run_relift_scan(relift_bin: str, image_path: str, session_dir: str, recovery
     }
 
 
+def hash_recovered_tree(recovery_root: Path) -> list[dict]:
+    """SHA-256 every file actually written under the recovery destination."""
+    out = []
+    if not recovery_root.is_dir():
+        return out
+    for path in sorted(recovery_root.rglob("*")):
+        if path.is_file():
+            out.append({
+                "path": str(path.relative_to(recovery_root)),
+                "sha256": digest(path.read_bytes()),
+                "size": path.stat().st_size,
+            })
+    return out
+
+
 def score_recovery(expected: list[dict], recovered_files: list[dict]) -> dict:
-    """Score recovery results against expected files."""
-    expected_deleted = [r for r in expected if r["deleted"]]
-    expected_by_hash = {r["sha256"]: r for r in expected_deleted}
+    """Score recovery results against expected files by content hash.
+
+    Recall is scored over deleted *carvable* payloads only; signature-less
+    controls are reported separately because no signature carver can find
+    them by design (metadata recovery is out of scope for this synthetic
+    image, which has no real filesystem).
+    """
+    expected_deleted = [r for r in expected if r["deleted"] and r.get("carvable", True)]
+    expected_not_carvable = [r for r in expected if r["deleted"] and not r.get("carvable", True)]
 
     exact_matches = []
     path_preserved = 0
@@ -281,7 +333,7 @@ def score_recovery(expected: list[dict], recovered_files: list[dict]) -> dict:
 
     recovered_by_hash = {}
     for r in recovered_files:
-        recovered_by_hash[r.get("sha256", "")] = r
+        recovered_by_hash.setdefault(r.get("sha256", ""), r)
 
     for exp in expected_deleted:
         if exp["sha256"] in recovered_by_hash:
@@ -297,23 +349,31 @@ def score_recovery(expected: list[dict], recovered_files: list[dict]) -> dict:
         else:
             missing.append(exp["path"])
 
-    # Count unexpected (not in expected deleted files)
-    expected_hashes = {r["sha256"] for r in expected_deleted}
+    # Count unexpected outputs. In this synthetic image there is no real
+    # filesystem, so live carvable payloads are legitimately carved too:
+    # an output is "unexpected" only if its hash matches NO placed file.
+    expected_hashes = {r["sha256"] for r in expected}
+    live_carved = 0
+    live_hashes = {r["sha256"] for r in expected if not r["deleted"]}
     for r in recovered_files:
         if r.get("sha256", "") not in expected_hashes:
             unexpected.append(r.get("path", ""))
+        elif r.get("sha256", "") in live_hashes:
+            live_carved += 1
 
     denominator = len(exact_matches) + len(unexpected)
     precision = len(exact_matches) / denominator if denominator else 0.0
     recall = len(exact_matches) / len(expected_deleted) if expected_deleted else 0.0
 
     return {
-        "deleted_ground_truth": len(expected_deleted),
+        "deleted_carvable_ground_truth": len(expected_deleted),
+        "deleted_not_carvable_controls": [r["path"] for r in expected_not_carvable],
         "byte_exact": len(exact_matches),
         "missing": missing,
         "byte_exact_recall": recall,
         "path_preserved": path_preserved,
         "unexpected_outputs": unexpected,
+        "live_carvable_also_carved": live_carved,
         "ground_truth_output_precision": precision,
         "matches": exact_matches,
     }
@@ -357,14 +417,16 @@ def main():
     if args.session_dir:
         session_dir = Path(args.session_dir)
     else:
-        # Try to use D: drive if available, otherwise use temp
-        import os as _os
-        for d in ['D:', 'E:', 'F:']:
-            if _os.path.exists(d):
-                session_dir = Path(d) / "relift_validate_session"
-                break
+        # Default to the internal D: drive only. Never default onto external
+        # or evidence drives (E: etc.): the session must stay on a different
+        # physical volume from the image, and external/test drives must only
+        # be touched when explicitly passed via --session-dir by a human.
+        if os.path.exists('D:'):
+            session_dir = Path('D:') / "relift_validate_session"
         else:
-            session_dir = Path(tempfile.gettempdir()) / "relift_validate_session"
+            print("Error: no --session-dir given and D: is unavailable; pass an "
+                  "explicit session directory on a volume different from the image.")
+            sys.exit(2)
     recovery_dest = Path(str(session_dir)) / "recovered"
     print(f"  Session dir: {session_dir}")
     print(f"  Recovery dest: {recovery_dest}")
@@ -386,24 +448,18 @@ def main():
     scan_results = results.get("scan", {})
     recover_results = results.get("recover", {})
 
-    # Extract recovered files from recover output
-    recovered_files = []
-    if isinstance(recover_results, dict):
-        # relift recover JSON output may have results array
-        results_list = recover_results.get("results", [])
-        for r in results_list:
-            if isinstance(r, dict):
-                recovered_files.append({
-                    "path": r.get("path", ""),
-                    "sha256": r.get("content_sha256", r.get("sha256", "")),
-                    "size": r.get("size", 0),
-                })
+    # Score by hashing the files actually written to the recovery destination;
+    # never trust JSON field names alone.
+    recovered_files = hash_recovered_tree(recovery_dest / "recovered")
 
     score = score_recovery(image_info["expected"], recovered_files)
 
     # Build report
     report = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "evidence_tier": ("synthetic carving smoke test only: the image has no real "
+                          "filesystem, so metadata/path recovery is NOT exercised and "
+                          "these numbers are not filesystem-recovery evidence"),
         "relift_binary": relift_bin,
         "image": image_info,
         "scan": {
@@ -439,7 +495,7 @@ def main():
     # Print summary
     s = score
     print("=" * 60)
-    print("VALIDATION RESULTS")
+    print("SYNTHETIC CARVING SMOKE TEST RESULTS (no real filesystem)")
     print("=" * 60)
     print(f"  Files considered:  {results.get('recover', {}).get('considered', 0)}")
     print(f"  Files attempted:   {results.get('recover', {}).get('attempted', 0)}")
@@ -448,12 +504,15 @@ def main():
     print(f"  Files failed:      {results.get('recover', {}).get('failed', 0)}")
     print(f"  Bytes written:     {results.get('recover', {}).get('bytes_written', 0)}")
     print()
-    print(f"  Ground truth deleted:  {s['deleted_ground_truth']}")
-    print(f"  Byte-exact recovered:  {s['byte_exact']}")
-    print(f"  Byte-exact recall:     {s['byte_exact_recall']:.1%}")
-    print(f"  Path preserved:        {s['path_preserved']}")
-    print(f"  Unexpected outputs:    {len(s['unexpected_outputs'])}")
-    print(f"  Output precision:      {s['ground_truth_output_precision']:.1%}")
+    print(f"  Deleted carvable payloads: {s['deleted_carvable_ground_truth']}")
+    print(f"  Byte-exact recovered:      {s['byte_exact']}")
+    print(f"  Byte-exact recall:         {s['byte_exact_recall']:.1%}")
+    print(f"  Not-carvable controls (expected missing): "
+          f"{len(s['deleted_not_carvable_controls'])}")
+    print(f"  Path preserved:            {s['path_preserved']} (carved names, not original paths)")
+    print(f"  Live carvable also carved: {s['live_carvable_also_carved']} (no real FS to mark them live)")
+    print(f"  Unexpected outputs:        {len(s['unexpected_outputs'])}")
+    print(f"  Output precision:          {s['ground_truth_output_precision']:.1%}")
     print()
 
     if s["missing"]:
@@ -466,17 +525,17 @@ def main():
             print(f"    - {u}")
 
     print()
-    if s["deleted_ground_truth"] == 0:
-        print("RESULT: INFO (no deleted files in test image - scan/recover pipeline works)")
+    if s["deleted_carvable_ground_truth"] == 0:
+        print("RESULT: INFO (no carvable deleted payloads in test image - scan/recover pipeline works)")
         sys.exit(0)
     elif s["byte_exact_recall"] >= 0.8:
-        print("RESULT: PASS (recall >= 80%)")
+        print("RESULT: PASS (carved byte-exact recall >= 80%)")
         sys.exit(0)
     elif s["byte_exact_recall"] >= 0.5:
-        print("RESULT: WARNING (recall 50-80%)")
+        print("RESULT: WARNING (carved byte-exact recall 50-80%)")
         sys.exit(0)
     else:
-        print("RESULT: FAIL (recall < 50%)")
+        print("RESULT: FAIL (carved byte-exact recall < 50%)")
         sys.exit(1)
 
 

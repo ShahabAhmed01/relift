@@ -33,50 +33,65 @@ bypass encryption.
 
 ---
 
-## 2. Fragmented carving: no stitching (by design)
+## 2. Fragmented carving: narrow RST-JPEG exception, general stitching absent
 
-**Gap:** Relift emits only a single exact contiguous extent per candidate.
-IntelliRAW-style fragment stitching (reassembling non-contiguous fragments of
-a fragmented JPEG/MP4/ZIP) is NOT implemented. Ambiguous multi-fragment
-associations fail closed.
+**Gap:** General IntelliRAW-style fragment stitching (reassembling arbitrary
+non-contiguous fragments of JPEG/MP4/ZIP) is NOT implemented. Since 2026-12-11,
+Relift does reassemble JPEGs spread across separate free-space ranges when a
+DRI segment and a continuous RST0–RST7 restart-marker sequence prove fragment
+order, each range is claimed once, and a real EOI plus full-stream validation
+close the file. Those multi-fragment results are labeled `likely`, never
+`verified`; bytes missing from gaps are not restored. MP4, ZIP, and JPEGs
+without restart markers remain contiguous-only, and ambiguous associations fail
+closed.
 
-**Status:** Unsupported (deliberate, conservative fail-closed).
+**Status:** Narrow multi-fragment JPEG support; general stitching unsupported
+(deliberate, conservative fail-closed).
 
-**Evidence:** `crates/relift-core/src/fragmented_carve.rs` — `to_candidates`
-rejects multi-fragment guesses; CLI help: "non-contiguous stitching is not
-implemented"; regression tests pass.
+**Evidence:** `crates/relift-core/src/fragmented_carve.rs` —
+`reassemble_fragmented_jpeg` requires DRI+SOF, RST sequence continuity, unique
+range claims, EOI, and a final `jpeg_file_extent` validation; `to_candidates`
+still rejects any other multi-fragment guess. Tests:
+`rst_reassembly_reconstructs_a_fragmented_jpeg_byte_exactly`,
+`rst_reassembly_fails_closed_on_broken_sequence_or_missing_eoi`, and the FAT32
+integration test `fragmented_pass_emits_rst_proven_jpeg_in_free_ranges`.
 
-**Impact:** Recall for fragmented deleted files (common on FAT/exFAT/NTFS) is
-lower than tools that stitch (e.g., PhotoRec IntelliRAW, commercial tools).
-Contiguous files are recovered fully and marked `Verified` when a terminator
-is proven.
+**Impact:** Recall improves for deleted JPEGs written with restart markers;
+other fragmented formats still recover only when contiguous. Evidence is
+synthetic/loopback, not real fragmented camera media.
 
-**Workaround:** Use a stitching-capable tool for heavily fragmented media, or
-accept partial/contiguous recovery from Relift.
+**Workaround:** Use a stitching-capable tool for other heavily fragmented
+media, or accept partial/contiguous recovery from Relift.
 
 **Reference:** FINDINGS CORR-04; COMPETITOR_ANALYSIS.md.
 
 ---
 
-## 3. No published real-media precision/recall
+## 3. No representative real-media precision/recall
 
 **Gap:** Validation is on deterministic synthetic fixtures (FAT32/exFAT/NTFS/
-ext4 with known deleted files) and a 12-case OS-created loopback bake-off at a
-prior code revision (`7dd08ca`, run `47973692384`). No public-corpus or
-real-drive precision/recall/F1 numbers exist.
+ext4), a 12-case OS-created loopback bake-off at a prior code revision
+(`7dd08ca`, run `47973692384`), and the RELIC v1.0 NTFS image (198 byte-exact
+among 270 intact deleted files; 73.3% recall of intact files, 84.6% F1 in one
+Quick run). A user-authorized 2026-12-11 test on one 128 GB USB SSD recovered
+8/8 deleted NTFS metadata records and a live control byte-exactly, but the SSD
+TRIMmed deleted clusters between +3 s and +15 s, so no deleted content survived
+that test. No multi-device, representative precision/recall/F1 estimate exists.
 
-**Status:** Unverified (for real-media performance).
+**Status:** Partially measured; not statistically representative.
 
-**Evidence:** AGENTS.md "Validation scope"; `crates/relift-testkit/examples/
+**Evidence:** AGENTS.md "Validation scope"; `docs/VALIDATION/README.md`
+(including the physical USB SSD section); `crates/relift-testkit/examples/
 validation_corpus.rs` builds synthetic images and measures precision/recall/F1
-per filesystem — but this is a fixture runner, not published real-media
-evidence.
+per filesystem — a fixture runner, not a real-media benchmark.
 
-**Impact:** Users cannot gauge Relift's real-world recovery rates from this
-repo alone.
+**Impact:** Users cannot infer a general real-world recovery rate from this
+repo alone, and TRIM-enabled SSDs may lose deleted content before any tool can
+read it.
 
 **Workaround:** Run `relift-testkit` validation corpus on representative
-images; treat results as indicative, not conclusive.
+images; treat results as indicative, not conclusive. For SSDs, stop using the
+drive immediately and expect TRIM to have already erased deleted content.
 
 ---
 

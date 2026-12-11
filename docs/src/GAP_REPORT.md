@@ -239,15 +239,19 @@ normal-support claims.
   output. This is a regression guard, not a real-media claim.
 - Development-host tests primarily use deterministic synthetic fixtures (FAT32,
   exFAT, NTFS, ext4) with SHA-256 comparison. A separate 12-case OS-created
-  loopback matrix and one project-run Quick scan of a third-party RELIC NTFS
-  image are documented in `docs/VALIDATION/README.md`; they are narrow evidence,
-  not physical-media or representative-corpus validation.
+  loopback matrix, one project-run Quick scan of a third-party RELIC NTFS image,
+  and one user-authorized physical NTFS USB SSD lab (2026-12-11) are documented
+  in `docs/VALIDATION/README.md`. The SSD lab recovered 8/8 deleted metadata
+  records and byte-exact live content, but TRIM zeroed deleted clusters between
+  +3 s and +15 s. These are narrow evidence, not a representative-corpus
+  validation.
 - Cross-platform CI builds and runs the synthetic test suite on macOS. This
-  Windows development host cannot exercise macOS raw-device behavior, and no
-  raw physical media has been validated on any platform.
+  Windows development host cannot exercise macOS raw-device behavior. Raw
+  physical media has been read-only scanned and recovered on Windows only; no
+  physical-media run exists for Linux or macOS.
 - Broader public images, current-revision reruns, independent reproduction, and
-  physical-media validation are still needed before claiming general real-media
-  recovery accuracy.
+  multi-device physical-media validation are still needed before claiming
+  general real-media recovery accuracy.
 - `cargo-fuzz` harnesses for the signature carver and filesystem probes are checked in under `fuzz/`, and CI runs bounded fuzz executions on Linux runners (nightly + clang). Local Windows execution is blocked because the clang/libFuzzer runtime DLL is not installed on this host; the harnesses compile cleanly. A sustained 24-hour fuzz campaign and crash-minimized corpus remain pending CI execution.
 - Code coverage is measured in CI via `cargo-tarpaulin` and uploaded to Codecov.
 

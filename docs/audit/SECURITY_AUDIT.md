@@ -161,6 +161,6 @@ Tests: `mcp_rejects_unsupported_transports`, `mcp_stdout_stays_clean_when_a_tool
 | DEP-01 | No known-vulnerable dependencies; deny passes | Verified |
 
 No active vulnerabilities were identified. The principal security gaps are
-**design limitations** (no encryption unlock, no fragment stitching) and the
+**design limitations** (no encryption unlock, no general fragment stitching) and the
 **unhardened baseline `safety.rs`**, none of which constitute an exploitable
 defect in the current code.

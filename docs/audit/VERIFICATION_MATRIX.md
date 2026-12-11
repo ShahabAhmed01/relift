@@ -14,7 +14,7 @@ evidence location (log file or code reference). Status labels: **Verified**,
 
 | # | Check | Command | Expected | Actual | Status | Evidence |
 |---|-------|---------|----------|--------|--------|----------|
-| A1 | Full test suite | `cargo test --workspace --all-targets` | All pass | 607 passed, 0 failed (506 core, 53 CLI, 20 benchmark, 22 GUI, 6 testkit) | Pass | `%TEMP%\relift-workspace-test-current.log` |
+| A1 | Full test suite | `cargo test --workspace --all-targets` | All pass | 619 passed, 0 failed (518 core, 53 CLI, 20 benchmark, 22 GUI, 6 testkit; 2026-12-11) | Pass | `%TEMP%\relift-workspace-test-current.log` |
 | A2 | Core lib tests | `cargo test -p relift-core --lib` | All pass | 506 passed, 0 failed | Pass | (in A1 log) |
 | A3 | CLI tests | `cargo test -p relift-cli --all-targets` | All pass | 53 passed (28 lib + 22 contract + 3 mcp_stdio) | Pass | (in A1 log) |
 | A4 | Clippy (deny warnings) | `cargo clippy --workspace --all-targets -- -D warnings` | Clean | Clean, exit 0 | Clean | `%TEMP%\relift-clippy-current.log` |
@@ -52,7 +52,7 @@ proof of correspondence to an unknown original.
 | # | Test | File | Purpose | Status |
 |---|------|------|---------|--------|
 | C1 | encryption fail-closed | `encryption.rs` | unlock/decrypted-source return NotImplemented; debug redacted | Pass |
-| C2 | fragmented JPEG/MP4 conservative | `fragmented_carve.rs` | single extent, no stitching, absolute offsets | Pass |
+| C2 | fragmented JPEG/MP4 conservative | `fragmented_carve.rs` | contiguous exact extents plus RST-sequenced JPEG reassembly (`likely`, full-stream validated); no general stitching; absolute offsets | Pass |
 | C3 | absolute offsets/completion | `fragmented_carve.rs` | `to_candidates` preserves offsets, sets complete | Pass |
 | C4 | NTFS hostile lengths | `recover.rs` | malicious segment lengths fail before allocation | Pass |
 | C5 | partial-not-verified | `recover.rs` | partial output never verified even if read-back matches | Pass |

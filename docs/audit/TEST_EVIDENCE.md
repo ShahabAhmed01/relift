@@ -17,14 +17,18 @@ Log: `%TEMP%\relift-workspace-test-current.log`
 
 | Crate / target | Tests | Passed | Failed | Status |
 |----------------|-------|--------|--------|--------|
-| relift-core --lib | 506 | 506 | 0 | Pass |
+| relift-core --lib | 518 | 518 | 0 | Pass |
 | relift-cli --lib | 28 | 28 | 0 | Pass |
 | relift-cli contract.rs | 22 | 22 | 0 | Pass |
 | relift-cli mcp_stdio.rs | 3 | 3 | 0 | Pass |
 | relift-benchmark | 20 | 20 | 0 | Pass |
 | relift-gui | 22 | 22 | 0 | Pass |
 | relift-testkit | 6 | 6 | 0 | Pass |
-| **Total** | **607** | **607** | **0** | **Pass** |
+| **Total** | **619** | **619** | **0** | **Pass** |
+
+The audit-time baseline was 607; the 2026-12-11 follow-up added 12 tests
+(RST-JPEG reassembly, bitmap free ranges, Windows aligned raw reads, zero-content
+warning, and related integration cases).
 
 Note: PowerShell `$LASTEXITCODE`/`EXIT` from the cargo test pipeline was 0;
 `test result: ok` lines confirm each suite. Stderr exit-code noise from cargo
@@ -180,7 +184,8 @@ Recorded before hardening work:
 - Baseline npm/Python checks: passing
 Log: `%TEMP%\relift-baseline-cargo-test-full.log`
 
-After this branch: fmt clean, clippy clean, deny pass, 607 tests pass.
+After this branch: fmt clean, clippy clean, deny pass; 619 tests pass as of
+2026-12-11 (607 at the audit commit).
 
 ---
 

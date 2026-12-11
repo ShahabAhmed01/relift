@@ -352,13 +352,21 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 - **Physical damage:** Clicking/beeping drives — stop, image first, consider
   professional service.
 - **Fragmented files:** May be partial; confidence score reflects this.
+- **All-zero output:** Recovery appends a note when every recovered byte is
+  zero. This usually means the clusters were trimmed or overwritten, not that
+  the file was originally empty. Verify content before treating an all-zero
+  file as a successful undelete.
 - **Validation scope:** Recovery evidence includes deterministic fixtures and
   a 12-case OS-created loopback bake-off at code revision `7dd08ca` (run
   `47973692384`). Quick scan recovered 40/40 simple-delete targets, 43/44
   fragmented targets, and 0/44 quick-format targets; deep scan recovered
   40/40, 43/44, and 10/44 respectively, with duplicate and unexpected outputs.
-  This is one deterministic small-image run, not physical-drive or public-
-  corpus validation. See `docs/VALIDATION/README.md` for per-tool results.
+  A user-authorized 2026-12-11 test on a 128 GB USB SSD with NTFS recovered
+  8/8 deleted metadata records (names, sizes, paths) and a live file
+  byte-exactly, but TRIM zeroed deleted clusters between +3 s and +15 s, so no
+  deleted content survived. These are single deterministic runs and one device,
+  not physical-drive failure-mode coverage or a statistical recovery rate. See
+  `docs/VALIDATION/README.md` for per-tool results.
 
 ## Example agent prompt
 

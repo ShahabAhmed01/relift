@@ -32,6 +32,7 @@ use crate::candidate::{
 };
 use crate::error::Result;
 use crate::fs::{CandidateSink, VecSink, VolumeRef};
+use crate::read_cache::ReadCache;
 use crate::source::{BufferSource, ReadOnlySource};
 use crate::util::{u16_be, u16_le, u32_be, u32_le, u64_be, u64_le};
 
@@ -4610,6 +4611,12 @@ fn scan_volume_range(
     sink: &mut dyn CandidateSink,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<CarveSummary> {
+    // Signature hits that survive the in-memory precheck still make many small
+    // validator reads near each other. Route those through one bounded
+    // read-through window; the 4 MiB chunk scans below are larger than the
+    // window and bypass it unchanged.
+    let cache = ReadCache::new(src);
+    let src: &dyn ReadOnlySource = &cache;
     let mut summary = CarveSummary::default();
     let start = range_start;
     let end = validate_end;

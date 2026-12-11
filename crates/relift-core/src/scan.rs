@@ -40,9 +40,10 @@ pub struct ScanRequest {
     pub unallocated: bool,
     /// Skip carved candidates whose content SHA-256 was already emitted.
     pub dedup: bool,
-    /// Also run fragmented carving (IntelliRAW-style fragment stitching) for
-    /// JPEG and MP4 after signature carving. Opt-in; searches unallocated
-    /// space for continuation fragments and stitches them into partial files.
+    /// Also run the conservative fragmented-carving pass for JPEG and MP4
+    /// after signature carving. Opt-in; only reconstructions with independent
+    /// structural evidence (complete contiguous extent, or continuous JPEG
+    /// restart-marker sequence across free-space fragments) are emitted.
     pub fragmented: bool,
     /// Worker threads used for the signature scan; `0` and `1` are sequential.
     pub jobs: usize,
@@ -562,12 +563,14 @@ fn resolve_volumes(
     Ok((table, volumes))
 }
 
-/// Run IntelliRAW-style fragmented carving for one volume.
+/// Run the conservative fragmented-carving pass for one volume.
 ///
 /// Collects the JPEG/MP4 headers carved during signature carving, derives the
 /// unallocated (free) byte ranges from the filesystem allocation bitmap, and
-/// stitches continuation fragments into partial candidates. New candidates are
-/// emitted directly into the session.
+/// asks the fragmented carver for evidence-based reconstructions. The current
+/// carver only emits a candidate when a complete contiguous extent validates;
+/// it never stitches unrelated free-space markers into a file. New candidates
+/// are emitted directly into the session.
 fn run_fragmented_carving(
     src: &dyn ReadOnlySource,
     vol_ref: &VolumeRef,
@@ -607,10 +610,6 @@ fn run_fragmented_carving(
     headers.sort_unstable();
     headers.dedup();
 
-    if headers.is_empty() {
-        return Ok(());
-    }
-
     // Derive unallocated search ranges from the allocation bitmap where the
     // filesystem supports it; otherwise search the whole volume range.
     let unallocated_ranges: Vec<(u64, u64)> = match info {
@@ -624,7 +623,15 @@ fn run_fragmented_carving(
     };
 
     let carver = FragmentedCarver::new();
-    let results = carver.carve_fragmented(src, &headers, &unallocated_ranges)?;
+    let mut results = carver.carve_fragmented(src, &headers, &unallocated_ranges)?;
+    // JPEG headers without a contiguous EOI never become primary candidates,
+    // so seed the restart-marker reassembler directly from free space. Only
+    // EOI-terminated, RST-proven reconstructions come back.
+    results.extend(carver.carve_fragmented_jpegs(
+        src,
+        &unallocated_ranges,
+        crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+    )?);
 
     let mut emitted = 0u64;
     let budget = remaining_candidates(request, session) as u64;
@@ -661,15 +668,14 @@ fn run_fragmented_carving(
         session.emit(candidate)?;
         emitted += 1;
     }
-    // Exact contiguous ranges are already emitted by the primary carver, so
-    // this validation pass normally adds no candidates. Non-contiguous
-    // stitching is not implemented and must not invent associations.
     Ok(())
 }
 
 /// Convert an allocation bitmap into a list of free (unallocated) byte ranges
-/// clipped to `[volume_start, volume_end)`. Each bitmap byte covers
-/// `block_size` bytes starting at `block_offset`; a zero byte means free.
+/// clipped to `[volume_start, volume_end)`. Bit `i` of the bitmap is block
+/// `i` (LSB-first within each byte, matching `allocation_bitmap` and
+/// `range_is_unallocated`); each block covers `block_size` bytes starting at
+/// `block_offset`. A clear bit means free.
 fn bitmap_free_ranges(
     bitmap: &[u8],
     block_size: u64,
@@ -677,22 +683,24 @@ fn bitmap_free_ranges(
     volume_start: u64,
     volume_end: u64,
 ) -> Vec<(u64, u64)> {
+    let block_size = block_size.max(1);
     let mut ranges: Vec<(u64, u64)> = Vec::new();
     let mut in_free = false;
     let mut free_start = 0u64;
-    for (i, byte) in bitmap.iter().enumerate() {
-        let block_start = block_offset.saturating_add(i as u64 * block_size);
-        let block_end = block_start.saturating_add(block_size);
+    let block_count = bitmap.len() as u64 * 8;
+    for block in 0..block_count {
+        let allocated = (bitmap[(block / 8) as usize] >> (block % 8)) & 1 == 1;
+        let block_start = block_offset.saturating_add(block * block_size);
         if block_start >= volume_end {
             break;
         }
-        let is_free = *byte == 0;
-        if is_free && !in_free {
+        if !allocated && !in_free {
             in_free = true;
             free_start = block_start.max(volume_start);
-        } else if !is_free && in_free {
+        } else if allocated && in_free {
             in_free = false;
-            let range_end = block_end.min(volume_end);
+            // The free run ends where the allocated block begins.
+            let range_end = block_start.min(volume_end);
             if range_end > free_start {
                 ranges.push((free_start, range_end));
             }
@@ -1160,5 +1168,126 @@ mod tests {
         let error = run_scan(&src, &req, &mut noop).unwrap_err();
         assert!(error.to_string().contains("no scan checkpoint"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a small restart-marker JPEG (DRI present) split into two
+    /// fragments at an RST boundary, returned with its logical bytes.
+    fn rst_jpeg_two_fragments() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        fn seg(m: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = vec![0xFF, m];
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&seg(0xDD, &1u16.to_be_bytes())); // DRI = 1
+        let mut sof = vec![8u8];
+        sof.extend_from_slice(&16u16.to_be_bytes());
+        sof.extend_from_slice(&16u16.to_be_bytes());
+        sof.extend_from_slice(&[1, 1, 0x11, 0]);
+        jpeg.extend_from_slice(&seg(0xC0, &sof)); // SOF0
+        jpeg.extend_from_slice(&seg(0xC4, &[0u8; 25])); // DHT
+        jpeg.extend_from_slice(&seg(0xDA, &[1, 1, 0, 0, 63, 0])); // SOS
+        jpeg.extend_from_slice(&[0xFF, 0xD0]); // RST0
+        jpeg.extend_from_slice(&[0x10u8; 600]);
+        jpeg.extend_from_slice(&[0xFF, 0xD1]); // RST1
+        let split = jpeg.len(); // fragment boundary right after RST1
+        jpeg.extend_from_slice(&[0x11u8; 600]);
+        jpeg.extend_from_slice(&[0xFF, 0xD2]); // RST2
+        jpeg.extend_from_slice(&[0x12u8; 600]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        let frag1 = jpeg[..split].to_vec();
+        let frag2 = jpeg[split..].to_vec();
+        (jpeg, frag1, frag2)
+    }
+
+    #[test]
+    fn fragmented_pass_emits_rst_proven_jpeg_in_free_ranges() {
+        let dir = std::env::temp_dir().join(format!("relift-scan-frag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = fat32_image();
+        let mut image = fixture.image().to_vec();
+        let len = image.len() as u64;
+        let image_path = dir.join("fat32.img");
+        std::fs::write(&image_path, &image).unwrap();
+        let src = open_test_source(&image_path);
+        let vol = VolumeRef::new(0, len);
+        let (bitmap, block_size, block_offset) =
+            crate::fs::allocation_bitmap(&src, &vol, crate::fs::FsKind::Fat32)
+                .unwrap()
+                .expect("fat32 fixture must expose an allocation bitmap");
+        let ranges = bitmap_free_ranges(&bitmap, block_size, block_offset, 0, len);
+        let usable: Vec<(u64, u64)> = ranges.into_iter().filter(|&(s, e)| e - s >= 1400).collect();
+        assert!(
+            usable.len() >= 2,
+            "fixture needs two free ranges of >=1400 bytes for this test"
+        );
+        let (_jpeg, frag1, frag2) = rst_jpeg_two_fragments();
+        // place each fragment at the start of its own free range
+        let (a_start, a_end) = usable[0];
+        let (b_start, b_end) = usable[1];
+        assert!(a_end - a_start >= frag1.len() as u64);
+        assert!(b_end - b_start >= frag2.len() as u64);
+        image[a_start as usize..a_start as usize + frag1.len()].copy_from_slice(&frag1);
+        image[b_start as usize..b_start as usize + frag2.len()].copy_from_slice(&frag2);
+        std::fs::write(&image_path, &image).unwrap();
+
+        let src = open_test_source(&image_path);
+        let session_dir = dir.join("session");
+        let mut request = ScanRequest::new(&session_dir);
+        request.carve = true;
+        request.fragmented = true;
+        let mut progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut progress).unwrap();
+        assert_eq!(header.status, SessionStatus::Complete);
+        let candidates = crate::session::load_candidates(&session_dir).unwrap();
+        let frag = candidates
+            .iter()
+            .find(|c| c.name.starts_with("fragmented_jpg_"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a fragmented_jpg_* candidate; got {:?}",
+                    candidates
+                        .iter()
+                        .map(|c| (&c.name, &c.format))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(frag.format, "jpg");
+        assert_eq!(
+            frag.confidence.label,
+            crate::candidate::ConfidenceLabel::Likely
+        );
+        match &frag.data {
+            DataLocation::Segments { segments } => {
+                assert!(
+                    segments.len() >= 2,
+                    "expected multiple segments: {segments:?}"
+                );
+            }
+            other => panic!("expected segments, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bitmap_free_ranges_reads_bit_packed_blocks_lsb_first() {
+        // Block size 10, block offset 100. Bitmap byte 0b0000_0101: blocks 0
+        // and 2 allocated, blocks 1, 3..=7 free. Byte 1 all allocated.
+        let bitmap = [0b0000_0101u8, 0xFF];
+        let ranges = bitmap_free_ranges(&bitmap, 10, 100, 100, 200);
+        // Free blocks 1 (110..120), 3..7 (130..180), clipped to volume end.
+        assert_eq!(ranges, vec![(110, 120), (130, 180)]);
+
+        // Volume clipping on both sides: start inside block 1, end inside
+        // block 5.
+        let ranges = bitmap_free_ranges(&bitmap, 10, 100, 115, 155);
+        assert_eq!(ranges, vec![(115, 120), (130, 155)]);
+
+        // All allocated: no free ranges.
+        assert!(bitmap_free_ranges(&[0xFF], 10, 0, 0, 100).is_empty());
+        // All free, including the trailing partial byte's unused bits.
+        assert_eq!(bitmap_free_ranges(&[0x00], 10, 0, 0, 80), vec![(0, 80)]);
     }
 }

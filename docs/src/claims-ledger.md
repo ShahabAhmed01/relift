@@ -14,6 +14,7 @@ retracted or corrected when the code or tests no longer support it.
 | `implemented` | Code exists; not yet covered by tests or fixtures. |
 | `not-implemented` | No code; claimed only in documentation (must be corrected). |
 | `synthetic-only` | Validated on synthetic fixtures only; no physical media tested. |
+| `physical-media-tested` | Exercised on one or more real physical devices, with the device count and result recorded; not a statistical accuracy estimate. |
 
 ## Safety claims
 
@@ -47,6 +48,7 @@ retracted or corrected when the code or tests no longer support it.
 | R13 | BitLocker signature detection uses `-FVE-FS-` at offset 3 | Detection unit test; credential unlock is not implemented | unit-tested | `crates/relift-core/src/encryption.rs` | Yes |
 | R14 | LUKS1/LUKS2 signature detection reads a big-endian version | Detection unit test; keyslot/master-key unlock is not implemented | unit-tested | `crates/relift-core/src/encryption.rs` | Yes |
 | R15 | Encrypted-volume public unlock fails closed as unsupported | `public_unlock_fails_closed`; no OS-produced encrypted-media interoperability has been validated | unit-tested | `crates/relift-core/src/encryption.rs` | Yes |
+| R16 | Deleted NTFS metadata on a physical SSD is identified with original names, sizes, and parent paths | User-authorized 2026-12-11 USB SSD lab: 8/8 deleted records after an `fsync`ed 8-file delete. Deleted content was zeroed by TRIM between +3 s and +15 s, so no deleted-content recovery is claimed | physical-media-tested | `docs/VALIDATION/README.md` | Yes |
 
 ## Carving claims
 
@@ -121,7 +123,7 @@ retracted or corrected when the code or tests no longer support it.
 | G5 | Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault) | Not implemented; public unlock fails closed as unsupported. Detection-only signatures are tested; OS-produced known-answer media is required before enabling unlock | `crates/relift-core/src/encryption.rs`, `docs/src/support-matrix.md` |
 | G6 | Signed releases / notarization | Not implemented; releases are unsigned | `docs/src/GAP_REPORT.md` |
 | G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap) | None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted | `../RELEASE_READINESS.md`, `../../SUBMISSION_GUIDE.md` |
-| G8 | Real-media validation | Not performed on physical media; synthetic validation corpus added (see V1-V3) | `docs/src/GAP_REPORT.md` |
+| G8 | Real-media validation | One user-authorized physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records and byte-exact live content, but TRIM zeroed deleted clusters between +3 s and +15 s. No representative multi-device corpus exists | `docs/VALIDATION/README.md` |
 
 ## Validation corpus claims
 
@@ -143,8 +145,12 @@ If any of the following change, the corresponding documentation must be updated 
 
 ## Validation boundary
 
-All validation evidence above is against deterministic synthetic fixtures. No
-physical drive, deleted volume, or representative real-media recovery corpus has
-been validated. Claims about real-world recovery accuracy (precision, recall,
-F1) are **not made** and must not be made until a labelled ground-truth corpus
-is established (see `docs/GAP_REPORT.md`).
+Most validation evidence above is against deterministic synthetic fixtures.
+One user-authorized physical NTFS USB SSD test was run on 2026-12-11: it
+recovered 8/8 deleted metadata records and a live control byte-exactly, but
+TRIM zeroed deleted clusters between +3 s and +15 s and no deleted content
+survived. No multi-device, deleted-volume, or representative real-media recovery
+corpus has been validated. Claims about general real-world recovery accuracy
+(precision, recall, F1) are **not made** and must not be made until a labelled
+ground-truth corpus across representative devices is established (see
+`docs/src/GAP_REPORT.md`).

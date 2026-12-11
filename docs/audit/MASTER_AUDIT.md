@@ -84,7 +84,7 @@ All checks pass on the `audit/2026-12-10-hardening` branch:
 
 | Check | Command | Result |
 |-------|---------|--------|
-| Tests | `cargo test --workspace --all-targets` | 607 passed, 0 failed (506 core, 53 CLI, 20 benchmark, 22 GUI, 6 testkit) |
+| Tests | `cargo test --workspace --all-targets` | 619 passed, 0 failed (518 core, 53 CLI, 20 benchmark, 22 GUI, 6 testkit; 2026-12-11 follow-up) |
 | Clippy | `cargo clippy --workspace --all-targets -- -D warnings` | Clean |
 | Fmt | `cargo fmt --all -- --check` | Clean |
 | Deny | `cargo deny check` | advisories/bans/licenses/sources all pass (duplicate-version and unmatched-license warnings only) |
@@ -99,7 +99,7 @@ See `VERIFICATION_MATRIX.md` for the full matrix.
 | # | Decision | Status | Evidence |
 |---|----------|--------|----------|
 | D1 | Encryption unlock/decryption is **detection-only and fail-closed**. BitLocker (`-FVE-FS-`) and LUKS1/LUKS2 headers are detected; APFS/FileVault and VeraCrypt are NOT detection evidence. No credentials accepted, no decryption. `relift unlock` always fails closed. | Verified | `crates/relift-core/src/encryption.rs`; `--unlock` returns `Error::NotImplemented`; crypto deps (`aes`, `argon2`, `hex`) removed; `Credentials`/`VolumeKey` Debug redacted |
-| D2 | Fragmented carving is **conservative single-extent only**. One exact contiguous extent per candidate; IntelliRAW-style fragment stitching is NOT implemented; ambiguous associations fail closed. | Verified | `crates/relift-core/src/fragmented_carve.rs`; CLI help reworded |
+| D2 | Fragmented carving is **conservative**: complete contiguous extents are emitted as before, and since 2026-12-11 JPEGs split across free-space ranges are reassembled only when DRI+SOF, a continuous RST0–RST7 sequence, unique range claims, a real EOI, and full-stream JPEG validation prove order. Those outputs are always `likely`, never `verified`; general IntelliRAW-style multi-format stitching is NOT implemented, and ambiguous associations fail closed. | Verified | `crates/relift-core/src/fragmented_carve.rs` (`reassemble_fragmented_jpeg`); byte-exact/adversarial tests; FAT32 integration test; CLI help updated |
 | D3 | Carved completeness is **opt-in**: `Validated::new` defaults `complete = false`. A centralized `establishes_exact_extent()` whitelist marks formats with proven terminators/totals; data-dependent validators mark exact branches locally. | Verified | `crates/relift-core/src/carve.rs` (`Validated::new`, `complete_extent`, `establishes_exact_extent`) |
 | D4 | `verified` in recovery means **destination-integrity only** and requires `complete`. Partial outputs are never marked verified. | Verified | `crates/relift-core/src/recover.rs` (`verified = complete && !map_incomplete`); regression test `partial_output_is_not_marked_verified_even_when_readback_matches` |
 | D5 | TUI upgraded `ratatui` 0.27→0.30 and `crossterm` 0.27→0.29; `Frame::size()` → `Frame::area()`; `paste` (RUSTSEC-2024-0436) removed. | Verified | `Cargo.toml`/`Cargo.lock`; deny check passes |
@@ -107,6 +107,10 @@ See `VERIFICATION_MATRIX.md` for the full matrix.
 ---
 
 ## 6. SSD evidence (Next Move 4)
+
+> **Superseded volume description (2026-12-11):** By the follow-up lab in §6.4,
+> `E:` had been reformatted as a single NTFS volume (label `Tests`). The exFAT
+> "Ventoy" layout recorded in §6.1 describes the earlier state only.
 
 Authorized scope: read-only scans on external `E:`; controlled disposable
 test folder `E:\relift-audit-test\` only; `F:` untouched; sessions/recovery
@@ -175,6 +179,30 @@ candidate passes a format-specific validator.
 
 Status: Verified.
 
+### 6.4 Update — physical NTFS SSD lab (2026-12-11)
+
+After the operator reformatted `E:` as one NTFS volume (label `Tests`) and
+explicitly authorized a controlled lab, with all sessions/recovery written to
+internal `D:`:
+
+- Quick scan after deleting an 8-file, `fsync`ed lab found 8/8 deleted NTFS
+  metadata records with original names, sizes, and parent paths.
+- Deleted content was not recoverable: raw sampling of the same extents matched
+  the file hashes before deletion and at +3 s, then read all zeros at +15 s and
+  +45 s. `fsutil behavior query DisableDeleteNotify` reported 0 (TRIM enabled),
+  so NTFS issued TRIM and the SSD zeroed the freed clusters asynchronously.
+- A 5,043-byte live control recovered byte-exactly. A just-deleted 200,126-byte
+  probe also recovered byte-exactly while recovery beat the zeroing window.
+- Testing exposed a Windows raw-device defect: recovery failed with `os error
+  87` for any file length that was not a sector multiple. Raw reads now use
+  sector-aligned windows with an aligned fast path; a Windows regression test
+  covers unaligned offsets, boundary crossings, multi-chunk reads, and EOF.
+- Recovery now appends an explicit note when every recovered byte is zero,
+  instead of presenting TRIMmed content as an ordinary successful undelete.
+
+Full method and results: `docs/VALIDATION/README.md`, "Physical USB SSD on
+Windows — 2026-12-11".
+
 ---
 
 ## 7. Deliverables index
@@ -200,10 +228,13 @@ Relift's core safety properties are well enforced and evidenced:
   validator acceptance; `verified` requires completeness and is never set on
   partial outputs; encryption is detection-only and fail-closed.
 
-Honest limitations remain: no credential-based decryption, no fragment
-stitching, no published real-media precision/recall corpus, SSD TRIM makes
-deleted data usually unrecoverable, and `safety.rs` is still at baseline
-(main) state and has not been hardened in this branch. See `REMAINING_GAPS.md`.
+Honest limitations remain: no credential-based decryption, no general
+multi-format fragment stitching (only the narrow RST-sequenced JPEG exception),
+no representative multi-device precision/recall corpus (one physical SSD run and
+the RELIC image are single cases), SSD TRIM makes deleted data usually
+unrecoverable, and `safety.rs` is still at baseline (main) state and has not been
+hardened in this branch. See `REMAINING_GAPS.md`.
 
-All changes are uncommitted on `audit/2026-12-10-hardening`. No commit, push,
-release, or package submission has been made.
+The audit changes were committed as `5228e3e`; the follow-up work described in
+§6.4 remains uncommitted on `main`. No push, release, or package submission has
+been made.
