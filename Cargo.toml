@@ -29,7 +29,7 @@ clap_complete = "4.5"
 crc32fast = "1"
 # Pure-Rust EVTX (Windows event log) parser. MIT/Apache-2.0; default features
 # (rayon, evtx_dump binary) are off so the CLI stays a single lean binary.
-evtx = { version = "0.15", default-features = false }
+evtx = { version = "0.16", default-features = false }
 # Pure-Rust image decode/encode for thumbnails and previews. MIT OR Apache-2.0.
 # avif/exr/dds are disabled to stay pure Rust (no C toolchain needed).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp", "ico", "tiff", "qoi", "pnm", "tga", "hdr", "ff"] }
