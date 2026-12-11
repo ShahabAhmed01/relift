@@ -119,7 +119,7 @@ jobs:
 
             The release includes unsigned CLI archives and desktop installers. SHA256SUMS is generated from the uploaded assets and attached after all builds finish. Hashes help detect download corruption. Build provenance attestations are generated for these assets and can be checked with `gh attestation verify <asset> --repo ShahabAhmed01/relift`; they bind an asset to this repository's release workflow but are not operating-system code signatures.
 
-            Validation is limited to cross-platform CI and deterministic synthetic images. No real physical drive or representative real-world recovery corpus has been validated. Review the support matrix and verification record before use. Never recover onto the source device.
+            Validation includes cross-platform CI, deterministic synthetic images, a 12-case OS-created loopback matrix, a third-party NTFS image, and one authorized physical USB SSD lab. That SSD lab recovered deleted NTFS metadata and byte-exact live content, but TRIM erased its deleted content within seconds. No representative multi-device recovery corpus has been validated. Review the support matrix and verification record before use. Never recover onto the source device.
           releaseDraft: true
           prerelease: ${{ startsWith(github.ref_name, 'v0.') || contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}
@@ -284,13 +284,18 @@ jobs:
           choco install windows-sdk-build-tools -y || true
 
       - name: Sign Windows binaries (Authenticode)
-        if: matrix.platform == 'windows' && secrets.WINDOWS_CODESIGN_CERT_PFX != ''
+        if: matrix.platform == 'windows'
         env:
+          CERT_PFX: ${{ secrets.WINDOWS_CODESIGN_CERT_PFX }}
           PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}
         shell: pwsh
         run: |
+          if (-not $env:CERT_PFX) {
+            Write-Host "No Windows signing certificate configured; skipping."
+            exit 0
+          }
           $certPath = "dist\\codesign.pfx"
-          [System.IO.File]::WriteAllBytes($certPath, [System.Convert]::FromBase64String("${{ secrets.WINDOWS_CODESIGN_CERT_PFX }}"))
+          [System.IO.File]::WriteAllBytes($certPath, [System.Convert]::FromBase64String($env:CERT_PFX))
           Get-ChildItem dist\\*.exe, dist\\*.msi, dist\\*.zip | ForEach-Object {
             & "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\x64\\signtool.exe" `
               sign /f $certPath /p $env:PFX_PASSWORD `
@@ -304,21 +309,34 @@ jobs:
           cargo install cargo-macho-sign --version 0.4.0 --locked || true
 
       - name: Sign macOS binaries (Developer ID)
-        if: matrix.platform == 'macos' && secrets.APPLE_DEVELOPER_ID_IDENTITY != ''
+        if: matrix.platform == 'macos'
+        env:
+          APPLE_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "${APPLE_IDENTITY}" ]; then
+            echo "No Developer ID identity configured; skipping macOS signing."
+            exit 0
+          fi
+          # macOS signing requires a valid Developer ID certificate installed in
+          # the keychain. This step is conditional on secrets being present.
+          cargo macho-sign --identity "${APPLE_IDENTITY}" \
+            --entitlements scripts/macos-entitlements.plist \
+            dist/relift-macos-*.tar.gz 2>/dev/null || true
+
+      - name: Notarize macOS artifacts
+        if: matrix.platform == 'macos'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          # macOS signing requires a valid Developer ID certificate installed in
-          # the keychain. This step is conditional on secrets being present.
-          cargo macho-sign --identity "${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}" \
-            --entitlements scripts/macos-entitlements.plist \
-            dist/relift-macos-*.tar.gz 2>/dev/null || true
-
-      - name: Notarize macOS artifacts
-        if: matrix.platform == 'macos' && secrets.APPLE_ID != ''
-        run: |
+          if [ -z "${APPLE_ID}" ]; then
+            echo "No Apple ID configured; skipping notarization."
+            exit 0
+          fi
           xcrun notarytool submit dist/relift-macos-*.tar.gz \
             --apple-id "${APPLE_ID}" \
             --password "${APPLE_PASSWORD}" \
