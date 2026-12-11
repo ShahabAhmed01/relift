@@ -26,6 +26,12 @@ updates:
       frontend-dependencies:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      # svelte-check 4.7.9 supports TypeScript 5/6 only; SvelteKit rejects 7.0.
+      # Re-enable major TypeScript updates when the frontend toolchain supports
+      # the stable major line.
+      - dependency-name: "typescript"
+        versions: ["7.0.x"]
 
   - package-ecosystem: github-actions
     directory: "/"
