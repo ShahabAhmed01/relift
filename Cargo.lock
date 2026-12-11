@@ -4754,7 +4754,7 @@ dependencies = [
  "anyhow",
  "clap",
  "csv",
- "jiff 0.2.46",
+ "jiff 1.0.3",
  "prettytable-rs",
  "relift-core",
  "relift-testkit",
