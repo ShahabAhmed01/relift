@@ -197,7 +197,9 @@ relift scan image.dd --session ./deep-session --mode deep
 </code></pre>
 <p>Deleted content may already have been overwritten or erased by SSD TRIM. A
 full overwrite cannot be reversed. Encrypted volumes are not decrypted by
-Relift.</p>
+Relift. Recovery adds a note when every recovered byte is zero, which usually
+means the source clusters were trimmed or overwritten rather than that the file
+was originally empty.</p>
 <h3 id="the-session-directory-is-not-empty"><a class="header" href="#the-session-directory-is-not-empty">The session directory is not empty</a></h3>
 <p>Use a new or empty directory for <code>--session</code>. A scan does not overwrite an
 existing session's files.</p>

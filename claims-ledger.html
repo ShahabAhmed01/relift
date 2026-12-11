@@ -183,6 +183,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td><code>implemented</code></td><td>Code exists; not yet covered by tests or fixtures.</td></tr>
 <tr><td><code>not-implemented</code></td><td>No code; claimed only in documentation (must be corrected).</td></tr>
 <tr><td><code>synthetic-only</code></td><td>Validated on synthetic fixtures only; no physical media tested.</td></tr>
+<tr><td><code>physical-media-tested</code></td><td>Exercised on one or more real physical devices, with the device count and result recorded; not a statistical accuracy estimate.</td></tr>
 </tbody></table>
 </div>
 <h2 id="safety-claims"><a class="header" href="#safety-claims">Safety claims</a></h2>
@@ -214,6 +215,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>R13</td><td>BitLocker signature detection uses <code>-FVE-FS-</code> at offset 3</td><td>Detection unit test; credential unlock is not implemented</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
 <tr><td>R14</td><td>LUKS1/LUKS2 signature detection reads a big-endian version</td><td>Detection unit test; keyslot/master-key unlock is not implemented</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
 <tr><td>R15</td><td>Encrypted-volume public unlock fails closed as unsupported</td><td><code>public_unlock_fails_closed</code>; no OS-produced encrypted-media interoperability has been validated</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
+<tr><td>R16</td><td>Deleted NTFS metadata on a physical SSD is identified with original names, sizes, and parent paths</td><td>User-authorized 2026-12-11 USB SSD lab: 8/8 deleted records after an <code>fsync</code>ed 8-file delete. Deleted content was zeroed by TRIM between +3 s and +15 s, so no deleted-content recovery is claimed</td><td>physical-media-tested</td><td><code>docs/VALIDATION/README.md</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="carving-claims"><a class="header" href="#carving-claims">Carving claims</a></h2>
@@ -280,7 +282,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault)</td><td>Not implemented; public unlock fails closed as unsupported. Detection-only signatures are tested; OS-produced known-answer media is required before enabling unlock</td><td><code>crates/relift-core/src/encryption.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
 <tr><td>G6</td><td>Signed releases / notarization</td><td>Not implemented; releases are unsigned</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G7</td><td>Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap)</td><td>None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted</td><td><code>../RELEASE_READINESS.md</code>, <code>../../SUBMISSION_GUIDE.md</code></td></tr>
-<tr><td>G8</td><td>Real-media validation</td><td>Not performed on physical media; synthetic validation corpus added (see V1-V3)</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G8</td><td>Real-media validation</td><td>One user-authorized physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records and byte-exact live content, but TRIM zeroed deleted clusters between +3 s and +15 s. No representative multi-device corpus exists</td><td><code>docs/VALIDATION/README.md</code></td></tr>
 </tbody></table>
 </div>
 <h2 id="validation-corpus-claims"><a class="header" href="#validation-corpus-claims">Validation corpus claims</a></h2>
@@ -300,11 +302,15 @@ retracted or corrected when the code or tests no longer support it.</p>
 <li>The source read-only invariant: <code>crates/relift-core/src/source.rs</code>, <code>docs/decisions/ADR-0002-read-only-invariant.md</code>.</li>
 </ul>
 <h2 id="validation-boundary"><a class="header" href="#validation-boundary">Validation boundary</a></h2>
-<p>All validation evidence above is against deterministic synthetic fixtures. No
-physical drive, deleted volume, or representative real-media recovery corpus has
-been validated. Claims about real-world recovery accuracy (precision, recall,
-F1) are <strong>not made</strong> and must not be made until a labelled ground-truth corpus
-is established (see <code>docs/GAP_REPORT.md</code>).</p>
+<p>Most validation evidence above is against deterministic synthetic fixtures.
+One user-authorized physical NTFS USB SSD test was run on 2026-12-11: it
+recovered 8/8 deleted metadata records and a live control byte-exactly, but
+TRIM zeroed deleted clusters between +3 s and +15 s and no deleted content
+survived. No multi-device, deleted-volume, or representative real-media recovery
+corpus has been validated. Claims about general real-world recovery accuracy
+(precision, recall, F1) are <strong>not made</strong> and must not be made until a labelled
+ground-truth corpus across representative devices is established (see
+<code>docs/src/GAP_REPORT.md</code>).</p>
 
                     </main>
 

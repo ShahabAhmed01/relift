@@ -408,15 +408,19 @@ these fixtures and asserts that any file marked <code>Recovered</code> has byte-
 output. This is a regression guard, not a real-media claim.</li>
 <li>Development-host tests primarily use deterministic synthetic fixtures (FAT32,
 exFAT, NTFS, ext4) with SHA-256 comparison. A separate 12-case OS-created
-loopback matrix and one project-run Quick scan of a third-party RELIC NTFS
-image are documented in <code>docs/VALIDATION/README.md</code>; they are narrow evidence,
-not physical-media or representative-corpus validation.</li>
+loopback matrix, one project-run Quick scan of a third-party RELIC NTFS image,
+and one user-authorized physical NTFS USB SSD lab (2026-12-11) are documented
+in <code>docs/VALIDATION/README.md</code>. The SSD lab recovered 8/8 deleted metadata
+records and byte-exact live content, but TRIM zeroed deleted clusters between
++3 s and +15 s. These are narrow evidence, not a representative-corpus
+validation.</li>
 <li>Cross-platform CI builds and runs the synthetic test suite on macOS. This
-Windows development host cannot exercise macOS raw-device behavior, and no
-raw physical media has been validated on any platform.</li>
+Windows development host cannot exercise macOS raw-device behavior. Raw
+physical media has been read-only scanned and recovered on Windows only; no
+physical-media run exists for Linux or macOS.</li>
 <li>Broader public images, current-revision reruns, independent reproduction, and
-physical-media validation are still needed before claiming general real-media
-recovery accuracy.</li>
+multi-device physical-media validation are still needed before claiming
+general real-media recovery accuracy.</li>
 <li><code>cargo-fuzz</code> harnesses for the signature carver and filesystem probes are checked in under <code>fuzz/</code>, and CI runs bounded fuzz executions on Linux runners (nightly + clang). Local Windows execution is blocked because the clang/libFuzzer runtime DLL is not installed on this host; the harnesses compile cleanly. A sustained 24-hour fuzz campaign and crash-minimized corpus remain pending CI execution.</li>
 <li>Code coverage is measured in CI via <code>cargo-tarpaulin</code> and uploaded to Codecov.</li>
 </ul>
