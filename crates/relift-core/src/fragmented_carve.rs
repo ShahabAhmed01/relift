@@ -683,7 +683,7 @@ pub fn reassemble_fragmented_jpeg(
 }
 
 /// Index every restart marker (`FF D0`-`FF D7`) inside `ranges`, sorted by
-/// offset. Indexing stops at [`MAX_RST_INDEX`] entries; beyond that the
+/// offset. Indexing stops at `MAX_RST_INDEX` entries; beyond that the
 /// reassembler simply finds no continuations and fails closed.
 pub fn index_restart_markers(
     src: &dyn ReadOnlySource,
