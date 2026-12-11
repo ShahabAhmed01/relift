@@ -68,8 +68,9 @@ pub fn open_session(session_dir: &Path, source_path: Option<&Path>) -> Result<Ar
         None => PathBuf::from(&header.source.path),
     };
 
-    let source = open_source(&src_path)
-        .map_err(|e| Error::corrupt(format!("could not open source {}: {e}", src_path.display())))?;
+    let source = open_source(&src_path).map_err(|e| {
+        Error::corrupt(format!("could not open source {}: {e}", src_path.display()))
+    })?;
 
     // Verify the opened source still matches the session.
     crate::source::ensure_same_source(&header.source, &source.identity())
@@ -190,23 +191,27 @@ impl FuseFilesystem {
                 }
             } else {
                 // Create or find the directory node.
-                let dir_inode = self.path_to_inode.get(&next_path).copied().unwrap_or_else(|| {
-                    let inode = self.next_inode;
-                    self.next_inode += 1;
-                    self.nodes.insert(
-                        inode,
-                        Node::Dir {
-                            name: part.to_string(),
-                            children: Vec::new(),
-                        },
-                    );
-                    self.path_to_inode.insert(next_path.clone(), inode);
-                    // Add as child of parent directory.
-                    if let Some(Node::Dir { children, .. }) = self.nodes.get_mut(&cur_inode) {
-                        children.push(inode);
-                    }
-                    inode
-                });
+                let dir_inode = self
+                    .path_to_inode
+                    .get(&next_path)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let inode = self.next_inode;
+                        self.next_inode += 1;
+                        self.nodes.insert(
+                            inode,
+                            Node::Dir {
+                                name: part.to_string(),
+                                children: Vec::new(),
+                            },
+                        );
+                        self.path_to_inode.insert(next_path.clone(), inode);
+                        // Add as child of parent directory.
+                        if let Some(Node::Dir { children, .. }) = self.nodes.get_mut(&cur_inode) {
+                            children.push(inode);
+                        }
+                        inode
+                    });
 
                 cur_path = next_path;
                 cur_inode = dir_inode;
@@ -281,7 +286,6 @@ impl FuseFilesystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn insert_path_and_lookup() {

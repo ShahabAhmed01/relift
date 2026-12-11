@@ -26,6 +26,11 @@ toml.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 fuser = { workspace = true }
 
+# On macOS, libfuse/macFUSE is not available in CI, so use macos-no-mount
+# to compile without the FUSE library.
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { workspace = true, features = ["macos-no-mount"] }
+
 [dev-dependencies]
 sha2.workspace = true
 

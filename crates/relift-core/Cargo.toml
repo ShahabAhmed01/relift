@@ -38,8 +38,11 @@ windows-sys.workspace = true
 rustix.workspace = true
 fuser = { workspace = true }
 
-# No features needed: fuse_mount module is platform-gated (Linux/macOS only),
-# and fuser is a regular dependency on those platforms.
+# On macOS, libfuse/macFUSE is not available in CI, so use macos-no-mount
+# to compile without the FUSE library (mount will fail at runtime, which is
+# fine for compilation checks).
+[target.'cfg(target_os = "macos")'.dependencies]
+fuser = { workspace = true, features = ["macos-no-mount"] }
 
 [dev-dependencies]
 relift-testkit = { path = "../relift-testkit" }
