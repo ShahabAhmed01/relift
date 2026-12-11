@@ -61,7 +61,7 @@ fuser = { version = "0.19" }
 # Benchmark dependencies
 csv = "1"
 prettytable-rs = "0.10"
-walkdir = "2"
+walkdir = "3"
 
 [workspace.lints.clippy]
 # Style-only lints intentionally allowed project-wide. CI still denies every
