@@ -3733,31 +3733,18 @@ fn cmd_mount(_args: MountArgs) -> anyhow::Result<u8> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn cmd_mount(args: MountArgs) -> anyhow::Result<u8> {
     use relift_core::fuse_mount::open_session;
+    use fuser::{Config, MountOption};
 
     let fs = open_session(&args.session, args.source.as_deref())?;
+    let fs = ReliftFuseFs::new(fs);
 
-    let mountpoint = args.mountpoint.clone();
-    let foreground = args.foreground;
+    let mut config = Config::default();
+    config.mount_options = vec![MountOption::RO];
 
-    // Mount the filesystem using fuser.
-    let fuser_fs = ReliftFuseFs::new(fs);
-    let mut session = fuser::Session::new(fuser_fs, &mountpoint, &[])?;
-    session.mount()?;
-
-    if foreground {
-        eprintln!(
-            "relift mount: mounted session at {} (foreground)",
-            mountpoint.display()
-        );
-        session.run()?;
-    } else {
-        eprintln!(
-            "relift mount: mounted session at {} (background). Unmount with fusermount -U {}",
-            mountpoint.display(),
-            mountpoint.display()
-        );
-        session.run()?;
-    }
+    // Mount the filesystem using fuser. This blocks until the filesystem is
+    // unmounted.
+    fuser::mount(fs, &args.mountpoint, &config)
+        .map_err(|e| anyhow::anyhow!("failed to mount FUSE filesystem: {e}"))?;
 
     Ok(EXIT_OK)
 }
@@ -3770,8 +3757,8 @@ fn cmd_mount(args: MountArgs) -> anyhow::Result<u8> {
 struct ReliftFuseFs {
     fs: Arc<relift_core::fuse_mount::FuseFilesystem>,
     /// Open file handles: fh -> inode.
-    open_files: std::collections::HashMap<u64, u64>,
-    next_fh: u64,
+    open_files: std::sync::Mutex<std::collections::HashMap<u64, u64>>,
+    next_fh: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3779,51 +3766,32 @@ impl ReliftFuseFs {
     fn new(fs: Arc<relift_core::fuse_mount::FuseFilesystem>) -> Self {
         Self {
             fs,
-            open_files: std::collections::HashMap::new(),
-            next_fh: 1,
+            open_files: std::sync::Mutex::new(std::collections::HashMap::new()),
+            next_fh: std::sync::atomic::AtomicU64::new(1),
         }
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl fuser::Filesystem for ReliftFuseFs {
-    fn init(&mut self, _req: &fuser::Request<'_>, _cap: &fuser::Capacity, reply: fuser::ReplyInit) {
-        reply.init(&fuser::InitReply {
-            max_readahead: 1 << 20,
-            flags: fuser::InitFlags::DO_READDIRPLUS,
-            max_background: 0,
-            congestion_threshold: 0,
-            time_gran: 0,
-            max_write: 1 << 20,
-            max_pages: 0,
-            max_lock: 0,
-            max_read: 1 << 20,
-        });
+    fn init(&mut self, _req: &fuser::Request, _config: &mut fuser::KernelConfig) -> std::io::Result<()> {
+        Ok(())
     }
 
-    fn statfs(&mut self, _req: &fuser::Request<'_>, _ino: u64, reply: fuser::ReplyStatfs) {
-        reply.statfs(&fuser::StatfsAttr {
-            blocks: 0,
-            bfree: 0,
-            bavail: 0,
-            files: self.fs.nodes.len() as u64,
-            ffree: 0,
-            bsize: 4096,
-            namelen: 255,
-            frsize: 4096,
-        });
+    fn statfs(&self, _req: &fuser::Request, _ino: fuser::INodeNo, reply: fuser::ReplyStatfs) {
+        reply.statfs(0, 0, 0, self.fs.nodes.len() as u64, 0, 4096, 255, 4096);
     }
 
     fn lookup(
-        &mut self,
-        _req: &fuser::Request<'_>,
-        parent: u64,
-        name: &OsStr,
+        &self,
+        _req: &fuser::Request,
+        parent: fuser::INodeNo,
+        name: &std::ffi::OsStr,
         reply: fuser::ReplyEntry,
     ) {
         let name = name.to_string_lossy();
 
-        let (ino, node) = match self.fs.nodes.get(&parent) {
+        let entry = match self.fs.nodes.get(&parent.0) {
             Some(relift_core::fuse_mount::Node::Dir { children, .. }) => {
                 children.iter().find_map(|&child_inode| {
                     self.fs.nodes.get(&child_inode).and_then(|child| {
@@ -3842,185 +3810,157 @@ impl fuser::Filesystem for ReliftFuseFs {
             _ => None,
         };
 
-        match (ino, node) {
+        match entry {
             Some((ino, relift_core::fuse_mount::Node::File { size, .. })) => {
-                let attr = fuser::FileAttr {
-                    ino,
-                    generation: 0,
-                    uid: 0,
-                    gid: 0,
-                    rdev: 0,
-                    flags: 0,
-                    size: *size,
-                    blocks: (*size + 511) / 512,
-                    atime: 0,
-                    mtime: 0,
-                    ctime: 0,
-                    crtime: 0,
-                    kind: fuser::FileType::RegularFile,
-                    perm: 0o444, // read-only
-                    nlink: 1,
-                };
-                reply.entry(&fuser::TTL_ATTR, &attr, 0);
+                let attr = file_attr(fuser::INodeNo(ino), *size, fuser::FileType::RegularFile, 0o444, 1);
+                reply.entry(&std::time::Duration::from_secs(1), &attr, fuser::Generation(0));
             }
             Some((ino, relift_core::fuse_mount::Node::Dir { .. })) => {
-                let attr = fuser::FileAttr {
-                    ino,
-                    generation: 0,
-                    uid: 0,
-                    gid: 0,
-                    rdev: 0,
-                    flags: 0,
-                    size: 0,
-                    blocks: 0,
-                    atime: 0,
-                    mtime: 0,
-                    ctime: 0,
-                    crtime: 0,
-                    kind: fuser::FileType::Directory,
-                    perm: 0o555,
-                    nlink: 2,
-                };
-                reply.entry(&fuser::TTL_ATTR, &attr, 0);
+                let attr = file_attr(fuser::INodeNo(ino), 0, fuser::FileType::Directory, 0o555, 2);
+                reply.entry(&std::time::Duration::from_secs(1), &attr, fuser::Generation(0));
             }
-            None => reply.error(2), // ENOENT
+            None => reply.error(fuser::Errno::ENOENT),
         }
     }
 
-    fn getattr(&mut self, _req: &fuser::Request<'_>, ino: u64, reply: fuser::ReplyAttr) {
-        match self.fs.nodes.get(&ino) {
+    fn getattr(
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        _fh: Option<fuser::FileHandle>,
+        reply: fuser::ReplyAttr,
+    ) {
+        match self.fs.nodes.get(&ino.0) {
             Some(relift_core::fuse_mount::Node::File { size, .. }) => {
-                reply.attr(
-                    &fuser::TTL_ATTR,
-                    &fuser::FileAttr {
-                        ino,
-                        generation: 0,
-                        uid: 0,
-                        gid: 0,
-                        rdev: 0,
-                        flags: 0,
-                        size: *size,
-                        blocks: (*size + 511) / 512,
-                        atime: 0,
-                        mtime: 0,
-                        ctime: 0,
-                        crtime: 0,
-                        kind: fuser::FileType::RegularFile,
-                        perm: 0o444,
-                        nlink: 1,
-                    },
-                );
+                let attr = file_attr(ino, *size, fuser::FileType::RegularFile, 0o444, 1);
+                reply.attr(&std::time::Duration::from_secs(1), &attr);
             }
             Some(relift_core::fuse_mount::Node::Dir { .. }) => {
-                reply.attr(
-                    &fuser::TTL_ATTR,
-                    &fuser::FileAttr {
-                        ino,
-                        generation: 0,
-                        uid: 0,
-                        gid: 0,
-                        rdev: 0,
-                        flags: 0,
-                        size: 0,
-                        blocks: 0,
-                        atime: 0,
-                        mtime: 0,
-                        ctime: 0,
-                        crtime: 0,
-                        kind: fuser::FileType::Directory,
-                        perm: 0o555,
-                        nlink: 2,
-                    },
-                );
+                let attr = file_attr(ino, 0, fuser::FileType::Directory, 0o555, 2);
+                reply.attr(&std::time::Duration::from_secs(1), &attr);
             }
-            None => reply.error(2), // ENOENT
+            None => reply.error(fuser::Errno::ENOENT),
         }
     }
 
     fn readdir(
-        &mut self,
-        _req: &fuser::Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        _fh: fuser::FileHandle,
+        offset: u64,
         mut reply: fuser::ReplyDirectory,
     ) {
-        reply.add(".", ino, fuser::FileType::Directory);
-        reply.add("..", 1, fuser::FileType::Directory);
+        let _ = reply.add(ino, 0, fuser::FileType::Directory, ".");
+        let _ = reply.add(fuser::INodeNo(1), 1, fuser::FileType::Directory, "..");
 
-        let entries = self.fs.read_dir(ino);
-        let start = offset.max(0) as usize;
+        let entries = self.fs.read_dir(ino.0);
+        let start = offset as usize;
         for (i, (name, child_ino)) in entries.into_iter().enumerate().skip(start) {
             let kind = match self.fs.nodes.get(&child_ino) {
                 Some(relift_core::fuse_mount::Node::Dir { .. }) => fuser::FileType::Directory,
                 Some(relift_core::fuse_mount::Node::File { .. }) => fuser::FileType::RegularFile,
-                None => fuser::FileType::Unknown,
+                None => fuser::FileType::RegularFile,
             };
-            if !reply.add(&name, (i + 1) as i64, kind) {
+            if !reply.add(fuser::INodeNo(child_ino), (i + 1) as u64, kind, &name) {
                 break;
             }
         }
         reply.ok();
     }
 
-    fn open(&mut self, _req: &fuser::Request<'_>, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
+    fn open(
+        &self,
+        _req: &fuser::Request,
+        ino: fuser::INodeNo,
+        _flags: fuser::OpenFlags,
+        _kill_suid_gid: bool,
+        reply: fuser::ReplyOpen,
+    ) {
         if matches!(
-            self.fs.nodes.get(&ino),
+            self.fs.nodes.get(&ino.0),
             Some(relift_core::fuse_mount::Node::File { .. })
         ) {
-            let fh = self.next_fh;
-            self.next_fh += 1;
-            self.open_files.insert(fh, ino);
-            reply.opened(fh, 0);
+            let fh = self.next_fh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.open_files.lock().unwrap().insert(fh, ino.0);
+            reply.opened(fuser::FileHandle(fh), fuser::FopenFlags::empty());
         } else {
-            reply.error(21); // EISDIR
+            reply.error(fuser::Errno::EISDIR);
         }
     }
 
     fn read(
-        &mut self,
-        _req: &fuser::Request<'_>,
-        _ino: u64,
-        fh: u64,
-        offset: i64,
+        &self,
+        _req: &fuser::Request,
+        _ino: fuser::INodeNo,
+        fh: fuser::FileHandle,
+        offset: u64,
         size: u32,
+        _flags: fuser::OpenFlags,
+        _lock_owner: Option<fuser::LockOwner>,
         reply: fuser::ReplyData,
     ) {
-        let ino = match self.open_files.get(&fh) {
+        let ino = match self.open_files.lock().unwrap().get(&fh.0) {
             Some(&ino) => ino,
             None => {
-                reply.error(6); // ENXIO
+                reply.error(fuser::Errno::ENXIO);
                 return;
             }
         };
 
         let node = match self.fs.nodes.get(&ino) {
-            Some(relift_core::fuse_mount::Node::File { .. }) => node,
+            Some(relift_core::fuse_mount::Node::File { .. }) => {
+                self.fs.nodes.get(&ino).unwrap()
+            }
             _ => {
-                reply.error(6); // ENXIO
+                reply.error(fuser::Errno::ENXIO);
                 return;
             }
         };
 
         let mut buf = vec![0u8; size as usize];
-        match self.fs.read_file(node, offset as u64, &mut buf) {
+        match self.fs.read_file(node, offset, &mut buf) {
             Ok(n) => {
                 reply.data(&buf[..n]);
             }
-            Err(_) => reply.error(5), // EIO
+            Err(_) => reply.error(fuser::Errno::EIO),
         }
     }
 
     fn release(
-        &mut self,
-        _req: &fuser::Request<'_>,
-        _ino: u64,
-        fh: u64,
-        _flags: i32,
-        reply: fuser::ReplyRelease,
+        &self,
+        _req: &fuser::Request,
+        _ino: fuser::INodeNo,
+        fh: fuser::FileHandle,
+        _flags: fuser::OpenFlags,
+        _lock_owner: Option<fuser::LockOwner>,
+        _flush: bool,
+        reply: fuser::ReplyEmpty,
     ) {
-        self.open_files.remove(&fh);
+        self.open_files.lock().unwrap().remove(&fh.0);
         reply.ok();
+    }
+}
+
+/// Build a [`fuser::FileAttr`] for a node.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn file_attr(ino: fuser::INodeNo, size: u64, kind: fuser::FileType, perm: u16, nlink: u32) -> fuser::FileAttr {
+    fuser::FileAttr {
+        ino,
+        size,
+        blocks: (size + 511) / 512,
+        atime: std::time::UNIX_EPOCH,
+        mtime: std::time::UNIX_EPOCH,
+        ctime: std::time::UNIX_EPOCH,
+        crtime: std::time::UNIX_EPOCH,
+        kind,
+        perm,
+        nlink,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        flags: 0,
+        blksize: 4096,
     }
 }
 

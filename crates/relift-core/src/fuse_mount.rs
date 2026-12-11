@@ -18,25 +18,25 @@ use crate::error::{Error, Result};
 use crate::session::{load_candidates, load_header};
 use crate::source::{open_source, ReadOnlySource};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// A read-only FUSE filesystem presenting recovered candidates from a session.
+#[allow(missing_debug_implementations)]
 pub struct FuseFilesystem {
     /// The opened source (read-only).
-    source: Box<dyn ReadOnlySource>,
+    pub source: Box<dyn ReadOnlySource>,
     /// Nodes indexed by inode.
-    nodes: BTreeMap<u64, Node>,
+    pub nodes: BTreeMap<u64, Node>,
     /// Path -> inode lookup.
-    path_to_inode: BTreeMap<String, u64>,
+    pub path_to_inode: BTreeMap<String, u64>,
     /// Next inode to assign.
-    next_inode: u64,
+    pub next_inode: u64,
 }
 
 /// A node in the FUSE filesystem tree.
 #[derive(Debug, Clone)]
-enum Node {
+pub enum Node {
     /// A directory.
     Dir {
         name: String,
@@ -53,8 +53,12 @@ enum Node {
 
 /// Open a session and build the in-memory filesystem tree.
 pub fn open_session(session_dir: &Path, source_path: Option<&Path>) -> Result<Arc<FuseFilesystem>> {
-    let header = load_header(session_dir)
-        .with_context(|| format!("could not read session {}", session_dir.display()))?;
+    let header = load_header(session_dir).map_err(|e| {
+        Error::Session(format!(
+            "could not read session {}: {e}",
+            session_dir.display()
+        ))
+    })?;
     let candidates = load_candidates(session_dir)?;
 
     // Resolve the source path: explicit override, otherwise the session's
@@ -65,7 +69,7 @@ pub fn open_session(session_dir: &Path, source_path: Option<&Path>) -> Result<Ar
     };
 
     let source = open_source(&src_path)
-        .with_context(|| format!("could not open source {}", src_path.display()))?;
+        .map_err(|e| Error::corrupt(format!("could not open source {}: {e}", src_path.display())))?;
 
     // Verify the opened source still matches the session.
     crate::source::ensure_same_source(&header.source, &source.identity())
@@ -141,7 +145,7 @@ impl FuseFilesystem {
     fn insert_path(
         &mut self,
         display: &str,
-        id: u64,
+        _id: u64,
         size: u64,
         extents: Vec<(u64, u64)>,
     ) -> Result<()> {
@@ -186,7 +190,7 @@ impl FuseFilesystem {
                 }
             } else {
                 // Create or find the directory node.
-                let dir_inode = *self.path_to_inode.get(&next_path).unwrap_or_else(|| {
+                let dir_inode = self.path_to_inode.get(&next_path).copied().unwrap_or_else(|| {
                     let inode = self.next_inode;
                     self.next_inode += 1;
                     self.nodes.insert(
@@ -213,6 +217,7 @@ impl FuseFilesystem {
     }
 
     /// Look up an entry by path. Returns (inode, node).
+    #[allow(dead_code)]
     fn lookup_path(&self, path: &str) -> Option<(u64, &Node)> {
         let norm = path.trim_start_matches('/');
         if norm.is_empty() || norm == "." {
@@ -224,7 +229,7 @@ impl FuseFilesystem {
     }
 
     /// List children names of a directory inode.
-    fn read_dir(&self, inode: u64) -> Vec<(String, u64)> {
+    pub fn read_dir(&self, inode: u64) -> Vec<(String, u64)> {
         let mut out = Vec::new();
         if let Some(Node::Dir { children, .. }) = self.nodes.get(&inode) {
             for &child_inode in children {
@@ -242,7 +247,7 @@ impl FuseFilesystem {
     }
 
     /// Read bytes from a file node at `offset` into `buf`.
-    fn read_file(&self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    pub fn read_file(&self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let extents = match node {
             Node::File { extents, .. } => extents,
             Node::Dir { .. } => return Ok(0),
