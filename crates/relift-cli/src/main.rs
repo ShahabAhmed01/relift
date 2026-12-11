@@ -3752,7 +3752,7 @@ fn cmd_mount(args: MountArgs) -> anyhow::Result<u8> {
 /// FUSE filesystem adapter wrapping our read-only session filesystem.
 ///
 /// Uses inode-based lookups: root is inode 1, and every directory/file in the
-/// tree has a unique inode assigned by [`FuseFilesystem`].
+/// tree has a unique inode assigned by `FuseFilesystem`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ReliftFuseFs {
     fs: Arc<relift_core::fuse_mount::FuseFilesystem>,

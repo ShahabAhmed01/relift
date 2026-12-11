@@ -121,7 +121,12 @@ fn parse_superblock(buf: &[u8]) -> Option<F2fsSuperblock> {
         return None;
     }
     // Block size at offset 4 (log2 of block size in bytes).
-    let block_size_log2 = u32_le(buf, 4)? as u32;
+    let block_size_log2 = u32_le(buf, 4)?;
+    // F2FS uses 4 KiB blocks (log2 = 12); accept a defensive range and reject
+    // anything else so the shift below can never overflow in debug builds.
+    if !(9..=16).contains(&block_size_log2) {
+        return None;
+    }
     let block_size = 1u32 << block_size_log2;
     // Block count at offset 8.
     let block_count = u64_le(buf, 8)?;
@@ -196,7 +201,7 @@ fn parse_inode(buf: &[u8], ino: u64, _block_size: u32) -> Option<F2fsInode> {
     } else {
         offset
     };
-    if inline_start + size as usize <= buf.len() && size > 0 && size <= 4096 {
+    if size > 0 && size <= 4096 && inline_start + size as usize <= buf.len() {
         inline_data.extend_from_slice(&buf[inline_start..inline_start + size as usize]);
     }
 
@@ -353,7 +358,7 @@ pub fn scan(
     sink: &mut dyn CandidateSink,
 ) -> Result<FsSummary> {
     // Read the superblock at offset 1024.
-    let sb_buf = read_at(src, volume.offset + 1024, 4096)?;
+    let sb_buf = read_at(src, volume.offset.saturating_add(1024), 4096)?;
     if sb_buf.len() < 4 || u32_le(&sb_buf, 0).unwrap_or(0) != F2FS_SUPER_MAGIC {
         return Ok(FsSummary {
             warnings: vec!["no F2FS superblock found at offset 1024".into()],
@@ -394,7 +399,7 @@ pub fn scan(
         }
         let want = scan_step.min(volume.length - offset);
         buf.resize(want as usize, 0);
-        let got = read_at(src, volume.offset + offset, want)?;
+        let got = read_at(src, volume.offset.saturating_add(offset), want)?;
         buf[..got.len()].copy_from_slice(&got);
 
         scan_inodes_in_block(
@@ -463,6 +468,28 @@ mod tests {
         let mut buf = [0u8; 512];
         buf[0..4].copy_from_slice(&(0xDEAD_BEEFu32).to_le_bytes());
         assert!(parse_superblock(&buf).is_none());
+    }
+
+    #[test]
+    fn parse_superblock_rejects_out_of_range_block_size_log2() {
+        // Regression: a fuzzed log2 >= 32 used to panic on `1u32 << log2`.
+        for log2 in [17u32, 31, 32, u32::MAX] {
+            let mut buf = [0u8; 512];
+            buf[0..4].copy_from_slice(&F2FS_SUPER_MAGIC.to_le_bytes());
+            buf[4..8].copy_from_slice(&log2.to_le_bytes());
+            assert!(parse_superblock(&buf).is_none(), "log2={log2}");
+        }
+    }
+
+    #[test]
+    fn parse_inode_rejects_huge_size_without_overflow() {
+        // Regression: `inline_start + size as usize` used to overflow for a
+        // fuzzed huge i_size.
+        let mut buf = [0u8; 256];
+        buf[0..2].copy_from_slice(&(0o100000u16).to_le_bytes());
+        buf[16..24].copy_from_slice(&u64::MAX.to_le_bytes()); // size
+        let inode = parse_inode(&buf, 1, 4096).unwrap();
+        assert!(inode.inline_data.is_empty());
     }
 
     #[test]
