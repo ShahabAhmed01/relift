@@ -12247,6 +12247,10 @@ mod tests {
         let session = temp.path().join("session");
         let embedded = session.join("embedded");
         std::fs::create_dir_all(&embedded).unwrap();
+        // DestinationDirectory requires a canonical path. On macOS the temp
+        // directory lives under /var, which is a symlink to /private/var.
+        let session = session.canonicalize().unwrap();
+        let embedded = session.join("embedded");
         let data = b"member";
         let relative = persist_member(&embedded, data, "bin").unwrap();
         assert_eq!(persist_member(&embedded, data, "bin").unwrap(), relative);

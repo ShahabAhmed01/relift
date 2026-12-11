@@ -4659,7 +4659,6 @@ dependencies = [
  "crc32fast",
  "evtx",
  "flate2",
- "fuser",
  "image",
  "insta",
  "libc",

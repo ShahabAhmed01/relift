@@ -27,7 +27,7 @@ pub mod fragmented_carve;
 pub mod fs;
 pub mod fscheck;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub mod fuse_mount;
 
 pub mod fuzzy;

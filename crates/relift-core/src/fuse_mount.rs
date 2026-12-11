@@ -252,34 +252,46 @@ impl FuseFilesystem {
     }
 
     /// Read bytes from a file node at `offset` into `buf`.
+    ///
+    /// `offset` is the logical file offset. Each extent is a consecutive run of
+    /// file content stored at its own source offset, so file offsets must be
+    /// mapped through the extent list rather than used as source offsets
+    /// directly.
     pub fn read_file(&self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let extents = match node {
             Node::File { extents, .. } => extents,
             Node::Dir { .. } => return Ok(0),
         };
 
-        let mut copied = 0usize;
+        let request_end = offset.saturating_add(buf.len() as u64);
+        let mut written_end = 0usize;
+        let mut file_pos = 0u64;
+
         for (ext_offset, ext_length) in extents {
-            let ext_end = ext_offset.saturating_add(*ext_length);
-            if offset >= ext_end {
-                continue;
+            let ext_end = file_pos.saturating_add(*ext_length);
+            if ext_end > offset {
+                let overlap_start = offset.max(file_pos);
+                let overlap_end = request_end.min(ext_end);
+                if overlap_end > overlap_start {
+                    let read_len = (overlap_end - overlap_start) as usize;
+                    let source_start = ext_offset.saturating_add(overlap_start - file_pos);
+                    let mut tmp = vec![0u8; read_len];
+                    let n = self.source.read_at(source_start, &mut tmp)?;
+                    let buf_start = (overlap_start - offset) as usize;
+                    let to_copy = n.min(read_len);
+                    buf[buf_start..buf_start + to_copy].copy_from_slice(&tmp[..to_copy]);
+                    written_end = written_end.max(buf_start + to_copy);
+                    if written_end >= buf.len() {
+                        break;
+                    }
+                }
             }
-            let start = offset.max(*ext_offset);
-            let end = (offset + buf.len() as u64).min(ext_end);
-            if end <= start {
-                continue;
-            }
-            let read_len = (end - start) as usize;
-            let mut tmp = vec![0u8; read_len];
-            let n = self.source.read_at(start, &mut tmp)?;
-            let to_copy = n.min(buf.len() - copied);
-            buf[copied..copied + to_copy].copy_from_slice(&tmp[..to_copy]);
-            copied += to_copy;
-            if copied >= buf.len() {
+            file_pos = ext_end;
+            if file_pos >= request_end {
                 break;
             }
         }
-        Ok(copied)
+        Ok(written_end)
     }
 }
 
@@ -323,9 +335,7 @@ mod tests {
             Node::File { size, .. } => assert_eq!(*size, 100),
             _ => panic!("expected file"),
         }
-        assert_eq!(ino, 2); // root=1, a=2, b=3, c.txt=4... actually let's check
-                            // Actually inode assignment: root=1, then a=2, b=3, c.txt=4, d.txt=5, top.txt=6
-                            // c.txt should be inode 4
+        // Inode assignment: root=1, then a=2, b=3, c.txt=4, d.txt=5, top.txt=6.
         assert_eq!(ino, 4);
 
         // Read dir "a"
@@ -367,5 +377,48 @@ mod tests {
         assert_eq!(n, 50);
         // Data at source offset 100 should be 0x42
         assert!(buf.iter().all(|&b| b == 0x42));
+    }
+
+    #[test]
+    fn read_file_maps_logical_offsets_across_extents() {
+        let source_data: Vec<u8> = (0..400).map(|i| i as u8).collect();
+        let mut fs = FuseFilesystem {
+            source: Box::new(crate::source::BufferSource::new(source_data)),
+            nodes: BTreeMap::new(),
+            path_to_inode: BTreeMap::new(),
+            next_inode: 1,
+        };
+        let root = fs.next_inode;
+        fs.next_inode += 1;
+        fs.nodes.insert(
+            root,
+            Node::Dir {
+                name: String::new(),
+                children: Vec::new(),
+            },
+        );
+        fs.path_to_inode.insert(String::new(), root);
+
+        // Logical bytes 0..100 live at source 100..200; logical 100..200 live
+        // at source 300..400.
+        fs.insert_path("split.bin", 1, 200, vec![(100, 100), (300, 100)])
+            .unwrap();
+        let (_, node) = fs.lookup_path("split.bin").unwrap();
+
+        let mut buf = [0u8; 10];
+        let n = fs.read_file(node, 10, &mut buf).unwrap();
+        assert_eq!(n, 10);
+        assert_eq!(buf, [110, 111, 112, 113, 114, 115, 116, 117, 118, 119]);
+
+        // Crossing the extent boundary must read both runs in file order.
+        let mut buf = [0u8; 20];
+        let n = fs.read_file(node, 90, &mut buf).unwrap();
+        assert_eq!(n, 20);
+        let expected: Vec<u8> = (190..200).chain(300..310).map(|i| i as u8).collect();
+        assert_eq!(buf.as_slice(), expected.as_slice());
+
+        // Reads past the end of the file return no data.
+        let mut buf = [0u8; 10];
+        assert_eq!(fs.read_file(node, 250, &mut buf).unwrap(), 0);
     }
 }
