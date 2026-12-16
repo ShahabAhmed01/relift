@@ -164,21 +164,32 @@ pub fn run_recovery(
     let mut header = load_header(session_dir)?;
     let selection_rules = crate::session::compile_selection_rules(&options.selection_rules)?;
     let current_source = src.identity();
-    crate::source::ensure_same_source(&header.source, &current_source).map_err(|error| {
-        let reason = match error {
-            Error::SourceMismatch(reason) => reason,
-            other => other.to_string(),
-        };
-        Error::SourceMismatch(format!(
-            "source does not match the session: {reason}. Re-scan the current source instead of recovering stale results."
-        ))
-    })?;
+    let check_source = |header: &crate::session::SessionHeader| -> Result<()> {
+        crate::source::ensure_same_source(&header.source, &current_source).map_err(|error| {
+            let reason = match error {
+                Error::SourceMismatch(reason) => reason,
+                other => other.to_string(),
+            };
+            Error::SourceMismatch(format!(
+                "source does not match the session: {reason}. Re-scan the current source instead of recovering stale results."
+            ))
+        })
+    };
+    check_source(&header)?;
     // A non-dry-run recovery also updates the session header and recovery log.
     // Check that existing session storage remains separate from the currently
-    // opened evidence source before the first such write.
-    if !options.dry_run {
+    // opened evidence source before the first such write, then take the
+    // exclusive session writer lock and reload the header so the update cannot
+    // race an active scan/resume or another recovery writer.
+    let _write_lock = if options.dry_run {
+        None
+    } else {
         validate_destination(&current_source, session_dir)?;
-    }
+        let lock = crate::session::SessionLock::acquire(session_dir)?;
+        header = load_header(session_dir)?;
+        check_source(&header)?;
+        Some(lock)
+    };
     let dest = if options.dry_run {
         validate_destination_path(&current_source, &options.dest)?
     } else {
@@ -1092,6 +1103,38 @@ mod tests {
         assert_eq!(load_candidates(&session).unwrap().len(), 1);
         let log = fs::read_to_string(session.join(RECOVERED_FILE)).unwrap();
         assert!(log.contains("greeting.txt"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recovery_write_refuses_an_active_session_writer_before_output() {
+        let (base, session) = setup();
+        let image = base.join("src.img");
+        let src = open_test_source(&image);
+        use_current_test_identity(&session, &src);
+        let dest = base.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let options = RecoverOptions::new(&dest);
+        let mut progress = |_p: RecoveryProgress| {};
+
+        let lock = crate::session::SessionLock::acquire(&session).unwrap();
+        let error = run_recovery(&session, &src, &options, &mut progress).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("in use by another Relift writer"),
+            "{error}"
+        );
+        assert!(!dest.join("greeting.txt").exists());
+        assert_eq!(
+            load_header(&session).unwrap().status,
+            SessionStatus::Complete
+        );
+        drop(lock);
+
+        let summary = run_recovery(&session, &src, &options, &mut progress).unwrap();
+        assert_eq!(summary.succeeded, 1);
+        assert_eq!(fs::read(dest.join("greeting.txt")).unwrap(), b"hello world");
         let _ = fs::remove_dir_all(&base);
     }
 

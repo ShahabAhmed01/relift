@@ -137,13 +137,22 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
   `--retry-passes`. `relift image --rescue` runs the copy → trim → sweep →
   scrape → retry state machine and imports existing mapfiles. It is not a
   forensic acquisition substitute; hash and validate the result.
+- Native rescue accepts `--reverse` (walk each phase from the end of the
+  source), `--read-timeout <SECONDS>` (defer copy-phase reads that complete
+  slower than the threshold to sweep; blocking OS reads are timed and deferred
+  after returning, not interrupted mid-call), and `--max-bad-blocks <N>` (stop
+  once a phase exceeds N unfinished/bad ranges). A bad-block-limit stop leaves
+  the durable checkpoint intact and can be continued with `--rescue --resume`
+  after raising or removing the limit.
 
 ### Sessions
-- Sessions are directories with `session.json`, `candidates.jsonl`, and
-  `recovered.jsonl`; they do not use SQLite.
+- Sessions are directories with `session.json`, `candidates.jsonl`,
+  `recovered.jsonl`, and an advisory `session.lock`; they do not use SQLite.
 - Completed sessions can be listed, recovered, and reported later. A cancelled
   or crashed scan can be continued with `relift scan --resume`; the checkpoint
   is volume-level, so the interrupted volume is rescanned from its start.
+  Active writers hold `session.lock`, and scan resume or non-dry-run recovery
+  fails closed if another writer is active.
 - Recovery and scan resume require matching source kind, size, and sampled
   fingerprint. Raw-device identity must also match; scans fail early when the
   operating system cannot provide an identifier. Image paths may move if the

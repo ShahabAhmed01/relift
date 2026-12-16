@@ -8,7 +8,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "test": "node --experimental-strip-types --test tests/recovery-plan.test.ts tests/imaging-plan.test.ts tests/rescue-plan.test.ts tests/rescue-map.test.ts"
+    "test": "node --experimental-strip-types --test tests/recovery-plan.test.ts tests/imaging-plan.test.ts tests/rescue-plan.test.ts tests/rescue-map.test.ts tests/case-journal.test.ts"
   },
   "dependencies": {
     "@lucide/svelte": "^1.88.0",

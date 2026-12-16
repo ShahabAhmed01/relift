@@ -4907,6 +4907,7 @@ fn scan_volume_range(
                 let digest = hasher.finalize();
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&digest);
+                c.content_sha256 = Some(crate::source::hex(&arr));
                 if !seen.insert(arr) {
                     summary.dedup_skipped += 1;
                     continue;
@@ -11461,21 +11462,37 @@ fn validate_textnote(
     limit: u64,
     terminator: &[u8],
 ) -> Option<Validated> {
-    // Plain-text structured note (VCF/ICS/GPX/KML): magic open + terminator.
-    let probe_end = (start + MAX_TEXTNOTE).min(limit);
-    let head = read_bounded(src, start, 16, limit)?;
-    if !head.starts_with(terminator) && head.len() < 8 {
+    // Plain-text structured note (VCF/ICS/GPX/KML): the registry validates the
+    // opening marker; this pass finds the actual closing marker without one OS
+    // read per byte or an invented fixed-size extent.
+    if terminator.is_empty() || start >= limit {
         return None;
     }
-    // Require the terminator to appear within the probe window.
-    let found = (start + 16..probe_end)
-        .map(|pos| read_bounded(src, pos, terminator.len() as u64, limit))
-        .any(|b| b.as_deref() == Some(terminator));
-    if found {
-        Some(Validated::new(4096, 82).note("Text-structured note validated"))
-    } else {
-        None
+    let probe_end = start.checked_add(MAX_TEXTNOTE)?.min(limit);
+    let overlap = terminator.len().saturating_sub(1) as u64;
+    let mut cursor = start;
+    while cursor < probe_end {
+        let wanted = (64 * 1024 + overlap).min(probe_end - cursor);
+        let bytes = read_bounded(src, cursor, wanted, limit)?;
+        if bytes.is_empty() {
+            return None;
+        }
+        if let Some(index) = memchr::memmem::find(&bytes, terminator) {
+            let length = cursor
+                .checked_add(index as u64)?
+                .checked_add(terminator.len() as u64)?
+                .checked_sub(start)?;
+            return Some(
+                Validated::new(length, 82).note("Text-structured note closing marker validated"),
+            );
+        }
+        let advance = (bytes.len() as u64).saturating_sub(overlap);
+        if advance == 0 {
+            return None;
+        }
+        cursor = cursor.checked_add(advance)?;
     }
+    None
 }
 
 // ===== Custom (user-defined) carver system =====

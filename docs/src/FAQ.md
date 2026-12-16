@@ -73,9 +73,13 @@ read errors, consider professional recovery. Relift's `image` command can
 resume from durable checkpoints, retry unreadable sectors, re-read still-bad
 ranges with `--retry-passes`, and export a ddrescue-compatible mapfile. With
 `--rescue` it runs the full copy → trim → sweep → scrape → retry state machine,
-and `--rescue-mapfile` imports an existing ddrescue-compatible mapfile. It is
-not a forensic acquisition substitute. Image to a different physical volume
-before scanning when the device is stable enough to read.
+and `--rescue-mapfile` imports an existing ddrescue-compatible mapfile.
+`--reverse`, `--read-timeout`, and `--max-bad-blocks` control phase direction,
+slow-read deferral to sweep, and bad-range abort limits (an abort checkpoints so
+`--rescue --resume` can continue). Blocking OS reads are timed after returning,
+not cancelled mid-call. It is not a forensic acquisition substitute. Image to a
+different physical volume before scanning when the device is stable enough to
+read.
 
 ### Can I pause or resume a scan?
 
@@ -135,9 +139,9 @@ separately.
 ### What is a session directory?
 
 A session is a directory containing `session.json`, `candidates.jsonl`,
-`recovered.jsonl`, and a short README. It is not a SQLite database. Session
-fields are versioned; see [`CLI.md`](CLI.md) and the implementation overview in
-[`architecture.md`](architecture.md).
+`recovered.jsonl`, an advisory `session.lock`, and a short README. It is not a
+SQLite database. Session fields are versioned; see [`CLI.md`](CLI.md) and the
+implementation overview in [`architecture.md`](architecture.md).
 
 ### What does `relift doctor` check?
 

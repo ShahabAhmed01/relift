@@ -268,16 +268,18 @@ synthetic corpus, not a recovery-rate estimate.
 3. **Earn filesystem support.** APFS/HFS+/XFS/Btrfs and other quarantined parsers
    need independently produced real-format images, extent/path tests, sparse and
    compressed cases, and exact-byte recovery before re-enabling.
-4. **Finish damaged-media acquisition.** Add complete metadata-first phase plans,
-   crash-safe read-once caching, visual map coverage, reverse/slow-zone controls,
-   and real ddrescue interoperability/fault-injection comparisons.
+4. **Finish damaged-media acquisition.** Native CLI rescue now exposes
+   reverse-phase traversal, slow-read deferral, and bad-range abort limits with
+   a resumable checkpoint. Remaining: complete metadata-first plans beyond
+   NTFS, crash-safe read-once caching, visual map coverage, interruptible
+   slow-zone I/O, and real ddrescue interoperability/fault-injection comparisons.
 5. **Redesign complex storage and encryption carefully.** RAID/LVM output stays
    disabled until mapping and composite identity are sound. Credentialed
    BitLocker/LUKS/FileVault support requires valid and invalid OS-produced key-
    metadata tests; no bypass or cracking belongs in the project.
-6. **Complete product workflows.** Add GUI case-note/tag/review integration (the
-   journal is CLI-only), live scan review, localization/accessibility review,
-   Windows results mounting, and GUI staged-rescue controls.
+6. **Complete product workflows.** Live scan review, localization/accessibility
+   review, Windows results mounting, and GUI staged-rescue controls remain. The
+   desktop results screen now exposes case-journal note/tag/review/export.
 7. **Validate distribution and performance.** Sign/notarize real release outputs
    on runners with credentials, test clean install/uninstall, refresh verified
    screenshots, measure Deep-scan throughput/memory on large public images, and

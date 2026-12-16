@@ -7,6 +7,7 @@
 //! - `candidates.jsonl` — one JSON `Candidate` per line, appended as the scan
 //!   progresses. This is the only potentially large file.
 //! - `recovered.jsonl` — written by the recovery pass.
+//! - `session.lock` — advisory writer lock, safe to keep but not evidence.
 //! - `README.txt` — human explanation of the format.
 //!
 //! Candidates stream to disk; a scan never buffers all results in memory.
@@ -38,6 +39,11 @@ pub const SESSION_FILE: &str = "session.json";
 pub const CANDIDATES_FILE: &str = "candidates.jsonl";
 pub const RECOVERED_FILE: &str = "recovered.jsonl";
 pub const README_FILE: &str = "README.txt";
+pub const LOCK_FILE: &str = "session.lock";
+const MAX_SESSION_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+/// A candidate normally stays far below this limit. The cap exists to stop a
+/// malformed JSONL record from growing one `read_line` allocation without bound.
+const MAX_CANDIDATE_LINE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,6 +217,11 @@ pub struct FilesystemReport {
     pub length: u64,
     pub label: Option<String>,
     pub kind: Option<String>,
+    /// Encryption/container wrapper detected at this volume's start. When set,
+    /// metadata recovery and carving are skipped for the volume because the
+    /// plaintext filesystem is not present. Absent in older sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper: Option<crate::fs::VolumeWrapper>,
     pub info: Option<FsInfo>,
     pub scan: Option<FsSummary>,
     pub carving: Option<CarveSummary>,
@@ -269,6 +280,87 @@ pub struct Session {
     candidates: BufWriter<File>,
     next_id: u64,
     since_flush: u64,
+    write_lock: Option<SessionLock>,
+}
+
+/// Advisory cross-process writer lock held for the lifetime of an active scan
+/// writer or recovery write pass. The empty lock file is never removed, so a
+/// waiting process cannot race an unlink and lock a different inode. The
+/// operating system releases the lock automatically if the process exits.
+#[derive(Debug)]
+pub struct SessionLock {
+    _file: File,
+}
+
+impl SessionLock {
+    /// Try to take the exclusive session writer lock without waiting. A lock
+    /// held by another process (or by another active writer in this process)
+    /// fails closed instead of forking session history.
+    pub fn acquire(dir: &Path) -> Result<Self> {
+        let dir_handle = open_session_dir(dir)?;
+        let mut options = CapabilityOpenOptions::new();
+        options.read(true).write(true).create(true);
+        let file = open_session_file(&dir_handle, dir, LOCK_FILE, options)?;
+        match try_lock_exclusive(&file) {
+            Ok(true) => Ok(Self { _file: file }),
+            Ok(false) => Err(Error::Session(format!(
+                "session {} is in use by another Relift writer; wait for it to finish before retrying",
+                dir.display()
+            ))),
+            Err(error) => Err(Error::Session(format!(
+                "could not lock session {}: {error}",
+                dir.display()
+            ))),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+    match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    };
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let locked = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as _,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if locked != 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_lock_exclusive(_file: &File) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "advisory session locking is not implemented on this platform",
+    ))
 }
 
 impl std::fmt::Debug for Session {
@@ -315,6 +407,7 @@ impl Session {
         }
 
         let dir_handle = open_session_dir(&dir)?;
+        let write_lock = SessionLock::acquire(&dir)?;
         let created = now_iso();
         let session_id = make_session_id(&created, &source.path);
         let header = SessionHeader {
@@ -346,6 +439,7 @@ impl Session {
             candidates: BufWriter::new(file),
             next_id: 1,
             since_flush: 0,
+            write_lock: Some(write_lock),
         };
         session.write_readme()?;
         session.save_header()?;
@@ -363,17 +457,43 @@ impl Session {
     /// its original recorded path.
     pub fn resume(
         dir: impl AsRef<Path>,
-        mut header: SessionHeader,
+        header: SessionHeader,
         source: &SourceIdentity,
     ) -> Result<Self> {
         crate::source::ensure_same_source(&header.source, source)?;
         let dir = validate_destination(source, dir.as_ref())?;
+        if header.checkpoint.is_none() {
+            return Err(Error::Session(
+                "session has no scan checkpoint; start a new scan instead of resuming".into(),
+            ));
+        }
+        let write_lock = SessionLock::acquire(&dir)?;
+        let dir_handle = open_session_dir(&dir)?;
+        // Reload under the lock: another writer may have finished between the
+        // caller's initial read and lock acquisition. The disk header is the
+        // authoritative state before any truncation or append.
+        let mut header = load_header_in(&dir_handle, &dir)?;
+        match header.status {
+            SessionStatus::Scanning | SessionStatus::Cancelled | SessionStatus::Failed => {}
+            SessionStatus::Complete => {
+                return Err(Error::Session(
+                    "session is already complete; nothing to resume".into(),
+                ))
+            }
+            SessionStatus::Recovering
+            | SessionStatus::Recovered
+            | SessionStatus::RecoveryPartial => {
+                return Err(Error::Session(
+                    "session has entered recovery; scan resume is no longer possible".into(),
+                ))
+            }
+        }
+        crate::source::ensure_same_source(&header.source, source)?;
         let checkpoint = header.checkpoint.clone().ok_or_else(|| {
             Error::Session(
                 "session has no scan checkpoint; start a new scan instead of resuming".into(),
             )
         })?;
-        let dir_handle = open_session_dir(&dir)?;
         let candidates_path = dir.join(CANDIDATES_FILE);
         // Keep one no-follow handle through truncation, validation, and append.
         // Reopening by path would allow a tampered session to swap the file
@@ -422,6 +542,7 @@ impl Session {
             candidates: BufWriter::new(file),
             next_id: max_id.saturating_add(1),
             since_flush: 0,
+            write_lock: Some(write_lock),
         })
     }
 
@@ -463,7 +584,8 @@ impl Session {
              Files:\n\
              - session.json      Header, source identity, filesystem reports, counters.\n\
              - candidates.jsonl One candidate per line. This is the scan result.\n\
-             - recovered.jsonl  Written when you run `relift recover`.\n\n\
+             - recovered.jsonl  Written when you run `relift recover`.\n\
+             - session.lock     Advisory writer lock; safe to keep, not evidence.\n\n\
              The source medium was opened read-only. Relift never writes to it.\n\
              Do not edit these files; recovery and reporting read them directly.\n",
             created = self.header.created,
@@ -512,7 +634,13 @@ impl Session {
             .map_err(|e| Error::Session(format!("sync candidates: {e}")))?;
         self.header.status = status;
         self.header.finished = Some(now_iso());
-        self.save_header()
+        let result = self.save_header();
+        if result.is_ok() {
+            // A finished scan no longer writes candidates; release the writer
+            // lock so recovery can acquire it even while this handle lives.
+            self.write_lock = None;
+        }
+        result
     }
 
     pub fn fail(&mut self, message: impl Into<String>) -> Result<()> {
@@ -864,14 +992,25 @@ pub fn remove_session_lock_file(dir: &Path, name: &str) -> Result<()> {
 
 pub fn load_header(dir: impl AsRef<Path>) -> Result<SessionHeader> {
     let dir = dir.as_ref();
-    let path = dir.join(SESSION_FILE);
     let dir_handle = open_session_dir(dir)?;
+    load_header_in(&dir_handle, dir)
+}
+
+fn load_header_in(dir_handle: &Dir, dir: &Path) -> Result<SessionHeader> {
+    let path = dir.join(SESSION_FILE);
     let mut options = CapabilityOpenOptions::new();
     options.read(true);
-    let mut file = open_session_file(&dir_handle, dir, SESSION_FILE, options)?;
+    let file = open_session_file(dir_handle, dir, SESSION_FILE, options)?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(MAX_SESSION_HEADER_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| Error::Session(format!("read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_SESSION_HEADER_BYTES {
+        return Err(Error::Session(format!(
+            "{} exceeds the {MAX_SESSION_HEADER_BYTES}-byte header limit",
+            path.display()
+        )));
+    }
     let header: SessionHeader = serde_json::from_slice(&bytes)
         .map_err(|e| Error::Session(format!("parse {}: {e}", path.display())))?;
     if header.schema > SCHEMA_VERSION {
@@ -881,6 +1020,23 @@ pub fn load_header(dir: impl AsRef<Path>) -> Result<SessionHeader> {
         )));
     }
     Ok(header)
+}
+
+fn read_bounded_json_line<R: BufRead>(reader: &mut R, limit: u64) -> Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    let read = reader
+        .take(limit + 1)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| Error::Session(format!("read JSONL record: {error}")))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if bytes.len() as u64 > limit {
+        return Err(Error::Session(format!(
+            "JSONL record exceeds the {limit}-byte limit"
+        )));
+    }
+    Ok(Some(bytes))
 }
 
 /// Streaming candidate reader. The file is line-delimited JSON and is not
@@ -916,17 +1072,27 @@ impl CandidateReader {
     }
 
     pub fn next_candidate(&mut self) -> Option<Result<Candidate>> {
-        let mut line = String::new();
         loop {
-            line.clear();
-            let read = match self.reader.read_line(&mut line) {
-                Ok(n) => n,
-                Err(e) => return Some(Err(Error::Session(format!("read candidates: {e}")))),
+            let bytes = match read_bounded_json_line(&mut self.reader, MAX_CANDIDATE_LINE_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return None,
+                Err(error) => {
+                    return Some(Err(Error::Session(format!(
+                        "candidate line {}: {error}",
+                        self.line + 1
+                    ))))
+                }
             };
-            if read == 0 {
-                return None;
-            }
             self.line += 1;
+            let line = match String::from_utf8(bytes) {
+                Ok(line) => line,
+                Err(error) => {
+                    return Some(Err(Error::Session(format!(
+                        "candidate line {} is not UTF-8: {error}",
+                        self.line
+                    ))))
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
@@ -1868,6 +2034,58 @@ mod tests {
         );
         assert_eq!(candidates[2].name, "d.txt");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_writer_lock_excludes_concurrent_resume_until_released() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("session");
+        let mut writer = Session::create(&dir, source(), options()).unwrap();
+
+        let error = SessionLock::acquire(&dir).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("in use by another Relift writer"),
+            "{error}"
+        );
+        let header = load_header(&dir).unwrap();
+        let error = Session::resume(&dir, header, &source()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("in use by another Relift writer"),
+            "{error}"
+        );
+
+        // Finishing releases the writer lock even while the handle still lives.
+        writer.finish(SessionStatus::Cancelled).unwrap();
+        let lock = SessionLock::acquire(&dir).unwrap();
+        drop(lock);
+        drop(writer);
+        let header = load_header(&dir).unwrap();
+        Session::resume(&dir, header, &source()).unwrap();
+
+        // Dropping an unfinished writer releases the OS lock for cleanup.
+        let dir = temp.path().join("session-drop");
+        let writer = Session::create(&dir, source(), options()).unwrap();
+        assert!(SessionLock::acquire(&dir).is_err());
+        drop(writer);
+        SessionLock::acquire(&dir).unwrap();
+    }
+
+    #[test]
+    fn resume_reloads_header_under_lock_and_refuses_stale_completed_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("session");
+        let mut writer = Session::create(&dir, source(), options()).unwrap();
+        let stale = load_header(&dir).unwrap();
+        assert_eq!(stale.status, SessionStatus::Scanning);
+        writer.finish(SessionStatus::Complete).unwrap();
+
+        let error = Session::resume(&dir, stale, &source()).unwrap_err();
+        assert!(error.to_string().contains("already complete"), "{error}");
+        assert_eq!(load_header(&dir).unwrap().status, SessionStatus::Complete);
     }
 
     #[test]

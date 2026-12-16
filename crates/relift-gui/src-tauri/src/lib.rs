@@ -3,6 +3,7 @@
 //! This library contains the Tauri command handlers and state management
 //! for the Relift GUI application.
 
+pub mod case_commands;
 pub mod commands;
 pub mod state;
 
@@ -49,6 +50,14 @@ pub fn run() {
             commands::fs_check_cmd,
             commands::select_directory,
             commands::get_sessions_dir,
+            case_commands::case_status_cmd,
+            case_commands::case_init_cmd,
+            case_commands::case_note_cmd,
+            case_commands::case_tag_add_cmd,
+            case_commands::case_tag_remove_cmd,
+            case_commands::case_review_cmd,
+            case_commands::case_verify_cmd,
+            case_commands::case_export_cmd,
         ])
         .setup(|_app| {
             info!("Relift GUI started");

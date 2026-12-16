@@ -14,7 +14,7 @@ use std::fmt;
 use crate::error::{Error, Result};
 use crate::source::{ReadOnlySource, SourceIdentity};
 
-const UNLOCK_UNAVAILABLE: &str = "encrypted-volume unlock/decryption is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy";
+pub const UNLOCK_UNAVAILABLE: &str = "encrypted-volume unlock/decryption is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy";
 
 /// Kinds of encrypted volumes Relift can identify or accept as a legacy API
 /// selector. A selector is not a claim that decryption is available.

@@ -1031,7 +1031,10 @@ where
             Err(error) => {
                 if tolerate_unreadable {
                     degraded = true;
-                } else if fallback_path.is_none() {
+                } else {
+                    // Regular and virtual images must never acquire a normal
+                    // identity from an incomplete sample set. Path fallback is
+                    // reserved for the explicitly degraded raw-device policy.
                     return Err(error);
                 }
             }
@@ -1826,6 +1829,29 @@ mod tests {
             ),)
             .is_err()
         );
+    }
+
+    #[test]
+    fn regular_image_identity_propagates_partial_sample_failures() {
+        let path = Path::new("evidence.img");
+        let error = fingerprint_samples(
+            2 * IDENTITY_BLOCK_SIZE,
+            None,
+            b"test-image",
+            Some(path),
+            false,
+            |offset, len| {
+                if offset == 0 {
+                    Ok(vec![0xA5; len as usize])
+                } else {
+                    Err(Error::PlainIo(std::io::Error::other(
+                        "injected read failure",
+                    )))
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("injected read failure"));
     }
 
     #[test]

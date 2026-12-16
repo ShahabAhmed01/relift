@@ -1255,6 +1255,54 @@ mod windows_disks {
         Ok(h)
     }
 
+    fn validated_disk_numbers(
+        out: &VolumeDiskExtents,
+        returned_bytes: usize,
+    ) -> io::Result<Vec<u32>> {
+        let count = out.number_of_disk_extents as usize;
+        if count > out.extents.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "volume spans {count} disk extents, exceeding the {}-extent query buffer; refusing incomplete destination-safety evidence",
+                    out.extents.len()
+                ),
+            ));
+        }
+        // VOLUME_DISK_EXTENTS has a DWORD count followed by alignment padding
+        // before the first DISK_EXTENT. A short successful response is also
+        // incomplete evidence and must fail closed.
+        let required = 8usize
+            .checked_add(
+                count
+                    .checked_mul(std::mem::size_of::<DiskExtent>())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "disk-extent byte count overflow",
+                        )
+                    })?,
+            )
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "disk-extent buffer size overflow",
+                )
+            })?;
+        if returned_bytes < required {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Windows returned {returned_bytes} bytes for {count} disk extent(s); {required} are required"
+                ),
+            ));
+        }
+        Ok(out.extents[..count]
+            .iter()
+            .map(|extent| extent.disk_number)
+            .collect())
+    }
+
     fn disk_numbers_for_handle(h: Handle) -> io::Result<Vec<u32>> {
         let mut out = VolumeDiskExtents::default();
         let mut returned = 0u32;
@@ -1275,8 +1323,32 @@ mod windows_disks {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
-        let n = (out.number_of_disk_extents as usize).min(out.extents.len());
-        Ok(out.extents[..n].iter().map(|e| e.disk_number).collect())
+        validated_disk_numbers(&out, returned as usize)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn excessive_or_truncated_disk_extents_fail_closed() {
+            let mut out = VolumeDiskExtents::default();
+            out.number_of_disk_extents = 9;
+            let error =
+                validated_disk_numbers(&out, std::mem::size_of::<VolumeDiskExtents>()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("exceeding"));
+
+            out.number_of_disk_extents = 1;
+            out.extents[0].disk_number = 7;
+            let error = validated_disk_numbers(&out, 8).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("required"));
+
+            let valid =
+                validated_disk_numbers(&out, 8 + std::mem::size_of::<DiskExtent>()).unwrap();
+            assert_eq!(valid, [7]);
+        }
     }
 
     fn volume_path_for(path: &Path) -> io::Result<String> {

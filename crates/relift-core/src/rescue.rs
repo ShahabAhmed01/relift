@@ -65,6 +65,11 @@ struct RescueMapMetadata {
     /// bytes. Unfinished output bytes are deliberately outside the digest.
     good_digest: [u8; 32],
     domain: Option<Vec<RescueDomainRun>>,
+    /// Exact manifest/phase-map digest for ordered metadata-first execution.
+    /// Ordinary domain rescues leave this absent. Older schema-1 maps decode as
+    /// `None`; phased checkpoints cannot be resumed through the generic API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
 }
 
 /// The current rescue phase.
@@ -255,6 +260,29 @@ pub fn rescue_acquire_with_domain(
     domain_map: Option<&crate::mapfile::Mapfile>,
     mapfile_out: Option<&Path>,
 ) -> Result<RescueResult> {
+    rescue_acquire_with_operation(
+        src,
+        dest,
+        options,
+        progress,
+        existing_map,
+        domain_map,
+        mapfile_out,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rescue_acquire_with_operation(
+    src: &dyn ReadOnlySource,
+    dest: &Path,
+    options: &RescueOptions,
+    progress: &mut dyn FnMut(RescuePhaseSummary),
+    existing_map: Option<&crate::mapfile::Mapfile>,
+    domain_map: Option<&crate::mapfile::Mapfile>,
+    mapfile_out: Option<&Path>,
+    operation_id: Option<&str>,
+) -> Result<RescueResult> {
     validate_options(options)?;
     let total = src.len();
     if existing_map.is_some_and(|map| map.total_size() > total) {
@@ -336,6 +364,7 @@ pub fn rescue_acquire_with_domain(
         image: image_identity,
         good_digest,
         domain: encoded_domain,
+        operation_id: operation_id.map(str::to_owned),
     };
     execute_rescue(
         src,
@@ -372,6 +401,29 @@ pub fn rescue_resume(
     progress: &mut dyn FnMut(RescuePhaseSummary),
     domain_map: Option<&crate::mapfile::Mapfile>,
     confirm_resume: bool,
+) -> Result<RescueResult> {
+    rescue_resume_with_operation(
+        src,
+        dest,
+        mapfile,
+        options,
+        progress,
+        domain_map,
+        confirm_resume,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rescue_resume_with_operation(
+    src: &dyn ReadOnlySource,
+    dest: &Path,
+    mapfile: &Path,
+    options: &RescueOptions,
+    progress: &mut dyn FnMut(RescuePhaseSummary),
+    domain_map: Option<&crate::mapfile::Mapfile>,
+    confirm_resume: bool,
+    operation_id: Option<&str>,
 ) -> Result<RescueResult> {
     if !confirm_resume {
         return Err(Error::UnsafeDestination(
@@ -430,6 +482,13 @@ pub fn rescue_resume(
     };
 
     let (parsed_map, metadata) = read_native_resume_map(&mut map)?;
+    if metadata.operation_id.as_deref() != operation_id {
+        return Err(Error::Session(match (metadata.operation_id.as_deref(), operation_id) {
+            (Some(_), None) => "this map belongs to an ordered rescue plan; resume it with rescue-run instead of the generic domain-resume command".into(),
+            (None, Some(_)) => "this map was not created by the requested ordered rescue plan; refusing to modify it".into(),
+            _ => "rescue plan identity does not match the output map; refusing to resume a different or modified plan".into(),
+        }));
+    }
     let current_image = image_identity.ok_or_else(|| {
         Error::UnsafeDestination(
             "this platform cannot prove the rescued image's file identity; refusing resume".into(),
@@ -489,6 +548,7 @@ pub fn rescue_resume(
         image: Some(current_image),
         good_digest,
         domain: requested_domain,
+        operation_id: operation_id.map(str::to_owned),
     };
     execute_rescue(
         src,
@@ -502,6 +562,186 @@ pub fn rescue_resume(
         &mut metadata,
         false,
     )
+}
+
+/// One logical domain in an ordered rescue plan. The executor forms cumulative
+/// unions internally, so independent maps may overlap without causing acquired-
+/// good ranges to be read again.
+#[derive(Debug, Clone)]
+pub struct RescuePhaseMap {
+    pub id: String,
+    pub map: crate::mapfile::Mapfile,
+}
+
+/// Final accounting for an ordered, optionally resumed phase execution.
+#[derive(Debug, Clone)]
+pub struct RescuePlanRunResult {
+    pub operation_id: String,
+    pub resumed: bool,
+    /// Includes phases whose complete domain was already covered by an earlier
+    /// cumulative selection. Every listed phase is represented by the final map.
+    pub completed_phases: Vec<String>,
+    pub result: RescueResult,
+}
+
+/// Execute ordered phase maps into one image and one native resumable map.
+///
+/// `operation_id` must be a lowercase SHA-256 digest of the exact manifest and
+/// phase-map bytes. It is persisted in the native map and checked on every
+/// resume. With `resume = true`, the saved domain must exactly match a phase in
+/// this plan; arbitrary or foreign checkpoints are never modified. The current
+/// interrupted phase is rerun only for unfinished/bad ranges. Existing `+`
+/// ranges are skipped by the same durable image/map commit protocol used by
+/// generic native rescue.
+pub fn rescue_execute_plan(
+    src: &dyn ReadOnlySource,
+    dest: &Path,
+    mapfile: &Path,
+    phases: &[RescuePhaseMap],
+    operation_id: &str,
+    options: &RescueOptions,
+    progress: &mut dyn FnMut(&str, RescuePhaseSummary),
+    resume: bool,
+) -> Result<RescuePlanRunResult> {
+    validate_options(options)?;
+    if operation_id.len() != 64
+        || !operation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(Error::invalid(
+            "ordered rescue operation id must be one lowercase SHA-256 hex digest",
+        ));
+    }
+    if phases.is_empty() {
+        return Err(Error::invalid(
+            "ordered rescue requires at least one phase map",
+        ));
+    }
+
+    struct CumulativePhase {
+        id: String,
+        map: crate::mapfile::Mapfile,
+        encoded: Option<Vec<RescueDomainRun>>,
+    }
+
+    let total = src.len();
+    let mut selected = Vec::new();
+    let mut cumulative = Vec::with_capacity(phases.len());
+    let mut phase_ids = std::collections::BTreeSet::new();
+    for phase in phases {
+        if phase.id.trim().is_empty() || !phase_ids.insert(phase.id.clone()) {
+            return Err(Error::invalid(
+                "ordered rescue phase ids must be non-empty and unique",
+            ));
+        }
+        crate::mapfile::validate_runs(&phase.map.runs, total).map_err(|error| {
+            Error::SourceMismatch(format!(
+                "phase {} must describe the exact {total}-byte source: {error}",
+                phase.id
+            ))
+        })?;
+        selected.extend(
+            phase
+                .map
+                .runs
+                .iter()
+                .filter(|run| run.status == crate::mapfile::MapRunStatus::Good)
+                .copied(),
+        );
+        let map = crate::mapfile::Mapfile {
+            runs: crate::mapfile::normalize_runs(selected.clone(), total),
+            ..Default::default()
+        };
+        let encoded = encode_domain(Some(&map), total).map_err(|error| {
+            Error::invalid(format!(
+                "cumulative domain through phase {} is empty or invalid: {error}",
+                phase.id
+            ))
+        })?;
+        cumulative.push(CumulativePhase {
+            id: phase.id.clone(),
+            map,
+            encoded,
+        });
+    }
+
+    let start = if resume {
+        // This bounded, read-only inspection chooses the phase to continue. The
+        // anchored resume path below repeats every identity and plan check
+        // immediately before modifying the image or map.
+        let checkpoint = crate::mapfile::load_mapfile(mapfile).map_err(|error| {
+            Error::Session(format!(
+                "could not inspect ordered rescue checkpoint: {error}"
+            ))
+        })?;
+        let metadata = decode_rescue_map_metadata(&checkpoint)?;
+        if metadata.operation_id.as_deref() != Some(operation_id) {
+            return Err(Error::Session(
+                "ordered rescue checkpoint belongs to a different or modified plan".into(),
+            ));
+        }
+        crate::source::ensure_same_source(&metadata.source, &src.identity())?;
+        cumulative
+            .iter()
+            .position(|phase| phase.encoded == metadata.domain)
+            .ok_or_else(|| {
+                Error::SourceMismatch(
+                    "ordered rescue checkpoint domain does not match any phase boundary in this plan"
+                        .into(),
+                )
+            })?
+    } else {
+        0
+    };
+
+    let mut completed_phases = Vec::with_capacity(phases.len() - start);
+    let mut last_result = None;
+    for index in start..cumulative.len() {
+        let phase = &cumulative[index];
+        // Independent phase maps can be strict subsets of earlier coverage. Do
+        // not start another retry cycle when their cumulative domain is equal.
+        if index > start && cumulative[index - 1].encoded == phase.encoded {
+            completed_phases.push(phase.id.clone());
+            continue;
+        }
+        let result = if index == 0 && !resume {
+            let mut phase_progress = |summary| progress(&phase.id, summary);
+            rescue_acquire_with_operation(
+                src,
+                dest,
+                options,
+                &mut phase_progress,
+                None,
+                Some(&phase.map),
+                Some(mapfile),
+                Some(operation_id),
+            )?
+        } else {
+            let mut phase_progress = |summary| progress(&phase.id, summary);
+            rescue_resume_with_operation(
+                src,
+                dest,
+                mapfile,
+                options,
+                &mut phase_progress,
+                Some(&phase.map),
+                true,
+                Some(operation_id),
+            )?
+        };
+        completed_phases.push(phase.id.clone());
+        last_result = Some(result);
+    }
+
+    let result = last_result
+        .ok_or_else(|| Error::Other("ordered rescue produced no acquisition result".into()))?;
+    Ok(RescuePlanRunResult {
+        operation_id: operation_id.to_string(),
+        resumed: resume,
+        completed_phases,
+        result,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -675,6 +915,11 @@ fn read_native_resume_map(
         .map_err(|_| Error::Session("resume mapfile is not valid UTF-8".into()))?;
     let parsed = crate::mapfile::parse_mapfile(&text)
         .map_err(|error| Error::Session(format!("could not parse resume mapfile: {error}")))?;
+    let metadata = decode_rescue_map_metadata(&parsed)?;
+    Ok((parsed, metadata))
+}
+
+fn decode_rescue_map_metadata(parsed: &crate::mapfile::Mapfile) -> Result<RescueMapMetadata> {
     let mut records = parsed
         .comments
         .iter()
@@ -698,7 +943,7 @@ fn read_native_resume_map(
             metadata.schema
         )));
     }
-    Ok((parsed, metadata))
+    Ok(metadata)
 }
 
 fn validate_stored_domain(domain: Option<&[RescueDomainRun]>, total: u64) -> Result<()> {
@@ -2133,6 +2378,457 @@ mod tests {
             *source.reads.lock().unwrap(),
             vec![(0, 0x1000), (0x1000, 0x1000)]
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn ordered_test_phases(total: u64) -> Vec<RescuePhaseMap> {
+        assert_eq!(total, 0x5000);
+        let parse = |text: &str| crate::mapfile::parse_mapfile(text).unwrap();
+        vec![
+            RescuePhaseMap {
+                id: "boot".into(),
+                map: parse(
+                    "0x0 0x1000 ?\n0x1000 0x1000 +\n0x2000 0x1000 ?\n0x3000 0x1000 +\n0x4000 0x1000 ?\n",
+                ),
+            },
+            RescuePhaseMap {
+                id: "metadata".into(),
+                // Deliberately overlaps boot and fills the gap between its runs.
+                map: parse(
+                    "0x0 0x1000 ?\n0x1000 0x2000 +\n0x3000 0x2000 ?\n",
+                ),
+            },
+            RescuePhaseMap {
+                id: "remainder".into(),
+                map: parse("0x0 0x5000 +\n"),
+            },
+        ]
+    }
+
+    #[test]
+    fn ordered_plan_never_rereads_acquired_good_ranges() {
+        let dir = temp_dir("ordered-read-once");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x5000).map(|i| (i % 251) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let dest = dir.join("ordered.img");
+        let map = dir.join("ordered.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            ..Default::default()
+        };
+        let operation_id = "11".repeat(32);
+        let phases = ordered_test_phases(0x5000);
+        let result = rescue_execute_plan(
+            &source,
+            &dest,
+            &map,
+            &phases,
+            &operation_id,
+            &options,
+            &mut |_, _| {},
+            false,
+        )
+        .unwrap();
+        assert_eq!(result.completed_phases, ["boot", "metadata", "remainder"]);
+        assert_eq!(result.result.good_bytes, 0x5000);
+        assert_eq!(fs::read(&dest).unwrap(), original);
+        assert_eq!(
+            *source.reads.lock().unwrap(),
+            vec![
+                (0x1000, 0x1000),
+                (0x3000, 0x1000),
+                (0x2000, 0x1000),
+                (0, 0x1000),
+                (0x4000, 0x1000),
+            ]
+        );
+        let checkpoint = crate::mapfile::load_mapfile(&map).unwrap();
+        assert_eq!(
+            decode_rescue_map_metadata(&checkpoint)
+                .unwrap()
+                .operation_id
+                .as_deref(),
+            Some(operation_id.as_str())
+        );
+
+        source.reads.lock().unwrap().clear();
+        let resumed = rescue_execute_plan(
+            &source,
+            &dest,
+            &map,
+            &phases,
+            &operation_id,
+            &options,
+            &mut |_, _| {},
+            true,
+        )
+        .unwrap();
+        assert!(resumed.resumed);
+        assert_eq!(resumed.result.good_bytes, 0x5000);
+        assert!(source.reads.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ordered_plan_resume_preserves_the_last_durable_chunk() {
+        let dir = temp_dir("ordered-crash-resume");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x5000).map(|i| (i % 239) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let dest = dir.join("ordered.img");
+        let map = dir.join("ordered.map");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            cancelled: Arc::clone(&cancelled),
+            ..Default::default()
+        };
+        let operation_id = "33".repeat(32);
+        let phases = ordered_test_phases(0x5000);
+        let cancel_after_copy = Arc::clone(&cancelled);
+        let error = rescue_execute_plan(
+            &source,
+            &dest,
+            &map,
+            &phases,
+            &operation_id,
+            &options,
+            &mut |id, summary| {
+                if id == "boot" && summary.phase == RescuePhase::Copy && summary.bytes == 0x1000 {
+                    cancel_after_copy.store(true, Ordering::Relaxed);
+                }
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+        let checkpoint = crate::mapfile::load_mapfile(&map).unwrap();
+        assert_eq!(checkpoint.good_bytes(), 0x1000);
+
+        cancelled.store(false, Ordering::Relaxed);
+        source.reads.lock().unwrap().clear();
+        let resumed = rescue_execute_plan(
+            &source,
+            &dest,
+            &map,
+            &phases,
+            &operation_id,
+            &options,
+            &mut |_, _| {},
+            true,
+        )
+        .unwrap();
+        assert_eq!(resumed.result.good_bytes, 0x5000);
+        assert_eq!(fs::read(&dest).unwrap(), original);
+        let reads = source.reads.lock().unwrap();
+        assert!(reads.iter().all(|(offset, _)| *offset != 0x1000));
+        assert_eq!(
+            *reads,
+            vec![
+                (0x3000, 0x1000),
+                (0x2000, 0x1000),
+                (0, 0x1000),
+                (0x4000, 0x1000),
+            ]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ordered_plan_rejects_changed_plan_and_generic_resume() {
+        let dir = temp_dir("ordered-plan-identity");
+        let source_path = dir.join("source.img");
+        fs::write(&source_path, vec![0x5a; 0x5000]).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let dest = dir.join("ordered.img");
+        let map = dir.join("ordered.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            ..Default::default()
+        };
+        let phases = ordered_test_phases(0x5000);
+        rescue_execute_plan(
+            &source,
+            &dest,
+            &map,
+            &phases,
+            &"44".repeat(32),
+            &options,
+            &mut |_, _| {},
+            false,
+        )
+        .unwrap();
+        let before = fs::read_to_string(&map).unwrap();
+        source.reads.lock().unwrap().clear();
+        let error = rescue_execute_plan(
+            &source,
+            &dest,
+            &map,
+            &phases,
+            &"55".repeat(32),
+            &options,
+            &mut |_, _| {},
+            true,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("different or modified plan"));
+        assert!(source.reads.lock().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&map).unwrap(), before);
+
+        let error =
+            rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, true).unwrap_err();
+        assert!(error.to_string().contains("rescue-run"));
+        assert!(source.reads.lock().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&map).unwrap(), before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reverse_phase_reads_from_end_without_losing_bytes() {
+        let dir = temp_dir("reverse-order");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x4000).map(|i| (i % 251) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let dest = dir.join("reverse.img");
+        let map = dir.join("reverse.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            reverse: true,
+            ..Default::default()
+        };
+        let result =
+            rescue_acquire(&source, &dest, &options, &mut |_| {}, None, Some(&map)).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), original);
+        assert_eq!(result.good_bytes, 0x4000);
+        assert_eq!(result.bad_bytes, 0);
+        let reads = source.reads.lock().unwrap();
+        assert_eq!(
+            *reads,
+            vec![
+                (0x3000, 0x1000),
+                (0x2000, 0x1000),
+                (0x1000, 0x1000),
+                (0, 0x1000),
+            ]
+        );
+        drop(reads);
+        let output_map = crate::mapfile::parse_mapfile(&fs::read_to_string(&map).unwrap()).unwrap();
+        crate::mapfile::validate_runs(&output_map.runs, 0x4000).unwrap();
+        assert_eq!(output_map.good_bytes(), 0x4000);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reverse_rescue_with_domain_skips_excluded_ranges() {
+        let dir = temp_dir("reverse-domain");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x4000).map(|i| (i % 233) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let domain = crate::mapfile::parse_mapfile(
+            "0x0 0x1000 ?\n\
+             0x1000 0x1000 +\n\
+             0x2000 0x1000 -\n\
+             0x3000 0x1000 +\n",
+        )
+        .unwrap();
+        let dest = dir.join("reverse-domain.img");
+        let map = dir.join("reverse-domain.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            reverse: true,
+            ..Default::default()
+        };
+        let result = rescue_acquire_with_domain(
+            &source,
+            &dest,
+            &options,
+            &mut |_| {},
+            None,
+            Some(&domain),
+            Some(&map),
+        )
+        .unwrap();
+        let reads = source.reads.lock().unwrap();
+        assert_eq!(*reads, vec![(0x3000, 0x1000), (0x1000, 0x1000)]);
+        drop(reads);
+        let mut expected = vec![0u8; 0x4000];
+        expected[0x1000..0x2000].copy_from_slice(&original[0x1000..0x2000]);
+        expected[0x3000..0x4000].copy_from_slice(&original[0x3000..0x4000]);
+        assert_eq!(fs::read(&dest).unwrap(), expected);
+        assert_eq!(result.good_bytes, 0x2000);
+        assert_eq!(result.domain_bytes, Some(0x2000));
+        assert_eq!(result.excluded_bytes, 0x2000);
+        let output_map = crate::mapfile::parse_mapfile(&fs::read_to_string(&map).unwrap()).unwrap();
+        crate::mapfile::validate_runs(&output_map.runs, 0x4000).unwrap();
+        assert_eq!(output_map.good_bytes(), 0x2000);
+        assert_eq!(output_map.unknown_bytes(), 0x2000);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    struct SlowOnceSource {
+        inner: FaultSource,
+        slow_offset: u64,
+        delayed: AtomicBool,
+        reads: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl ReadOnlySource for SlowOnceSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.reads.lock().unwrap().push((offset, buf.len() as u64));
+            if offset == self.slow_offset && !self.delayed.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            self.inner.read_at(offset, buf)
+        }
+
+        fn identity(&self) -> crate::source::SourceIdentity {
+            self.inner.identity()
+        }
+
+        fn is_same_file(&self, file: &std::fs::File) -> Result<bool> {
+            self.inner.is_same_file(file)
+        }
+    }
+
+    #[test]
+    fn slow_copy_reads_are_deferred_to_sweep() {
+        let dir = temp_dir("slow-zone");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x4000).map(|i| (i % 239) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = SlowOnceSource {
+            inner: fault_source(&source_path, Vec::new()),
+            slow_offset: 0x2000,
+            delayed: AtomicBool::new(false),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let dest = dir.join("slow.img");
+        let map = dir.join("slow.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            read_timeout: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let result =
+            rescue_acquire(&source, &dest, &options, &mut |_| {}, None, Some(&map)).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), original);
+        assert_eq!(result.good_bytes, 0x4000);
+        assert_eq!(result.bad_bytes, 0);
+        let sweep = result
+            .phases
+            .iter()
+            .find(|phase| phase.phase == RescuePhase::Sweep)
+            .unwrap();
+        assert_eq!(sweep.bytes, 0x1000);
+        let reads = source.reads.lock().unwrap();
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|&&(offset, len)| offset == 0x2000 && len == 0x1000)
+                .count(),
+            2,
+            "slow copy read should be deferred and re-read during sweep"
+        );
+        drop(reads);
+        let output_map = crate::mapfile::parse_mapfile(&fs::read_to_string(&map).unwrap()).unwrap();
+        crate::mapfile::validate_runs(&output_map.runs, 0x4000).unwrap();
+        assert_eq!(output_map.good_bytes(), 0x4000);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bad_range_limit_checkpoints_and_resume_completes() {
+        let dir = temp_dir("max-bad-blocks");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x4000).map(|i| (i % 241) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = fault_source(&source_path, vec![(0x1000, 0x400), (0x3000, 0x400)]);
+        let dest = dir.join("limited.img");
+        let map = dir.join("limited.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            max_bad_blocks: 1,
+            ..Default::default()
+        };
+        let error =
+            rescue_acquire(&source, &dest, &options, &mut |_| {}, None, Some(&map)).unwrap_err();
+        assert!(
+            error.to_string().contains("bad-block limit"),
+            "unexpected error: {error}"
+        );
+        let checkpoint = crate::mapfile::parse_mapfile(&fs::read_to_string(&map).unwrap()).unwrap();
+        crate::mapfile::validate_runs(&checkpoint.runs, 0x4000).unwrap();
+        assert_eq!(
+            checkpoint
+                .runs
+                .iter()
+                .filter(|run| run.status == crate::mapfile::MapRunStatus::Unknown)
+                .count(),
+            2
+        );
+
+        let healthy = fault_source(&source_path, Vec::new());
+        let mut resume_options = options.clone();
+        resume_options.max_bad_blocks = 0;
+        let result = rescue_resume(
+            &healthy,
+            &dest,
+            &map,
+            &resume_options,
+            &mut |_| {},
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), original);
+        assert_eq!(result.good_bytes, 0x4000);
+        assert_eq!(result.bad_bytes, 0);
+        assert_eq!(result.unknown_bytes, 0);
         let _ = fs::remove_dir_all(dir);
     }
 

@@ -311,6 +311,8 @@ pub fn probe(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Option<FsInfo> {
     identify::identify(src, volume, &buf)
 }
 
+pub use identify::VolumeWrapper;
+
 /// Identify an encryption/container wrapper around a volume. Wrappers are
 /// reported separately from filesystems: a LUKS header is not a filesystem and
 /// must never be presented as one.

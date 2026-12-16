@@ -101,6 +101,19 @@ selection as a recovery list, and **Import list** restores it after revalidating
 the session, source, and every candidate. Imported entries become explicit
 selection IDs, so the original filter rules are not presumed to be stable.
 
+## Case journal
+
+**Case journal** on the results screen opens the session's append-only case
+journal. If none exists, the panel can initialize it only after explicit
+confirmation. Once initialized, the examiner can add notes, add or remove tags,
+record a review decision for the selected candidate, verify the hash chain, and
+export the verified journal to a new file after a save-dialog confirmation.
+Every action goes through the same backend integrity checks as `relift case`:
+session identity, event sequence, links, and hashes are revalidated, imports
+fail on a corrupt or foreign journal, and export refuses to overwrite. The
+journal is tamper-evident, not a digital signature or certified chain of
+custody; see [Case journals](case.md).
+
 ## Create a disk image
 
 **Create image** on the start screen opens a guided standard-imaging workflow.
@@ -134,8 +147,9 @@ resume an existing rescue image.
 
 ## Current exclusions
 
-- No desktop staged-rescue resume or graphical rescue-map editor; use
-  `relift image --rescue` and `relift rescue-domain` from the CLI.
+- No desktop ordered rescue-plan execution, staged-rescue resume, or graphical
+  rescue-map editor; use `relift rescue-plan`, `relift rescue-run`, `relift image
+  --rescue`, and `relift rescue-domain` from the CLI.
 - No folder-tree view.
 - No live pause control for a running scan; checkpoint resume is available after
   cancellation, failure, or a crash.

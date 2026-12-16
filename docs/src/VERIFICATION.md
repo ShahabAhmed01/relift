@@ -5,20 +5,20 @@ This record separates local checks from product-release evidence. A successful s
 ## Current full-workspace gate (2026-12-16)
 
 On Windows 11 x86_64, the hardened working tree passed
-`cargo test --workspace --all-targets --locked` with **749 tests**: 593 core,
-45 CLI unit, 29 CLI contract, 2 CLI case, 7 MCP stdio, 31 GUI backend, 6 testkit,
+`cargo test --workspace --all-targets --locked` with **770 tests**: 606 core,
+45 CLI unit, 30 CLI contract, 2 CLI case, 7 MCP stdio, 38 GUI backend, 6 testkit,
 35 benchmark library, and 1 benchmark CLI test. No test failed or was ignored.
 Fourteen configured Criterion smoke cases also completed. `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
 `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS='-D warnings'`
 passed. `cargo deny check` passed advisories, bans, licenses, and sources;
 transitive duplicate-version and unmatched-allowance warnings remain non-blocking.
-The GUI passed 19 frontend tests, Svelte diagnostics with zero errors or
+The GUI passed 24 frontend tests, Svelte diagnostics with zero errors or
 warnings, and a production Vite build; `npm audit --audit-level=low` reported
 zero vulnerabilities. Twenty Python recovery-lab helpers, six release-target
 checks, and eight signing/publication checks passed. Workflow pins (47 remote
 references), release metadata, documentation consistency (480 formats across 14
-files), links (70 Markdown files), encoding (258 text files), and diff whitespace
+files), links (73 Markdown files), encoding (281 text files), and diff whitespace
 checks passed. PowerShell structure validation (13 directories and 32 files) and
 the Git Bash structure script passed; the shell list now covers the imaging and
 rescue routes.
@@ -28,7 +28,13 @@ attribute/MFT reconstruction, GPT CRC validation, ext/confidence consistency,
 adjusted-signature boundaries, bounded RST-JPEG reassembly with ambiguity
 fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
 compressed-chunk Adler checks, native domain-restricted identity and acquisition
-reads, checkpoint-matched mapfile resume, case-journal chain verification, MCP
+reads, checkpoint-matched mapfile resume, ordered rescue-plan execution and
+plan-bound resume with cumulative read-once phases, reverse phase traversal
+(including exclusive domain ranges), slow-read deferral to sweep, resumable
+bad-range-limit aborts, per-volume encrypted-wrapper skip behavior, bounded
+session parsing with fail-closed identity sampling,
+session writer-lock exclusion, stale-header reload refusal, desktop case-journal
+integrity commands, case-journal chain verification, MCP
 schema/paging/worker cancellation, HTTP/HEAD/form decoding, GUI
 imaging/recovery/rescue plans, benchmark process timeouts, and
 release-secret/publication ordering. The full engineering review is

@@ -20,7 +20,9 @@ relift case export ./session --out /mnt/case-output/case-actions.json
 `show` displays tags, the latest decision per candidate, and a bounded list of
 recent events. `export` writes the complete verified journal as JSON to a new
 file through the normal source/destination separation checks; existing files are
-never overwritten.
+never overwritten. The desktop results screen provides the same workflow through
+its **Case journal** panel, with explicit confirmation before initialization or
+export.
 
 ## Integrity and persistence
 

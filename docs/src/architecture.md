@@ -56,6 +56,9 @@ A session is a directory, not a database:
 - `candidates.jsonl` stores one candidate per line and is appended as results
   are produced.
 - `recovered.jsonl` records recovery results.
+- `session.lock` is an advisory writer lock held by an active scan, scan
+  resume, or non-dry-run recovery. It is safe to keep and is not evidence; a
+  second writer fails closed instead of mixing session history.
 - `case-actions.jsonl` optionally records notes, tags, review decisions, and a
   SHA-256-linked action history. Its lock file is only a writer-coordination aid.
 - `README.txt` describes the session.
@@ -67,13 +70,18 @@ volume's metadata and carving work is flushed and synced, the checkpoint records
 the volume index and the durable length of `candidates.jsonl`. `relift scan
 --resume` truncates back to that boundary, rebuilds the summary from the
 surviving records, and continues. The interrupted volume is rescanned from its
-start; there is no chunk-level checkpoint.
+start; there is no chunk-level checkpoint. Scan resume and non-dry-run recovery
+take the session writer lock and reload `session.json` under it before
+truncating or appending, so concurrent writers cannot interleave history.
+Read-only reports, candidate listings, and dry-run recovery do not lock.
 
 The optional case journal is independent of candidate truth. It verifies every
 sequence/link/hash before use and uses durable append writes plus an exclusive
 writer lock. This makes history tampering visible, but it is not a signature or
 certified chain of custody; the original source and candidate extents remain the
-recovery evidence.
+recovery evidence. The desktop results screen exposes the same journal through a
+review panel for initialization, notes, tags, per-candidate review decisions,
+verification, and confirmed export.
 
 ## Recovery and imaging writes
 
@@ -95,14 +103,18 @@ source to a new raw image destination and writes a SHA-256 manifest; it does not
 overwrite an existing destination. Rescue mode can restrict raw identity samples
 and all acquisition phases to a ddrescue domain map. Non-selected output remains
 zero-filled and unknown, so a partial image cannot masquerade as a full copy.
+Native rescue exposes `--reverse`, `--read-timeout` (slow copy reads are
+deferred to sweep after the blocking read returns), and `--max-bad-blocks`
+(abort after a durable checkpoint that `--resume` can continue).
 
 ## Interfaces
 
 The CLI exposes the complete current command set and machine-readable JSON.
 The GUI covers source selection, standard imaging/resume, scanning, checkpoint
-resume, result review, preview, JSON/CSV/HTML/DFXML report export, and recovery.
-Staged rescue and priority-domain imaging remain CLI-only. The GUI can stop a
-scan and keep partial results; it does not pause a running scan. See
+resume, result review, preview, JSON/CSV/HTML/DFXML report export, case journal
+review, priority-domain rescue, and recovery. Ordered phase execution
+(`rescue-run`) and staged rescue resume remain CLI-only. The GUI can stop a scan
+and keep partial results; it does not pause a running scan. See
 [`CLI.md`](CLI.md) and [`GUI.md`](GUI.md) for user-facing behavior.
 
 ## Verification boundaries

@@ -282,6 +282,9 @@ relift image <SOURCE> --dest <FILE> [OPTIONS]
 | `--retry-passes <N>` | Additional passes over still-unreadable ranges (default 2) |
 | `--mapfile <FILE>` | Write a ddrescue-compatible good/bad mapfile. With simple `--resume`, an existing map must exactly match the durable checkpoint and is atomically revalidated/replaced; arbitrary maps are never overwritten. With `--rescue --resume`, this names the existing native rescue map and defaults to `<DEST stem>.relift-map` |
 | `--rescue` | Run copy → trim → sweep → scrape → retry acquisition instead of simple imaging. Combine with `--resume` to continue an interrupted native rescue |
+| `--reverse` | With `--rescue`, process each phase from the end of the source backwards (default forward) |
+| `--read-timeout <SECONDS>` | With `--rescue`, defer copy-phase reads that finish slower than this to the sweep phase (default 30; `0` disables). A blocking operating-system read is not interrupted mid-call; it is timed and deferred after returning |
+| `--max-bad-blocks <N>` | With `--rescue`, stop once a phase has more than `N` unfinished or bad ranges (default 0 = unlimited). The durable image/map checkpoint written before the stop can be continued with a higher or unlimited limit using `--rescue --resume` |
 | `--rescue-mapfile <FILE>` | Import an acquisition-state mapfile with `--rescue`; missing/malformed imports fail. Good ranges are recopied because the destination image is always new. Not valid with `--resume` |
 | `--domain-mapfile <FILE>` | With `--rescue`, read only `+` runs in a ddrescue domain map. The map must cover the exact source; excluded output stays zero-filled and unknown |
 | `--json` | Machine-readable JSON output, including selected and excluded domain byte counts and whether the rescue was resumed |
@@ -317,6 +320,16 @@ with the same or a broader `--domain-mapfile` (including none for the full
 source), but never with a narrower or disjoint domain. Foreign, legacy, torn, or
 otherwise incomplete maps fail closed. `--rescue-mapfile` is rejected with
 `--resume` because imported maps are create-new acquisition state.
+
+`--reverse` walks each rescue phase from the end of the source backwards.
+`--read-timeout` treats a copy-phase read that completes after the threshold as
+slow: the chunk is not written, is marked `?`, and is retried in the sweep
+phase. Synchronous OS reads cannot be cancelled mid-call, so this controls
+ordering after the call returns rather than imposing a hard I/O timeout.
+`--max-bad-blocks` stops a phase once its map contains more than the configured
+number of unfinished/bad ranges; the latest durable checkpoint is left intact,
+and the same command with `--resume` can continue after raising or removing the
+limit.
 
 ### `relift mapfile`
 
@@ -390,6 +403,63 @@ selects eligible ranges, while the latter seeds acquisition status.
 The external-engine adapter also accepts `--domain-mapfile` for GNU ddrescue.
 An existing ddrescue destination is refused unless its resume mapfile is
 explicitly supplied. Nonzero engine exits are failures.
+
+### `relift rescue-plan`
+
+Write an ordered metadata-first rescue plan for an existing NTFS scan session.
+The plan directory contains `manifest.json` plus four version-1 phase maps:
+boot, NTFS metadata, candidate data, and remainder. The manifest records pairwise
+overlap and unique-byte accounting. Planning only reads source metadata and
+never acquires device content or acts as resume state.
+
+```
+relift rescue-plan <SESSION> --out-dir <DIR> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SESSION>` | Session directory produced by `relift scan` |
+| `--out-dir <DIR>` | New or empty output directory separate from the source |
+| `--source <PATH>` | Reopen a moved source instead of the recorded path; identity must match |
+| `--filter <EXPR>` | Filter candidates included in the candidate-data phase (repeatable) |
+| `--min-confidence <LABEL>` | Exclude candidates below this confidence |
+| `--json` | Machine-readable plan manifest, phase accounting, and next command |
+
+Only NTFS volumes are supported. Non-NTFS, incomplete NTFS metadata layouts, and
+non-empty output directories fail closed.
+
+### `relift rescue-run`
+
+Execute an existing `rescue-plan` in priority order into a new rescue image and
+native resumable mapfile. Phases are cumulative: a range already acquired as
+good by an earlier phase is never read again. Without `--include-remainder`,
+only the boot, metadata, and candidate-data phases are acquired and the run
+exits with partial status (5) because the remainder stays unknown.
+
+```
+relift rescue-run <PLAN_DIR> --dest <FILE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<PLAN_DIR>` | Rescue-plan directory containing `manifest.json` and its four phase maps |
+| `--dest <FILE>` | New rescue image, or the matching existing image with `--resume` |
+| `--mapfile <FILE>` | Native output mapfile (default: `DEST` with a `.relift-map` extension) |
+| `--source <PATH>` | Reopen a moved source; content identity must match the plan |
+| `--resume` | Continue only the matching plan/image/map checkpoint |
+| `--include-remainder` | Acquire the remaining source ranges after the priority phases |
+| `--retry-passes <N>` | Retry passes over unreadable ranges within each cumulative phase (default: 2) |
+| `--reverse` | Process each phase from the end of the source backwards |
+| `--read-timeout <SECONDS>` | Defer copy-phase reads that finish slower than this to that phase's sweep (default: 30; `0` disables) |
+| `--max-bad-blocks <N>` | Stop once a phase has more than `N` unfinished or bad ranges (default: 0 = unlimited); the durable checkpoint can be continued with `--resume` after raising or removing the limit |
+| `--json` | Machine-readable result with plan id, completed phases, and good/bad/unknown accounting |
+
+The output map records the ordered-plan `operation_id`, derived from the exact
+manifest and phase-map bytes. `--resume` rejects a changed plan, source, image,
+or foreign map before modifying output; generic `relift image --rescue --resume`
+rejects an ordered-plan checkpoint and directs the operator to `rescue-run`.
+Create-new refuses to overwrite existing output. Output and mapfile must be
+different files on a volume separate from the evidence source.
 
 ### `relift doctor`
 

@@ -12,8 +12,10 @@
     type RecoveryRequestInput,
     type RecoveryRequestSnapshot
   } from '../../lib/recovery-plan';
+  import CaseJournalPanel from '../../lib/components/CaseJournalPanel.svelte';
   import { 
     Search, 
+    ShieldCheck,
     Filter, 
     ChevronRight, 
     ChevronDown,
@@ -148,6 +150,9 @@
   let sortDirection = $state<'asc' | 'desc'>('asc');
   let showPreview = $state(false);
   let previewCandidate: Candidate | null = $state(null);
+  let caseJournalOpen = $state(false);
+  let caseJournalDir = $state('');
+  let caseFocusCandidate = $state<{ id: number; name: string } | null>(null);
   let previewData: CandidatePreview | null = $state(null);
   let previewLoading = $state(false);
   let previewError = $state('');
@@ -477,6 +482,17 @@
       goto('/scan');
     } catch (e) {
       alert(`Could not resume the scan: ${e}`);
+    }
+  }
+
+  function openCaseJournal(candidate: Candidate | null = null) {
+    try {
+      const session = sessionInfo();
+      caseJournalDir = session.session_dir;
+      caseFocusCandidate = candidate ? { id: candidate.id, name: candidate.name } : null;
+      caseJournalOpen = true;
+    } catch (e) {
+      alert(`Could not open the case journal: ${e}`);
     }
   }
 
@@ -891,6 +907,9 @@
           <RotateCcw class="w-4 h-4" /> Resume scan
         </button>
       {/if}
+      <button class="btn-ghost text-xs" onclick={() => openCaseJournal()}>
+        <ShieldCheck class="w-4 h-4" /> Case journal
+      </button>
       <button class="btn-ghost text-xs" onclick={importSelectionList} disabled={selectionBusy}>
         <FileText class="w-4 h-4" /> Import list
       </button>
@@ -1335,6 +1354,12 @@
                 <dt class="text-text-muted">Complete</dt>
                 <dd class="text-text">{previewCandidate.complete ? 'Yes' : 'Partial'}</dd>
               </dl>
+              <button
+                class="btn-secondary text-xs mt-3"
+                onclick={() => openCaseJournal(previewCandidate)}
+              >
+                <ShieldCheck class="w-3.5 h-3.5" /> Review in case journal
+              </button>
             </div>
             {#if previewCandidate.confidence_reasons.length}
               <div class="card p-3">
@@ -1511,5 +1536,13 @@
         </div>
       </div>
     </div>
+  {/if}
+
+  {#if caseJournalOpen && caseJournalDir}
+    <CaseJournalPanel
+      sessionDir={caseJournalDir}
+      candidate={caseFocusCandidate}
+      onclose={() => { caseJournalOpen = false; caseFocusCandidate = null; }}
+    />
   {/if}
 </div>

@@ -290,19 +290,35 @@ fn scan_inner(
             length: volume.length,
             label: volume.label.clone(),
         };
+        let wrapper = crate::fs::probe_wrapper(src, &vol_ref);
         let mut report = FilesystemReport {
             volume_index: volume.index,
             offset: volume.offset,
             length: volume.length,
             label: volume.label.clone(),
             kind: None,
+            wrapper: wrapper.clone(),
             info: None,
             scan: None,
             carving: None,
         };
-        let info = probe(src, &vol_ref);
+        let info = if wrapper.is_some() {
+            None
+        } else {
+            probe(src, &vol_ref)
+        };
         let mut scan_summary = FsSummary::default();
-        if let Some(info) = &info {
+        if let Some(wrapper) = &wrapper {
+            // Encrypted volumes have no plaintext filesystem. Never run metadata
+            // recovery or signature carving against ciphertext; report the
+            // wrapper and guidance instead.
+            let warning = format!(
+                "volume {} at offset {:#x} is {}. {}. Metadata recovery and carving were skipped.",
+                volume.index, volume.offset, wrapper.detail, wrapper.guidance
+            );
+            push_warning(&mut session.header_mut().warnings, &warning);
+            scan_summary.warnings.push(warning);
+        } else if let Some(info) = &info {
             report.kind = Some(info.kind.as_str().to_string());
             report.label = info.label.clone().or(report.label);
             report.info = Some(info.clone());
@@ -348,7 +364,7 @@ fn scan_inner(
             total: total_source,
         });
 
-        if request.carve && !request.is_cancelled() {
+        if wrapper.is_none() && request.carve && !request.is_cancelled() {
             let remaining = remaining_candidates(request, session);
             if remaining == 0 {
                 report.carving = Some(CarveSummary {
@@ -406,7 +422,7 @@ fn scan_inner(
             }
         }
 
-        if request.fragmented && !request.is_cancelled() {
+        if wrapper.is_none() && request.fragmented && !request.is_cancelled() {
             if let Err(e) =
                 run_fragmented_carving(src, &vol_ref, volume, info.as_ref(), session, request)
             {
@@ -1289,5 +1305,51 @@ mod tests {
         assert!(bitmap_free_ranges(&[0xFF], 10, 0, 0, 100).is_empty());
         // All free, including the trailing partial byte's unused bits.
         assert_eq!(bitmap_free_ranges(&[0x00], 10, 0, 0, 80), vec![(0, 80)]);
+    }
+
+    #[test]
+    fn encrypted_volume_wrapper_is_reported_and_skipped_without_candidates() {
+        let dir = std::env::temp_dir().join(format!("relift-scan-luks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let image_path = dir.join("luks.img");
+        let mut image = vec![0u8; 64 * 1024];
+        image[..6].copy_from_slice(b"LUKS\xba\xbe");
+        image[6..8].copy_from_slice(&2u16.to_be_bytes());
+        // Ciphertext can contain arbitrary marker-like bytes; they must never be
+        // carved from an encrypted volume.
+        image[4096..4100].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
+        std::fs::write(&image_path, &image).unwrap();
+
+        let src = open_test_source(&image_path);
+        let session_dir = dir.join("session");
+        let mut request = ScanRequest::new(&session_dir);
+        request.manual_volume = Some(crate::session::ManualVolume {
+            offset: 0,
+            length: image.len() as u64,
+        });
+        request.carve = true;
+        let mut progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut progress).unwrap();
+
+        let report = &header.filesystems[0];
+        let wrapper = report.wrapper.as_ref().expect("LUKS wrapper detected");
+        assert_eq!(wrapper.kind, "luks");
+        assert!(wrapper.detail.contains("LUKS2"));
+        assert!(
+            report.info.is_none(),
+            "ciphertext must not be probed as a filesystem"
+        );
+        assert!(header
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("LUKS2 encrypted volume")));
+        assert!(
+            crate::session::load_candidates(&session_dir)
+                .unwrap()
+                .is_empty(),
+            "metadata and carving must both be skipped for encrypted volumes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

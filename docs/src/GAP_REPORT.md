@@ -21,15 +21,21 @@ readers. Ex01/L01 still require conversion. `relift rescue-domain` now exports
 filtered source-backed candidate extents and optional small boot regions as a
 ddrescue domain map. Native `relift image --rescue --domain-mapfile` consumes
 that map without reading excluded ranges; non-selected output remains zero-filled
-and unknown. `relift rescue-plan` writes planning-only boot, NTFS metadata,
-candidate-data, and optional-remainder phase maps with overlap accounting; no
-native phase executor or read-once cache exists yet. Native rescue
+and unknown. `relift rescue-plan` writes planning-only boot, NTFS metadata, candidate-data,
+and optional-remainder phase maps with overlap accounting, and `relift rescue-run`
+executes those phases into one image and native resumable map. The executor
+forms cumulative phase unions, so already-acquired good ranges are never reread;
+the map checkpoint binds the exact plan bytes through an `operation_id`, and
+changed plans or foreign maps are rejected before output changes. Native rescue
 `--resume` continues an existing image and map in place without rereading
 committed `+` ranges, after validating source/image identity, full coverage,
-domain compatibility, and committed-byte digests. Core, CLI, MCP, and GUI
-recovery now enforce a supplied mapfile: non-rescued ranges are not read,
-incomplete candidates are skipped by default, and explicit zero-filled partial
-output is never marked verified.
+domain compatibility, and committed-byte digests. Native rescue also supports
+`--reverse` phase traversal, `--read-timeout` slow-read deferral, and
+`--max-bad-blocks` abort limits that leave a resumable durable checkpoint; a
+blocking OS read is timed after returning rather than cancelled mid-call. Core,
+CLI, MCP, and GUI recovery now enforce a supplied mapfile: non-rescued ranges
+are not read, incomplete candidates are skipped by default, and explicit
+zero-filled partial output is never marked verified.
 
 Damaged-device identity sampling now falls back to a stable degraded raw-device
 identity so unreadable media can be imaged; raw matching still requires size and
@@ -40,7 +46,9 @@ resuming the copy. Schema-1 maps upgrade through an append-only schema marker.
 Native rescue resume validates an intact native map and committed output digests
 before continuing; imported/foreign/torn maps are rejected rather than guessed.
 GUI mapfile controls and a bounded domain-map coverage view are available;
-read-once caching and raw-device power-loss validation remain open. Default device enumeration and doctor no longer open raw devices;
+CLI ordered rescue execution avoids rereading acquired ranges within a plan.
+Raw-device power-loss validation remains open. Default device enumeration and
+doctor no longer open raw devices;
 exact-path raw probes require explicit confirmation. Other historical entries
 below describe research code and must not be read as
 normal-support claims.
@@ -190,7 +198,10 @@ normal-support claims.
 - ddrescue mapfile import and inspection are implemented via `relift mapfile`
   (`--summary`, `--validate`, `--json`). `relift image --rescue` runs the full
   copy → trim → sweep → scrape → retry rescue state machine, imports an existing
-  mapfile, and exports a ddrescue-compatible mapfile.
+  mapfile, and exports a ddrescue-compatible mapfile. `--reverse`,
+  `--read-timeout`, and `--max-bad-blocks` tune phase traversal, slow-read
+  deferral, and bad-range abort limits; phase ordering remains blocking-I/O
+  based and mid-call read cancellation is not available.
 
 ## Image format gaps
 

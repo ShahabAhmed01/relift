@@ -131,6 +131,13 @@ decryption are **not implemented** for BitLocker, LUKS, or APFS FileVault. The
 previous experimental derivation did not validate the formats' key metadata and
 has been disabled rather than allowed to accept arbitrary credentials.
 
+Before filesystem probing on each volume, Relift checks for a BitLocker or
+LUKS signature at the volume start. A detected wrapper is reported in the
+volume's filesystem report with guidance and a warning, and metadata recovery,
+signature carving, and fragmented carving are skipped for that volume. Other
+unencrypted volumes in the same image still scan normally. Unlock attempts fail
+closed and accept no key material.
+
 Unlock or convert a **separate copy** with a validated external tool, then scan
 the resulting plaintext image. Relift does not crack passwords or bypass
 encryption, and it never modifies the encrypted source.
@@ -156,15 +163,16 @@ encryption, and it never modifies the encrypted source.
 | Disk imaging | ✓ | ✓ | Standard imaging with reviewed create-new/resume, progress/cancel, raw consent, verification, and bad-byte status; native staged rescue resume remains CLI-only |
 | Lost-partition signature scan | ✓ | ✗ | `relift partitions-scan`; estimated candidates for review, no table repair |
 | Bad-sector retries and retry passes | ✓ | ✗ | `--retries` and `--retry-passes`; unreadable ranges are zero-filled |
-| Damaged-media rescue state machine | ✓ | ✓ | CLI `relift image --rescue` (including native `--resume`) and desktop create-new priority rescue: copy → trim → sweep → scrape → retry; mapfile import/export |
+| Damaged-media rescue state machine | ✓ | ✓ | CLI `relift image --rescue` (including native `--resume`) and desktop create-new priority rescue: copy → trim → sweep → scrape → retry; mapfile import/export. CLI rescue also exposes `--reverse`, `--read-timeout`, and `--max-bad-blocks` |
 | ddrescue mapfile import | ✓ | ✗ | `relift mapfile --summary|--validate|--json`; `--rescue-mapfile` on `relift image`; malformed imports fail instead of being ignored |
 | Native rescue resume | ✓ | ✗ | `relift image --rescue --resume` validates the native source/image identity, complete map coverage, saved domain, and committed-byte digests; existing `+` ranges are never reread. Foreign or torn maps fail closed |
 | Priority rescue domain | ✓ | ✓ | `relift rescue-domain SESSION --out MAP` exports filtered candidate extents and optional boot regions. Native CLI/desktop create-new rescue and GNU ddrescue consume it; reads are restricted to `+` runs and excluded output remains unknown |
-| Metadata-first rescue plan | ✓ | ✗ | `relift rescue-plan SESSION --out-dir DIR` writes planning-only boot, NTFS metadata, candidate-data, and optional-remainder maps plus an overlap/accounting manifest. It performs no acquisition and is not a resume state |
+| Metadata-first rescue plan | ✓ | ✗ | `relift rescue-plan SESSION --out-dir DIR` writes boot, NTFS metadata, candidate-data, and optional-remainder maps with an overlap/accounting manifest. `relift rescue-run PLAN --dest IMAGE` executes phases in order with cumulative read-once ranges and plan-bound `--resume`; changed plans and foreign maps fail closed |
 | TOML config defaults | ✓ | ✗ | `--config` applies to scan, list, recover, and rescue-domain; explicit CLI values override config, including lower `jobs` and `recursive_depth` |
 | JSON output | ✓ | ✗ | `--json` |
 | JSON/CSV/HTML reports | ✓ | ✓ | `relift report` or the GUI report-format picker |
 | DFXML forensic report | ✓ | ✓ | `relift report --format dfxml` or GUI DFXML export; byte-run provenance |
+| Case journal | ✓ | ✓ | Append-only SHA-256-linked notes, tags, and candidate review decisions via `relift case` or the desktop **Case journal** panel; tamper-evident, not a certified chain of custody |
 | Shell completions | ✓ | ✗ | `relift completions` |
 | Self-tests (`doctor`) | ✓ | ✓ | Permission and device checks |
 | `relift info` (source/session inspection) | ✓ | ✗ | `--json` supported |

@@ -254,6 +254,9 @@ fn image_help_exposes_checkpoint_resume() {
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("--resume"), "image help was:\n{help}");
     assert!(help.contains("--domain-mapfile"), "image help was:\n{help}");
+    for flag in ["--reverse", "--read-timeout", "--max-bad-blocks"] {
+        assert!(help.contains(flag), "image help missing {flag}:\n{help}");
+    }
 
     let output = run_cli(&[
         "image",
@@ -265,6 +268,22 @@ fn image_help_exposes_checkpoint_resume() {
     ]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--rescue"));
+
+    for flag in [
+        vec!["--reverse"],
+        vec!["--read-timeout", "5"],
+        vec!["--max-bad-blocks", "4"],
+    ] {
+        let mut args = vec!["image", "source.img", "--dest", "out.img"];
+        args.extend(flag);
+        let output = run_cli(&args);
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--rescue"),
+            "args {args:?} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
@@ -452,6 +471,7 @@ fn rescue_plan_rejects_unsupported_filesystems_without_creating_output() {
             length: original.len() as u64,
             label: None,
             kind: Some("fat32".into()),
+            wrapper: None,
             info: None,
             scan: None,
             carving: None,
@@ -1099,4 +1119,212 @@ fn recovery_selection_list_flags_are_exposed_and_conflicts_are_rejected() {
         "selection.json",
     ]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+fn write_rescue_run_plan(plan: &std::path::Path, image: &std::path::Path, size: u64) {
+    fs::create_dir(plan).unwrap();
+    let source = FileSource::open(image).unwrap().identity();
+    let phase_maps = [
+        (
+            "01-boot.map",
+            "0x0 0x1000 ?\n0x1000 0x1000 +\n0x2000 0x3000 ?\n",
+        ),
+        (
+            "02-metadata.map",
+            "0x0 0x2000 ?\n0x2000 0x1000 +\n0x3000 0x2000 ?\n",
+        ),
+        (
+            "03-candidate-data.map",
+            "0x0 0x3000 ?\n0x3000 0x1000 +\n0x4000 0x1000 ?\n",
+        ),
+        ("04-remainder.map", "0x0 0x4000 ?\n0x4000 0x1000 +\n"),
+    ];
+    for (name, text) in phase_maps {
+        fs::write(plan.join(name), text).unwrap();
+    }
+    let manifest = serde_json::json!({
+        "schema": 1,
+        "kind": "relift-ntfs-metadata-first-rescue-plan",
+        "planning_only": true,
+        "source": source,
+        "source_size": size,
+        "sector_size": 512,
+        "phases": [
+            {"ordinal": 1, "id": "boot", "mapfile": "01-boot.map"},
+            {"ordinal": 2, "id": "metadata", "mapfile": "02-metadata.map"},
+            {"ordinal": 3, "id": "candidate-data", "mapfile": "03-candidate-data.map"},
+            {"ordinal": 4, "id": "remainder", "mapfile": "04-remainder.map"}
+        ]
+    });
+    fs::write(
+        plan.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn rescue_run_contract_validates_plans_sources_and_phase_loading() {
+    let help = run_cli(&["rescue-run", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for flag in [
+        "--dest",
+        "--mapfile",
+        "--source",
+        "--resume",
+        "--include-remainder",
+        "--reverse",
+        "--read-timeout",
+        "--max-bad-blocks",
+    ] {
+        assert!(
+            help_text.contains(flag),
+            "rescue-run help missing {flag}:\n{help_text}"
+        );
+    }
+
+    let temp = TestDirectory::new();
+    let image = temp.path().join("source.img");
+    let original: Vec<u8> = (0..0x5000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(&image, &original).unwrap();
+    let plan = temp.path().join("plan");
+    write_rescue_run_plan(&plan, &image, original.len() as u64);
+
+    let dest = temp.path().join("priority.img");
+    let map = temp.path().join("priority.map");
+    let run_cli_owned = |extra: &[&str]| {
+        let mut args = vec![
+            "rescue-run",
+            plan.to_str().unwrap(),
+            "--dest",
+            dest.to_str().unwrap(),
+            "--mapfile",
+            map.to_str().unwrap(),
+            "--source",
+            image.to_str().unwrap(),
+            "--retry-passes",
+            "0",
+        ];
+        args.extend_from_slice(extra);
+        run_cli(&args)
+    };
+
+    // The loader, manifest validation, and source identity checks must complete
+    // before the safety layer refuses a same-volume destination. The output
+    // must remain untouched.
+    let output = run_cli_owned(&[]);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("same storage volume"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dest.exists());
+    assert!(!map.exists());
+
+    // Output image and mapfile are required to be different files.
+    let output = run_cli(&[
+        "rescue-run",
+        plan.to_str().unwrap(),
+        "--dest",
+        dest.to_str().unwrap(),
+        "--mapfile",
+        dest.to_str().unwrap(),
+        "--source",
+        image.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must be different files"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dest.exists());
+
+    // A different source file is rejected before any rescue work.
+    let replacement = temp.path().join("replacement.img");
+    fs::write(&replacement, vec![0x11u8; original.len()]).unwrap();
+    let output = run_cli(&[
+        "rescue-run",
+        plan.to_str().unwrap(),
+        "--dest",
+        dest.to_str().unwrap(),
+        "--mapfile",
+        map.to_str().unwrap(),
+        "--source",
+        replacement.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("does not match"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dest.exists());
+
+    // Without --include-remainder, phase 4 is hashed but not parsed; with the
+    // flag, an invalid remainder map is rejected before any source or output work.
+    fs::write(plan.join("04-remainder.map"), "not a mapfile\n").unwrap();
+    let output = run_cli_owned(&[]);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "phase 4 must be skipped without --include-remainder; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("same storage volume"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = run_cli_owned(&["--include-remainder"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("04-remainder.map"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Non-planning manifests and wrong phase counts are rejected before output.
+    let manifest_path = plan.join("manifest.json");
+    let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let mut mutated = manifest.clone();
+    mutated["planning_only"] = Value::Bool(false);
+    fs::write(&manifest_path, serde_json::to_vec(&mutated).unwrap()).unwrap();
+    let output = run_cli_owned(&[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("immutable planning manifest"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut mutated = manifest.clone();
+    mutated["phases"].as_array_mut().unwrap().pop();
+    fs::write(&manifest_path, serde_json::to_vec(&mutated).unwrap()).unwrap();
+    let output = run_cli_owned(&[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("exactly four"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dest.exists());
+    assert!(!map.exists());
 }

@@ -526,6 +526,20 @@ impl RescuePlanBuilder {
         self.boot_ranges.push(Extent::new(0, first));
         self.boot_ranges
             .push(Extent::new(self.source_size.saturating_sub(first), first));
+        if self.source.kind == crate::source::SourceKind::RawDevice {
+            // Normal raw-source verification happens before acquisition. Every
+            // identity sample must therefore be eligible in phase 1; otherwise
+            // opening the device would read ahead of the reviewed plan. These
+            // samples are content-verification reads, not acquired-good claims.
+            let samples = crate::source::identity_sample_ranges(self.source_size);
+            for (offset, length) in &samples {
+                self.add_boot_region(*offset, *length)?;
+            }
+            self.warnings.push(format!(
+                "phase 1 includes {} raw-device identity sample range(s) so source revalidation never reads outside the reviewed boot domain",
+                samples.len()
+            ));
+        }
         if self.candidates_seen == 0 {
             self.warnings.push(
                 "no candidates matched; phase 3 is an explicit all-unknown empty selection".into(),

@@ -16,6 +16,14 @@ Notable changes to Relift are recorded here.
   sampling and all acquisition/retry phases stay within selected `+` ranges;
   excluded output remains zero-filled and unknown with selected/excluded byte
   accounting. Strict source-size and empty-domain checks fail before output.
+- **Rescue direction, slow-read, and bad-range controls**: `image --rescue` and
+  `rescue-run` now expose `--reverse` (walk each phase from the end of the
+  source), `--read-timeout <SECONDS>` (defer slower copy-phase reads to sweep;
+  default 30, `0` disables), and `--max-bad-blocks <N>` (stop after a durable
+  checkpoint once a phase exceeds N unfinished/bad ranges). Blocking OS reads are
+  timed after returning, not cancelled mid-call. Core tests cover reverse order,
+  reverse domain exclusion, slow-read deferral, and resuming after a bad-range
+  limit stop.
 - **Bounded carving read cache**: deep carving now reuses source reads through a
   bounded 1 MiB read-through window instead of re-reading small validation
   ranges. On a 32 MiB random-image deep-scan microbenchmark the run fell from
@@ -37,16 +45,33 @@ Notable changes to Relift are recorded here.
   with the same or broader domain, never a narrower one; foreign, legacy, torn,
   or incomplete maps fail closed. `--rescue-mapfile` remains create-new only.
 - **Metadata-first rescue planning**: `relift rescue-plan SESSION --out-dir DIR`
-  writes planning-only boot, NTFS metadata, candidate-data, and optional
-  remainder domain maps plus a manifest with pairwise overlap and unique-byte
-  accounting. It performs no acquisition, cannot be used as resume state, and
-  fails closed for non-NTFS or incomplete NTFS metadata layouts.
+  writes boot, NTFS metadata, candidate-data, and optional remainder domain maps
+  plus a manifest with pairwise overlap and unique-byte accounting. It reads
+  source metadata only and fails closed for non-NTFS or incomplete NTFS metadata
+  layouts.
+- **Ordered rescue execution**: `relift rescue-run PLAN --dest IMAGE` executes the
+  four plan phases in one native image and map. Later phases reuse previously
+  acquired good ranges without rereading them. The map checkpoint binds the exact
+  plan bytes through an `operation_id`; `--resume` rejects changed plans, source
+  mismatches, and foreign maps before modifying output, while generic
+  `image --rescue --resume` refuses ordered-plan checkpoints.
 - **Case journals**: `relift case init|note|tag|review|show|verify|export`
   records an append-only, SHA-256-linked history in the session. Appends use a
   session lock and durable sync; review decisions must name an existing
   candidate. The journal is tamper-evident, not a signature or certified chain
   of custody. Corrupt/tampered journals exit 1; a journal from another session
-  exits 4.
+  exits 4. The desktop results screen exposes the same workflow through its
+  **Case journal** panel with explicit initialization and export confirmation.
+- **Session writer locking**: scans, scan resumes, and non-dry-run recovery
+  take an exclusive advisory lock (`session.lock`) and reload `session.json`
+  under it before writing. Concurrent writers fail closed instead of
+  interleaving candidates, truncating an active resume, or mixing recovery
+  logs; finishing or closing releases the lock. Read-only reports, listings,
+  and dry-run recovery remain unlocked.
+- **Per-volume encrypted-media reporting**: scan reports detected BitLocker or
+  LUKS wrappers per volume with guidance and skips that volume's metadata and
+  carving instead of treating ciphertext as an unknown filesystem. Other
+  unencrypted volumes in the same source still scan.
 - **Independent fragment benchmark**: `relift-benchmark fragments` materializes
   byte-built contiguous, non-aligned, sequential, braided, missing-fragment, and
   duplicate-decoy cases with real image/original hashes and physical extents.

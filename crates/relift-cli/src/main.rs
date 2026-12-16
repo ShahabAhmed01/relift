@@ -25,7 +25,7 @@ use relift_core::devices::{
     doctor, doctor_with_options, list_devices, probe_raw_device, CheckStatus, DeviceList,
     DoctorOptions,
 };
-use relift_core::encryption::{unlock as unlock_volume, Credentials, DecryptedSource};
+use relift_core::encryption::UNLOCK_UNAVAILABLE;
 use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
@@ -47,7 +47,9 @@ use relift_core::recover::{
     confidence_rank, run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary,
 };
 use relift_core::report::{write_report, ReportFormat};
-use relift_core::rescue::{rescue_acquire_with_domain, rescue_resume, RescueOptions};
+use relift_core::rescue::{
+    rescue_acquire_with_domain, rescue_execute_plan, rescue_resume, RescueOptions, RescuePhaseMap,
+};
 use relift_core::salvage::{self, SalvageOptions};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{
@@ -186,6 +188,8 @@ enum Command {
     RescueDomain(RescueDomainArgs),
     /// Plan ordered NTFS boot, metadata, candidate, and remainder rescue maps.
     RescuePlan(RescuePlanArgs),
+    /// Execute or resume an ordered rescue plan with read-once good-range handling.
+    RescueRun(RescueRunArgs),
     /// Detect Linux MD RAID metadata; assembly/imaging is quarantined.
     Raid(RaidArgs),
     /// Detect Linux LVM2 metadata; assembly/scanning is quarantined.
@@ -532,6 +536,20 @@ struct ImageArgs {
     #[arg(long)]
     rescue: bool,
 
+    /// With --rescue, process each phase from the end of the source backwards.
+    #[arg(long, requires = "rescue")]
+    reverse: bool,
+
+    /// With --rescue, defer copy-phase reads that take longer than this many
+    /// seconds to the sweep phase (0 disables; default 30).
+    #[arg(long, value_name = "SECONDS", requires = "rescue")]
+    read_timeout: Option<u64>,
+
+    /// With --rescue, stop once a phase has more than N unfinished or bad
+    /// ranges (0 = unlimited; default 0).
+    #[arg(long, value_name = "N", requires = "rescue")]
+    max_bad_blocks: Option<u64>,
+
     /// Import an existing ddrescue/Relift mapfile to seed rescue phases.
     /// Imported good ranges are recopied because the destination is always new.
     #[arg(
@@ -615,6 +633,69 @@ struct RescuePlanArgs {
     /// Exclude candidates below this confidence label.
     #[arg(long, value_name = "LABEL")]
     min_confidence: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RescueRunArgs {
+    /// Existing rescue-plan directory containing manifest.json and phase maps.
+    plan_dir: PathBuf,
+
+    /// Rescue image to create, or the matching existing image with --resume.
+    #[arg(long, value_name = "FILE")]
+    dest: PathBuf,
+
+    /// Native output mapfile (default: DEST with a .relift-map extension).
+    #[arg(long, value_name = "FILE")]
+    mapfile: Option<PathBuf>,
+
+    /// Re-open this source instead of the path recorded in the plan.
+    #[arg(long, value_name = "PATH")]
+    source: Option<PathBuf>,
+
+    /// Resume only the matching plan/image/map checkpoint. Changed plans and
+    /// foreign maps are rejected before any output is modified.
+    #[arg(long)]
+    resume: bool,
+
+    /// After priority phases, acquire the remaining source ranges too.
+    #[arg(long)]
+    include_remainder: bool,
+
+    /// Retry passes over unreadable ranges within each cumulative phase.
+    #[arg(long, default_value = "2")]
+    retry_passes: u32,
+
+    /// Process each phase from the end of the source backwards.
+    #[arg(long)]
+    reverse: bool,
+
+    /// Defer copy-phase reads that take longer than this many seconds to the
+    /// sweep phase (0 disables; default 30).
+    #[arg(long, value_name = "SECONDS")]
+    read_timeout: Option<u64>,
+
+    /// Stop once a phase has more than N unfinished or bad ranges
+    /// (0 = unlimited; default 0).
+    #[arg(long, value_name = "N")]
+    max_bad_blocks: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RescueRunManifest {
+    schema: u32,
+    kind: String,
+    planning_only: bool,
+    source: relift_core::source::SourceIdentity,
+    source_size: u64,
+    sector_size: u32,
+    phases: Vec<RescueRunManifestPhase>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RescueRunManifestPhase {
+    ordinal: u8,
+    id: String,
+    mapfile: String,
 }
 
 #[derive(Debug, Args)]
@@ -1583,6 +1664,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             let config = config::load_config(cli.config.as_deref())?;
             cmd_rescue_plan(args, cli.json, &config)
         }
+        Command::RescueRun(args) => cmd_rescue_run(args, cli.json),
         Command::Raid(args) => cmd_raid(args, cli.json),
         Command::Lvm(args) => cmd_lvm(args, cli.json),
         Command::Fuzzy(args) => cmd_fuzzy(args, cli.json),
@@ -1648,7 +1730,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         (None, None) => None,
         _ => unreachable!("clap enforces --offset/--length together"),
     };
-    let mut src = open_source_cli(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let identity = src.identity();
     if identity.kind == relift_core::source::SourceKind::RawDevice {
@@ -1659,71 +1741,23 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         );
     }
 
-    // Handle encrypted-volume credential unlock.
+    // Encrypted-volume unlock is fail-closed: no credential, keyfile, or other
+    // key material is read or accepted. Reject before touching credentials.
     if let Some(unlock_kind) = args.unlock {
-        let cred_type = args.unlock_cred_type;
-        let cred = if let Some(cred) = &args.unlock_cred {
-            match unlock_kind {
-                UnlockKind::BitLocker => match cred_type {
-                    Some(UnlockCredType::Password) => Credentials::BitLockerPassword(cred.clone()),
-                    _ => Credentials::BitLockerRecoveryKey(cred.clone()),
-                },
-                UnlockKind::Luks1 | UnlockKind::Luks2 => match cred_type {
-                    Some(UnlockCredType::Keyfile) => {
-                        Credentials::LuksKeyfile(cred.as_bytes().to_vec())
-                    }
-                    _ => Credentials::LuksPassphrase(cred.clone()),
-                },
-                UnlockKind::ApfsFv => Credentials::ApfsPassword(cred.clone()),
-                UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred.as_bytes().to_vec()),
-            }
-        } else if let Some(cred_file) = &args.unlock_cred_file {
-            let cred_bytes = std::fs::read(cred_file).with_context(|| {
-                format!("could not read credential file {}", cred_file.display())
-            })?;
-            match unlock_kind {
-                UnlockKind::BitLocker => match cred_type {
-                    Some(UnlockCredType::Password) => Credentials::BitLockerPassword(
-                        String::from_utf8_lossy(&cred_bytes).trim().to_string(),
-                    ),
-                    _ => Credentials::BitLockerBek(cred_bytes),
-                },
-                UnlockKind::Luks1 | UnlockKind::Luks2 => match cred_type {
-                    Some(UnlockCredType::Password) => Credentials::LuksPassphrase(
-                        String::from_utf8_lossy(&cred_bytes).trim().to_string(),
-                    ),
-                    _ => Credentials::LuksKeyfile(cred_bytes),
-                },
-                UnlockKind::ApfsFv => Credentials::ApfsPassword(
-                    String::from_utf8_lossy(&cred_bytes).trim().to_string(),
-                ),
-                UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred_bytes),
-            }
-        } else {
-            anyhow::bail!("--unlock requires --unlock-cred or --unlock-cred-file");
-        };
-
-        let unlocked = unlock_volume(unlock_kind.into(), src.as_ref(), &cred)
-            .with_context(|| format!("failed to unlock {unlock_kind:?} volume"))?;
-        eprintln!(
-            "unlocked {} volume (method: {})",
-            unlocked.kind, unlocked.method
+        let _ = (
+            args.unlock_cred,
+            args.unlock_cred_file,
+            args.unlock_cred_type,
         );
-
-        // Wrap the source in a DecryptedSource for scanning.
-        let decrypted = DecryptedSource::new(src, &unlocked)
-            .with_context(|| format!("failed to create decrypted source for {unlock_kind:?}"))?;
-        src = Box::new(decrypted);
+        anyhow::bail!("failed to unlock {unlock_kind:?} volume: {UNLOCK_UNAVAILABLE}");
     }
 
-    if args.unlock.is_none() {
-        if let Some((det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
-            eprintln!(
-                "warning: {} appears to be {note} ({det_kind}). Credential-based unlock is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy.",
-                args.source.display()
-            );
-            return Ok(EXIT_USAGE);
-        }
+    if let Some((det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
+        eprintln!(
+            "warning: {} appears to be {note} ({det_kind}). Credential-based unlock is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy.",
+            args.source.display()
+        );
+        return Ok(EXIT_USAGE);
     }
 
     let mut request = ScanRequest::new(&args.session);
@@ -1989,16 +2023,17 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
     };
     let mut printer = Progress::new(!json);
     if args.rescue {
-        let rescue_opts = RescueOptions {
-            block_size: 128 * 1024,
-            sector_size: 512,
-            read_timeout: std::time::Duration::from_secs(30),
-            max_bad_blocks: 0,
+        let mut rescue_opts = RescueOptions {
             retry_passes: args.retry_passes,
-            reverse: false,
-            sub_block_size: 4 * 1024,
-            cancelled: Arc::new(AtomicBool::new(false)),
+            reverse: args.reverse,
+            ..Default::default()
         };
+        if let Some(seconds) = args.read_timeout {
+            rescue_opts.read_timeout = std::time::Duration::from_secs(seconds);
+        }
+        if let Some(limit) = args.max_bad_blocks {
+            rescue_opts.max_bad_blocks = limit;
+        }
         let result = if args.resume {
             let mapfile = args
                 .mapfile
@@ -2495,12 +2530,271 @@ fn cmd_rescue_plan(
             plan.overlap_accounting.unique_priority_bytes,
             plan.overlap_accounting.duplicate_priority_bytes
         );
-        println!("planning only: native ordered phase execution/resume is not implemented");
+        println!(
+            "next:        relift rescue-run {} --dest IMAGE (ordered execution and resume)",
+            out_dir.path().display()
+        );
         for warning in &plan.warnings {
             eprintln!("warning: {warning}");
         }
     }
     Ok(EXIT_OK)
+}
+
+const MAX_RESCUE_RUN_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
+struct LoadedRescueRun {
+    source: relift_core::source::SourceIdentity,
+    source_size: u64,
+    sector_size: u32,
+    phases: Vec<RescuePhaseMap>,
+    operation_id: String,
+}
+
+fn read_rescue_run_file(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    let file = File::open(path)
+        .with_context(|| format!("could not open rescue-plan file {}", path.display()))?;
+    let length = file
+        .metadata()
+        .with_context(|| format!("could not inspect rescue-plan file {}", path.display()))?
+        .len();
+    if length > limit {
+        anyhow::bail!(
+            "rescue-plan file {} is {length} bytes (limit {limit})",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read rescue-plan file {}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        anyhow::bail!("rescue-plan file {} exceeds its size limit", path.display());
+    }
+    Ok(bytes)
+}
+
+fn load_rescue_run(plan_dir: &Path, include_remainder: bool) -> anyhow::Result<LoadedRescueRun> {
+    let manifest_path = plan_dir.join("manifest.json");
+    let manifest_bytes = read_rescue_run_file(&manifest_path, MAX_RESCUE_RUN_MANIFEST_BYTES)?;
+    let manifest: RescueRunManifest = serde_json::from_slice(&manifest_bytes)
+        .with_context(|| format!("invalid rescue-plan manifest {}", manifest_path.display()))?;
+    if manifest.schema != 1 || manifest.kind != "relift-ntfs-metadata-first-rescue-plan" {
+        anyhow::bail!(
+            "unsupported rescue-plan schema or kind in {}",
+            manifest_path.display()
+        );
+    }
+    if !manifest.planning_only {
+        anyhow::bail!(
+            "rescue-run requires an immutable planning manifest, not an execution record"
+        );
+    }
+    if manifest.source_size == 0
+        || manifest.source.size != manifest.source_size
+        || !(512..=65_536).contains(&manifest.sector_size)
+        || !manifest.sector_size.is_power_of_two()
+    {
+        anyhow::bail!("rescue-plan source geometry is invalid");
+    }
+    // This loader intentionally targets the version-1 four-phase NTFS planner.
+    // Reject rather than guessing when a future plan changes phase semantics.
+    if manifest.phases.len() != 4 {
+        anyhow::bail!("rescue-plan must contain exactly four version-1 phase maps");
+    }
+
+    let mut hasher = relift_core::hash::Hasher::new();
+    hasher.update(b"relift-ordered-rescue-plan-v1\0");
+    hasher.update(&[u8::from(include_remainder)]);
+    hasher.update(&(manifest_bytes.len() as u64).to_le_bytes());
+    hasher.update(&manifest_bytes);
+    let mut phases = Vec::new();
+    for (index, phase) in manifest.phases.iter().enumerate() {
+        let expected_ordinal = index as u8 + 1;
+        if phase.ordinal != expected_ordinal || phase.id.trim().is_empty() {
+            anyhow::bail!("rescue-plan phase ids and ordinals are not contiguous from 1 through 4");
+        }
+        let relative = Path::new(&phase.mapfile);
+        if relative.components().count() != 1
+            || !matches!(
+                relative.components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+        {
+            anyhow::bail!(
+                "rescue-plan phase map must be a plain file name: {}",
+                phase.mapfile
+            );
+        }
+        let path = plan_dir.join(relative);
+        let bytes = read_rescue_run_file(&path, relift_core::mapfile::MAX_MAPFILE_BYTES)?;
+        hasher.update(relative.as_os_str().to_string_lossy().as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        if include_remainder || phase.ordinal != 4 {
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("phase map {} is not valid UTF-8", path.display()))?;
+            let map = relift_core::mapfile::parse_mapfile(&text)
+                .with_context(|| format!("could not parse phase map {}", path.display()))?;
+            relift_core::mapfile::validate_runs(&map.runs, manifest.source_size).with_context(
+                || {
+                    format!(
+                        "phase map {} does not cover the exact plan source",
+                        path.display()
+                    )
+                },
+            )?;
+            phases.push(RescuePhaseMap {
+                id: phase.id.clone(),
+                map,
+            });
+        }
+    }
+    Ok(LoadedRescueRun {
+        source: manifest.source,
+        source_size: manifest.source_size,
+        sector_size: manifest.sector_size,
+        phases,
+        operation_id: hasher.finish_hex(),
+    })
+}
+
+fn cmd_rescue_run(args: RescueRunArgs, json: bool) -> anyhow::Result<u8> {
+    let loaded = load_rescue_run(&args.plan_dir, args.include_remainder)?;
+    let mapfile = args
+        .mapfile
+        .clone()
+        .unwrap_or_else(|| args.dest.with_extension("relift-map"));
+    if args.dest == mapfile {
+        return Err(Error::UnsafeDestination(
+            "rescue image and mapfile must be different files".into(),
+        )
+        .into());
+    }
+    let source_path = args
+        .source
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&loaded.source.path));
+
+    if loaded.source.kind == relift_core::source::SourceKind::RawDevice {
+        let first = loaded.phases.first().ok_or_else(|| {
+            anyhow::anyhow!("ordered rescue has no initial phase for raw identity verification")
+        })?;
+        for (offset, length) in relift_core::source::identity_sample_ranges(loaded.source_size) {
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| anyhow::anyhow!("raw identity sample range overflows"))?;
+            let covered = first.map.runs.iter().any(|run| {
+                run.status == relift_core::mapfile::MapRunStatus::Good
+                    && run.pos <= offset
+                    && run.pos.saturating_add(run.size) >= end
+            });
+            if !covered {
+                anyhow::bail!(
+                    "phase 1 does not contain every raw-device identity sample; regenerate the plan with this version so source verification never reads outside the reviewed boot phase"
+                );
+            }
+        }
+    }
+
+    let src = open_source_cli(&source_path)
+        .with_context(|| format!("could not open source {} read-only", source_path.display()))?;
+    relift_core::source::ensure_same_source(&loaded.source, &src.identity())?;
+    if src.len() != loaded.source_size || src.sector_size() != loaded.sector_size {
+        return Err(Error::SourceMismatch(format!(
+            "source geometry changed: plan records {} bytes/sector {}, opened source reports {} bytes/sector {}",
+            loaded.source_size,
+            loaded.sector_size,
+            src.len(),
+            src.sector_size()
+        ))
+        .into());
+    }
+
+    let mut rescue_options = RescueOptions {
+        retry_passes: args.retry_passes,
+        reverse: args.reverse,
+        ..Default::default()
+    };
+    if let Some(seconds) = args.read_timeout {
+        rescue_options.read_timeout = std::time::Duration::from_secs(seconds);
+    }
+    if let Some(limit) = args.max_bad_blocks {
+        rescue_options.max_bad_blocks = limit;
+    }
+    let mut printer = Progress::new(!json);
+    let result = {
+        let mut progress = |phase_id: &str, summary: relift_core::rescue::RescuePhaseSummary| {
+            let label = format!("{phase_id}:{}", summary.phase.as_str());
+            printer.update(&label, summary.bytes, src.len().max(1));
+        };
+        rescue_execute_plan(
+            src.as_ref(),
+            &args.dest,
+            &mapfile,
+            &loaded.phases,
+            &loaded.operation_id,
+            &rescue_options,
+            &mut progress,
+            args.resume,
+        )?
+    };
+    printer.finish();
+
+    if json {
+        print_json(&serde_json::json!({
+            "action": "rescue-run",
+            "plan_directory": args.plan_dir,
+            "plan_id": result.operation_id,
+            "path": args.dest,
+            "mapfile_path": result.result.mapfile_path,
+            "resumed": result.resumed,
+            "include_remainder": args.include_remainder,
+            "completed_phases": result.completed_phases,
+            "bytes": result.result.total,
+            "good_bytes": result.result.good_bytes,
+            "bad_bytes": result.result.bad_bytes,
+            "unknown_bytes": result.result.unknown_bytes,
+            "domain_bytes": result.result.domain_bytes,
+            "excluded_bytes": result.result.excluded_bytes,
+            "verified": false,
+            "acquisition_phases": result.result.phases.iter().map(|phase| serde_json::json!({
+                "phase": phase.phase.as_str(),
+                "pass": phase.pass,
+                "bytes": phase.bytes,
+                "elapsed_seconds": phase.elapsed_seconds,
+            })).collect::<Vec<_>>(),
+        }))?;
+    } else {
+        println!("plan id:   {}", result.operation_id);
+        println!("image:     {}", args.dest.display());
+        println!("mapfile:   {}", mapfile.display());
+        println!("resumed:   {}", if result.resumed { "yes" } else { "no" });
+        println!("phases:    {}", result.completed_phases.join(" -> "));
+        println!("good:      {} bytes", human_bytes(result.result.good_bytes));
+        println!("bad:       {} bytes", human_bytes(result.result.bad_bytes));
+        println!(
+            "unknown:   {} bytes",
+            human_bytes(result.result.unknown_bytes)
+        );
+        if let Some(domain) = result.result.domain_bytes {
+            println!("selected:  {} bytes", human_bytes(domain));
+            println!(
+                "excluded:  {} bytes left unknown",
+                human_bytes(result.result.excluded_bytes)
+            );
+        }
+        println!(
+            "verification: map accounting only; unknown or bad output is not original evidence"
+        );
+    }
+    Ok(
+        if result.result.bad_bytes > 0 || result.result.unknown_bytes > 0 {
+            EXIT_PARTIAL
+        } else {
+            EXIT_OK
+        },
+    )
 }
 
 fn cmd_devices(args: DeviceArgs, json: bool) -> anyhow::Result<u8> {
@@ -4000,66 +4294,10 @@ fn cmd_session(args: SessionArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source_cli(&args.source)
-        .with_context(|| format!("could not open source {}", args.source.display()))?;
-
-    let cred_type = args.unlock_cred_type;
-    let cred = if let Some(cred) = &args.unlock_cred {
-        match args.unlock {
-            UnlockKind::BitLocker => match cred_type {
-                Some(UnlockCredType::Password) => Credentials::BitLockerPassword(cred.clone()),
-                _ => Credentials::BitLockerRecoveryKey(cred.clone()),
-            },
-            UnlockKind::Luks1 | UnlockKind::Luks2 => match cred_type {
-                Some(UnlockCredType::Keyfile) => Credentials::LuksKeyfile(cred.as_bytes().to_vec()),
-                _ => Credentials::LuksPassphrase(cred.clone()),
-            },
-            UnlockKind::ApfsFv => Credentials::ApfsPassword(cred.clone()),
-            UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred.as_bytes().to_vec()),
-        }
-    } else if let Some(cred_file) = &args.unlock_cred_file {
-        let cred_bytes = std::fs::read(cred_file)
-            .with_context(|| format!("could not read credential file {}", cred_file.display()))?;
-        match args.unlock {
-            UnlockKind::BitLocker => match cred_type {
-                Some(UnlockCredType::Password) => Credentials::BitLockerPassword(
-                    String::from_utf8_lossy(&cred_bytes).trim().to_string(),
-                ),
-                _ => Credentials::BitLockerBek(cred_bytes),
-            },
-            UnlockKind::Luks1 | UnlockKind::Luks2 => match cred_type {
-                Some(UnlockCredType::Password) => Credentials::LuksPassphrase(
-                    String::from_utf8_lossy(&cred_bytes).trim().to_string(),
-                ),
-                _ => Credentials::LuksKeyfile(cred_bytes),
-            },
-            UnlockKind::ApfsFv => {
-                Credentials::ApfsPassword(String::from_utf8_lossy(&cred_bytes).trim().to_string())
-            }
-            UnlockKind::Veracrypt => Credentials::VeracryptPassword(cred_bytes),
-        }
-    } else {
-        anyhow::bail!("--unlock-cred or --unlock-cred-file is required");
-    };
-
-    let unlocked = unlock_volume(args.unlock.into(), src.as_ref(), &cred)
-        .with_context(|| format!("failed to unlock {:?} volume", args.unlock))?;
-
-    let result = serde_json::json!({
-        "source": args.source.to_string_lossy(),
-        "kind": unlocked.kind,
-        "method": unlocked.method,
-        "unlocked": true,
-    });
-
-    if json {
-        print_json(&result)?;
-    } else {
-        println!("unlocked {} volume", unlocked.kind);
-        println!("method: {}", unlocked.method);
-        println!("status: success (fail-closed: invalid credentials produce no plaintext)");
-    }
-    Ok(EXIT_OK)
+    // Fail closed before opening the source or reading any credential source.
+    // The compiled unlock path accepts no key material in this build.
+    let _ = (args, json);
+    anyhow::bail!(UNLOCK_UNAVAILABLE);
 }
 
 /// Mount a recovery session as a read-only FUSE filesystem.
@@ -4768,7 +5006,7 @@ fn recovery_exit_code(failed: u64, partial: u64) -> u8 {
 
 struct Progress {
     enabled: bool,
-    last_phase: &'static str,
+    last_phase: String,
     printed: bool,
 }
 
@@ -4776,12 +5014,12 @@ impl Progress {
     fn new(enabled: bool) -> Self {
         Self {
             enabled: enabled && std::io::stderr().is_terminal(),
-            last_phase: "",
+            last_phase: String::new(),
             printed: false,
         }
     }
 
-    fn update(&mut self, phase: &'static str, done: u64, total: u64) {
+    fn update(&mut self, phase: &str, done: u64, total: u64) {
         if !self.enabled {
             return;
         }
@@ -4790,11 +5028,11 @@ impl Progress {
         } else {
             ((done.min(total) as u128 * 100) / total as u128) as u32
         };
-        if phase != self.last_phase {
+        if phase != self.last_phase.as_str() {
             if self.printed {
                 eprintln!();
             }
-            self.last_phase = phase;
+            self.last_phase = phase.to_string();
             self.printed = true;
         }
         eprint!("\r{phase:<8} {percent:>3}%  {} / {}", done, total);
