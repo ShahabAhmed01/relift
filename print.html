@@ -517,6 +517,9 @@ are never overwritten.</p>
 <tr><td><code>--retry-passes &lt;N&gt;</code></td><td>Additional passes over still-unreadable ranges (default 2)</td></tr>
 <tr><td><code>--mapfile &lt;FILE&gt;</code></td><td>Write a ddrescue-compatible good/bad mapfile. With simple <code>--resume</code>, an existing map must exactly match the durable checkpoint and is atomically revalidated/replaced; arbitrary maps are never overwritten. With <code>--rescue --resume</code>, this names the existing native rescue map and defaults to <code>&lt;DEST stem&gt;.relift-map</code></td></tr>
 <tr><td><code>--rescue</code></td><td>Run copy → trim → sweep → scrape → retry acquisition instead of simple imaging. Combine with <code>--resume</code> to continue an interrupted native rescue</td></tr>
+<tr><td><code>--reverse</code></td><td>With <code>--rescue</code>, process each phase from the end of the source backwards (default forward)</td></tr>
+<tr><td><code>--read-timeout &lt;SECONDS&gt;</code></td><td>With <code>--rescue</code>, defer copy-phase reads that finish slower than this to the sweep phase (default 30; <code>0</code> disables). A blocking operating-system read is not interrupted mid-call; it is timed and deferred after returning</td></tr>
+<tr><td><code>--max-bad-blocks &lt;N&gt;</code></td><td>With <code>--rescue</code>, stop once a phase has more than <code>N</code> unfinished or bad ranges (default 0 = unlimited). The durable image/map checkpoint written before the stop can be continued with a higher or unlimited limit using <code>--rescue --resume</code></td></tr>
 <tr><td><code>--rescue-mapfile &lt;FILE&gt;</code></td><td>Import an acquisition-state mapfile with <code>--rescue</code>; missing/malformed imports fail. Good ranges are recopied because the destination image is always new. Not valid with <code>--resume</code></td></tr>
 <tr><td><code>--domain-mapfile &lt;FILE&gt;</code></td><td>With <code>--rescue</code>, read only <code>+</code> runs in a ddrescue domain map. The map must cover the exact source; excluded output stays zero-filled and unknown</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output, including selected and excluded domain byte counts and whether the rescue was resumed</td></tr>
@@ -549,6 +552,15 @@ with the same or a broader <code>--domain-mapfile</code> (including none for the
 source), but never with a narrower or disjoint domain. Foreign, legacy, torn, or
 otherwise incomplete maps fail closed. <code>--rescue-mapfile</code> is rejected with
 <code>--resume</code> because imported maps are create-new acquisition state.</p>
+<p><code>--reverse</code> walks each rescue phase from the end of the source backwards.
+<code>--read-timeout</code> treats a copy-phase read that completes after the threshold as
+slow: the chunk is not written, is marked <code>?</code>, and is retried in the sweep
+phase. Synchronous OS reads cannot be cancelled mid-call, so this controls
+ordering after the call returns rather than imposing a hard I/O timeout.
+<code>--max-bad-blocks</code> stops a phase once its map contains more than the configured
+number of unfinished/bad ranges; the latest durable checkpoint is left intact,
+and the same command with <code>--resume</code> can continue after raising or removing the
+limit.</p>
 <h3 id="relift-mapfile"><a class="header" href="#relift-mapfile"><code>relift mapfile</code></a></h3>
 <p>Inspect or import a ddrescue-compatible bad-sector mapfile. Prints good/bad/
 unknown byte coverage, run counts, and (with <code>--validate</code>) contiguity
@@ -606,6 +618,53 @@ selects eligible ranges, while the latter seeds acquisition status.</p>
 <p>The external-engine adapter also accepts <code>--domain-mapfile</code> for GNU ddrescue.
 An existing ddrescue destination is refused unless its resume mapfile is
 explicitly supplied. Nonzero engine exits are failures.</p>
+<h3 id="relift-rescue-plan"><a class="header" href="#relift-rescue-plan"><code>relift rescue-plan</code></a></h3>
+<p>Write an ordered metadata-first rescue plan for an existing NTFS scan session.
+The plan directory contains <code>manifest.json</code> plus four version-1 phase maps:
+boot, NTFS metadata, candidate data, and remainder. The manifest records pairwise
+overlap and unique-byte accounting. Planning only reads source metadata and
+never acquires device content or acts as resume state.</p>
+<pre><code>relift rescue-plan &lt;SESSION&gt; --out-dir &lt;DIR&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SESSION&gt;</code></td><td>Session directory produced by <code>relift scan</code></td></tr>
+<tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>New or empty output directory separate from the source</td></tr>
+<tr><td><code>--source &lt;PATH&gt;</code></td><td>Reopen a moved source instead of the recorded path; identity must match</td></tr>
+<tr><td><code>--filter &lt;EXPR&gt;</code></td><td>Filter candidates included in the candidate-data phase (repeatable)</td></tr>
+<tr><td><code>--min-confidence &lt;LABEL&gt;</code></td><td>Exclude candidates below this confidence</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable plan manifest, phase accounting, and next command</td></tr>
+</tbody></table>
+</div>
+<p>Only NTFS volumes are supported. Non-NTFS, incomplete NTFS metadata layouts, and
+non-empty output directories fail closed.</p>
+<h3 id="relift-rescue-run"><a class="header" href="#relift-rescue-run"><code>relift rescue-run</code></a></h3>
+<p>Execute an existing <code>rescue-plan</code> in priority order into a new rescue image and
+native resumable mapfile. Phases are cumulative: a range already acquired as
+good by an earlier phase is never read again. Without <code>--include-remainder</code>,
+only the boot, metadata, and candidate-data phases are acquired and the run
+exits with partial status (5) because the remainder stays unknown.</p>
+<pre><code>relift rescue-run &lt;PLAN_DIR&gt; --dest &lt;FILE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;PLAN_DIR&gt;</code></td><td>Rescue-plan directory containing <code>manifest.json</code> and its four phase maps</td></tr>
+<tr><td><code>--dest &lt;FILE&gt;</code></td><td>New rescue image, or the matching existing image with <code>--resume</code></td></tr>
+<tr><td><code>--mapfile &lt;FILE&gt;</code></td><td>Native output mapfile (default: <code>DEST</code> with a <code>.relift-map</code> extension)</td></tr>
+<tr><td><code>--source &lt;PATH&gt;</code></td><td>Reopen a moved source; content identity must match the plan</td></tr>
+<tr><td><code>--resume</code></td><td>Continue only the matching plan/image/map checkpoint</td></tr>
+<tr><td><code>--include-remainder</code></td><td>Acquire the remaining source ranges after the priority phases</td></tr>
+<tr><td><code>--retry-passes &lt;N&gt;</code></td><td>Retry passes over unreadable ranges within each cumulative phase (default: 2)</td></tr>
+<tr><td><code>--reverse</code></td><td>Process each phase from the end of the source backwards</td></tr>
+<tr><td><code>--read-timeout &lt;SECONDS&gt;</code></td><td>Defer copy-phase reads that finish slower than this to that phase's sweep (default: 30; <code>0</code> disables)</td></tr>
+<tr><td><code>--max-bad-blocks &lt;N&gt;</code></td><td>Stop once a phase has more than <code>N</code> unfinished or bad ranges (default: 0 = unlimited); the durable checkpoint can be continued with <code>--resume</code> after raising or removing the limit</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable result with plan id, completed phases, and good/bad/unknown accounting</td></tr>
+</tbody></table>
+</div>
+<p>The output map records the ordered-plan <code>operation_id</code>, derived from the exact
+manifest and phase-map bytes. <code>--resume</code> rejects a changed plan, source, image,
+or foreign map before modifying output; generic <code>relift image --rescue --resume</code>
+rejects an ordered-plan checkpoint and directs the operator to <code>rescue-run</code>.
+Create-new refuses to overwrite existing output. Output and mapfile must be
+different files on a volume separate from the evidence source.</p>
 <h3 id="relift-doctor"><a class="header" href="#relift-doctor"><code>relift doctor</code></a></h3>
 <p>Run self-tests for hashing, carving, and temporary storage. By default the raw
 check is reported as <strong>not run</strong> and no physical device is opened or
@@ -1239,6 +1298,17 @@ never overwritten. <strong>Export selection</strong> writes the current global/m
 selection as a recovery list, and <strong>Import list</strong> restores it after revalidating
 the session, source, and every candidate. Imported entries become explicit
 selection IDs, so the original filter rules are not presumed to be stable.</p>
+<h2 id="case-journal"><a class="header" href="#case-journal">Case journal</a></h2>
+<p><strong>Case journal</strong> on the results screen opens the session's append-only case
+journal. If none exists, the panel can initialize it only after explicit
+confirmation. Once initialized, the examiner can add notes, add or remove tags,
+record a review decision for the selected candidate, verify the hash chain, and
+export the verified journal to a new file after a save-dialog confirmation.
+Every action goes through the same backend integrity checks as <code>relift case</code>:
+session identity, event sequence, links, and hashes are revalidated, imports
+fail on a corrupt or foreign journal, and export refuses to overwrite. The
+journal is tamper-evident, not a digital signature or certified chain of
+custody; see <a href="case.html">Case journals</a>.</p>
 <h2 id="create-a-disk-image"><a class="header" href="#create-a-disk-image">Create a disk image</a></h2>
 <p><strong>Create image</strong> on the start screen opens a guided standard-imaging workflow.
 The user selects an image or exact raw-device path and a destination on separate
@@ -1266,8 +1336,8 @@ verification. This desktop workflow is create-new only and does not currently
 resume an existing rescue image.</p>
 <h2 id="current-exclusions"><a class="header" href="#current-exclusions">Current exclusions</a></h2>
 <ul>
-<li>No desktop staged-rescue resume or graphical rescue-map editor; use
-<code>relift image --rescue</code> and <code>relift rescue-domain</code> from the CLI.</li>
+<li>No desktop ordered rescue-plan execution, staged-rescue resume, or graphical
+rescue-map editor; use <code>relift rescue-plan</code>, <code>relift rescue-run</code>, <code>relift image --rescue</code>, and <code>relift rescue-domain</code> from the CLI.</li>
 <li>No folder-tree view.</li>
 <li>No live pause control for a running scan; checkpoint resume is available after
 cancellation, failure, or a crash.</li>
@@ -1295,7 +1365,9 @@ relift case export ./session --out /mnt/case-output/case-actions.json
 <p><code>show</code> displays tags, the latest decision per candidate, and a bounded list of
 recent events. <code>export</code> writes the complete verified journal as JSON to a new
 file through the normal source/destination separation checks; existing files are
-never overwritten.</p>
+never overwritten. The desktop results screen provides the same workflow through
+its <strong>Case journal</strong> panel, with explicit confirmation before initialization or
+export.</p>
 <h2 id="integrity-and-persistence"><a class="header" href="#integrity-and-persistence">Integrity and persistence</a></h2>
 <p><code>case-actions.jsonl</code> contains one event per line. Each event includes:</p>
 <ul>
@@ -1484,6 +1556,12 @@ changes, so this table cannot drift silently.</p>
 decryption are <strong>not implemented</strong> for BitLocker, LUKS, or APFS FileVault. The
 previous experimental derivation did not validate the formats' key metadata and
 has been disabled rather than allowed to accept arbitrary credentials.</p>
+<p>Before filesystem probing on each volume, Relift checks for a BitLocker or
+LUKS signature at the volume start. A detected wrapper is reported in the
+volume's filesystem report with guidance and a warning, and metadata recovery,
+signature carving, and fragmented carving are skipped for that volume. Other
+unencrypted volumes in the same image still scan normally. Unlock attempts fail
+closed and accept no key material.</p>
 <p>Unlock or convert a <strong>separate copy</strong> with a validated external tool, then scan
 the resulting plaintext image. Relift does not crack passwords or bypass
 encryption, and it never modifies the encrypted source.</p>
@@ -1506,15 +1584,16 @@ encryption, and it never modifies the encrypted source.</p>
 <tr><td>Disk imaging</td><td>✓</td><td>✓</td><td>Standard imaging with reviewed create-new/resume, progress/cancel, raw consent, verification, and bad-byte status; native staged rescue resume remains CLI-only</td></tr>
 <tr><td>Lost-partition signature scan</td><td>✓</td><td>✗</td><td><code>relift partitions-scan</code>; estimated candidates for review, no table repair</td></tr>
 <tr><td>Bad-sector retries and retry passes</td><td>✓</td><td>✗</td><td><code>--retries</code> and <code>--retry-passes</code>; unreadable ranges are zero-filled</td></tr>
-<tr><td>Damaged-media rescue state machine</td><td>✓</td><td>✓</td><td>CLI <code>relift image --rescue</code> (including native <code>--resume</code>) and desktop create-new priority rescue: copy → trim → sweep → scrape → retry; mapfile import/export</td></tr>
+<tr><td>Damaged-media rescue state machine</td><td>✓</td><td>✓</td><td>CLI <code>relift image --rescue</code> (including native <code>--resume</code>) and desktop create-new priority rescue: copy → trim → sweep → scrape → retry; mapfile import/export. CLI rescue also exposes <code>--reverse</code>, <code>--read-timeout</code>, and <code>--max-bad-blocks</code></td></tr>
 <tr><td>ddrescue mapfile import</td><td>✓</td><td>✗</td><td>`relift mapfile --summary</td></tr>
 <tr><td>Native rescue resume</td><td>✓</td><td>✗</td><td><code>relift image --rescue --resume</code> validates the native source/image identity, complete map coverage, saved domain, and committed-byte digests; existing <code>+</code> ranges are never reread. Foreign or torn maps fail closed</td></tr>
 <tr><td>Priority rescue domain</td><td>✓</td><td>✓</td><td><code>relift rescue-domain SESSION --out MAP</code> exports filtered candidate extents and optional boot regions. Native CLI/desktop create-new rescue and GNU ddrescue consume it; reads are restricted to <code>+</code> runs and excluded output remains unknown</td></tr>
-<tr><td>Metadata-first rescue plan</td><td>✓</td><td>✗</td><td><code>relift rescue-plan SESSION --out-dir DIR</code> writes planning-only boot, NTFS metadata, candidate-data, and optional-remainder maps plus an overlap/accounting manifest. It performs no acquisition and is not a resume state</td></tr>
+<tr><td>Metadata-first rescue plan</td><td>✓</td><td>✗</td><td><code>relift rescue-plan SESSION --out-dir DIR</code> writes boot, NTFS metadata, candidate-data, and optional-remainder maps with an overlap/accounting manifest. <code>relift rescue-run PLAN --dest IMAGE</code> executes phases in order with cumulative read-once ranges and plan-bound <code>--resume</code>; changed plans and foreign maps fail closed</td></tr>
 <tr><td>TOML config defaults</td><td>✓</td><td>✗</td><td><code>--config</code> applies to scan, list, recover, and rescue-domain; explicit CLI values override config, including lower <code>jobs</code> and <code>recursive_depth</code></td></tr>
 <tr><td>JSON output</td><td>✓</td><td>✗</td><td><code>--json</code></td></tr>
 <tr><td>JSON/CSV/HTML reports</td><td>✓</td><td>✓</td><td><code>relift report</code> or the GUI report-format picker</td></tr>
 <tr><td>DFXML forensic report</td><td>✓</td><td>✓</td><td><code>relift report --format dfxml</code> or GUI DFXML export; byte-run provenance</td></tr>
+<tr><td>Case journal</td><td>✓</td><td>✓</td><td>Append-only SHA-256-linked notes, tags, and candidate review decisions via <code>relift case</code> or the desktop <strong>Case journal</strong> panel; tamper-evident, not a certified chain of custody</td></tr>
 <tr><td>Shell completions</td><td>✓</td><td>✗</td><td><code>relift completions</code></td></tr>
 <tr><td>Self-tests (<code>doctor</code>)</td><td>✓</td><td>✓</td><td>Permission and device checks</td></tr>
 <tr><td><code>relift info</code> (source/session inspection)</td><td>✓</td><td>✗</td><td><code>--json</code> supported</td></tr>
@@ -1819,6 +1898,9 @@ filesystem reports, warnings, and recovery totals.</li>
 <li><code>candidates.jsonl</code> stores one candidate per line and is appended as results
 are produced.</li>
 <li><code>recovered.jsonl</code> records recovery results.</li>
+<li><code>session.lock</code> is an advisory writer lock held by an active scan, scan
+resume, or non-dry-run recovery. It is safe to keep and is not evidence; a
+second writer fails closed instead of mixing session history.</li>
 <li><code>case-actions.jsonl</code> optionally records notes, tags, review decisions, and a
 SHA-256-linked action history. Its lock file is only a writer-coordination aid.</li>
 <li><code>README.txt</code> describes the session.</li>
@@ -1829,12 +1911,17 @@ reported again. <code>session.json</code> also stores a volume-level checkpoint:
 volume's metadata and carving work is flushed and synced, the checkpoint records
 the volume index and the durable length of <code>candidates.jsonl</code>. <code>relift scan --resume</code> truncates back to that boundary, rebuilds the summary from the
 surviving records, and continues. The interrupted volume is rescanned from its
-start; there is no chunk-level checkpoint.</p>
+start; there is no chunk-level checkpoint. Scan resume and non-dry-run recovery
+take the session writer lock and reload <code>session.json</code> under it before
+truncating or appending, so concurrent writers cannot interleave history.
+Read-only reports, candidate listings, and dry-run recovery do not lock.</p>
 <p>The optional case journal is independent of candidate truth. It verifies every
 sequence/link/hash before use and uses durable append writes plus an exclusive
 writer lock. This makes history tampering visible, but it is not a signature or
 certified chain of custody; the original source and candidate extents remain the
-recovery evidence.</p>
+recovery evidence. The desktop results screen exposes the same journal through a
+review panel for initialization, notes, tags, per-candidate review decisions,
+verification, and confirmed export.</p>
 <h2 id="recovery-and-imaging-writes"><a class="header" href="#recovery-and-imaging-writes">Recovery and imaging writes</a></h2>
 <p>The recovery path opens and validates the source, compares its identity with
 the session, validates the destination, then writes only under the selected
@@ -1852,13 +1939,17 @@ disables this post-write check. The <code>image</code> command copies from a rea
 source to a new raw image destination and writes a SHA-256 manifest; it does not
 overwrite an existing destination. Rescue mode can restrict raw identity samples
 and all acquisition phases to a ddrescue domain map. Non-selected output remains
-zero-filled and unknown, so a partial image cannot masquerade as a full copy.</p>
+zero-filled and unknown, so a partial image cannot masquerade as a full copy.
+Native rescue exposes <code>--reverse</code>, <code>--read-timeout</code> (slow copy reads are
+deferred to sweep after the blocking read returns), and <code>--max-bad-blocks</code>
+(abort after a durable checkpoint that <code>--resume</code> can continue).</p>
 <h2 id="interfaces"><a class="header" href="#interfaces">Interfaces</a></h2>
 <p>The CLI exposes the complete current command set and machine-readable JSON.
 The GUI covers source selection, standard imaging/resume, scanning, checkpoint
-resume, result review, preview, JSON/CSV/HTML/DFXML report export, and recovery.
-Staged rescue and priority-domain imaging remain CLI-only. The GUI can stop a
-scan and keep partial results; it does not pause a running scan. See
+resume, result review, preview, JSON/CSV/HTML/DFXML report export, case journal
+review, priority-domain rescue, and recovery. Ordered phase execution
+(<code>rescue-run</code>) and staged rescue resume remain CLI-only. The GUI can stop a scan
+and keep partial results; it does not pause a running scan. See
 <a href="CLI.html"><code>CLI.md</code></a> and <a href="GUI.html"><code>GUI.md</code></a> for user-facing behavior.</p>
 <h2 id="verification-boundaries"><a class="header" href="#verification-boundaries">Verification boundaries</a></h2>
 <p>Tests prove behavior on deterministic synthetic fixtures, including byte-level
@@ -2153,14 +2244,23 @@ records a ddrescue-compatible mapfile, and can re-read still-bad ranges with
 <code>--retry-passes</code>. <code>relift image --rescue</code> runs the copy → trim → sweep →
 scrape → retry state machine and imports existing mapfiles. It is not a
 forensic acquisition substitute; hash and validate the result.</li>
+<li>Native rescue accepts <code>--reverse</code> (walk each phase from the end of the
+source), <code>--read-timeout &lt;SECONDS&gt;</code> (defer copy-phase reads that complete
+slower than the threshold to sweep; blocking OS reads are timed and deferred
+after returning, not interrupted mid-call), and <code>--max-bad-blocks &lt;N&gt;</code> (stop
+once a phase exceeds N unfinished/bad ranges). A bad-block-limit stop leaves
+the durable checkpoint intact and can be continued with <code>--rescue --resume</code>
+after raising or removing the limit.</li>
 </ul>
 <h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
 <ul>
-<li>Sessions are directories with <code>session.json</code>, <code>candidates.jsonl</code>, and
-<code>recovered.jsonl</code>; they do not use SQLite.</li>
+<li>Sessions are directories with <code>session.json</code>, <code>candidates.jsonl</code>,
+<code>recovered.jsonl</code>, and an advisory <code>session.lock</code>; they do not use SQLite.</li>
 <li>Completed sessions can be listed, recovered, and reported later. A cancelled
 or crashed scan can be continued with <code>relift scan --resume</code>; the checkpoint
-is volume-level, so the interrupted volume is rescanned from its start.</li>
+is volume-level, so the interrupted volume is rescanned from its start.
+Active writers hold <code>session.lock</code>, and scan resume or non-dry-run recovery
+fails closed if another writer is active.</li>
 <li>Recovery and scan resume require matching source kind, size, and sampled
 fingerprint. Raw-device identity must also match; scans fail early when the
 operating system cannot provide an identifier. Image paths may move if the
@@ -2421,9 +2521,13 @@ read errors, consider professional recovery. Relift's <code>image</code> command
 resume from durable checkpoints, retry unreadable sectors, re-read still-bad
 ranges with <code>--retry-passes</code>, and export a ddrescue-compatible mapfile. With
 <code>--rescue</code> it runs the full copy → trim → sweep → scrape → retry state machine,
-and <code>--rescue-mapfile</code> imports an existing ddrescue-compatible mapfile. It is
-not a forensic acquisition substitute. Image to a different physical volume
-before scanning when the device is stable enough to read.</p>
+and <code>--rescue-mapfile</code> imports an existing ddrescue-compatible mapfile.
+<code>--reverse</code>, <code>--read-timeout</code>, and <code>--max-bad-blocks</code> control phase direction,
+slow-read deferral to sweep, and bad-range abort limits (an abort checkpoints so
+<code>--rescue --resume</code> can continue). Blocking OS reads are timed after returning,
+not cancelled mid-call. It is not a forensic acquisition substitute. Image to a
+different physical volume before scanning when the device is stable enough to
+read.</p>
 <h3 id="can-i-pause-or-resume-a-scan"><a class="header" href="#can-i-pause-or-resume-a-scan">Can I pause or resume a scan?</a></h3>
 <p>Relift cannot pause a running scan. If a scan is cancelled or the process
 crashes, <code>relift scan &lt;source&gt; --session &lt;dir&gt; --resume</code> continues it after
@@ -2463,9 +2567,9 @@ comparing them with an original copy unless you supply that comparison
 separately.</p>
 <h3 id="what-is-a-session-directory"><a class="header" href="#what-is-a-session-directory">What is a session directory?</a></h3>
 <p>A session is a directory containing <code>session.json</code>, <code>candidates.jsonl</code>,
-<code>recovered.jsonl</code>, and a short README. It is not a SQLite database. Session
-fields are versioned; see <a href="CLI.html"><code>CLI.md</code></a> and the implementation overview in
-<a href="architecture.html"><code>architecture.md</code></a>.</p>
+<code>recovered.jsonl</code>, an advisory <code>session.lock</code>, and a short README. It is not a
+SQLite database. Session fields are versioned; see <a href="CLI.html"><code>CLI.md</code></a> and the
+implementation overview in <a href="architecture.html"><code>architecture.md</code></a>.</p>
 <h3 id="what-does-relift-doctor-check"><a class="header" href="#what-does-relift-doctor-check">What does <code>relift doctor</code> check?</a></h3>
 <p>It runs local storage, hashing, and carving self-tests, checks telemetry/network
 status, and attempts a read-only open and 512-byte read from a platform-specific
@@ -2499,19 +2603,19 @@ forensic evidence acquisition; see <a href="forensic-use.html"><code>forensic-us
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
 <h2 id="current-full-workspace-gate-2026-12-16"><a class="header" href="#current-full-workspace-gate-2026-12-16">Current full-workspace gate (2026-12-16)</a></h2>
 <p>On Windows 11 x86_64, the hardened working tree passed
-<code>cargo test --workspace --all-targets --locked</code> with <strong>749 tests</strong>: 593 core,
-45 CLI unit, 29 CLI contract, 2 CLI case, 7 MCP stdio, 31 GUI backend, 6 testkit,
+<code>cargo test --workspace --all-targets --locked</code> with <strong>770 tests</strong>: 606 core,
+45 CLI unit, 30 CLI contract, 2 CLI case, 7 MCP stdio, 38 GUI backend, 6 testkit,
 35 benchmark library, and 1 benchmark CLI test. No test failed or was ignored.
 Fourteen configured Criterion smoke cases also completed. <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
 <code>cargo doc --workspace --no-deps --locked</code> with <code>RUSTDOCFLAGS='-D warnings'</code>
 passed. <code>cargo deny check</code> passed advisories, bans, licenses, and sources;
 transitive duplicate-version and unmatched-allowance warnings remain non-blocking.
-The GUI passed 19 frontend tests, Svelte diagnostics with zero errors or
+The GUI passed 24 frontend tests, Svelte diagnostics with zero errors or
 warnings, and a production Vite build; <code>npm audit --audit-level=low</code> reported
 zero vulnerabilities. Twenty Python recovery-lab helpers, six release-target
 checks, and eight signing/publication checks passed. Workflow pins (47 remote
 references), release metadata, documentation consistency (480 formats across 14
-files), links (70 Markdown files), encoding (258 text files), and diff whitespace
+files), links (73 Markdown files), encoding (281 text files), and diff whitespace
 checks passed. PowerShell structure validation (13 directories and 32 files) and
 the Git Bash structure script passed; the shell list now covers the imaging and
 rescue routes.</p>
@@ -2520,7 +2624,13 @@ attribute/MFT reconstruction, GPT CRC validation, ext/confidence consistency,
 adjusted-signature boundaries, bounded RST-JPEG reassembly with ambiguity
 fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
 compressed-chunk Adler checks, native domain-restricted identity and acquisition
-reads, checkpoint-matched mapfile resume, case-journal chain verification, MCP
+reads, checkpoint-matched mapfile resume, ordered rescue-plan execution and
+plan-bound resume with cumulative read-once phases, reverse phase traversal
+(including exclusive domain ranges), slow-read deferral to sweep, resumable
+bad-range-limit aborts, per-volume encrypted-wrapper skip behavior, bounded
+session parsing with fail-closed identity sampling,
+session writer-lock exclusion, stale-header reload refusal, desktop case-journal
+integrity commands, case-journal chain verification, MCP
 schema/paging/worker cancellation, HTTP/HEAD/form decoding, GUI
 imaging/recovery/rescue plans, benchmark process timeouts, and
 release-secret/publication ordering. The full engineering review is
@@ -2813,15 +2923,21 @@ readers. Ex01/L01 still require conversion. <code>relift rescue-domain</code> no
 filtered source-backed candidate extents and optional small boot regions as a
 ddrescue domain map. Native <code>relift image --rescue --domain-mapfile</code> consumes
 that map without reading excluded ranges; non-selected output remains zero-filled
-and unknown. <code>relift rescue-plan</code> writes planning-only boot, NTFS metadata,
-candidate-data, and optional-remainder phase maps with overlap accounting; no
-native phase executor or read-once cache exists yet. Native rescue
+and unknown. <code>relift rescue-plan</code> writes planning-only boot, NTFS metadata, candidate-data,
+and optional-remainder phase maps with overlap accounting, and <code>relift rescue-run</code>
+executes those phases into one image and native resumable map. The executor
+forms cumulative phase unions, so already-acquired good ranges are never reread;
+the map checkpoint binds the exact plan bytes through an <code>operation_id</code>, and
+changed plans or foreign maps are rejected before output changes. Native rescue
 <code>--resume</code> continues an existing image and map in place without rereading
 committed <code>+</code> ranges, after validating source/image identity, full coverage,
-domain compatibility, and committed-byte digests. Core, CLI, MCP, and GUI
-recovery now enforce a supplied mapfile: non-rescued ranges are not read,
-incomplete candidates are skipped by default, and explicit zero-filled partial
-output is never marked verified.</p>
+domain compatibility, and committed-byte digests. Native rescue also supports
+<code>--reverse</code> phase traversal, <code>--read-timeout</code> slow-read deferral, and
+<code>--max-bad-blocks</code> abort limits that leave a resumable durable checkpoint; a
+blocking OS read is timed after returning rather than cancelled mid-call. Core,
+CLI, MCP, and GUI recovery now enforce a supplied mapfile: non-rescued ranges
+are not read, incomplete candidates are skipped by default, and explicit
+zero-filled partial output is never marked verified.</p>
 <p>Damaged-device identity sampling now falls back to a stable degraded raw-device
 identity so unreadable media can be imaged; raw matching still requires size and
 OS device identity. Regular/virtual images still fail on read errors. Simple-image
@@ -2831,7 +2947,9 @@ resuming the copy. Schema-1 maps upgrade through an append-only schema marker.
 Native rescue resume validates an intact native map and committed output digests
 before continuing; imported/foreign/torn maps are rejected rather than guessed.
 GUI mapfile controls and a bounded domain-map coverage view are available;
-read-once caching and raw-device power-loss validation remain open. Default device enumeration and doctor no longer open raw devices;
+CLI ordered rescue execution avoids rereading acquired ranges within a plan.
+Raw-device power-loss validation remains open. Default device enumeration and
+doctor no longer open raw devices;
 exact-path raw probes require explicit confirmation. Other historical entries
 below describe research code and must not be read as
 normal-support claims.</p>
@@ -2982,7 +3100,10 @@ list. NSRL matching is case-insensitive on SHA-1/MD5 columns.</li>
 <li>ddrescue mapfile import and inspection are implemented via <code>relift mapfile</code>
 (<code>--summary</code>, <code>--validate</code>, <code>--json</code>). <code>relift image --rescue</code> runs the full
 copy → trim → sweep → scrape → retry rescue state machine, imports an existing
-mapfile, and exports a ddrescue-compatible mapfile.</li>
+mapfile, and exports a ddrescue-compatible mapfile. <code>--reverse</code>,
+<code>--read-timeout</code>, and <code>--max-bad-blocks</code> tune phase traversal, slow-read
+deferral, and bad-range abort limits; phase ordering remains blocking-I/O
+based and mid-call read cancellation is not available.</li>
 </ul>
 <h2 id="image-format-gaps"><a class="header" href="#image-format-gaps">Image format gaps</a></h2>
 <ul>

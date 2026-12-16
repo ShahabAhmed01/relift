@@ -219,6 +219,9 @@ filesystem reports, warnings, and recovery totals.</li>
 <li><code>candidates.jsonl</code> stores one candidate per line and is appended as results
 are produced.</li>
 <li><code>recovered.jsonl</code> records recovery results.</li>
+<li><code>session.lock</code> is an advisory writer lock held by an active scan, scan
+resume, or non-dry-run recovery. It is safe to keep and is not evidence; a
+second writer fails closed instead of mixing session history.</li>
 <li><code>case-actions.jsonl</code> optionally records notes, tags, review decisions, and a
 SHA-256-linked action history. Its lock file is only a writer-coordination aid.</li>
 <li><code>README.txt</code> describes the session.</li>
@@ -229,12 +232,17 @@ reported again. <code>session.json</code> also stores a volume-level checkpoint:
 volume's metadata and carving work is flushed and synced, the checkpoint records
 the volume index and the durable length of <code>candidates.jsonl</code>. <code>relift scan --resume</code> truncates back to that boundary, rebuilds the summary from the
 surviving records, and continues. The interrupted volume is rescanned from its
-start; there is no chunk-level checkpoint.</p>
+start; there is no chunk-level checkpoint. Scan resume and non-dry-run recovery
+take the session writer lock and reload <code>session.json</code> under it before
+truncating or appending, so concurrent writers cannot interleave history.
+Read-only reports, candidate listings, and dry-run recovery do not lock.</p>
 <p>The optional case journal is independent of candidate truth. It verifies every
 sequence/link/hash before use and uses durable append writes plus an exclusive
 writer lock. This makes history tampering visible, but it is not a signature or
 certified chain of custody; the original source and candidate extents remain the
-recovery evidence.</p>
+recovery evidence. The desktop results screen exposes the same journal through a
+review panel for initialization, notes, tags, per-candidate review decisions,
+verification, and confirmed export.</p>
 <h2 id="recovery-and-imaging-writes"><a class="header" href="#recovery-and-imaging-writes">Recovery and imaging writes</a></h2>
 <p>The recovery path opens and validates the source, compares its identity with
 the session, validates the destination, then writes only under the selected
@@ -252,13 +260,17 @@ disables this post-write check. The <code>image</code> command copies from a rea
 source to a new raw image destination and writes a SHA-256 manifest; it does not
 overwrite an existing destination. Rescue mode can restrict raw identity samples
 and all acquisition phases to a ddrescue domain map. Non-selected output remains
-zero-filled and unknown, so a partial image cannot masquerade as a full copy.</p>
+zero-filled and unknown, so a partial image cannot masquerade as a full copy.
+Native rescue exposes <code>--reverse</code>, <code>--read-timeout</code> (slow copy reads are
+deferred to sweep after the blocking read returns), and <code>--max-bad-blocks</code>
+(abort after a durable checkpoint that <code>--resume</code> can continue).</p>
 <h2 id="interfaces"><a class="header" href="#interfaces">Interfaces</a></h2>
 <p>The CLI exposes the complete current command set and machine-readable JSON.
 The GUI covers source selection, standard imaging/resume, scanning, checkpoint
-resume, result review, preview, JSON/CSV/HTML/DFXML report export, and recovery.
-Staged rescue and priority-domain imaging remain CLI-only. The GUI can stop a
-scan and keep partial results; it does not pause a running scan. See
+resume, result review, preview, JSON/CSV/HTML/DFXML report export, case journal
+review, priority-domain rescue, and recovery. Ordered phase execution
+(<code>rescue-run</code>) and staged rescue resume remain CLI-only. The GUI can stop a scan
+and keep partial results; it does not pause a running scan. See
 <a href="CLI.html"><code>CLI.md</code></a> and <a href="GUI.html"><code>GUI.md</code></a> for user-facing behavior.</p>
 <h2 id="verification-boundaries"><a class="header" href="#verification-boundaries">Verification boundaries</a></h2>
 <p>Tests prove behavior on deterministic synthetic fixtures, including byte-level

@@ -256,6 +256,17 @@ never overwritten. <strong>Export selection</strong> writes the current global/m
 selection as a recovery list, and <strong>Import list</strong> restores it after revalidating
 the session, source, and every candidate. Imported entries become explicit
 selection IDs, so the original filter rules are not presumed to be stable.</p>
+<h2 id="case-journal"><a class="header" href="#case-journal">Case journal</a></h2>
+<p><strong>Case journal</strong> on the results screen opens the session's append-only case
+journal. If none exists, the panel can initialize it only after explicit
+confirmation. Once initialized, the examiner can add notes, add or remove tags,
+record a review decision for the selected candidate, verify the hash chain, and
+export the verified journal to a new file after a save-dialog confirmation.
+Every action goes through the same backend integrity checks as <code>relift case</code>:
+session identity, event sequence, links, and hashes are revalidated, imports
+fail on a corrupt or foreign journal, and export refuses to overwrite. The
+journal is tamper-evident, not a digital signature or certified chain of
+custody; see <a href="case.html">Case journals</a>.</p>
 <h2 id="create-a-disk-image"><a class="header" href="#create-a-disk-image">Create a disk image</a></h2>
 <p><strong>Create image</strong> on the start screen opens a guided standard-imaging workflow.
 The user selects an image or exact raw-device path and a destination on separate
@@ -283,8 +294,8 @@ verification. This desktop workflow is create-new only and does not currently
 resume an existing rescue image.</p>
 <h2 id="current-exclusions"><a class="header" href="#current-exclusions">Current exclusions</a></h2>
 <ul>
-<li>No desktop staged-rescue resume or graphical rescue-map editor; use
-<code>relift image --rescue</code> and <code>relift rescue-domain</code> from the CLI.</li>
+<li>No desktop ordered rescue-plan execution, staged-rescue resume, or graphical
+rescue-map editor; use <code>relift rescue-plan</code>, <code>relift rescue-run</code>, <code>relift image --rescue</code>, and <code>relift rescue-domain</code> from the CLI.</li>
 <li>No folder-tree view.</li>
 <li>No live pause control for a running scan; checkpoint resume is available after
 cancellation, failure, or a crash.</li>

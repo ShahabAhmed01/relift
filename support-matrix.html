@@ -289,6 +289,12 @@ changes, so this table cannot drift silently.</p>
 decryption are <strong>not implemented</strong> for BitLocker, LUKS, or APFS FileVault. The
 previous experimental derivation did not validate the formats' key metadata and
 has been disabled rather than allowed to accept arbitrary credentials.</p>
+<p>Before filesystem probing on each volume, Relift checks for a BitLocker or
+LUKS signature at the volume start. A detected wrapper is reported in the
+volume's filesystem report with guidance and a warning, and metadata recovery,
+signature carving, and fragmented carving are skipped for that volume. Other
+unencrypted volumes in the same image still scan normally. Unlock attempts fail
+closed and accept no key material.</p>
 <p>Unlock or convert a <strong>separate copy</strong> with a validated external tool, then scan
 the resulting plaintext image. Relift does not crack passwords or bypass
 encryption, and it never modifies the encrypted source.</p>
@@ -311,15 +317,16 @@ encryption, and it never modifies the encrypted source.</p>
 <tr><td>Disk imaging</td><td>✓</td><td>✓</td><td>Standard imaging with reviewed create-new/resume, progress/cancel, raw consent, verification, and bad-byte status; native staged rescue resume remains CLI-only</td></tr>
 <tr><td>Lost-partition signature scan</td><td>✓</td><td>✗</td><td><code>relift partitions-scan</code>; estimated candidates for review, no table repair</td></tr>
 <tr><td>Bad-sector retries and retry passes</td><td>✓</td><td>✗</td><td><code>--retries</code> and <code>--retry-passes</code>; unreadable ranges are zero-filled</td></tr>
-<tr><td>Damaged-media rescue state machine</td><td>✓</td><td>✓</td><td>CLI <code>relift image --rescue</code> (including native <code>--resume</code>) and desktop create-new priority rescue: copy → trim → sweep → scrape → retry; mapfile import/export</td></tr>
+<tr><td>Damaged-media rescue state machine</td><td>✓</td><td>✓</td><td>CLI <code>relift image --rescue</code> (including native <code>--resume</code>) and desktop create-new priority rescue: copy → trim → sweep → scrape → retry; mapfile import/export. CLI rescue also exposes <code>--reverse</code>, <code>--read-timeout</code>, and <code>--max-bad-blocks</code></td></tr>
 <tr><td>ddrescue mapfile import</td><td>✓</td><td>✗</td><td>`relift mapfile --summary</td></tr>
 <tr><td>Native rescue resume</td><td>✓</td><td>✗</td><td><code>relift image --rescue --resume</code> validates the native source/image identity, complete map coverage, saved domain, and committed-byte digests; existing <code>+</code> ranges are never reread. Foreign or torn maps fail closed</td></tr>
 <tr><td>Priority rescue domain</td><td>✓</td><td>✓</td><td><code>relift rescue-domain SESSION --out MAP</code> exports filtered candidate extents and optional boot regions. Native CLI/desktop create-new rescue and GNU ddrescue consume it; reads are restricted to <code>+</code> runs and excluded output remains unknown</td></tr>
-<tr><td>Metadata-first rescue plan</td><td>✓</td><td>✗</td><td><code>relift rescue-plan SESSION --out-dir DIR</code> writes planning-only boot, NTFS metadata, candidate-data, and optional-remainder maps plus an overlap/accounting manifest. It performs no acquisition and is not a resume state</td></tr>
+<tr><td>Metadata-first rescue plan</td><td>✓</td><td>✗</td><td><code>relift rescue-plan SESSION --out-dir DIR</code> writes boot, NTFS metadata, candidate-data, and optional-remainder maps with an overlap/accounting manifest. <code>relift rescue-run PLAN --dest IMAGE</code> executes phases in order with cumulative read-once ranges and plan-bound <code>--resume</code>; changed plans and foreign maps fail closed</td></tr>
 <tr><td>TOML config defaults</td><td>✓</td><td>✗</td><td><code>--config</code> applies to scan, list, recover, and rescue-domain; explicit CLI values override config, including lower <code>jobs</code> and <code>recursive_depth</code></td></tr>
 <tr><td>JSON output</td><td>✓</td><td>✗</td><td><code>--json</code></td></tr>
 <tr><td>JSON/CSV/HTML reports</td><td>✓</td><td>✓</td><td><code>relift report</code> or the GUI report-format picker</td></tr>
 <tr><td>DFXML forensic report</td><td>✓</td><td>✓</td><td><code>relift report --format dfxml</code> or GUI DFXML export; byte-run provenance</td></tr>
+<tr><td>Case journal</td><td>✓</td><td>✓</td><td>Append-only SHA-256-linked notes, tags, and candidate review decisions via <code>relift case</code> or the desktop <strong>Case journal</strong> panel; tamper-evident, not a certified chain of custody</td></tr>
 <tr><td>Shell completions</td><td>✓</td><td>✗</td><td><code>relift completions</code></td></tr>
 <tr><td>Self-tests (<code>doctor</code>)</td><td>✓</td><td>✓</td><td>Permission and device checks</td></tr>
 <tr><td><code>relift info</code> (source/session inspection)</td><td>✓</td><td>✗</td><td><code>--json</code> supported</td></tr>

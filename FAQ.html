@@ -227,9 +227,13 @@ read errors, consider professional recovery. Relift's <code>image</code> command
 resume from durable checkpoints, retry unreadable sectors, re-read still-bad
 ranges with <code>--retry-passes</code>, and export a ddrescue-compatible mapfile. With
 <code>--rescue</code> it runs the full copy → trim → sweep → scrape → retry state machine,
-and <code>--rescue-mapfile</code> imports an existing ddrescue-compatible mapfile. It is
-not a forensic acquisition substitute. Image to a different physical volume
-before scanning when the device is stable enough to read.</p>
+and <code>--rescue-mapfile</code> imports an existing ddrescue-compatible mapfile.
+<code>--reverse</code>, <code>--read-timeout</code>, and <code>--max-bad-blocks</code> control phase direction,
+slow-read deferral to sweep, and bad-range abort limits (an abort checkpoints so
+<code>--rescue --resume</code> can continue). Blocking OS reads are timed after returning,
+not cancelled mid-call. It is not a forensic acquisition substitute. Image to a
+different physical volume before scanning when the device is stable enough to
+read.</p>
 <h3 id="can-i-pause-or-resume-a-scan"><a class="header" href="#can-i-pause-or-resume-a-scan">Can I pause or resume a scan?</a></h3>
 <p>Relift cannot pause a running scan. If a scan is cancelled or the process
 crashes, <code>relift scan &lt;source&gt; --session &lt;dir&gt; --resume</code> continues it after
@@ -269,9 +273,9 @@ comparing them with an original copy unless you supply that comparison
 separately.</p>
 <h3 id="what-is-a-session-directory"><a class="header" href="#what-is-a-session-directory">What is a session directory?</a></h3>
 <p>A session is a directory containing <code>session.json</code>, <code>candidates.jsonl</code>,
-<code>recovered.jsonl</code>, and a short README. It is not a SQLite database. Session
-fields are versioned; see <a href="CLI.html"><code>CLI.md</code></a> and the implementation overview in
-<a href="architecture.html"><code>architecture.md</code></a>.</p>
+<code>recovered.jsonl</code>, an advisory <code>session.lock</code>, and a short README. It is not a
+SQLite database. Session fields are versioned; see <a href="CLI.html"><code>CLI.md</code></a> and the
+implementation overview in <a href="architecture.html"><code>architecture.md</code></a>.</p>
 <h3 id="what-does-relift-doctor-check"><a class="header" href="#what-does-relift-doctor-check">What does <code>relift doctor</code> check?</a></h3>
 <p>It runs local storage, hashing, and carving self-tests, checks telemetry/network
 status, and attempts a read-only open and 512-byte read from a platform-specific

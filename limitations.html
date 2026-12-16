@@ -318,14 +318,23 @@ records a ddrescue-compatible mapfile, and can re-read still-bad ranges with
 <code>--retry-passes</code>. <code>relift image --rescue</code> runs the copy → trim → sweep →
 scrape → retry state machine and imports existing mapfiles. It is not a
 forensic acquisition substitute; hash and validate the result.</li>
+<li>Native rescue accepts <code>--reverse</code> (walk each phase from the end of the
+source), <code>--read-timeout &lt;SECONDS&gt;</code> (defer copy-phase reads that complete
+slower than the threshold to sweep; blocking OS reads are timed and deferred
+after returning, not interrupted mid-call), and <code>--max-bad-blocks &lt;N&gt;</code> (stop
+once a phase exceeds N unfinished/bad ranges). A bad-block-limit stop leaves
+the durable checkpoint intact and can be continued with <code>--rescue --resume</code>
+after raising or removing the limit.</li>
 </ul>
 <h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
 <ul>
-<li>Sessions are directories with <code>session.json</code>, <code>candidates.jsonl</code>, and
-<code>recovered.jsonl</code>; they do not use SQLite.</li>
+<li>Sessions are directories with <code>session.json</code>, <code>candidates.jsonl</code>,
+<code>recovered.jsonl</code>, and an advisory <code>session.lock</code>; they do not use SQLite.</li>
 <li>Completed sessions can be listed, recovered, and reported later. A cancelled
 or crashed scan can be continued with <code>relift scan --resume</code>; the checkpoint
-is volume-level, so the interrupted volume is rescanned from its start.</li>
+is volume-level, so the interrupted volume is rescanned from its start.
+Active writers hold <code>session.lock</code>, and scan resume or non-dry-run recovery
+fails closed if another writer is active.</li>
 <li>Recovery and scan resume require matching source kind, size, and sampled
 fingerprint. Raw-device identity must also match; scans fail early when the
 operating system cannot provide an identifier. Image paths may move if the
