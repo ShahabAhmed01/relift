@@ -438,6 +438,8 @@ fn no_unexpected_files_are_written_outside_the_destination() {
     let base = case_dir("confinement");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
+    let source_before = fs::read(&image_path).unwrap();
+    let source_hash_before = sha256_hex(&source_before);
     let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
     let session = base.join("session");
     let request = ScanRequest::new(&session);
@@ -449,8 +451,18 @@ fn no_unexpected_files_are_written_outside_the_destination() {
     let mut recovery_progress = |_p| {};
     run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
     assert!(path_exists(&dest, "deleted.txt"));
-    // The original image must still be byte-identical after recovery.
-    assert!(base.join("source.img").exists());
+    // Existence alone does not prove read-only handling: compare both a
+    // cryptographic digest and every source byte from before and after recovery.
+    let source_after = fs::read(&image_path).unwrap();
+    let source_hash_after = sha256_hex(&source_after);
+    assert_eq!(
+        source_hash_after, source_hash_before,
+        "source image hash changed during scan/recovery"
+    );
+    assert!(
+        source_after == source_before,
+        "source image bytes changed during scan/recovery (before {source_hash_before}, after {source_hash_after})"
+    );
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -510,26 +522,108 @@ fn probe_identifies_apfs() {
     let _ = fs::remove_dir_all(&base);
 }
 
-/// scan_metadata reports experimental filesystems as identified-but-not-recovered.
+/// Normal metadata recovery is limited to the reviewed parser variants.
 #[test]
-fn scan_metadata_reports_experimental_without_recovery() {
-    let fixture = xfs_image();
-    let base = case_dir("scan-xfs");
+fn metadata_support_is_limited_to_reviewed_parsers() {
+    use crate::fs::FsKind;
+
+    for kind in [
+        FsKind::Fat12,
+        FsKind::Fat16,
+        FsKind::Fat32,
+        FsKind::ExFat,
+        FsKind::Ntfs,
+        FsKind::Ext2,
+        FsKind::Ext3,
+        FsKind::Ext4,
+    ] {
+        assert!(
+            kind.metadata_supported(),
+            "{kind:?} must remain enabled for normal metadata recovery"
+        );
+    }
+    for kind in [
+        FsKind::HfsPlus,
+        FsKind::Apfs,
+        FsKind::Btrfs,
+        FsKind::Xfs,
+        FsKind::Zfs,
+        FsKind::F2fs,
+        FsKind::Refs,
+        FsKind::ReiserFs,
+        FsKind::Iso9660,
+        FsKind::Udf,
+    ] {
+        assert!(
+            !kind.metadata_supported(),
+            "{kind:?} must remain quarantined from normal metadata recovery"
+        );
+    }
+}
+
+/// The normal scan gate must suppress a parser even when its research entry
+/// point can recover candidates from the same image.
+#[test]
+fn normal_scan_quarantines_experimental_parser_with_recoverable_fixture() {
+    let fixture = hfsplus_full_image();
+    let base = case_dir("quarantine-hfsplus");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
     let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
     let vol_ref = crate::fs::VolumeRef::new(0, src.len());
-    let mut sink = crate::fs::VecSink::default();
-    let summary = crate::fs::scan_metadata(
+
+    // Positive control: unlike a signature-only probe image, this fixture is
+    // known to produce deleted candidates when the research parser is called.
+    let mut research_sink = crate::fs::VecSink::default();
+    crate::fs::hfs::scan(
         &src,
         &vol_ref,
         &crate::fs::FsScanOptions::default(),
-        &mut sink,
+        &mut research_sink,
     )
     .unwrap();
-    assert_eq!(summary.kind, Some(crate::fs::FsKind::Xfs));
-    // Experimental parsers should not emit candidates from metadata alone.
-    assert_eq!(sink.items.len(), 0);
+    assert!(
+        research_sink
+            .items
+            .iter()
+            .any(|candidate| candidate.state == EntryState::Deleted),
+        "HFS+ positive-control fixture produced no deleted candidates"
+    );
+
+    // The public normal metadata API must enforce the same gate as run_scan;
+    // only the explicitly named research parser above may emit this fixture.
+    let mut gated_sink = crate::fs::VecSink::default();
+    let gated = crate::fs::scan_metadata(
+        &src,
+        &vol_ref,
+        &crate::fs::FsScanOptions::default(),
+        &mut gated_sink,
+    )
+    .unwrap();
+    assert!(gated_sink.items.is_empty());
+    assert!(gated
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("disabled")));
+
+    let session = base.join("session");
+    let request = ScanRequest::new(&session);
+    let mut scan_progress = |_p: ScanProgress| {};
+    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+    assert_eq!(header.status, crate::session::SessionStatus::Complete);
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    assert!(
+        candidates.is_empty(),
+        "quarantined HFS+ parser emitted candidates in a normal scan: {candidates:?}"
+    );
+    assert!(
+        header
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("hfs+") && warning.contains("disabled")),
+        "normal scan did not report the HFS+ quarantine: {:?}",
+        header.warnings
+    );
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -705,7 +799,7 @@ fn exfat_reallocated_clusters_downgrade_confidence() {
 /// allocated in the block bitmap downgrades the candidate to Partial.
 #[test]
 fn ext4_reallocated_blocks_downgrade_confidence() {
-    use relift_testkit::{ext4_image, EXT4_BLOCK_BITMAP, EXT4_BLOCK_SIZE};
+    use relift_testkit::{ext4_image, EXT4_BLOCK_BITMAP, EXT4_BLOCK_SIZE, EXT4_GROUP_FIRST_BLOCK};
 
     let fixture = ext4_image();
     let deleted = fixture
@@ -765,7 +859,8 @@ fn ext4_reallocated_blocks_downgrade_confidence() {
     // longer be downgraded for reuse.
     let mut patched = fixture.image().to_vec();
     let bitmap_off = EXT4_BLOCK_BITMAP as usize * EXT4_BLOCK_SIZE as usize;
-    patched[bitmap_off + first_block as usize / 8] &= !(1u8 << (first_block % 8));
+    let group_block = first_block - EXT4_GROUP_FIRST_BLOCK;
+    patched[bitmap_off + group_block as usize / 8] &= !(1u8 << (group_block % 8));
     let items = scan(&patched);
     let cand = items
         .iter()

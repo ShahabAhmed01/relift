@@ -30,6 +30,7 @@ crates/relift-gui/src-tauri/WixTools/
 /docs/VALIDATION/corpus/
 /docs/VALIDATION/logs/
 /docs/VALIDATION/scorecards/
+/docs/VALIDATION/fragments/
 # Validation artifacts
 scripts/validation/win_validation_report.json
 scripts/validation/win_work/

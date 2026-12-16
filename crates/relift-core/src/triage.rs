@@ -1123,7 +1123,7 @@ mod tests {
             crate::candidate::EntryState::Deleted,
             crate::candidate::RecoveryMethod::FatDirectory,
             1024,
-            &crate::candidate::DataLocation::none(),
+            &crate::candidate::DataLocation::raw(0, 1024),
             &[(0, 2)],
             &[true, true], // Both clusters free
         );
@@ -1138,7 +1138,7 @@ mod tests {
             crate::candidate::EntryState::Deleted,
             crate::candidate::RecoveryMethod::FatDirectory,
             2048,
-            &crate::candidate::DataLocation::none(),
+            &crate::candidate::DataLocation::raw(0, 2048),
             &[(0, 1), (2, 1)],
             &[true, false], // One cluster reused
         );
@@ -1153,7 +1153,7 @@ mod tests {
             crate::candidate::EntryState::Deleted,
             crate::candidate::RecoveryMethod::FatDirectory,
             4096,
-            &crate::candidate::DataLocation::none(),
+            &crate::candidate::DataLocation::raw(0, 4096),
             &[(0, 1), (4, 1), (8, 1), (12, 1)],
             &[false, false, false, true], // 3 of 4 reused
         );
@@ -1168,11 +1168,12 @@ mod tests {
             crate::candidate::EntryState::Live,
             crate::candidate::RecoveryMethod::FatDirectory,
             1024,
-            &crate::candidate::DataLocation::none(),
+            &crate::candidate::DataLocation::raw(0, 1024),
             &[],
             &[],
         );
         assert_eq!(assessment.state, RecoverabilityState::Intact);
+        assert_eq!(assessment.recoverable_percent, 100);
     }
 
     #[test]
@@ -1182,11 +1183,161 @@ mod tests {
             crate::candidate::EntryState::Carved,
             crate::candidate::RecoveryMethod::Carved,
             1024,
-            &crate::candidate::DataLocation::none(),
+            &crate::candidate::DataLocation::raw(0, 1024),
             &[],
             &[],
         );
         assert_eq!(assessment.state, RecoverabilityState::Partial);
+    }
+
+    #[test]
+    fn missing_content_location_is_never_intact() {
+        for state in [
+            crate::candidate::EntryState::Deleted,
+            crate::candidate::EntryState::Live,
+            crate::candidate::EntryState::Carved,
+        ] {
+            let mut engine = TriageEngine::new();
+            let assessment = engine.assess(
+                state,
+                crate::candidate::RecoveryMethod::MetadataOnly,
+                1024,
+                &crate::candidate::DataLocation::none(),
+                &[(0, 2)],
+                &[true, true],
+            );
+            assert_eq!(assessment.state, RecoverabilityState::Unknown);
+            assert_eq!(assessment.reason, RecoverabilityReason::ContentUnlocatable);
+            assert_eq!(assessment.recoverable_percent, 0);
+            assert!(assessment.detail.contains("no content location"));
+            assert!(assessment.detail.contains("no recoverable percentage"));
+            assert!(!assessment.detail.contains("content is intact"));
+        }
+    }
+
+    #[test]
+    fn empty_location_does_not_masquerade_as_content() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Deleted,
+            crate::candidate::RecoveryMethod::FatDirectory,
+            1024,
+            &crate::candidate::DataLocation::extents(Vec::new()),
+            &[(0, 2)],
+            &[true, true],
+        );
+        assert_eq!(assessment.state, RecoverabilityState::Unknown);
+        assert_eq!(assessment.recoverable_percent, 0);
+        assert_eq!(assessment.reason, RecoverabilityReason::ContentUnlocatable);
+    }
+
+    #[test]
+    fn resident_metadata_is_direct_content_evidence() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Deleted,
+            crate::candidate::RecoveryMethod::NtfsMftResident,
+            5,
+            &crate::candidate::DataLocation::resident(b"hello".to_vec()),
+            &[],
+            &[],
+        );
+        assert_eq!(assessment.state, RecoverabilityState::Intact);
+        assert_eq!(assessment.reason, RecoverabilityReason::ResidentData);
+        assert_eq!(assessment.recoverable_percent, 100);
+
+        let partial = engine.assess(
+            crate::candidate::EntryState::Deleted,
+            crate::candidate::RecoveryMethod::NtfsMftResident,
+            10,
+            &crate::candidate::DataLocation::resident(b"hello".to_vec()),
+            &[],
+            &[],
+        );
+        assert_eq!(partial.state, RecoverabilityState::Partial);
+        assert_eq!(partial.recoverable_percent, 50);
+        assert!(partial.detail.contains("5 of 10"));
+    }
+
+    #[test]
+    fn deleted_location_without_allocation_evidence_is_not_intact() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Deleted,
+            crate::candidate::RecoveryMethod::FatDirectory,
+            1024,
+            &crate::candidate::DataLocation::raw(0, 1024),
+            &[],
+            &[],
+        );
+        assert_eq!(assessment.state, RecoverabilityState::Unknown);
+        assert_eq!(assessment.reason, RecoverabilityReason::NoEvidence);
+        assert_eq!(assessment.recoverable_percent, 0);
+        assert!(assessment.detail.contains("cannot be quantified"));
+    }
+
+    #[test]
+    fn unavailable_hardware_checks_are_not_positive_evidence() {
+        let health = SmartHealth {
+            overall_health: SmartOverallHealth::Healthy,
+            temperature_celsius: Some(30),
+            reallocated_sectors: Some(0),
+            pending_sectors: Some(0),
+            uncorrectable_sectors: Some(0),
+            power_on_hours: Some(10),
+        };
+        let mut engine = TriageEngine::new().with_trim(false).with_smart(false);
+        engine.set_smart_health(health);
+        let disabled = engine.assess(
+            crate::candidate::EntryState::Live,
+            crate::candidate::RecoveryMethod::Metadata,
+            1,
+            &crate::candidate::DataLocation::raw(0, 1),
+            &[],
+            &[],
+        );
+        assert!(!disabled.trim_detected);
+        assert!(disabled.smart_health.is_none());
+        assert!(!disabled.detail.contains("TRIM/UNMAP state"));
+        assert!(!disabled.detail.contains("S.M.A.R.T. health"));
+
+        engine.set_trim_enabled(true);
+        engine.set_smart_enabled(true);
+        let enabled = engine.assess(
+            crate::candidate::EntryState::Live,
+            crate::candidate::RecoveryMethod::Metadata,
+            1,
+            &crate::candidate::DataLocation::raw(0, 1),
+            &[],
+            &[],
+        );
+        assert!(!enabled.trim_detected);
+        assert_eq!(
+            enabled.smart_health.map(|health| health.overall_health),
+            Some(SmartOverallHealth::Healthy)
+        );
+        assert!(enabled.detail.contains("TRIM/UNMAP state is unknown"));
+        assert!(enabled.detail.contains("not implemented"));
+    }
+
+    #[test]
+    fn enabled_smart_without_data_stays_unavailable() {
+        let mut engine = TriageEngine::new();
+        let assessment = engine.assess(
+            crate::candidate::EntryState::Live,
+            crate::candidate::RecoveryMethod::Metadata,
+            1,
+            &crate::candidate::DataLocation::raw(0, 1),
+            &[],
+            &[],
+        );
+        assert!(assessment.smart_health.is_none());
+        assert!(!assessment.trim_detected);
+        assert!(assessment
+            .detail
+            .contains("S.M.A.R.T. health is unavailable"));
+        assert!(!assessment.detail.contains("device is healthy"));
+        assert!(!assessment.detail.contains("not trimmed"));
     }
 
     #[test]
@@ -1300,11 +1451,15 @@ pub struct RecoverabilityAssessment {
     pub reason: RecoverabilityReason,
     /// Detailed explanation.
     pub detail: String,
-    /// Percentage of file estimated recoverable (0-100).
+    /// Evidence-based share of declared bytes/clusters not known to be missing
+    /// or reused (0-100), not a recovery probability. Zero means "no estimate"
+    /// for [`RecoverabilityState::Unknown`].
     pub recoverable_percent: u8,
     /// List of affected cluster/block ranges (for Partial state).
     pub affected_ranges: Vec<(u64, u64)>,
-    /// Whether TRIM/UNMAP was detected for this file's range.
+    /// Whether positive TRIM/UNMAP evidence exists for this file's range.
+    /// False also means "unknown" or "not checked"; it never proves data was
+    /// not trimmed.
     pub trim_detected: bool,
     /// S.M.A.R.T. health at time of assessment.
     pub smart_health: Option<SmartHealth>,
@@ -1344,7 +1499,8 @@ pub enum SmartOverallHealth {
 /// Result of TRIM/UNMAP detection on a range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrimStatus {
-    /// Range has not been TRIM'd (data likely intact).
+    /// A device explicitly reports the range as not trimmed. This alone does
+    /// not establish that the original file bytes are intact.
     NotTrimmed,
     /// Range has been TRIM'd (data is zeroed).
     Trimmed,
@@ -1387,15 +1543,22 @@ impl TriageEngine {
     }
 
     /// Assess recoverability of a file based on its metadata and data location.
+    ///
+    /// A filesystem name or an apparently free cluster chain is not enough to
+    /// call a file intact: the candidate must also describe where its bytes can
+    /// be read. `recoverable_percent` is an evidence-based byte/cluster share,
+    /// not a probability. It is zero when no defensible share can be calculated.
     pub fn assess(
         &mut self,
         state: crate::candidate::EntryState,
         _method: crate::candidate::RecoveryMethod,
-        _size: u64,
-        _data_location: &crate::candidate::DataLocation,
+        size: u64,
+        data_location: &crate::candidate::DataLocation,
         cluster_ranges: &[(u64, u64)], // (start_cluster, count)
         allocation_status: &[bool],    // true = allocated/free, false = reused
     ) -> RecoverabilityAssessment {
+        use crate::candidate::DataLocation;
+
         let mut affected_ranges: Vec<(u64, u64)> = Vec::new();
         let mut reused_count = 0u64;
         let mut total_count = 0u64;
@@ -1410,45 +1573,167 @@ impl TriageEngine {
             }
         }
 
-        let recoverable_percent = (total_count - reused_count)
-            .saturating_mul(100)
-            .checked_div(total_count)
-            .map(|percent| percent as u8)
-            .unwrap_or(100);
-
-        let (state, reason, detail) = match state {
-            crate::candidate::EntryState::Deleted => {
-                if reused_count == 0 {
-                    (
-                        RecoverabilityState::Intact,
-                        RecoverabilityReason::ClustersFree,
-                        "All clusters are free; file content is intact.".to_string(),
-                    )
-                } else if reused_count * 2 <= total_count {
-                    (
-                        RecoverabilityState::Partial,
-                        RecoverabilityReason::ClustersReallocated,
-                        format!("{} of {} clusters reallocated.", reused_count, total_count),
-                    )
-                } else {
-                    (
-                        RecoverabilityState::Overwritten,
-                        RecoverabilityReason::ClustersReallocated,
-                        "Most clusters have been reused by other files.".to_string(),
-                    )
-                }
-            }
-            crate::candidate::EntryState::Live => (
-                RecoverabilityState::Intact,
-                RecoverabilityReason::ClustersFree,
-                "File is still allocated; content is intact.".to_string(),
-            ),
-            crate::candidate::EntryState::Carved => (
-                RecoverabilityState::Partial,
-                RecoverabilityReason::ContentUnlocatable,
-                "File found by content carving; no metadata available.".to_string(),
-            ),
+        let allocation_percent = if total_count == 0 {
+            None
+        } else {
+            Some(
+                (((total_count - reused_count) as u128 * 100) / total_count as u128).min(100) as u8,
+            )
         };
+        let located_bytes = match data_location {
+            DataLocation::Extents { extents } => extents
+                .iter()
+                .fold(0u64, |total, extent| total.saturating_add(extent.length)),
+            DataLocation::Segments { segments } => segments.iter().fold(0u64, |total, segment| {
+                total.saturating_add(segment.length())
+            }),
+            DataLocation::Resident { bytes } => bytes.len() as u64,
+            DataLocation::NtfsCompressed { units } => units
+                .iter()
+                .fold(0u64, |total, unit| total.saturating_add(unit.logical)),
+            DataLocation::Raw { length, .. } | DataLocation::Extracted { length, .. } => *length,
+            DataLocation::None => 0,
+        };
+        let has_content_location =
+            !matches!(data_location, DataLocation::None) && (size == 0 || located_bytes > 0);
+        let location_complete = size == 0 || located_bytes >= size;
+        let location_percent = if size == 0 {
+            100
+        } else {
+            ((located_bytes as u128 * 100) / size as u128).min(100) as u8
+        };
+
+        let (state, reason, mut detail, recoverable_percent) = if !has_content_location {
+            (
+                RecoverabilityState::Unknown,
+                RecoverabilityReason::ContentUnlocatable,
+                "Metadata may survive, but no content location is available. Original bytes cannot be located from this candidate; no recoverable percentage is estimated."
+                    .to_string(),
+                0,
+            )
+        } else if let DataLocation::Resident { .. } = data_location {
+            if location_complete {
+                (
+                    RecoverabilityState::Intact,
+                    RecoverabilityReason::ResidentData,
+                    "The declared file bytes are stored directly in filesystem metadata; no cluster-reuse assumption is needed."
+                        .to_string(),
+                    100,
+                )
+            } else {
+                (
+                    RecoverabilityState::Partial,
+                    RecoverabilityReason::ContentUnlocatable,
+                    format!(
+                        "Only {located_bytes} of {size} declared bytes are present in resident metadata; the remainder has no content location."
+                    ),
+                    location_percent,
+                )
+            }
+        } else {
+            match state {
+                crate::candidate::EntryState::Deleted | crate::candidate::EntryState::Live => {
+                    let is_live = matches!(state, crate::candidate::EntryState::Live);
+                    match allocation_percent {
+                        Some(percent) if reused_count == 0 && location_complete => (
+                            RecoverabilityState::Intact,
+                            RecoverabilityReason::ClustersFree,
+                            if is_live {
+                                "The live file has a complete content location and none of the supplied clusters is marked reused."
+                                    .to_string()
+                            } else {
+                                "All supplied clusters for the located content are free; no cluster reuse was detected."
+                                    .to_string()
+                            },
+                            percent.min(location_percent),
+                        ),
+                        Some(percent) if reused_count == 0 => (
+                            RecoverabilityState::Partial,
+                            RecoverabilityReason::ContentUnlocatable,
+                            format!(
+                                "Only {located_bytes} of {size} declared bytes have a content location; the remaining bytes cannot be assessed."
+                            ),
+                            percent.min(location_percent),
+                        ),
+                        Some(percent) if reused_count * 2 <= total_count => (
+                            RecoverabilityState::Partial,
+                            RecoverabilityReason::ClustersReallocated,
+                            format!(
+                                "{reused_count} of {total_count} supplied clusters are reallocated; the percentage is the share not known to be reused, capped by located byte coverage."
+                            ),
+                            percent.min(location_percent),
+                        ),
+                        Some(percent) => (
+                            RecoverabilityState::Overwritten,
+                            RecoverabilityReason::ClustersReallocated,
+                            "Most supplied clusters have been reused by other files; the remaining percentage is only the un-reused share, not assurance that original bytes survive."
+                                .to_string(),
+                            percent.min(location_percent),
+                        ),
+                        None if is_live && location_complete => (
+                            RecoverabilityState::Intact,
+                            RecoverabilityReason::ClustersFree,
+                            "The live file has a complete content location; content has not been independently read-verified."
+                                .to_string(),
+                            100,
+                        ),
+                        None if is_live => (
+                            RecoverabilityState::Partial,
+                            RecoverabilityReason::ContentUnlocatable,
+                            format!(
+                                "Only {located_bytes} of {size} declared bytes in the live file have a content location."
+                            ),
+                            location_percent,
+                        ),
+                        None if location_complete => (
+                            RecoverabilityState::Unknown,
+                            RecoverabilityReason::NoEvidence,
+                            "Content is locatable, but no allocation/reuse evidence was supplied; recoverability cannot be quantified."
+                                .to_string(),
+                            0,
+                        ),
+                        None => (
+                            RecoverabilityState::Partial,
+                            RecoverabilityReason::ContentUnlocatable,
+                            format!(
+                                "Only {located_bytes} of {size} declared bytes have a content location and no allocation/reuse evidence was supplied; the percentage describes located byte coverage only."
+                            ),
+                            location_percent,
+                        ),
+                    }
+                }
+                crate::candidate::EntryState::Carved => (
+                    RecoverabilityState::Partial,
+                    if location_complete {
+                        RecoverabilityReason::NoEvidence
+                    } else {
+                        RecoverabilityReason::ContentUnlocatable
+                    },
+                    if location_complete {
+                        "Carved content is locatable, but filesystem metadata does not establish its original allocation or completeness; the percentage describes located byte coverage, not fidelity to an original file."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Only {located_bytes} of {size} declared bytes have a carved content location; original allocation and the missing remainder are unknown."
+                        )
+                    },
+                    location_percent,
+                ),
+            }
+        };
+
+        // There is no TRIM transport in this engine. Enabling the option must
+        // never turn lack of a query into "not trimmed" or "trim detected".
+        if self.trim_enabled {
+            detail.push_str(
+                " TRIM/UNMAP state is unknown because device querying is not implemented; it was not used as evidence.",
+            );
+        }
+        if self.smart_enabled && self.smart_health.is_none() {
+            detail.push_str(
+                " S.M.A.R.T. health is unavailable; no device-health condition is inferred.",
+            );
+        }
 
         RecoverabilityAssessment {
             state,
@@ -1457,11 +1742,20 @@ impl TriageEngine {
             recoverable_percent,
             affected_ranges,
             trim_detected: false,
-            smart_health: self.smart_health.clone(),
+            smart_health: if self.smart_enabled {
+                self.smart_health.clone()
+            } else {
+                None
+            },
         }
     }
 
     /// Assess S.M.A.R.T. health for a drive.
+    ///
+    /// A [`ReadOnlySource`] exposes bytes, not a SMART command transport. This
+    /// function therefore returns an explicitly unknown readout and performs no
+    /// hardware query. Externally obtained health can be supplied with
+    /// [`Self::set_smart_health`].
     pub fn assess_smart_health(&mut self, _source: &dyn ReadOnlySource) -> Result<SmartHealth> {
         Ok(SmartHealth {
             overall_health: SmartOverallHealth::Unknown,
@@ -1473,17 +1767,20 @@ impl TriageEngine {
         })
     }
 
-    /// Set S.M.A.R.T. health (called externally after assessment).
+    /// Set externally obtained S.M.A.R.T. health. It is attached to later
+    /// assessments only while SMART monitoring is enabled.
     pub fn set_smart_health(&mut self, health: SmartHealth) {
         self.smart_health = Some(health);
     }
 
-    /// Enable or disable TRIM detection.
+    /// Enable or disable TRIM diagnostics. Relift does not currently implement
+    /// a TRIM command transport, so enabling this cannot establish TRIM state.
     pub fn set_trim_enabled(&mut self, enabled: bool) {
         self.trim_enabled = enabled;
     }
 
-    /// Enable or disable S.M.A.R.T. monitoring.
+    /// Enable or disable inclusion of externally supplied S.M.A.R.T. health.
+    /// This setting does not itself probe a device.
     pub fn set_smart_enabled(&mut self, enabled: bool) {
         self.smart_enabled = enabled;
     }

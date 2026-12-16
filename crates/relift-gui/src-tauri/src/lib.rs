@@ -11,8 +11,10 @@ use tracing::info;
 // ===== Re-export command types =====
 
 pub use commands::{
-    CandidateDto, DeviceInfoDto, FilesystemSummaryDto, ImageOptionsDto, RecoverOptionsDto,
-    RecoveryProgressDto, RecoverySummaryDto, ScanOptionsDto, ScanProgressDto, SessionSummaryDto,
+    CandidateDto, DeviceInfoDto, FilesystemSummaryDto, ImageOptionsDto, ImageResultDto,
+    RecoverOptionsDto, RecoveryProgressDto, RecoverySummaryDto, RescueDomainInfoDto,
+    RescueMapRangeDto, RescueMapSummaryDto, RescueOptionsDto, RescuePhaseDto, RescueProgressDto,
+    RescueResultDto, ScanOptionsDto, ScanProgressDto, SessionSummaryDto,
 };
 pub use state::AppState;
 
@@ -36,6 +38,10 @@ pub fn run() {
             commands::recover_cmd,
             commands::cancel_recover_cmd,
             commands::create_image_cmd,
+            commands::cancel_image_cmd,
+            commands::inspect_rescue_domain_cmd,
+            commands::rescue_domain_cmd,
+            commands::cancel_rescue_cmd,
             commands::doctor_cmd,
             commands::export_report_cmd,
             commands::export_selection_cmd,

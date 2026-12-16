@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::hash::{hash_reader, Hasher};
-use crate::safety::{self, DestinationDirectory};
+use crate::safety::{self, DestinationDirectory, DestinationFile};
 use crate::session::now_iso;
 use crate::source::{files_are_same, ReadOnlySource, SourceKind};
 use crate::VERSION;
@@ -152,6 +152,18 @@ struct ImageCheckpoint {
     schema: u32,
 }
 
+/// An external ddrescue map output anchored to its validated parent directory.
+/// An existing map is opened only for an explicitly requested resume. Its bytes
+/// are retained after checkpoint validation so publication can detect a changed
+/// or replaced directory entry instead of overwriting it.
+struct MapfileOutput {
+    destination: DestinationDirectory,
+    name: PathBuf,
+    path: PathBuf,
+    existing: Option<DestinationFile>,
+    validated_bytes: Option<Vec<u8>>,
+}
+
 /// Copy `src` to a new image file. The caller must have chosen a destination
 /// directory; this function proves it is safe relative to the source identity.
 pub fn create_image(
@@ -181,31 +193,27 @@ pub fn create_image(
             canonical_parent.join(&manifest_name).display()
         )));
     }
-    if image_exists {
+    let resume_finalized = if image_exists {
         let partial_exists = destination_root.entry_exists(&partial_name)?;
         let map_exists = destination_root.entry_exists(&map_name)?;
         if options.resume && !partial_exists && map_exists {
-            return resume_finalized_image(
-                &destination_root,
-                &image_name,
-                &map_name,
-                &manifest_name,
-                src,
-                src.len(),
-            );
+            true
+        } else {
+            return Err(Error::UnsafeDestination(format!(
+                "{} already exists; refusing to overwrite it",
+                canonical_parent.join(&image_name).display()
+            )));
         }
-        return Err(Error::UnsafeDestination(format!(
-            "{} already exists; refusing to overwrite it",
-            canonical_parent.join(&image_name).display()
-        )));
-    }
+    } else {
+        false
+    };
     let image_path = canonical_parent.join(&image_name);
     let partial = canonical_parent.join(&partial_name);
 
-    // Preflight auxiliary output before reading or writing anything. The map is
-    // created later with create-new/no-follow semantics, so `--mapfile` can
-    // never truncate the evidence or replace an existing file.
-    let mapfile_output = if let Some(map_path) = &options.mapfile {
+    // Preflight auxiliary output before reading or writing anything. A new map
+    // uses create-new/no-follow semantics. Resume may open an existing map, but
+    // only a map exactly matching a durable checkpoint can later be replaced.
+    let mut mapfile_output = if let Some(map_path) = &options.mapfile {
         let parent = map_path.parent().unwrap_or_else(|| Path::new("."));
         let map_parent = safety::validate_destination(&source_identity, parent)?;
         let ddrescue_name = PathBuf::from(map_path.file_name().ok_or_else(|| {
@@ -229,16 +237,48 @@ pub fn create_image(
                 )));
             }
         }
-        if map_root.entry_exists(&ddrescue_name)? {
-            return Err(Error::UnsafeDestination(format!(
-                "{} already exists; refusing to overwrite it",
-                full_path.display()
-            )));
-        }
-        Some((map_root, ddrescue_name, full_path))
+        let existing = if map_root.entry_exists(&ddrescue_name)? {
+            if !options.resume {
+                return Err(Error::UnsafeDestination(format!(
+                    "{} already exists; refusing to overwrite it",
+                    full_path.display()
+                )));
+            }
+            let existing = map_root.open_existing_file(&ddrescue_name)?;
+            let file = existing.file.as_ref().ok_or_else(|| {
+                Error::Other("opened ddrescue mapfile did not contain a file handle".into())
+            })?;
+            if src.is_same_file(file)? {
+                return Err(Error::UnsafeDestination(
+                    "ddrescue mapfile is the same underlying file as the read-only source; refusing to resume"
+                        .into(),
+                ));
+            }
+            Some(existing)
+        } else {
+            None
+        };
+        Some(MapfileOutput {
+            destination: map_root,
+            name: ddrescue_name,
+            path: full_path,
+            existing,
+            validated_bytes: None,
+        })
     } else {
         None
     };
+    if resume_finalized {
+        return resume_finalized_image(
+            &destination_root,
+            &image_name,
+            &map_name,
+            &manifest_name,
+            src,
+            src.len(),
+            mapfile_output,
+        );
+    }
     let started = std::time::Instant::now();
     let total = src.len();
 
@@ -288,6 +328,9 @@ pub fn create_image(
                         .into(),
                 ));
         }
+        if let Some(output) = &mapfile_output {
+            output.reject_aliases(map_file, partial_file)?;
+        }
         let mut checkpoint = load_map(map_file, &source_identity, total)?;
         let partial_len = partial_file
             .metadata()
@@ -334,6 +377,9 @@ pub fn create_image(
                         .into(),
                 ));
             }
+        }
+        if let Some(output) = &mut mapfile_output {
+            output.validate_resume(&checkpoint, total)?;
         }
         if checkpoint.schema == 1 {
             // Schema 1 did not record unreadable ranges. It is safe to
@@ -554,9 +600,9 @@ pub fn create_image(
             "{bad_bytes} bytes remained unreadable after imaging retries; see the bad-sector map"
         ));
     }
-    let mapfile_path = if let Some((map_root, map_name, full_path)) = &mapfile_output {
-        write_mapfile(map_root, map_name, &merged, total)?;
-        Some(full_path.clone())
+    let mapfile_path = if let Some(output) = &mut mapfile_output {
+        write_mapfile(output, &merged, total)?;
+        Some(output.path.clone())
     } else {
         None
     };
@@ -654,6 +700,7 @@ fn resume_finalized_image(
     manifest_name: &Path,
     source: &dyn ReadOnlySource,
     total: u64,
+    mut mapfile_output: Option<MapfileOutput>,
 ) -> Result<ImageResult> {
     let started = std::time::Instant::now();
     let mut map_output = destination_root.open_existing_file(map_name)?;
@@ -677,6 +724,9 @@ fn resume_finalized_image(
             "image checkpoint map and finalized image are the same underlying file; refusing to resume"
                 .into(),
         ));
+    }
+    if let Some(output) = &mapfile_output {
+        output.reject_aliases(map_file, image_file)?;
     }
     let source_identity = source.identity();
     let checkpoint = load_map(map_file, &source_identity, total)?;
@@ -703,13 +753,22 @@ fn resume_finalized_image(
                 .into(),
         ));
     }
+    if let Some(output) = &mut mapfile_output {
+        output.validate_resume(&checkpoint, total)?;
+    }
     drop(image_output.file.take());
 
     let image_path = image_output.path.clone();
-    let bad_bytes = checkpoint
-        .bad_ranges
+    let merged = merge_runs(checkpoint.bad_ranges.clone());
+    let bad_bytes = merged
         .iter()
         .fold(0u64, |total, run| total.saturating_add(run.length));
+    let mapfile_path = if let Some(output) = &mut mapfile_output {
+        write_mapfile(output, &merged, total)?;
+        Some(output.path.clone())
+    } else {
+        None
+    };
     let mut warnings = Vec::new();
     if bad_bytes > 0 {
         warnings.push(format!(
@@ -746,8 +805,8 @@ fn resume_finalized_image(
         elapsed_seconds: started.elapsed().as_secs_f64(),
         bad_bytes,
         recovered_bytes: 0,
-        bad_runs: checkpoint.bad_ranges.len(),
-        mapfile_path: None,
+        bad_runs: merged.len(),
+        mapfile_path,
     })
 }
 
@@ -1319,18 +1378,156 @@ fn retry_bad_runs(
     Ok(recovered)
 }
 
-/// Write a ddrescue-compatible mapfile.
-///
+impl MapfileOutput {
+    fn reject_aliases(&self, checkpoint_map: &File, image: &File) -> Result<()> {
+        let Some(existing) = &self.existing else {
+            return Ok(());
+        };
+        let file = existing.file.as_ref().ok_or_else(|| {
+            Error::Other("opened ddrescue mapfile did not contain a file handle".into())
+        })?;
+        if files_are_same(file, checkpoint_map)? || files_are_same(file, image)? {
+            return Err(Error::UnsafeDestination(format!(
+                "ddrescue mapfile {} is a hard link to an imaging output; refusing to resume",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Accept an existing external map only when its complete run coverage is
+    /// exactly the state described by the selected source's durable checkpoint.
+    /// Comments and ddrescue's status line do not affect that comparison.
+    fn validate_resume(&mut self, checkpoint: &ImageCheckpoint, total: u64) -> Result<()> {
+        let Some(existing) = &mut self.existing else {
+            return Ok(());
+        };
+        let file = existing.file.as_mut().ok_or_else(|| {
+            Error::Other("opened ddrescue mapfile did not contain a file handle".into())
+        })?;
+        let bytes = read_mapfile_bytes(file).map_err(|error| self.mismatch(error))?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| self.mismatch("mapfile is not valid UTF-8"))?;
+        let parsed = crate::mapfile::parse_mapfile(text).map_err(|error| self.mismatch(error))?;
+        crate::mapfile::validate_runs(&parsed.runs, total).map_err(|error| self.mismatch(error))?;
+        let actual = crate::mapfile::normalize_runs(parsed.runs, total);
+        let expected = checkpoint_mapfile_runs(checkpoint, total);
+        if actual != expected {
+            return Err(
+                self.mismatch("good, bad, and untried ranges differ from the internal checkpoint")
+            );
+        }
+        self.validated_bytes = Some(bytes);
+        Ok(())
+    }
+
+    fn mismatch(&self, reason: impl std::fmt::Display) -> Error {
+        Error::Session(format!(
+            "resume mapfile {} does not match this image's durable checkpoint: {reason}; \
+             it was left unchanged. Choose a different --mapfile path, or restore a map matching \
+             the current checkpoint before resuming",
+            self.path.display()
+        ))
+    }
+}
+
+/// Convert the internal checkpoint into the external map state that must have
+/// been persisted with it. The copied prefix is good except for recorded bad
+/// ranges; the remainder has not been tried.
+fn checkpoint_mapfile_runs(
+    checkpoint: &ImageCheckpoint,
+    total: u64,
+) -> Vec<crate::mapfile::MapRun> {
+    use crate::mapfile::{MapRun as ExternalRun, MapRunStatus};
+
+    let copied = checkpoint.offset.min(total);
+    let mut runs = Vec::new();
+    let mut pos = 0u64;
+    for run in merge_runs(checkpoint.bad_ranges.clone()) {
+        let start = run.start.min(copied);
+        let end = run.start.saturating_add(run.length).min(copied);
+        if start >= end {
+            continue;
+        }
+        if start > pos {
+            runs.push(ExternalRun {
+                pos,
+                size: start - pos,
+                status: MapRunStatus::Good,
+            });
+        }
+        runs.push(ExternalRun {
+            pos: start,
+            size: end - start,
+            status: MapRunStatus::Bad,
+        });
+        pos = end;
+    }
+    if pos < copied {
+        runs.push(ExternalRun {
+            pos,
+            size: copied - pos,
+            status: MapRunStatus::Good,
+        });
+    }
+    if copied < total {
+        runs.push(ExternalRun {
+            pos: copied,
+            size: total - copied,
+            status: MapRunStatus::Unknown,
+        });
+    }
+    crate::mapfile::normalize_runs(runs, total)
+}
+
+fn read_mapfile_bytes(file: &mut File) -> Result<Vec<u8>> {
+    let length = file
+        .metadata()
+        .map_err(|source| Error::Io { offset: 0, source })?
+        .len();
+    if length > crate::mapfile::MAX_MAPFILE_BYTES {
+        return Err(Error::Corrupt(format!(
+            "mapfile is {length} bytes (limit {})",
+            crate::mapfile::MAX_MAPFILE_BYTES
+        )));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(crate::mapfile::MAX_MAPFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    if bytes.len() as u64 > crate::mapfile::MAX_MAPFILE_BYTES {
+        return Err(Error::Corrupt(
+            "mapfile exceeds the byte limit while reading".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Write a ddrescue-compatible mapfile. New outputs use the anchored create-new
+/// writer. A validated resume output is published by syncing a new temporary
+/// file and atomically replacing only the directory entry that was revalidated.
+fn write_mapfile(output: &mut MapfileOutput, bad_runs: &[MapRun], total: u64) -> Result<()> {
+    if output.existing.is_some() {
+        return replace_resume_mapfile(output, bad_runs, total);
+    }
+    let mut created = output.destination.create_new_file(&output.name)?;
+    let result = write_mapfile_contents(&mut created, bad_runs, total);
+    if result.is_err() {
+        created.remove();
+    }
+    result
+}
+
 /// Each line covers a contiguous run of the image with a status character:
-/// `+` for known-good, `-` for known-bad, `?` for never-attempted.
-/// Positions and lengths are hexadecimal with a `0x` prefix.
-fn write_mapfile(
-    destination: &DestinationDirectory,
-    name: &Path,
+/// `+` for known-good and `-` for known-bad. Positions and lengths are
+/// hexadecimal with a `0x` prefix.
+fn write_mapfile_contents(
+    output: &mut DestinationFile,
     bad_runs: &[MapRun],
     total: u64,
 ) -> Result<()> {
-    let mut output = destination.create_new_file(name)?;
     let file = output
         .file
         .as_mut()
@@ -1368,6 +1565,154 @@ fn write_mapfile(
     file.sync_all()
         .map_err(|source| Error::Io { offset: 0, source })?;
     Ok(())
+}
+
+fn replace_resume_mapfile(
+    output: &mut MapfileOutput,
+    bad_runs: &[MapRun],
+    total: u64,
+) -> Result<()> {
+    let (mut temporary, temporary_name) = create_mapfile_temporary(output)?;
+    if let Err(error) = write_mapfile_contents(&mut temporary, bad_runs, total) {
+        temporary.remove();
+        return Err(error);
+    }
+    // Windows replacement requires the source handle to be closed. The
+    // DestinationFile retains its anchored parent for cleanup on failure.
+    drop(temporary.file.take());
+    let result = publish_resume_mapfile(output, &temporary_name);
+    if result.is_err() {
+        temporary.remove();
+    }
+    result
+}
+
+fn create_mapfile_temporary(output: &MapfileOutput) -> Result<(DestinationFile, PathBuf)> {
+    for attempt in 0..1000u32 {
+        let name = suffixed_name(
+            &output.name,
+            &format!(".relift-tmp.{}.{attempt}", std::process::id()),
+        );
+        match output.destination.create_new_file(&name) {
+            Ok(file) => return Ok((file, name)),
+            Err(error)
+                if matches!(
+                    &error,
+                    Error::Io { source, .. }
+                        if source.kind() == std::io::ErrorKind::AlreadyExists
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::Other(format!(
+        "could not allocate a temporary mapfile beside {}",
+        output.path.display()
+    )))
+}
+
+fn publish_resume_mapfile(output: &mut MapfileOutput, temporary_name: &Path) -> Result<()> {
+    let expected = output.validated_bytes.as_deref().ok_or_else(|| {
+        Error::Other("existing ddrescue mapfile was not checkpoint-validated".into())
+    })?;
+    let mut current = output.destination.open_existing_file(&output.name)?;
+    {
+        let validated = output
+            .existing
+            .as_ref()
+            .and_then(|existing| existing.file.as_ref())
+            .ok_or_else(|| {
+                Error::Other("validated ddrescue mapfile handle is unavailable".into())
+            })?;
+        let opened = current.file.as_ref().ok_or_else(|| {
+            Error::Other("current ddrescue mapfile did not contain a file handle".into())
+        })?;
+        if !files_are_same(validated, opened)? {
+            return Err(output.mismatch(
+                "the directory entry was replaced after validation; refusing to overwrite it",
+            ));
+        }
+    }
+    let current_file = current.file.as_mut().ok_or_else(|| {
+        Error::Other("current ddrescue mapfile did not contain a file handle".into())
+    })?;
+    let current_bytes = read_mapfile_bytes(current_file)?;
+    if current_bytes != expected {
+        return Err(output.mismatch("the file changed after validation; refusing to overwrite it"));
+    }
+    drop(current);
+    drop(output.existing.take());
+
+    let parent = output.path.parent().ok_or_else(|| {
+        Error::UnsafeDestination("ddrescue mapfile has no parent directory".into())
+    })?;
+    replace_mapfile_atomically(parent, temporary_name, &output.name)
+}
+
+/// Atomically replace the validated map entry and sync its directory. There is
+/// deliberately no remove-then-rename fallback: a failed rename leaves the old map.
+#[cfg(not(windows))]
+fn replace_mapfile_atomically(directory: &Path, temporary: &Path, target: &Path) -> Result<()> {
+    let (directory_handle, _ancestors) = safety::open_canonical_directory(directory)?;
+    directory_handle
+        .rename(temporary, &directory_handle, target)
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    sync_mapfile_directory(&directory_handle).map_err(|source| Error::Io { offset: 0, source })
+}
+
+#[cfg(target_os = "linux")]
+fn sync_mapfile_directory(directory: &cap_std::fs::Dir) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    // cap-std opens Linux directories with O_PATH. Reopening procfs refers to
+    // the same pinned directory but yields a descriptor that accepts fsync.
+    std::fs::File::open(format!("/proc/self/fd/{}", directory.as_raw_fd()))?.sync_all()
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn sync_mapfile_directory(directory: &cap_std::fs::Dir) -> std::io::Result<()> {
+    directory.try_clone()?.into_std_file().sync_all()
+}
+
+/// Keep the anchored directory and all its ancestors open while using the same
+/// write-through atomic replacement mechanism as session header publication.
+#[cfg(windows)]
+fn replace_mapfile_atomically(directory: &Path, temporary: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let (_directory_handle, _ancestors) = safety::open_canonical_directory(directory)?;
+    let from = directory.join(temporary);
+    let to = directory.join(target);
+    let from_wide = from
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let to_wide = to
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that remain alive
+    // for the duration of the call, and both paths name leaves in the pinned
+    // canonical directory. Replacement never follows a final symlink.
+    let succeeded = unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if succeeded == 0 {
+        Err(Error::Io {
+            offset: 0,
+            source: std::io::Error::last_os_error(),
+        })
+    } else {
+        Ok(())
+    }
 }
 
 /// Refuse to image a raw device onto a filesystem that might be on that same
@@ -1531,6 +1876,132 @@ mod tests {
             create_image(&source, &dir.join("copy.img"), &options, &mut progress).unwrap_err();
         assert!(matches!(error, Error::Cancelled));
         (data, options)
+    }
+
+    /// Create a cancelled image requested with an external map, then persist
+    /// the map state belonging to its durable checkpoint. This models an
+    /// interruption after the external and internal checkpoints were saved.
+    fn interrupted_image_with_mapfile(dir: &Path) -> (PathBuf, Vec<u8>, ImageOptions) {
+        fs::create_dir_all(dir).unwrap();
+        let source_path = dir.join("source.img");
+        let data: Vec<u8> = (0..10 * 1024 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        fs::write(&source_path, &data).unwrap();
+        let mapfile = dir.join("copy.map");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let options = ImageOptions {
+            checkpoint_interval_bytes: 4 * 1024 * 1024,
+            mapfile: Some(mapfile.clone()),
+            cancelled: cancelled.clone(),
+            ..ImageOptions::default()
+        };
+        let source = open_test_source(&source_path);
+        let mut progress = |done: u64, _total: u64| {
+            if done >= COPY_BLOCK as u64 {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+        };
+        let error =
+            create_image(&source, &dir.join("copy.img"), &options, &mut progress).unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+
+        let internal_path = dir.join("copy.img.relift-map.jsonl");
+        let mut internal = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(internal_path)
+            .unwrap();
+        let checkpoint = load_map(&mut internal, &source.identity(), data.len() as u64).unwrap();
+        assert!(checkpoint.offset > 0 && checkpoint.offset < data.len() as u64);
+        drop(internal);
+        let runs = checkpoint_mapfile_runs(&checkpoint, data.len() as u64);
+        let external = crate::mapfile::render_mapfile(
+            &runs,
+            data.len() as u64,
+            Some("relift image --resume-test"),
+            "checkpoint",
+        );
+        fs::write(&mapfile, external).unwrap();
+        (source_path, data, options)
+    }
+
+    #[test]
+    fn interrupted_image_resumes_with_the_same_mapfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-image-resume-external-map-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let (source_path, data, options) = interrupted_image_with_mapfile(&dir);
+        let mapfile = dir.join("copy.map");
+        let interrupted = crate::mapfile::load_mapfile(&mapfile).unwrap();
+        assert!(interrupted.unknown_bytes() > 0);
+
+        let source = open_test_source(&source_path);
+        let options = ImageOptions {
+            resume: true,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            ..options
+        };
+        let mut progress = |_done: u64, _total: u64| {};
+        let result = create_image(&source, &dir.join("copy.img"), &options, &mut progress).unwrap();
+
+        assert!(result.resumed);
+        assert!(result.verified);
+        let canonical_mapfile = mapfile.canonicalize().unwrap();
+        assert_eq!(
+            result.mapfile_path.as_deref(),
+            Some(canonical_mapfile.as_path())
+        );
+        assert_eq!(fs::read(&result.path).unwrap(), data);
+        let finished = crate::mapfile::load_mapfile(&mapfile).unwrap();
+        crate::mapfile::validate_runs(&finished.runs, data.len() as u64).unwrap();
+        assert_eq!(finished.good_bytes(), data.len() as u64);
+        assert_eq!(finished.bad_bytes(), 0);
+        assert_eq!(finished.unknown_bytes(), 0);
+        assert!(!fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".relift-tmp.")
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_resume_refuses_a_mismatched_external_mapfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "relift-image-resume-external-map-mismatch-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let (source_path, data, options) = interrupted_image_with_mapfile(&dir);
+        let mapfile = dir.join("copy.map");
+        let mismatched = format!("0x00000000 0x{:08x} -\n", data.len());
+        fs::write(&mapfile, &mismatched).unwrap();
+        let partial_before = fs::read(dir.join("copy.img.partial")).unwrap();
+
+        let source = open_test_source(&source_path);
+        let options = ImageOptions {
+            resume: true,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            ..options
+        };
+        let mut progress = |_done: u64, _total: u64| {};
+        let error =
+            create_image(&source, &dir.join("copy.img"), &options, &mut progress).unwrap_err();
+
+        assert!(matches!(error, Error::Session(_)));
+        assert!(error.to_string().contains("does not match"));
+        assert_eq!(fs::read_to_string(&mapfile).unwrap(), mismatched);
+        assert_eq!(
+            fs::read(dir.join("copy.img.partial")).unwrap(),
+            partial_before
+        );
+        assert!(!dir.join("copy.img").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1924,8 +2395,10 @@ mod tests {
         // Model a process stopping after publication of the image but before
         // creation of the manifest.
         fs::rename(dir.join(partial_name), &image_path).unwrap();
+        let mapfile = dir.join("copy.map");
         let options = ImageOptions {
             resume: true,
+            mapfile: Some(mapfile.clone()),
             ..ImageOptions::default()
         };
         let mut progress = |_done: u64, _total: u64| {};
@@ -1935,6 +2408,9 @@ mod tests {
         assert!(result.verified);
         assert_eq!(fs::read(&result.path).unwrap(), data);
         assert!(result.manifest_path.unwrap().exists());
+        assert!(result.mapfile_path.is_some());
+        let finished = crate::mapfile::load_mapfile(&mapfile).unwrap();
+        assert_eq!(finished.good_bytes(), data.len() as u64);
         assert!(!dir.join(map_name).exists());
         let _ = fs::remove_dir_all(&dir);
     }

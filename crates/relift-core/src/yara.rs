@@ -165,6 +165,18 @@ pub fn scan_bytes(
     let results = scanner
         .scan(data)
         .map_err(|e| Error::Other(format!("yara scan error: {e}")))?;
+    let mut matches = collect_matches(&results, max_matches);
+    // De-duplicate identical (rule, offset) pairs and sort by offset.
+    matches.sort_by_key(|m| m.offset);
+    matches.dedup_by(|a, b| a.rule == b.rule && a.offset == b.offset);
+    Ok(YaraScanResult {
+        scanned_bytes: data.len() as u64,
+        matches,
+    })
+}
+
+fn collect_matches(results: &yara_x::ScanResults<'_, '_>, max_matches: usize) -> Vec<YaraMatch> {
+    let length_cap = max_matches.saturating_mul(4);
     let mut matches = Vec::new();
     for rule in results.matching_rules() {
         let rule_id = rule.identifier().to_string();
@@ -173,29 +185,24 @@ pub fn scan_bytes(
             let pat_id = pattern.identifier().to_string();
             for mat in pattern.matches() {
                 let range = mat.range();
+                let length = (range.end - range.start).min(length_cap);
                 matches.push(YaraMatch {
                     rule: rule_id.clone(),
                     namespace: namespace.clone(),
                     offset: range.start as u64,
-                    length: (range.end - range.start).min(max_matches * 4),
+                    length,
                 });
                 // Tag with pattern name too so callers can tell which string hit.
                 matches.push(YaraMatch {
                     rule: format!("{rule_id}::{pat_id}"),
                     namespace: namespace.clone(),
                     offset: range.start as u64,
-                    length: (range.end - range.start).min(max_matches * 4),
+                    length,
                 });
             }
         }
     }
-    // De-duplicate identical (rule, offset) pairs and sort by offset.
-    matches.sort_by_key(|m| m.offset);
-    matches.dedup_by(|a, b| a.rule == b.rule && a.offset == b.offset);
-    Ok(YaraScanResult {
-        scanned_bytes: data.len() as u64,
-        matches,
-    })
+    matches
 }
 
 /// Compile the default embedded rule set plus any extra rule files on disk.
@@ -218,33 +225,65 @@ pub fn compile_rules(extra_files: &[&Path]) -> Result<yara_x::Rules> {
     Ok(compiler.build())
 }
 
-/// Scan an entire `ReadOnlySource` in bounded chunks. Returns matches with
-/// physical offsets into the source.
+/// Scan an entire `ReadOnlySource` in bounded, overlapping blocks. Returns
+/// matches with physical offsets into the source and at most `max_matches`
+/// reported entries globally.
+///
+/// YARA-X's block scanner maintains rule state across blocks and coalesces
+/// overlapping matches. Patterns themselves do not cross block boundaries, so
+/// each block carries 64 KiB of overlap into the next. Fixed-size patterns up
+/// to that overlap are always contained in at least one block; longer patterns
+/// and unbounded regexes can still be missed or shortened.
 pub fn scan_source(
     rules: &yara_x::Rules,
     source: &dyn ReadOnlySource,
     chunk: u64,
     max_matches: usize,
 ) -> Result<YaraScanResult> {
+    const BLOCK_OVERLAP: u64 = 64 * 1024;
+
+    if chunk == 0 {
+        return Err(Error::invalid("yara chunk size must be greater than zero"));
+    }
+    let window = chunk
+        .checked_add(BLOCK_OVERLAP)
+        .ok_or_else(|| Error::invalid("yara chunk size is too large"))?;
     let len = source.len();
-    let mut all = Vec::new();
+    let mut scanner = yara_x::blocks::Scanner::new(rules);
+    scanner.set_timeout(std::time::Duration::from_secs(30));
+    scanner.max_matches_per_pattern(max_matches);
+
     let mut offset = 0u64;
     while offset < len {
         let remaining = len - offset;
-        let take = remaining.min(chunk);
+        let take = remaining.min(window);
         let buf = source.read_vec(offset, take)?;
-        let res = scan_bytes(rules, &buf, max_matches)?;
-        for mut m in res.matches {
-            m.offset += offset;
-            all.push(m);
-        }
+        let base = usize::try_from(offset)
+            .map_err(|_| Error::Other("yara block offset exceeds addressable range".into()))?;
+        scanner
+            .scan(base, &buf)
+            .map_err(|e| Error::Other(format!("yara scan error: {e}")))?;
         if take == remaining {
             break;
         }
-        offset += take;
+        offset = offset
+            .checked_add(chunk)
+            .ok_or_else(|| Error::Other("yara source offset overflow".into()))?;
     }
-    all.sort_by_key(|m| m.offset);
-    all.dedup_by(|a, b| a.rule == b.rule && a.offset == b.offset);
+
+    let results = scanner
+        .finish()
+        .map_err(|e| Error::Other(format!("yara scan error: {e}")))?;
+    let mut all = collect_matches(&results, max_matches);
+    all.sort_by(|a, b| {
+        a.offset
+            .cmp(&b.offset)
+            .then_with(|| a.rule.cmp(&b.rule))
+            .then_with(|| a.namespace.cmp(&b.namespace))
+            .then_with(|| b.length.cmp(&a.length))
+    });
+    all.dedup_by(|a, b| a.rule == b.rule && a.namespace == b.namespace && a.offset == b.offset);
+    all.truncate(max_matches);
     Ok(YaraScanResult {
         scanned_bytes: len,
         matches: all,
@@ -259,6 +298,12 @@ pub fn to_json(result: &YaraScanResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_rules(source: &str) -> yara_x::Rules {
+        let mut compiler = yara_x::Compiler::new();
+        compiler.add_source(source).unwrap();
+        compiler.build()
+    }
 
     #[test]
     fn default_rules_compile_and_match() {
@@ -284,5 +329,45 @@ mod tests {
         let text = b"just a boring text file with nothing interesting";
         let res = scan_bytes(&rules, text, 10).unwrap();
         assert!(res.matches.is_empty());
+    }
+
+    #[test]
+    fn source_scan_finds_boundary_matches_without_overlap_duplicates() {
+        let rules = test_rules(r#"rule boundary { strings: $m = "marker" condition: $m }"#);
+        let mut data = vec![b'x'; 70_000];
+        // The first match crosses the old independent-chunk boundary. The
+        // second lies in both overlapping blocks and must only be reported once.
+        data[4093..4099].copy_from_slice(b"marker");
+        data[4100..4106].copy_from_slice(b"marker");
+        let source = crate::source::BufferSource::new(data);
+
+        let res = scan_source(&rules, &source, 4096, 32).unwrap();
+        let offsets: Vec<u64> = res
+            .matches
+            .iter()
+            .filter(|m| m.rule.ends_with("::$m"))
+            .map(|m| m.offset)
+            .collect();
+        assert_eq!(offsets, vec![4093, 4100]);
+        assert_eq!(
+            res.matches.iter().filter(|m| m.rule == "boundary").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn source_scan_enforces_global_match_cap() {
+        let rules = test_rules(r#"rule repeated { strings: $m = "marker" condition: $m }"#);
+        let mut data = vec![b'x'; 70_000];
+        for i in 1..=12usize {
+            let at = i * 4096 + 32;
+            data[at..at + 6].copy_from_slice(b"marker");
+        }
+        let source = crate::source::BufferSource::new(data);
+
+        let res = scan_source(&rules, &source, 4096, 5).unwrap();
+        assert_eq!(res.scanned_bytes, 70_000);
+        assert_eq!(res.matches.len(), 5);
+        assert!(res.matches.windows(2).all(|w| w[0].offset <= w[1].offset));
     }
 }

@@ -17,22 +17,25 @@ Relift is a Rust command-line and Tauri desktop application for scanning raw dis
 
 The current support and verification boundaries are maintained in docs/src/support-matrix.md and docs/src/VERIFICATION.md. FAT, exFAT, NTFS, and ext2/3/4 have synthetic fixture coverage, as does HFS+ catalog-slack recovery. Btrfs has synthetic tree-layout parser fixtures but no extent/chunk mapping; APFS and XFS have experimental parser-tested partial deleted-file metadata recovery. Signature carving emits only candidates accepted by registered validators. ZIP64 has a dedicated validator that requires ZIP64-specific structures, so an ordinary ZIP is left to the ZIP validator. The registry includes marker-only entries; validator coverage and maturity vary by format.
 
-Only raw images, E01/S01 (EWF1), VHD/VHDX, VMDK, QCOW/QCOW2, and VDI images
-are supported directly. Imaging can resume from durable prefix checkpoints with
+Raw images, E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2, and VDI images are accepted
+directly as experimental readers; VMDK, AFF4, DMG/UDIF, and Parallels are
+quarantined and must be converted to raw with a validated external tool.
+Ex01/L01 containers are not implemented. Imaging can resume from durable prefix
+checkpoints with
 `relift image --resume`; it retries unreadable sectors, runs bounded retry
 passes, imports/exports ddrescue-compatible mapfiles, and supports the full
 copy → trim → sweep → scrape → retry rescue state machine. Sessions use JSON and
 JSONL files; a cancelled or crashed scan can be continued with
 `relift scan --resume` (volume-level checkpoint). The GUI supports source
 selection, scan progress, checkpoint resume, result filtering, JSON/CSV/HTML/
-DFXML report export, and recovery. Imaging remains CLI-only; live pause is not
+DFXML report export, and recovery. Standard imaging/resume is available in the GUI; staged rescue remains CLI-only. Live pause is not
 implemented.
 
 ## Verification
 
-The latest recorded Rust workspace suite passes 561 tests (2026-12-09), including resumable imaging with persistent bad-sector state; see `docs/TEST_RESULTS.md` for dated runs. Formatting, Clippy, Rustdoc, and the GUI checks are recorded separately. A Windows x64 Tauri MSI/NSIS bundle was previously built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 480 format identifiers, including marker-only entries; see `docs/src/formats.md` for validator coverage details.
+The latest recorded Rust workspace suite passes 749 tests (2026-12-16), including resumable imaging, map-enforced recovery, and the case journal; see `docs/TEST_RESULTS.md` for dated runs. Formatting, Clippy, Rustdoc, 19 frontend tests, and the GUI checks are recorded separately. A Windows x64 Tauri MSI/NSIS bundle was previously built but not installed. A generated 500,000-candidate benchmark measured a 585 ms backend page query and a 542 ms global selection summary; this does not measure full GUI response time or process memory. Carving registers 480 format identifiers, including marker-only entries; see `docs/src/formats.md` for validator coverage details.
 
-Recovery accuracy evidence includes deterministic fixtures and a 12-case OS-created loopback bake-off at code revision `7dd08ca`: quick scan recovered 40/40 simple-delete targets, 43/44 fragmented targets, and 0/44 quick-format targets; deep scan recovered 40/40, 43/44, and 10/44 respectively, with duplicate and unexpected outputs. This is one small deterministic run; no physical drive or independent public recovery corpus has been validated. Open release gates are listed in `docs/GAP_REPORT.md`; see `docs/VALIDATION/README.md` for exact evidence limits.
+Recovery accuracy evidence includes deterministic fixtures, the independent fragment corpus, and a 12-case OS-created loopback bake-off at code revision `7dd08ca`: quick scan recovered 40/40 simple-delete targets, 43/44 fragmented targets, and 0/44 quick-format targets; deep scan recovered 40/40, 43/44, and 10/44 respectively, with duplicate and unexpected outputs. The nine-case fragment corpus over 10 expected files measured 6 exact, 0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs. One user-authorized physical NTFS USB SSD lab recovered 8/8 deleted metadata records, but TRIM zeroed deleted clusters within seconds. These are small deterministic runs and one device, not a general recovery rate or representative corpus. Open release gates are listed in `docs/GAP_REPORT.md`; see `docs/VALIDATION/README.md` for exact evidence limits.
 
 ## Build
 

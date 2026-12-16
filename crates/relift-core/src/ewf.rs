@@ -8,7 +8,9 @@
 //!
 //! Supported: EWF-E01 and EWF-S01 segment sets (`.E01`..`.ZZZ`, `.S01`..),
 //! multi-segment sets, zlib-compressed and stored chunks, `table`/`table2`
-//! section pairs, and per-chunk Adler-32 verification. `.Ex01` (EWF2) and
+//! section pairs, and Adler-32 integrity checks for both uncompressed chunks
+//! and compressed chunks' RFC 1950 trailers. These checksums detect corruption;
+//! they do not cryptographically authenticate the image. `.Ex01` (EWF2) and
 //! `.L01` (logical evidence) files are recognised and rejected with an
 //! actionable message rather than being scanned as if they were raw bytes.
 //!
@@ -71,6 +73,58 @@ pub(crate) fn adler32(data: &[u8]) -> u32 {
 
 fn corrupt(message: impl Into<String>) -> Error {
     Error::Corrupt(message.into())
+}
+
+/// Inflate an EWF data chunk and verify the Adler-32 trailer required by the
+/// zlib (RFC 1950) wrapper. Unlike uncompressed EWF chunks, this trailer is
+/// big-endian and covers the inflated bytes rather than the stored bytes.
+fn decode_compressed_chunk(raw: &[u8], chunk_size: usize, index: usize) -> Result<Vec<u8>> {
+    if raw.len() < 6 {
+        return Err(corrupt(format!(
+            "EWF chunk {index} is too small to hold a zlib header and Adler-32 trailer"
+        )));
+    }
+
+    let mut decoder = ZlibDecoder::new(raw);
+    let mut out = Vec::with_capacity(chunk_size.min(64 * 1024));
+    {
+        let mut bounded = (&mut decoder).take(chunk_size as u64 + 1);
+        bounded.read_to_end(&mut out).map_err(|e| {
+            corrupt(format!(
+                "EWF chunk {index} failed zlib decoding or Adler-32 checksum validation: {e}"
+            ))
+        })?;
+    }
+    if out.len() > chunk_size {
+        return Err(corrupt(format!(
+            "EWF chunk {index} inflates past the declared chunk size of {chunk_size} bytes"
+        )));
+    }
+
+    // ZlibDecoder validates the trailer as well, but compare it explicitly so
+    // the EWF integrity guarantee does not depend on backend-specific behavior.
+    // `total_in` locates the trailer even if a writer left padding after the
+    // zlib stream within the table-derived chunk range.
+    let consumed = decoder.total_in();
+    if consumed < 6 || consumed > raw.len() as u64 {
+        return Err(corrupt(format!(
+            "EWF chunk {index} does not contain a complete zlib Adler-32 trailer"
+        )));
+    }
+    let trailer = consumed as usize - 4;
+    let stored = u32::from_be_bytes([
+        raw[trailer],
+        raw[trailer + 1],
+        raw[trailer + 2],
+        raw[trailer + 3],
+    ]);
+    let actual = adler32(&out);
+    if stored != actual {
+        return Err(corrupt(format!(
+            "EWF chunk {index} zlib Adler-32 checksum mismatch: stored {stored:#010x}, computed {actual:#010x}"
+        )));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -387,18 +441,7 @@ impl EwfReader {
         }
         let raw = segment.read_vec(chunk.offset, chunk.end - chunk.offset)?;
         let data = if chunk.compressed {
-            let mut decoder = ZlibDecoder::new(&raw[..]).take(self.chunk_size as u64 + 1);
-            let mut out = Vec::with_capacity(self.chunk_size.min(64 * 1024));
-            decoder
-                .read_to_end(&mut out)
-                .map_err(|e| corrupt(format!("EWF chunk {index} failed to inflate: {e}")))?;
-            if out.len() > self.chunk_size {
-                return Err(corrupt(format!(
-                    "EWF chunk {index} inflates past the declared chunk size of {} bytes",
-                    self.chunk_size
-                )));
-            }
-            out
+            decode_compressed_chunk(&raw, self.chunk_size, index)?
         } else {
             if raw.len() < 4 {
                 return Err(corrupt(format!(
@@ -1135,6 +1178,39 @@ mod tests {
             done += n;
         }
         assert_eq!(read, media);
+    }
+
+    #[test]
+    fn rejects_compressed_chunk_with_invalid_zlib_adler32() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = vec![0xA5; CHUNK];
+        let mut segments = build_segments(&media, 8, true);
+        let encoded = compress_chunk(&media);
+        let chunk_at = segments[0]
+            .windows(encoded.len())
+            .position(|window| window == encoded.as_slice())
+            .expect("compressed chunk in segment");
+        let checksum_at = chunk_at + encoded.len() - 4;
+        let stored = u32::from_be_bytes(
+            segments[0][checksum_at..checksum_at + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(stored, adler32(&media));
+        segments[0][checksum_at..checksum_at + 4].copy_from_slice(&(stored ^ 1).to_be_bytes());
+
+        let path = write_segments(dir.path(), &segments);
+        let error = EwfReader::open(&path).unwrap_err();
+        assert!(error.to_string().contains("Adler-32"), "{error}");
+    }
+
+    #[test]
+    fn rejects_compressed_chunk_with_truncated_zlib_adler32() {
+        let media = vec![0x5A; 4096];
+        let mut encoded = compress_chunk(&media);
+        encoded.truncate(encoded.len() - 2);
+        let error = decode_compressed_chunk(&encoded, media.len(), 0).unwrap_err();
+        assert!(error.to_string().contains("Adler-32"), "{error}");
     }
 
     #[test]

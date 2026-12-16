@@ -1,0 +1,905 @@
+//! Independent fragmented-file corpus and exact-byte scoring.
+//!
+//! These byte-built cases are inspired by public carving-test methodology but
+//! are not NIST fixtures and do not claim to reproduce any vendor's results.
+//! Ground truth records original bytes, hashes, and physical extents. Partial
+//! output never receives exact-recovery credit.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use relift_core::candidate::Candidate;
+use relift_core::carve::{scan_volume, CarveOptions};
+use relift_core::content::read_candidate_range;
+use relift_core::fragmented_carve::FragmentedCarver;
+use relift_core::fs::{VecSink, VolumeRef};
+use relift_core::hash::hash_bytes;
+use relift_core::source::{BufferSource, ReadOnlySource};
+use serde::{Deserialize, Serialize};
+
+use crate::report::write_atomic;
+
+const CORPUS_SCHEMA: u32 = 1;
+const MAX_CANDIDATE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FragmentLayout {
+    Contiguous,
+    NonAligned,
+    SequentialFragments,
+    BraidedFragments,
+    MissingFragment,
+    DuplicateDecoy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpectedExtent {
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExpectedFile {
+    pub name: String,
+    pub format: String,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub extents: Vec<ExpectedExtent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FragmentCase {
+    pub id: String,
+    pub format: String,
+    pub layout: FragmentLayout,
+    pub image: Vec<u8>,
+    pub expected: Vec<ExpectedFile>,
+    pub free_ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpectedFileManifest {
+    pub name: String,
+    pub format: String,
+    pub size: u64,
+    pub sha256: String,
+    pub extents: Vec<ExpectedExtent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FragmentCaseManifest {
+    pub id: String,
+    pub format: String,
+    pub layout: FragmentLayout,
+    pub image_file: String,
+    pub image_sha256: String,
+    pub image_size: u64,
+    pub expected: Vec<ExpectedFileManifest>,
+    pub free_ranges: Vec<ExpectedExtent>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FragmentScore {
+    pub expected_files: usize,
+    pub candidates: usize,
+    pub exact_matches: usize,
+    pub partial_matches: usize,
+    pub unusable_matches: usize,
+    pub missed_files: usize,
+    pub duplicate_matches: usize,
+    pub unexpected_outputs: usize,
+}
+
+impl FragmentScore {
+    fn add(&mut self, other: &Self) {
+        self.expected_files += other.expected_files;
+        self.candidates += other.candidates;
+        self.exact_matches += other.exact_matches;
+        self.partial_matches += other.partial_matches;
+        self.unusable_matches += other.unusable_matches;
+        self.missed_files += other.missed_files;
+        self.duplicate_matches += other.duplicate_matches;
+        self.unexpected_outputs += other.unexpected_outputs;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FragmentOutput {
+    pub sha256: String,
+    pub size: u64,
+    pub locatable: bool,
+    /// Source-backed byte runs that produced this output. Zero/sparse logical
+    /// segments carry no physical location and are omitted.
+    pub source_segments: Vec<ExpectedExtent>,
+    /// `exact`, `partial`, `duplicate`, `unexpected`, or `unusable`.
+    pub classification: String,
+    /// Original file credited by an exact, partial, or duplicate match.
+    pub expected_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FragmentCaseReport {
+    pub id: String,
+    pub format: String,
+    pub layout: FragmentLayout,
+    pub image_sha256: String,
+    pub score: FragmentScore,
+    pub outputs: Vec<FragmentOutput>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FragmentBenchmarkReport {
+    pub schema: u32,
+    pub generated_at: String,
+    pub relift_version: String,
+    pub methodology: String,
+    pub cases: Vec<FragmentCaseReport>,
+    pub totals: FragmentScore,
+    pub notes: Vec<String>,
+}
+
+impl ExpectedFile {
+    fn new(name: &str, format: &str, bytes: Vec<u8>, extents: Vec<ExpectedExtent>) -> Self {
+        let sha256 = hash_bytes(&bytes);
+        Self {
+            name: name.to_string(),
+            format: format.to_string(),
+            bytes,
+            sha256,
+            extents,
+        }
+    }
+
+    fn manifest(&self) -> ExpectedFileManifest {
+        ExpectedFileManifest {
+            name: self.name.clone(),
+            format: self.format.clone(),
+            size: self.bytes.len() as u64,
+            sha256: self.sha256.clone(),
+            extents: self.extents.clone(),
+        }
+    }
+}
+
+impl FragmentCase {
+    pub fn manifest(&self) -> FragmentCaseManifest {
+        FragmentCaseManifest {
+            id: self.id.clone(),
+            format: self.format.clone(),
+            layout: self.layout,
+            image_file: format!("{}.img", self.id),
+            image_sha256: hash_bytes(&self.image),
+            image_size: self.image.len() as u64,
+            expected: self.expected.iter().map(ExpectedFile::manifest).collect(),
+            free_ranges: self
+                .free_ranges
+                .iter()
+                .map(|&(offset, end)| ExpectedExtent {
+                    offset,
+                    length: end - offset,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    let mut checked = kind.to_vec();
+    checked.extend_from_slice(payload);
+    out.extend_from_slice(&crc32(&checked).to_be_bytes());
+    out
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in bytes {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for byte in bytes {
+        a = (a + *byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+/// A non-interlaced 32x32 RGBA image with a real zlib stream, Adler checksum,
+/// and chunk CRCs. The result is comfortably larger than the default 512-byte
+/// carving floor so it exercises the same path as an ordinary user file.
+pub fn png_pixel() -> Vec<u8> {
+    const WIDTH: u32 = 32;
+    const HEIGHT: u32 = 32;
+    let mut raw = Vec::with_capacity(((WIDTH * 4 + 1) * HEIGHT) as usize);
+    for y in 0..HEIGHT {
+        raw.push(0); // filter: None
+        for x in 0..WIDTH {
+            raw.extend_from_slice(&[(x * 8) as u8, (y * 8) as u8, 0x80, 0xFF]);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01, 0x01]; // zlib header, final stored block
+    zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&WIDTH.to_be_bytes());
+    ihdr.extend_from_slice(&HEIGHT.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // depth, RGBA, deflate, adaptive, non-interlaced
+    png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&png_chunk(b"IDAT", &zlib));
+    png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    png
+}
+
+fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xFF, marker];
+    out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn rst_jpeg(parts: &[&[u8]]) -> Vec<u8> {
+    let mut data = vec![0xFF, 0xD8];
+    // A comment segment keeps the compact structural fixture above the default
+    // 512-byte carving floor without changing its restart-marker sequence.
+    data.extend_from_slice(&jpeg_segment(0xFE, &[0x52; 600]));
+    data.extend_from_slice(&jpeg_segment(0xDD, &1u16.to_be_bytes()));
+    let sof = {
+        let mut value = vec![8u8];
+        value.extend_from_slice(&16u16.to_be_bytes());
+        value.extend_from_slice(&16u16.to_be_bytes());
+        value.push(1);
+        value.extend_from_slice(&[1, 0x11, 0]);
+        value
+    };
+    data.extend_from_slice(&jpeg_segment(0xC0, &sof));
+    data.extend_from_slice(&jpeg_segment(0xC4, &[0u8; 25]));
+    data.extend_from_slice(&jpeg_segment(0xDA, &[1, 1, 0, 0, 63, 0]));
+    for (index, part) in parts.iter().enumerate() {
+        data.push(0xFF);
+        data.push(0xD0 + (index % 8) as u8);
+        data.extend_from_slice(part);
+    }
+    data.extend_from_slice(&[0xFF, 0xD9]);
+    data
+}
+
+fn rst_positions(jpeg: &[u8]) -> Vec<usize> {
+    jpeg.windows(2)
+        .enumerate()
+        .filter_map(|(index, pair)| {
+            (pair[0] == 0xFF && (0xD0..=0xD7).contains(&pair[1])).then_some(index)
+        })
+        .collect()
+}
+
+fn extent(offset: usize, length: usize) -> ExpectedExtent {
+    ExpectedExtent {
+        offset: offset as u64,
+        length: length as u64,
+    }
+}
+
+fn contiguous_case(id: &str, format: &str, layout: FragmentLayout, bytes: Vec<u8>) -> FragmentCase {
+    let offset = if layout == FragmentLayout::NonAligned {
+        4099
+    } else {
+        4096
+    };
+    let mut image = vec![0xA5; offset];
+    image.extend_from_slice(&bytes);
+    image.resize(image.len() + 137, 0x5A);
+    let expected = ExpectedFile::new(
+        &format!("original.{format}"),
+        format,
+        bytes.clone(),
+        vec![extent(offset, bytes.len())],
+    );
+    FragmentCase {
+        id: id.to_string(),
+        format: format.to_string(),
+        layout,
+        image,
+        expected: vec![expected],
+        free_ranges: vec![(offset as u64, (offset + bytes.len()) as u64)],
+    }
+}
+
+fn fragmented_image(
+    original: &[u8],
+    split_after: usize,
+    gap: usize,
+) -> (Vec<u8>, Vec<(u64, u64)>, Vec<ExpectedExtent>) {
+    let first_len = split_after.min(original.len());
+    let second_len = original.len() - first_len;
+    let first_offset = 4096usize;
+    let second_offset = first_offset + first_len + gap;
+    let mut image = vec![0xCC; first_offset];
+    image.extend_from_slice(&original[..first_len]);
+    image.resize(second_offset, 0x33);
+    image.extend_from_slice(&original[first_len..]);
+    let ranges = vec![
+        (first_offset as u64, (first_offset + first_len) as u64),
+        (second_offset as u64, (second_offset + second_len) as u64),
+    ];
+    let extents = vec![
+        extent(first_offset, first_len),
+        extent(second_offset, second_len),
+    ];
+    (image, ranges, extents)
+}
+
+fn sequential_jpeg_case() -> FragmentCase {
+    let parts = [
+        vec![0x10; 40],
+        vec![0x20; 40],
+        vec![0x30; 40],
+        vec![0x40; 40],
+    ];
+    let refs: Vec<&[u8]> = parts.iter().map(|part| part.as_slice()).collect();
+    let original = rst_jpeg(&refs);
+    let positions = rst_positions(&original);
+    let (image, ranges, extents) = fragmented_image(&original, positions[1] + 2, 1024);
+    let expected = ExpectedFile::new("original.jpg", "jpg", original, extents);
+    FragmentCase {
+        id: "jpeg-sequential-two-fragments".into(),
+        format: "jpg".into(),
+        layout: FragmentLayout::SequentialFragments,
+        image,
+        expected: vec![expected],
+        free_ranges: ranges,
+    }
+}
+
+fn braided_jpeg_case() -> FragmentCase {
+    let a = rst_jpeg(&[&[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32]]);
+    let b = rst_jpeg(&[&[0x55; 32], &[0x66; 32], &[0x77; 32], &[0x88; 32]]);
+    let a_split = rst_positions(&a)[1] + 2;
+    let b_split = rst_positions(&b)[1] + 2;
+    let pieces = [
+        (&a[..a_split], 0x11),
+        (&b[..b_split], 0x22),
+        (&a[a_split..], 0x33),
+        (&b[b_split..], 0x44),
+    ];
+    let mut image = Vec::new();
+    let mut ranges = Vec::new();
+    let mut a_extents = Vec::new();
+    let mut b_extents = Vec::new();
+    let mut cursor = 4096usize;
+    for (index, (piece, fill)) in pieces.into_iter().enumerate() {
+        image.resize(cursor, fill);
+        let start = image.len();
+        image.extend_from_slice(piece);
+        let end = start + piece.len();
+        ranges.push((start as u64, end as u64));
+        if index % 2 == 0 {
+            a_extents.push(extent(start, piece.len()));
+        } else {
+            b_extents.push(extent(start, piece.len()));
+        }
+        cursor = end + 373;
+    }
+    FragmentCase {
+        id: "jpeg-braided-two-files".into(),
+        format: "jpg".into(),
+        layout: FragmentLayout::BraidedFragments,
+        image,
+        expected: vec![
+            ExpectedFile::new("a.jpg", "jpg", a, a_extents),
+            ExpectedFile::new("b.jpg", "jpg", b, b_extents),
+        ],
+        free_ranges: ranges,
+    }
+}
+
+fn missing_jpeg_case() -> FragmentCase {
+    let original = rst_jpeg(&[
+        &[0x10; 32],
+        &[0x20; 32],
+        &[0x30; 32],
+        &[0x40; 32],
+        &[0x50; 32],
+    ]);
+    let positions = rst_positions(&original);
+    let first = &original[..positions[1] + 2];
+    // Skip the complete RST2 fragment. The next range starts at RST3, so a
+    // correct implementation cannot claim a complete sequence or exact bytes.
+    let last = &original[positions[2]..];
+    let mut image = vec![0xEE; 4096];
+    image.extend_from_slice(first);
+    image.resize(8192, 0x44);
+    image.extend_from_slice(last);
+    let ranges = vec![
+        (4096, 4096 + first.len() as u64),
+        (8192, 8192 + last.len() as u64),
+    ];
+    let first_len = first.len();
+    let last_len = last.len();
+    let expected = ExpectedFile::new(
+        "missing-fragment.jpg",
+        "jpg",
+        original,
+        vec![extent(4096, first_len), extent(8192, last_len)],
+    );
+    FragmentCase {
+        id: "jpeg-missing-restart-fragment".into(),
+        format: "jpg".into(),
+        layout: FragmentLayout::MissingFragment,
+        image,
+        expected: vec![expected],
+        free_ranges: ranges,
+    }
+}
+
+fn duplicate_decoy_case() -> FragmentCase {
+    let original = rst_jpeg(&[&[0x10; 32], &[0x20; 32], &[0x30; 32]]);
+    let first_offset = 4096usize;
+    let second_offset = first_offset + original.len() + 509;
+    let mut image = vec![0xAA; first_offset];
+    image.extend_from_slice(&original);
+    image.resize(second_offset, 0xBB);
+    image.extend_from_slice(&original);
+    let expected = ExpectedFile::new(
+        "duplicate-source.jpg",
+        "jpg",
+        original.clone(),
+        vec![extent(first_offset, original.len())],
+    );
+    FragmentCase {
+        id: "jpeg-duplicate-content-decoy".into(),
+        format: "jpg".into(),
+        layout: FragmentLayout::DuplicateDecoy,
+        image,
+        expected: vec![expected],
+        free_ranges: vec![
+            (first_offset as u64, (first_offset + original.len()) as u64),
+            (
+                second_offset as u64,
+                (second_offset + original.len()) as u64,
+            ),
+        ],
+    }
+}
+
+pub fn build_corpus() -> Vec<FragmentCase> {
+    vec![
+        contiguous_case(
+            "png-contiguous",
+            "png",
+            FragmentLayout::Contiguous,
+            png_pixel(),
+        ),
+        contiguous_case(
+            "png-non-aligned",
+            "png",
+            FragmentLayout::NonAligned,
+            png_pixel(),
+        ),
+        {
+            let original = png_pixel();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "png-sequential-two-fragments".into(),
+                format: "png".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.png", "png", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        contiguous_case(
+            "jpeg-contiguous",
+            "jpg",
+            FragmentLayout::Contiguous,
+            rst_jpeg(&[&[0x10; 40], &[0x20; 40], &[0x30; 40]]),
+        ),
+        contiguous_case(
+            "jpeg-non-aligned",
+            "jpg",
+            FragmentLayout::NonAligned,
+            rst_jpeg(&[&[0x10; 40], &[0x20; 40], &[0x30; 40]]),
+        ),
+        sequential_jpeg_case(),
+        braided_jpeg_case(),
+        missing_jpeg_case(),
+        duplicate_decoy_case(),
+    ]
+}
+
+#[derive(Debug)]
+struct ScoredOutput {
+    bytes: Vec<u8>,
+    sha256: String,
+    locatable: bool,
+    source_segments: Vec<ExpectedExtent>,
+}
+
+fn source_segments(candidate: &Candidate) -> Vec<ExpectedExtent> {
+    let mut segments = Vec::new();
+    let mut push = |offset: u64, length: u64| {
+        if length > 0 {
+            segments.push(ExpectedExtent { offset, length });
+        }
+    };
+    match &candidate.data {
+        relift_core::candidate::DataLocation::Extents { extents } => {
+            for extent in extents {
+                push(extent.offset, extent.length);
+            }
+        }
+        relift_core::candidate::DataLocation::Segments { segments: data } => {
+            for segment in data {
+                if let relift_core::candidate::Segment::Data { offset, length } = segment {
+                    push(*offset, *length);
+                }
+            }
+        }
+        relift_core::candidate::DataLocation::NtfsCompressed { units } => {
+            for unit in units {
+                for segment in &unit.segments {
+                    if let relift_core::candidate::Segment::Data { offset, length } = segment {
+                        push(*offset, *length);
+                    }
+                }
+            }
+        }
+        relift_core::candidate::DataLocation::Raw { offset, length } => {
+            push(*offset, *length);
+        }
+        relift_core::candidate::DataLocation::Resident { .. }
+        | relift_core::candidate::DataLocation::Extracted { .. }
+        | relift_core::candidate::DataLocation::None => {}
+    }
+    segments
+}
+
+fn output_for(candidate: &Candidate, source: &dyn ReadOnlySource) -> Result<ScoredOutput> {
+    if candidate.size > MAX_CANDIDATE_BYTES {
+        bail!("candidate exceeds the benchmark comparison cap");
+    }
+    let bytes = read_candidate_range(source, Path::new(""), candidate, 0, candidate.size)
+        .with_context(|| format!("read candidate {}", candidate.display_path()))?;
+    Ok(ScoredOutput {
+        sha256: hash_bytes(&bytes),
+        bytes,
+        locatable: !candidate.data.is_none(),
+        source_segments: source_segments(candidate),
+    })
+}
+
+pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseReport> {
+    let source = BufferSource::new(case.image.clone());
+    let volume = VolumeRef::new(0, source.len());
+    let options = CarveOptions {
+        formats: Some(vec![case.format.clone()]),
+        jobs,
+        ..Default::default()
+    };
+    let mut sink = VecSink::default();
+    scan_volume(&source, &volume, &options, &mut sink, &mut |_, _| {})?;
+    let mut candidates = sink.items;
+
+    if case.format == "jpg" {
+        let carver = FragmentedCarver::new();
+        let results =
+            carver.carve_fragmented_jpegs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?;
+        let mut next_id = candidates
+            .iter()
+            .map(|candidate| candidate.id)
+            .max()
+            .unwrap_or(0);
+        candidates.extend(carver.to_candidates(&results, &volume, &mut next_id));
+    }
+
+    let mut outputs = Vec::new();
+    for candidate in &candidates {
+        outputs.push(output_for(candidate, &source)?);
+    }
+    let expected_hashes: HashSet<&str> = case
+        .expected
+        .iter()
+        .map(|expected| expected.sha256.as_str())
+        .collect();
+    let expected_names: std::collections::HashMap<&str, &str> = case
+        .expected
+        .iter()
+        .map(|expected| (expected.sha256.as_str(), expected.name.as_str()))
+        .collect();
+    let mut used = vec![false; outputs.len()];
+    let mut classification = vec!["unexpected".to_string(); outputs.len()];
+    let mut expected_for: Vec<Option<String>> = vec![None; outputs.len()];
+    let mut score = FragmentScore {
+        expected_files: case.expected.len(),
+        candidates: outputs.len(),
+        ..Default::default()
+    };
+    let mut notes = Vec::new();
+
+    for expected in &case.expected {
+        let exact = outputs
+            .iter()
+            .enumerate()
+            .position(|(index, output)| !used[index] && output.sha256 == expected.sha256);
+        if let Some(index) = exact {
+            used[index] = true;
+            classification[index] = "exact".into();
+            expected_for[index] = Some(expected.name.clone());
+            score.exact_matches += 1;
+            continue;
+        }
+        let partial = outputs.iter().enumerate().position(|(index, output)| {
+            !used[index]
+                && output.locatable
+                && !output.bytes.is_empty()
+                && output.bytes.len() < expected.bytes.len()
+                && expected.bytes.starts_with(&output.bytes)
+        });
+        if let Some(index) = partial {
+            used[index] = true;
+            classification[index] = "partial".into();
+            expected_for[index] = Some(expected.name.clone());
+            score.partial_matches += 1;
+        } else {
+            score.missed_files += 1;
+        }
+    }
+
+    for (index, output) in outputs.iter().enumerate() {
+        if used[index] {
+            continue;
+        }
+        if !output.locatable || output.bytes.iter().all(|byte| *byte == 0) {
+            classification[index] = "unusable".into();
+            score.unusable_matches += 1;
+        } else if expected_hashes.contains(output.sha256.as_str()) {
+            classification[index] = "duplicate".into();
+            expected_for[index] = expected_names
+                .get(output.sha256.as_str())
+                .map(|name| (*name).to_string());
+            score.duplicate_matches += 1;
+        } else {
+            score.unexpected_outputs += 1;
+        }
+    }
+    if score.partial_matches > 0 {
+        notes.push("Partial output is reported but receives no exact-recovery credit".into());
+    }
+    if score.unexpected_outputs > 0 {
+        notes.push(
+            "Unexpected outputs are retained with hashes and source runs for precision review"
+                .into(),
+        );
+    }
+    let outputs = outputs
+        .into_iter()
+        .enumerate()
+        .map(|(index, output)| FragmentOutput {
+            sha256: output.sha256,
+            size: output.bytes.len() as u64,
+            locatable: output.locatable,
+            source_segments: output.source_segments,
+            classification: classification[index].clone(),
+            expected_file: expected_for[index].clone(),
+        })
+        .collect();
+    Ok(FragmentCaseReport {
+        id: case.id.clone(),
+        format: case.format.clone(),
+        layout: case.layout,
+        image_sha256: hash_bytes(&case.image),
+        score,
+        outputs,
+        notes,
+    })
+}
+
+pub fn run_corpus(jobs: usize) -> Result<FragmentBenchmarkReport> {
+    let mut cases = Vec::new();
+    let mut totals = FragmentScore::default();
+    for case in build_corpus() {
+        let report = evaluate_case(&case, jobs)?;
+        totals.add(&report.score);
+        cases.push(report);
+    }
+    Ok(FragmentBenchmarkReport {
+        schema: CORPUS_SCHEMA,
+        generated_at: jiff::Timestamp::now().to_string(),
+        relift_version: relift_core::VERSION.to_string(),
+        methodology: "Byte-built independent cases; exact SHA-256 match, strict-prefix partials, separate duplicate/unexpected/unusable accounting, and per-output hashes plus source runs for review".into(),
+        cases,
+        totals,
+        notes: vec![
+            "These are not NIST fixtures and are not a representative recovery-rate study".into(),
+            "Braided and missing-fragment cases must never be scored from names alone".into(),
+        ],
+    })
+}
+
+pub fn run_and_write(output: &Path, jobs: usize) -> Result<FragmentBenchmarkReport> {
+    if output.exists() {
+        let mut entries = fs::read_dir(output)?.collect::<std::io::Result<Vec<_>>>()?;
+        if !entries.is_empty() {
+            bail!(
+                "fragment benchmark output {} is not empty",
+                output.display()
+            );
+        }
+        entries.clear();
+    } else {
+        fs::create_dir_all(output)?;
+    }
+    let originals = output.join("originals");
+    fs::create_dir(&originals)?;
+    let mut manifests = Vec::new();
+    for case in build_corpus() {
+        fs::write(output.join(format!("{}.img", case.id)), &case.image)?;
+        for (index, expected) in case.expected.iter().enumerate() {
+            let path = originals.join(format!("{}-{index}.{}", case.id, expected.format));
+            fs::write(path, &expected.bytes)?;
+        }
+        manifests.push(case.manifest());
+    }
+    write_atomic(
+        &output.join("corpus.json"),
+        &serde_json::to_vec_pretty(&manifests)?,
+    )?;
+    let report = run_corpus(jobs)?;
+    write_atomic(
+        &output.join("fragment-report.json"),
+        &serde_json::to_vec_pretty(&report)?,
+    )?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_builder_has_real_checksums_and_contiguous_cases_are_exact() {
+        for layout in [FragmentLayout::Contiguous, FragmentLayout::NonAligned] {
+            let case = contiguous_case("png-test", "png", layout, png_pixel());
+            let report = evaluate_case(&case, 1).unwrap();
+            assert_eq!(report.score.exact_matches, 1, "{layout:?}: {report:?}");
+            assert_eq!(report.score.missed_files, 0);
+        }
+    }
+
+    #[test]
+    fn restart_sequenced_two_fragment_case_is_byte_exact() {
+        let case = sequential_jpeg_case();
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(report.score.exact_matches, 1, "jobs={jobs}: {report:?}");
+            assert_eq!(report.score.missed_files, 0);
+        }
+    }
+
+    #[test]
+    fn missing_fragment_never_counts_as_exact_recovery() {
+        let report = evaluate_case(&missing_jpeg_case(), 1).unwrap();
+        assert_eq!(report.score.exact_matches, 0);
+        assert_eq!(report.score.missed_files, 1);
+        assert!(
+            report
+                .outputs
+                .iter()
+                .all(|output| output.classification != "exact"),
+            "{report:?}"
+        );
+        assert!(report
+            .outputs
+            .iter()
+            .all(|output| !output.sha256.is_empty()));
+    }
+
+    #[test]
+    fn braided_ground_truth_is_actually_interleaved() {
+        let case = braided_jpeg_case();
+        assert_eq!(case.expected.len(), 2);
+        assert!(case.expected.iter().all(|file| file.extents.len() > 1));
+        assert_eq!(case.free_ranges.len(), 4);
+        let first_expected = case.expected[0].extents[0].offset;
+        let second_expected = case.expected[1].extents[0].offset;
+        assert!(second_expected > first_expected);
+        assert!(case.expected[0].extents[1].offset > second_expected);
+        let report = evaluate_case(&case, 1).unwrap();
+        assert_eq!(report.score.expected_files, 2);
+        assert_eq!(report.score.exact_matches, 0, "{report:?}");
+        assert_eq!(report.score.missed_files, 2, "{report:?}");
+        assert!(
+            report
+                .outputs
+                .iter()
+                .all(|output| output.classification != "exact"),
+            "{report:?}"
+        );
+        assert!(report.outputs.iter().all(|output| {
+            output.classification != "unexpected"
+                || (!output.sha256.is_empty() && !output.source_segments.is_empty())
+        }));
+    }
+
+    #[test]
+    fn duplicate_content_is_not_mislabeled_as_an_unexpected_output() {
+        let report = evaluate_case(&duplicate_decoy_case(), 1).unwrap();
+        assert_eq!(report.score.exact_matches, 1);
+        assert!(report.score.duplicate_matches >= 1);
+        assert_eq!(report.score.unexpected_outputs, 0);
+        assert_eq!(report.outputs.len(), 2);
+        assert!(report
+            .outputs
+            .iter()
+            .any(|output| output.classification == "exact"));
+        assert!(report.outputs.iter().any(|output| {
+            output.classification == "duplicate"
+                && output.expected_file.as_deref() == Some("duplicate-source.jpg")
+        }));
+    }
+
+    #[test]
+    fn png_fragmentation_is_reported_not_silently_called_exact() {
+        let original = png_pixel();
+        let (image, ranges, extents) = fragmented_image(&original, original.len() / 2, 509);
+        let case = FragmentCase {
+            id: "png-fragment-test".into(),
+            format: "png".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.png", "png", original, extents)],
+            free_ranges: ranges,
+        };
+        let report = evaluate_case(&case, 1).unwrap();
+        assert_eq!(report.score.exact_matches, 0);
+        assert_eq!(report.score.missed_files, 1);
+    }
+
+    #[test]
+    fn corpus_manifest_preserves_image_and_extent_ground_truth() {
+        let case = sequential_jpeg_case();
+        let manifest = case.manifest();
+        assert_eq!(manifest.image_sha256, hash_bytes(&case.image));
+        assert_eq!(manifest.expected[0].extents.len(), 2);
+        assert_eq!(manifest.free_ranges.len(), 2);
+        assert_eq!(manifest.expected[0].sha256, case.expected[0].sha256);
+    }
+
+    #[test]
+    fn complete_report_writes_only_into_a_new_directory() {
+        let directory = std::env::temp_dir()
+            .join(format!(
+                "relift-fragment-report-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ))
+            .join("nested")
+            .join("output");
+        let _ = fs::remove_dir_all(directory.parent().unwrap().parent().unwrap());
+        let report = run_and_write(&directory, 1).unwrap();
+        assert_eq!(report.cases.len(), build_corpus().len());
+        assert!(directory.join("corpus.json").exists());
+        assert!(directory.join("fragment-report.json").exists());
+        assert!(run_and_write(&directory, 1).is_err());
+        let _ = fs::remove_dir_all(directory.parent().unwrap().parent().unwrap());
+    }
+}

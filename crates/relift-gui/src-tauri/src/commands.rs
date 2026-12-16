@@ -6,11 +6,13 @@ use relift_core::{
     fs::VolumeRef,
     fscheck::check_volume,
     imaging::{create_image, ImageOptions},
+    mapfile::{load_mapfile, MapRunStatus, Mapfile},
     recover::{run_recovery, RecoverOptions},
+    rescue::{rescue_acquire_with_domain, RescueOptions, RescueResult},
     safety::validate_destination,
     scan::{run_scan, ScanProgress, ScanRequest},
     session::load_header,
-    source::{looks_like_device, open_source, ReadOnlySource},
+    source::{looks_like_device, open_source, open_source_with_domain, ReadOnlySource},
 };
 
 use crate::state::AppState;
@@ -94,10 +96,148 @@ pub struct ImageOptionsDto {
     pub source: String,
     pub dest: String,
     pub verify: bool,
+    /// Continue only from the matching `.partial` image and checkpoint map.
+    #[serde(default)]
+    pub resume: bool,
     /// Physical-device imaging requires the same explicit confirmation as
     /// scanning, previewing, and recovery.
     #[serde(default)]
     pub allow_raw_device: bool,
+    /// Required after the user reviews the exact source, destination, and
+    /// create-new or resume outputs. Omission fails closed before source I/O.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ImageResultDto {
+    pub path: String,
+    pub bytes: u64,
+    pub bytes_human: String,
+    pub sha256: String,
+    pub verified: bool,
+    /// `verified` or `not_requested`; verification failures return an error.
+    pub verification: String,
+    pub resumed: bool,
+    pub manifest_path: Option<String>,
+    pub elapsed_seconds: f64,
+    pub bad_bytes: u64,
+    pub bad_bytes_human: String,
+    pub bad_runs: usize,
+    pub recovered_bytes: u64,
+    pub recovered_bytes_human: String,
+    pub mapfile_path: Option<String>,
+}
+
+/// A source-sized ddrescue domain map and the new files written by a rescue.
+/// There is deliberately no resume or imported-acquisition-map option: the
+/// native GUI workflow always calls the core create-new domain operation.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RescueOptionsDto {
+    pub session_dir: String,
+    pub domain_mapfile: String,
+    pub dest: String,
+    pub mapfile: String,
+    /// Must be set after confirming the exact raw source recorded by the scan.
+    #[serde(default)]
+    pub allow_raw_device: bool,
+    /// Required after reviewing both new output paths and their separation.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RescueDomainInspectRequestDto {
+    pub session_dir: String,
+    pub domain_mapfile: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct RescueMapRangeDto {
+    pub pos: u64,
+    pub size: u64,
+    /// Exclusive end offset, included to make range rendering unambiguous.
+    pub end: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+pub struct RescueMapSummaryDto {
+    pub total_bytes: u64,
+    pub total_bytes_human: String,
+    pub good_bytes: u64,
+    pub good_bytes_human: String,
+    pub good_percent: f64,
+    pub bad_bytes: u64,
+    pub bad_bytes_human: String,
+    pub bad_percent: f64,
+    pub unknown_bytes: u64,
+    pub unknown_bytes_human: String,
+    pub unknown_percent: f64,
+    pub run_count: usize,
+    /// A bounded display window. Accounting always includes every run.
+    pub ranges: Vec<RescueMapRangeDto>,
+    pub ranges_truncated: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RescueDomainInfoDto {
+    pub session_dir: String,
+    pub source_path: String,
+    pub source_kind: String,
+    pub source_size: u64,
+    pub source_size_human: String,
+    pub domain_mapfile: String,
+    pub map: RescueMapSummaryDto,
+    /// True when a raw session's normal identity samples are all inside the
+    /// domain, allowing full session fingerprint revalidation without reading
+    /// excluded ranges. Image sessions do not need this restriction.
+    pub raw_identity_samples_in_domain: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RescueProgressDto {
+    pub phase: String,
+    pub pass: u32,
+    /// Bytes processed in this phase, not a whole-image coverage claim.
+    pub bytes: u64,
+    /// Selected domain bytes, used as this phase's display denominator.
+    pub total: u64,
+    pub source_bytes: u64,
+    pub percent: u32,
+    pub elapsed_seconds: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RescuePhaseDto {
+    pub phase: String,
+    pub pass: u32,
+    pub bytes: u64,
+    pub elapsed_seconds: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RescueResultDto {
+    pub session_dir: String,
+    pub source_path: String,
+    pub domain_mapfile: String,
+    pub path: String,
+    pub mapfile_path: String,
+    pub bytes: u64,
+    pub bytes_human: String,
+    pub good_bytes: u64,
+    pub good_bytes_human: String,
+    pub bad_bytes: u64,
+    pub bad_bytes_human: String,
+    pub unknown_bytes: u64,
+    pub unknown_bytes_human: String,
+    pub domain_bytes: u64,
+    pub domain_bytes_human: String,
+    pub excluded_bytes: u64,
+    pub excluded_bytes_human: String,
+    pub phases: Vec<RescuePhaseDto>,
+    pub map: RescueMapSummaryDto,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -343,6 +483,205 @@ fn validate_recovery_destination(
     // identity from the currently opened read-only handle before creating the
     // destination; the session identity is only used to verify source content.
     validate_destination(&src.identity(), dest)
+}
+
+/// Reject an incomplete or unreviewed imaging write before opening the source.
+fn validate_image_request(options: &ImageOptionsDto) -> Result<(), String> {
+    if options.source.trim().is_empty() {
+        return Err("imaging source cannot be empty".into());
+    }
+    if options.dest.trim().is_empty() {
+        return Err("image destination cannot be empty".into());
+    }
+    if options.source.trim() == options.dest.trim() {
+        return Err("image destination must differ from its source".into());
+    }
+    if !options.confirm {
+        return Err(
+            "imaging writes a destination image and sidecar files; pass confirm=true only after reviewing the source, destination, and resume mode"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Fail closed before reading a session, a domain map, or a source. Rescue is
+/// write-only in this UI: there is no dry-run mode that could be mistaken for a
+/// successful acquisition, and no native resume mode is advertised.
+fn validate_rescue_request(options: &RescueOptionsDto) -> Result<(), String> {
+    if !options.confirm {
+        return Err(
+            "priority-domain rescue writes a new image and map; pass confirm=true only after reviewing the exact session, domain, and both output paths"
+                .into(),
+        );
+    }
+    for (label, value) in [
+        ("session directory", &options.session_dir),
+        ("domain mapfile", &options.domain_mapfile),
+        ("rescue image destination", &options.dest),
+        ("rescue mapfile destination", &options.mapfile),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("rescue {label} cannot be empty"));
+        }
+    }
+    let domain = options.domain_mapfile.trim();
+    let dest = options.dest.trim();
+    let map = options.mapfile.trim();
+    if dest == map {
+        return Err("rescue image and mapfile must be different files".into());
+    }
+    if domain == dest || domain == map {
+        return Err("rescue outputs must differ from the input domain mapfile".into());
+    }
+    Ok(())
+}
+
+const RESCUE_DISPLAY_RANGES: usize = 512;
+
+fn rescue_percent(bytes: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        bytes as f64 * 100.0 / total as f64
+    }
+}
+
+fn rescue_map_summary_from_parts<I>(runs: I, total: u64) -> RescueMapSummaryDto
+where
+    I: IntoIterator<Item = (u64, u64, MapRunStatus)>,
+{
+    let runs = runs.into_iter().collect::<Vec<_>>();
+    let mut good = 0u64;
+    let mut bad = 0u64;
+    let mut unknown = 0u64;
+    let mut ranges = Vec::with_capacity(runs.len().min(RESCUE_DISPLAY_RANGES));
+    for (index, (pos, size, status)) in runs.iter().enumerate() {
+        match status {
+            MapRunStatus::Good => good = good.saturating_add(*size),
+            MapRunStatus::Bad => bad = bad.saturating_add(*size),
+            MapRunStatus::Unknown => unknown = unknown.saturating_add(*size),
+        }
+        if index < RESCUE_DISPLAY_RANGES {
+            ranges.push(RescueMapRangeDto {
+                pos: *pos,
+                size: *size,
+                end: pos.saturating_add(*size),
+                status: match status {
+                    MapRunStatus::Good => "good",
+                    MapRunStatus::Bad => "bad",
+                    MapRunStatus::Unknown => "unknown",
+                }
+                .to_string(),
+            });
+        }
+    }
+    RescueMapSummaryDto {
+        total_bytes: total,
+        total_bytes_human: relift_core::util::human_bytes(total),
+        good_bytes: good,
+        good_bytes_human: relift_core::util::human_bytes(good),
+        good_percent: rescue_percent(good, total),
+        bad_bytes: bad,
+        bad_bytes_human: relift_core::util::human_bytes(bad),
+        bad_percent: rescue_percent(bad, total),
+        unknown_bytes: unknown,
+        unknown_bytes_human: relift_core::util::human_bytes(unknown),
+        unknown_percent: rescue_percent(unknown, total),
+        run_count: runs.len(),
+        ranges_truncated: runs.len() > RESCUE_DISPLAY_RANGES,
+        ranges,
+    }
+}
+
+fn rescue_map_summary(map: &Mapfile) -> RescueMapSummaryDto {
+    rescue_map_summary_from_parts(
+        map.runs.iter().map(|run| (run.pos, run.size, run.status)),
+        map.total_size(),
+    )
+}
+
+fn rescue_output_map_summary(result: &RescueResult) -> RescueMapSummaryDto {
+    rescue_map_summary_from_parts(
+        result.runs.iter().map(|run| {
+            let status = match run.status {
+                '+' => MapRunStatus::Good,
+                '-' => MapRunStatus::Bad,
+                // Trim/scrape/slow states are deliberately not good evidence.
+                _ => MapRunStatus::Unknown,
+            };
+            (run.pos, run.size, status)
+        }),
+        result.total,
+    )
+}
+
+/// Check the normal raw identity sampler without opening the device. If all of
+/// its ranges are selected, the regular opener can perform full session
+/// revalidation while keeping content reads inside the priority domain.
+fn raw_identity_samples_in_domain(domain: &Mapfile, source_size: u64) -> bool {
+    relift_core::source::identity_sample_ranges(source_size)
+        .into_iter()
+        .all(|(offset, length)| {
+            let end = offset.saturating_add(length);
+            domain.runs.iter().any(|run| {
+                run.status == MapRunStatus::Good
+                    && run.pos <= offset
+                    && run.pos.saturating_add(run.size) >= end
+            })
+        })
+}
+
+fn validate_domain_for_session(
+    header: &relift_core::session::SessionHeader,
+    domain: &Mapfile,
+) -> Result<(), String> {
+    relift_core::mapfile::validate_runs(&domain.runs, header.source.size).map_err(|error| {
+        format!(
+            "domain map must describe the exact {}-byte session source: {error}",
+            header.source.size
+        )
+    })?;
+    if domain.good_bytes() == 0 {
+        return Err(
+            "domain map selects no source bytes; choose a non-empty priority domain".into(),
+        );
+    }
+    Ok(())
+}
+
+fn inspect_rescue_domain(
+    request: RescueDomainInspectRequestDto,
+) -> Result<RescueDomainInfoDto, String> {
+    let session_dir = std::path::PathBuf::from(request.session_dir.trim());
+    let header = load_header(&session_dir).map_err(|e| format!("could not read session: {e}"))?;
+    let domain_path = std::path::PathBuf::from(request.domain_mapfile.trim());
+    let domain = load_mapfile(&domain_path).map_err(|e| {
+        format!(
+            "could not read domain mapfile {}: {e}",
+            domain_path.display()
+        )
+    })?;
+    validate_domain_for_session(&header, &domain)?;
+    Ok(RescueDomainInfoDto {
+        session_dir: session_dir.to_string_lossy().into_owned(),
+        source_path: header.source.path.clone(),
+        source_kind: source_kind_str(header.source.kind).to_string(),
+        source_size: header.source.size,
+        source_size_human: relift_core::util::human_bytes(header.source.size),
+        domain_mapfile: domain_path.to_string_lossy().into_owned(),
+        raw_identity_samples_in_domain: raw_identity_samples_in_domain(&domain, header.source.size),
+        map: rescue_map_summary(&domain),
+    })
+}
+
+#[tauri::command]
+pub async fn inspect_rescue_domain_cmd(
+    request: RescueDomainInspectRequestDto,
+) -> Result<RescueDomainInfoDto, String> {
+    tokio::task::spawn_blocking(move || inspect_rescue_domain(request))
+        .await
+        .map_err(|e| format!("rescue domain inspection task failed: {e}"))?
 }
 
 /// Validate every request field that can fail closed before reading a session
@@ -858,11 +1197,49 @@ pub async fn cancel_recover_cmd(state: State<'_, AppState>) -> Result<(), String
     Ok(())
 }
 
+fn image_result_dto(result: relift_core::imaging::ImageResult) -> ImageResultDto {
+    let verification = if result.verified {
+        "verified"
+    } else {
+        // A requested verification mismatch is an error in relift-core, so a
+        // successful unverified result means the user disabled re-reading.
+        "not_requested"
+    };
+    ImageResultDto {
+        path: result.path.to_string_lossy().to_string(),
+        bytes: result.bytes,
+        bytes_human: relift_core::util::human_bytes(result.bytes),
+        sha256: result.sha256,
+        verified: result.verified,
+        verification: verification.to_string(),
+        resumed: result.resumed,
+        manifest_path: result
+            .manifest_path
+            .map(|path| path.to_string_lossy().to_string()),
+        elapsed_seconds: result.elapsed_seconds,
+        bad_bytes: result.bad_bytes,
+        bad_bytes_human: relift_core::util::human_bytes(result.bad_bytes),
+        bad_runs: result.bad_runs,
+        recovered_bytes: result.recovered_bytes,
+        recovered_bytes_human: relift_core::util::human_bytes(result.recovered_bytes),
+        mapfile_path: result
+            .mapfile_path
+            .map(|path| path.to_string_lossy().to_string()),
+    }
+}
+
 #[tauri::command]
 pub async fn create_image_cmd(
     app: AppHandle,
     options: ImageOptionsDto,
-) -> Result<serde_json::Value, String> {
+    state: State<'_, AppState>,
+) -> Result<ImageResultDto, String> {
+    // Fail closed before opening or fingerprinting the source. Confirmation is
+    // specific to this reviewed write; raw-device consent remains separate.
+    validate_image_request(&options)?;
+    let cancel_guard = CancelOperationGuard::claim(&state.image_cancel, "imaging operation")?;
+    let cancel_flag = cancel_guard.flag();
+
     ensure_raw_path_confirmed(
         std::path::Path::new(&options.source),
         options.allow_raw_device,
@@ -894,6 +1271,8 @@ pub async fn create_image_cmd(
 
         let image_options = ImageOptions {
             verify: options.verify,
+            resume: options.resume,
+            cancelled: cancel_flag,
             ..Default::default()
         };
 
@@ -901,17 +1280,223 @@ pub async fn create_image_cmd(
     })
     .await
     .map_err(|e| format!("imaging task failed: {e}"))?
-    .map_err(|e| format!("imaging failed: {}", e))?;
+    .map_err(|e| match e {
+        relift_core::error::Error::Cancelled => {
+            "imaging cancelled; resumable checkpoint retained".to_string()
+        }
+        other => format!("imaging failed: {other}"),
+    })?;
 
-    Ok(serde_json::json!({
-        "path": result.path,
-        "bytes": result.bytes,
-        "bytes_human": relift_core::util::human_bytes(result.bytes),
-        "sha256": result.sha256,
-        "verified": result.verified,
-        "resumed": result.resumed,
-        "elapsed_seconds": result.elapsed_seconds,
-    }))
+    Ok(image_result_dto(result))
+}
+
+#[tauri::command]
+pub async fn cancel_image_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    request_cancellation(&state.image_cancel);
+    Ok(())
+}
+
+fn rescue_result_dto(
+    result: RescueResult,
+    session_dir: String,
+    source_path: String,
+    domain_mapfile: String,
+    path: String,
+) -> RescueResultDto {
+    let map = rescue_output_map_summary(&result);
+    let domain_bytes = result.domain_bytes.unwrap_or(0);
+    let mut warnings = Vec::new();
+    if result.excluded_bytes > 0 {
+        warnings.push(format!(
+            "{} excluded bytes were not read; their output is zero-filled and remains unknown",
+            relift_core::util::human_bytes(result.excluded_bytes)
+        ));
+    }
+    if result.bad_bytes > 0 {
+        warnings.push(format!(
+            "{} remain bad after the native rescue phases",
+            relift_core::util::human_bytes(result.bad_bytes)
+        ));
+    }
+    let selected_unknown = result.unknown_bytes.saturating_sub(result.excluded_bytes);
+    if selected_unknown > 0 {
+        warnings.push(format!(
+            "{} selected bytes remain unknown; they are not rescued evidence",
+            relift_core::util::human_bytes(selected_unknown)
+        ));
+    }
+    RescueResultDto {
+        session_dir,
+        source_path,
+        domain_mapfile,
+        path,
+        mapfile_path: result
+            .mapfile_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        bytes: result.total,
+        bytes_human: relift_core::util::human_bytes(result.total),
+        good_bytes: result.good_bytes,
+        good_bytes_human: relift_core::util::human_bytes(result.good_bytes),
+        bad_bytes: result.bad_bytes,
+        bad_bytes_human: relift_core::util::human_bytes(result.bad_bytes),
+        unknown_bytes: result.unknown_bytes,
+        unknown_bytes_human: relift_core::util::human_bytes(result.unknown_bytes),
+        domain_bytes,
+        domain_bytes_human: relift_core::util::human_bytes(domain_bytes),
+        excluded_bytes: result.excluded_bytes,
+        excluded_bytes_human: relift_core::util::human_bytes(result.excluded_bytes),
+        phases: result
+            .phases
+            .iter()
+            .map(|phase| RescuePhaseDto {
+                phase: phase.phase.as_str().to_string(),
+                pass: phase.pass,
+                bytes: phase.bytes,
+                elapsed_seconds: phase.elapsed_seconds,
+            })
+            .collect(),
+        map,
+        warnings,
+    }
+}
+
+#[tauri::command]
+pub async fn rescue_domain_cmd(
+    app: AppHandle,
+    options: RescueOptionsDto,
+    state: State<'_, AppState>,
+) -> Result<RescueResultDto, String> {
+    // This check intentionally precedes load_header and every source open. A
+    // missing write review must never cause raw-device identity sampling.
+    validate_rescue_request(&options)?;
+    let cancel_guard = CancelOperationGuard::claim(&state.rescue_cancel, "priority-domain rescue")?;
+    let cancel_flag = cancel_guard.flag();
+
+    let session_dir = std::path::PathBuf::from(options.session_dir.trim());
+    let header = load_header(&session_dir).map_err(|e| format!("could not read session: {e}"))?;
+    let source_path = std::path::PathBuf::from(&header.source.path);
+    ensure_raw_path_confirmed(&source_path, options.allow_raw_device)?;
+
+    // Load and validate the domain before opening a raw source. The domain
+    // opener needs it to confine raw identity reads as well as acquisition.
+    let domain_path = std::path::PathBuf::from(options.domain_mapfile.trim());
+    let domain = load_mapfile(&domain_path).map_err(|e| {
+        format!(
+            "could not read domain mapfile {}: {e}",
+            domain_path.display()
+        )
+    })?;
+    validate_domain_for_session(&header, &domain)?;
+
+    // A normal raw session fingerprint is whole-device scoped, whereas the
+    // domain opener deliberately creates a domain-scoped fingerprint. Never
+    // weaken ensure_same_source to make those values appear interchangeable.
+    // When every normal identity sample is selected, the regular opener reads
+    // only domain bytes and gives us the full session check; otherwise fail
+    // closed and report this native backend limitation to the operator.
+    if header.source.kind == relift_core::source::SourceKind::RawDevice
+        && !raw_identity_samples_in_domain(&domain, header.source.size)
+    {
+        return Err(
+            "raw-device priority rescue cannot revalidate this scan session without reading identity samples outside the domain; the native domain fingerprint is not interchangeable with the session fingerprint. Use a domain containing all identity sample ranges or scan/open a rescued image instead; source verification was not bypassed"
+                .into(),
+        );
+    }
+
+    let src = if header.source.kind == relift_core::source::SourceKind::RawDevice {
+        // Safe here because raw_identity_samples_in_domain proved that every
+        // content sample performed by open_source is inside a `+` domain run.
+        open_source(&source_path).map_err(|e| format!("could not open source: {e}"))?
+    } else {
+        open_source_with_domain(&source_path, &domain)
+            .map_err(|e| format!("could not open source with the requested domain: {e}"))?
+    };
+    ensure_raw_device_confirmed(&src.identity(), options.allow_raw_device)?;
+    relift_core::source::ensure_same_source(&header.source, &src.identity())
+        .map_err(|e| format!("source does not match the scan session: {e}"))?;
+
+    let dest = std::path::PathBuf::from(options.dest.trim());
+    let mapfile_out = std::path::PathBuf::from(options.mapfile.trim());
+    // Core repeats these checks with anchored create-new handles immediately
+    // before writing. This preflight gives the UI an early, clear error and
+    // does not create parent directories or output files.
+    for (label, path) in [("image", &dest), ("mapfile", &mapfile_out)] {
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        validate_destination(&src.identity(), parent)
+            .map_err(|e| format!("unsafe rescue {label} destination: {e}"))?;
+    }
+    if dest == mapfile_out {
+        return Err("rescue image and mapfile must be different files".into());
+    }
+
+    let source_bytes = src.len();
+    let domain_bytes = domain.good_bytes();
+    let session_dir_text = session_dir.to_string_lossy().into_owned();
+    let source_path_text = header.source.path.clone();
+    let domain_path_text = domain_path.to_string_lossy().into_owned();
+    let app_handle = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let rescue_options = RescueOptions {
+            cancelled: cancel_flag,
+            ..Default::default()
+        };
+        let mut progress = move |p: relift_core::rescue::RescuePhaseSummary| {
+            let percent = if domain_bytes == 0 {
+                0
+            } else {
+                ((p.bytes.min(domain_bytes) as u128 * 100) / domain_bytes as u128) as u32
+            };
+            let _ = app_handle.emit(
+                "rescue-domain-progress",
+                RescueProgressDto {
+                    phase: p.phase.as_str().to_string(),
+                    pass: p.pass,
+                    bytes: p.bytes,
+                    total: domain_bytes,
+                    source_bytes,
+                    percent,
+                    elapsed_seconds: p.elapsed_seconds,
+                },
+            );
+        };
+        // `None` is intentional: imported acquisition state and resume are not
+        // part of this create-new desktop workflow.
+        rescue_acquire_with_domain(
+            src.as_ref(),
+            &dest,
+            &rescue_options,
+            &mut progress,
+            None,
+            Some(&domain),
+            Some(&mapfile_out),
+        )
+    })
+    .await
+    .map_err(|e| format!("priority-domain rescue task failed: {e}"))?
+    .map_err(|e| match e {
+        relift_core::error::Error::Cancelled => {
+            "priority-domain rescue cancelled; the new image and map may be incomplete and cannot be resumed by this workflow; choose new output paths before retrying".to_string()
+        }
+        other => format!("priority-domain rescue failed: {other}"),
+    })?;
+
+    // The core result does not carry the image path, so retain the reviewed
+    // destination separately rather than deriving it from the map path.
+    Ok(rescue_result_dto(
+        result,
+        session_dir_text,
+        source_path_text,
+        domain_path_text,
+        options.dest.trim().to_string(),
+    ))
+}
+
+#[tauri::command]
+pub async fn cancel_rescue_cmd(state: State<'_, AppState>) -> Result<(), String> {
+    request_cancellation(&state.rescue_cancel);
+    Ok(())
 }
 
 fn parse_fs_check_number(value: &str, field: &str) -> Result<u64, String> {
@@ -1167,12 +1752,14 @@ pub async fn get_sessions_dir() -> Result<String, String> {
 mod dto_contract_tests {
     use super::{
         candidate_preview_with_source, claim_cancel_slot, ensure_raw_device_confirmed,
-        ensure_raw_path_confirmed, release_cancel_slot, request_cancellation,
-        resolve_fs_check_volume, selected_candidates, source_kind_str,
-        validate_recovery_destination, validate_recovery_request, CancelOperationGuard,
-        CandidatePageRequestDto, CandidatePreviewRequestDto, CandidateSelectionSummaryRequestDto,
-        DeviceInfoDto, FsCheckRequestDto, ImageOptionsDto, RecoverOptionsDto, ReportRequestDto,
-        ScanOptionsDto, SelectionImportRequestDto,
+        ensure_raw_path_confirmed, image_result_dto, raw_identity_samples_in_domain,
+        release_cancel_slot, request_cancellation, rescue_map_summary, rescue_output_map_summary,
+        rescue_result_dto, resolve_fs_check_volume, selected_candidates, source_kind_str,
+        validate_image_request, validate_recovery_destination, validate_recovery_request,
+        validate_rescue_request, CancelOperationGuard, CandidatePageRequestDto,
+        CandidatePreviewRequestDto, CandidateSelectionSummaryRequestDto, DeviceInfoDto,
+        FsCheckRequestDto, ImageOptionsDto, RecoverOptionsDto, ReportRequestDto,
+        RescueDomainInspectRequestDto, RescueOptionsDto, ScanOptionsDto, SelectionImportRequestDto,
     };
     use relift_core::candidate::ConfidenceLabel;
     use relift_core::source::{BufferSource, FileSource, SourceIdentity, SourceKind};
@@ -1425,6 +2012,38 @@ mod dto_contract_tests {
     }
 
     #[test]
+    fn strict_and_partial_map_options_survive_plan_to_write_serialization() {
+        for allow_map_partial in [false, true] {
+            let plan: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
+                "session_dir": "session",
+                "dest": "destination",
+                "ids": [11, 12],
+                "excluded_ids": [12],
+                "verify": true,
+                "dry_run": true,
+                "confirm": false,
+                "mapfile": "rescue.map",
+                "allow_map_partial": allow_map_partial
+            }))
+            .unwrap();
+            assert_eq!(validate_recovery_request(&plan).unwrap(), None);
+
+            let mut write = serde_json::to_value(&plan).unwrap();
+            write["dry_run"] = serde_json::Value::Bool(false);
+            write["confirm"] = serde_json::Value::Bool(true);
+            let write: RecoverOptionsDto = serde_json::from_value(write).unwrap();
+
+            assert_eq!(write.mapfile.as_deref(), Some("rescue.map"));
+            assert_eq!(write.allow_map_partial, allow_map_partial);
+            assert_eq!(write.ids, plan.ids);
+            assert_eq!(write.excluded_ids, plan.excluded_ids);
+            assert!(!write.dry_run);
+            assert!(write.confirm);
+            assert_eq!(validate_recovery_request(&write).unwrap(), None);
+        }
+    }
+
+    #[test]
     fn partial_map_recovery_requires_a_mapfile() {
         let options: RecoverOptionsDto = serde_json::from_value(serde_json::json!({
             "session_dir": "s",
@@ -1569,7 +2188,7 @@ mod dto_contract_tests {
     }
 
     #[test]
-    fn fs_check_and_image_requests_default_raw_confirmation_to_off() {
+    fn fs_check_and_image_requests_default_consent_and_resume_to_off() {
         let check: FsCheckRequestDto = serde_json::from_value(serde_json::json!({
             "source": "image.dd"
         }))
@@ -1583,6 +2202,63 @@ mod dto_contract_tests {
         }))
         .unwrap();
         assert!(!image.allow_raw_device);
+        assert!(!image.resume);
+        assert!(!image.confirm);
+        assert!(validate_image_request(&image).is_err());
+    }
+
+    #[test]
+    fn image_request_round_trips_reviewed_new_and_resume_payloads() {
+        for resume in [false, true] {
+            let image: ImageOptionsDto = serde_json::from_value(serde_json::json!({
+                "source": "source.dd",
+                "dest": "copy.dd",
+                "verify": true,
+                "resume": resume,
+                "allow_raw_device": false,
+                "confirm": true
+            }))
+            .unwrap();
+            validate_image_request(&image).unwrap();
+
+            let value = serde_json::to_value(&image).unwrap();
+            assert_eq!(value["source"], "source.dd");
+            assert_eq!(value["dest"], "copy.dd");
+            assert_eq!(value["resume"], resume);
+            assert_eq!(value["confirm"], true);
+            assert!(value.get("allowRawDevice").is_none());
+            let decoded: ImageOptionsDto = serde_json::from_value(value).unwrap();
+            assert_eq!(decoded.resume, resume);
+            assert!(decoded.confirm);
+        }
+    }
+
+    #[test]
+    fn image_result_exposes_manifest_verification_and_bad_byte_status() {
+        let result = relift_core::imaging::ImageResult {
+            path: "copy.dd".into(),
+            bytes: 4096,
+            sha256: "a".repeat(64),
+            verified: true,
+            resumed: true,
+            manifest_path: Some("copy.dd.relift.json".into()),
+            elapsed_seconds: 1.25,
+            bad_bytes: 512,
+            recovered_bytes: 1024,
+            bad_runs: 2,
+            mapfile_path: Some("copy.map".into()),
+        };
+        let value = serde_json::to_value(image_result_dto(result)).unwrap();
+
+        assert_eq!(value["path"], "copy.dd");
+        assert_eq!(value["verification"], "verified");
+        assert_eq!(value["manifest_path"], "copy.dd.relift.json");
+        assert_eq!(value["bad_bytes"], 512);
+        assert_eq!(value["bad_runs"], 2);
+        assert_eq!(value["recovered_bytes"], 1024);
+        assert_eq!(value["mapfile_path"], "copy.map");
+        assert_eq!(value["resumed"], true);
+        assert!(value.get("badBytes").is_none());
     }
 
     #[test]
@@ -1700,5 +2376,145 @@ mod dto_contract_tests {
         selected.sort_unstable();
         assert_eq!(selected, vec![2, 3]);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rescue_options_require_review_and_keep_raw_consent_separate() {
+        let options: RescueOptionsDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "session",
+            "domain_mapfile": "priority.map",
+            "dest": "priority.img",
+            "mapfile": "priority-out.map"
+        }))
+        .unwrap();
+        assert!(!options.allow_raw_device);
+        assert!(!options.confirm);
+        assert!(validate_rescue_request(&options)
+            .unwrap_err()
+            .contains("confirm=true"));
+
+        let confirmed: RescueOptionsDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "session",
+            "domain_mapfile": "priority.map",
+            "dest": "priority.img",
+            "mapfile": "priority-out.map",
+            "allow_raw_device": true,
+            "confirm": true
+        }))
+        .unwrap();
+        validate_rescue_request(&confirmed).unwrap();
+        let value = serde_json::to_value(&confirmed).unwrap();
+        assert_eq!(value["domain_mapfile"], "priority.map");
+        assert_eq!(value["mapfile"], "priority-out.map");
+        assert!(value.get("resume").is_none());
+        assert!(value.get("allowRawDevice").is_none());
+    }
+
+    #[test]
+    fn rescue_options_reject_shared_input_and_output_paths() {
+        for (dest, mapfile) in [
+            ("same.img", "same.img"),
+            ("priority.map", "out.map"),
+            ("out.img", "priority.map"),
+        ] {
+            let options = RescueOptionsDto {
+                session_dir: "session".into(),
+                domain_mapfile: "priority.map".into(),
+                dest: dest.into(),
+                mapfile: mapfile.into(),
+                allow_raw_device: false,
+                confirm: true,
+            };
+            assert!(validate_rescue_request(&options).is_err());
+        }
+    }
+
+    #[test]
+    fn rescue_map_summary_reports_percentages_and_exclusive_ranges() {
+        let map =
+            relift_core::mapfile::parse_mapfile("0x0 0x400 +\n0x400 0x200 -\n0x600 0xa00 ?\n")
+                .unwrap();
+        let summary = rescue_map_summary(&map);
+        assert_eq!(summary.total_bytes, 4096);
+        assert_eq!(summary.good_bytes, 1024);
+        assert_eq!(summary.bad_bytes, 512);
+        assert_eq!(summary.unknown_bytes, 2560);
+        assert_eq!(summary.good_percent, 25.0);
+        assert_eq!(summary.bad_percent, 12.5);
+        assert_eq!(summary.unknown_percent, 62.5);
+        assert_eq!(summary.run_count, 3);
+        assert!(!summary.ranges_truncated);
+        assert_eq!(summary.ranges[0].status, "good");
+        assert_eq!(summary.ranges[0].pos, 0);
+        assert_eq!(summary.ranges[0].end, 1024);
+        assert_eq!(summary.ranges[2].status, "unknown");
+        assert_eq!(summary.ranges[2].end, 4096);
+    }
+
+    #[test]
+    fn rescue_result_preserves_domain_accounting_and_output_map_status() {
+        let result = relift_core::rescue::RescueResult {
+            total: 4096,
+            good_bytes: 1024,
+            bad_bytes: 512,
+            unknown_bytes: 2560,
+            domain_bytes: Some(2048),
+            excluded_bytes: 2048,
+            phases: Vec::new(),
+            runs: vec![
+                relift_core::rescue::RescueRun {
+                    pos: 0,
+                    size: 1024,
+                    status: '+',
+                },
+                relift_core::rescue::RescueRun {
+                    pos: 1024,
+                    size: 512,
+                    status: '-',
+                },
+                relift_core::rescue::RescueRun {
+                    pos: 1536,
+                    size: 2560,
+                    status: '?',
+                },
+            ],
+            mapfile_path: Some("out.map".into()),
+        };
+        let output_summary = rescue_output_map_summary(&result);
+        assert_eq!(output_summary.good_percent, 25.0);
+        assert_eq!(output_summary.bad_percent, 12.5);
+        let dto = rescue_result_dto(
+            result,
+            "session".into(),
+            "source.img".into(),
+            "domain.map".into(),
+            "out.img".into(),
+        );
+        assert_eq!(dto.path, "out.img");
+        assert_eq!(dto.mapfile_path, "out.map");
+        assert_eq!(dto.domain_bytes, 2048);
+        assert_eq!(dto.excluded_bytes, 2048);
+        assert_eq!(dto.map.unknown_bytes, 2560);
+        assert_eq!(dto.warnings.len(), 3);
+    }
+
+    #[test]
+    fn raw_identity_sample_check_never_treats_partial_domain_as_full_revalidation() {
+        let whole = relift_core::mapfile::parse_mapfile("0x0 0x4000 +\n").unwrap();
+        assert!(raw_identity_samples_in_domain(&whole, 0x4000));
+        let partial =
+            relift_core::mapfile::parse_mapfile("0x0 0x1000 +\n0x1000 0x3000 ?\n").unwrap();
+        assert!(!raw_identity_samples_in_domain(&partial, 0x4000));
+    }
+
+    #[test]
+    fn rescue_inspection_request_uses_snake_case_contract() {
+        let request: RescueDomainInspectRequestDto = serde_json::from_value(serde_json::json!({
+            "session_dir": "session",
+            "domain_mapfile": "priority.map"
+        }))
+        .unwrap();
+        assert_eq!(request.session_dir, "session");
+        assert_eq!(request.domain_mapfile, "priority.map");
     }
 }

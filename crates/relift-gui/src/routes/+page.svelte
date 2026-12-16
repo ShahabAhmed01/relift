@@ -4,7 +4,8 @@
   import { invoke } from '@tauri-apps/api/core';
   import { open } from '@tauri-apps/plugin-dialog';
   import { 
-    HardDrive, 
+    HardDrive,
+    HardDriveDownload,
     Usb, 
     Database, 
     Info, 
@@ -237,6 +238,10 @@
       </div>
     </div>
     <div class="flex items-center gap-2">
+      <a href="/image" class="btn-secondary" title="Create a read-only disk image on separate media">
+        <HardDriveDownload class="w-4 h-4" />
+        <span class="hidden sm:inline">Create image</span>
+      </a>
       <button class="btn-ghost p-2" onclick={() => showAdvanced = !showAdvanced} aria-label="Advanced options">
         <Settings class="w-5 h-5" />
       </button>

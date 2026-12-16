@@ -157,6 +157,8 @@ jobs:
           node scripts/check-encoding.mjs
       - name: Check release target behavior
         run: node scripts/test-check-release-target.mjs
+      - name: Check signing and publication safety
+        run: node scripts/test-check-release-signing.mjs
       - name: Check workflow action pins
         run: node scripts/check-workflow-pins.mjs
       - name: Verify project structure

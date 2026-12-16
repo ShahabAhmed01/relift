@@ -16,8 +16,11 @@ coverage, as does HFS+ catalog-slack recovery. Btrfs has deterministic synthetic
 tree-layout parser fixtures but no extent/chunk mapping, so non-empty deleted
 content is not recoverable. APFS and XFS have experimental parser-tested partial
 deleted-file metadata recovery. ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF also
-have experimental parser fixtures. No real volume has been validated. See the
-[support matrix](support-matrix.md).
+have experimental parser fixtures. One user-authorized physical NTFS USB SSD
+lab on 2026-12-11 recovered 8/8 deleted metadata records and a live control;
+TRIM zeroed the deleted content within 15 seconds. This is one device, not a
+representative accuracy result. See the [support matrix](support-matrix.md)
+and [validation record](../VALIDATION/README.md).
 
 ### What file types can it carve?
 

@@ -5,6 +5,7 @@
 //! into a session directory, `recover` writes only below an explicitly chosen
 //! destination, and `image` writes a new file with `create_new`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
@@ -30,7 +31,7 @@ use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
 use relift_core::exif;
 use relift_core::filter::CandidateFilter;
-use relift_core::fs::VolumeRef;
+use relift_core::fs::{FsKind, VolumeRef};
 use relift_core::fuzzy::{self};
 use relift_core::hash::{hash_file_with, HashAlgorithm};
 use relift_core::hashdb::HashDb;
@@ -46,13 +47,15 @@ use relift_core::recover::{
     confidence_rank, run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary,
 };
 use relift_core::report::{write_report, ReportFormat};
-use relift_core::rescue::{rescue_acquire, RescueOptions};
+use relift_core::rescue::{rescue_acquire_with_domain, rescue_resume, RescueOptions};
 use relift_core::salvage::{self, SalvageOptions};
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{
     load_candidates, load_header, ManualVolume, SessionHeader, SessionStatus,
 };
-use relift_core::source::{hex, open_source, FileSource, ReadOnlySource, WindowReader};
+use relift_core::source::{
+    hex, open_source, open_source_with_domain, FileSource, ReadOnlySource, WindowReader,
+};
 use relift_core::sqlite::{self, SqliteOptions};
 use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
 use relift_core::triage::{
@@ -67,9 +70,9 @@ use relift_core::yara;
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde::Serialize;
 
+mod case_cmd;
 mod config;
 mod mcp;
-mod tui;
 
 /// Stable process exit codes. These are part of the CLI contract and are
 /// documented in `docs/CLI.md`.
@@ -100,6 +103,11 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Confirm every exact raw-device path referenced by this invocation.
+    /// Image files do not require this flag; no device is opened without it.
+    #[arg(long, global = true)]
+    allow_raw_device: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -120,7 +128,7 @@ enum Command {
     Doctor(DoctorArgs),
     /// List the registered carve formats usable with --carve-format.
     Formats,
-    /// Launch the terminal user interface (TUI).
+    /// Experimental TUI placeholder (currently disabled pending safety repair).
     Tui(TuiArgs),
     /// Extract printable strings from a source (ASCII and UTF-16LE).
     Strings(StringsArgs),
@@ -158,6 +166,8 @@ enum Command {
     Triage(TriageArgs),
     /// Manage and inspect recovery sessions.
     Session(SessionArgs),
+    /// Record tamper-evident session case notes, tags, and review decisions.
+    Case(case_cmd::CaseArgs),
     /// Reserved encrypted-volume unlock command. Decryption is not implemented;
     /// every invocation fails closed with an unsupported error and no key
     /// material is accepted.
@@ -166,7 +176,7 @@ enum Command {
     /// Browse recovered candidates at their original paths without extraction.
     /// Linux and macOS only (requires fuse/libfuse or macFUSE/osxfuse).
     Mount(MountArgs),
-    /// Check for and apply updates from GitHub releases.
+    /// Show offline self-update status (no update check, download, or install).
     SelfUpdate(SelfUpdateArgs),
     /// Run a read-only MCP server exposing recovery tools.
     Mcp(McpArgs),
@@ -174,10 +184,11 @@ enum Command {
     Mapfile(MapfileArgs),
     /// Export selected candidate extents as a ddrescue priority domain.
     RescueDomain(RescueDomainArgs),
-    /// Assemble Linux MD RAID arrays read-only from component images/devices.
+    /// Plan ordered NTFS boot, metadata, candidate, and remainder rescue maps.
+    RescuePlan(RescuePlanArgs),
+    /// Detect Linux MD RAID metadata; assembly/imaging is quarantined.
     Raid(RaidArgs),
-    /// Discover and assemble Linux LVM2 volume groups and logical volumes
-    /// read-only from physical volume images/devices.
+    /// Detect Linux LVM2 metadata; assembly/scanning is quarantined.
     Lvm(LvmArgs),
     /// Compute or compare ssdeep/sdhash fuzzy hashes.
     Fuzzy(FuzzyArgs),
@@ -400,23 +411,17 @@ struct ListArgs {
 #[derive(Debug, Args)]
 struct DeviceArgs {
     /// Open and fingerprint this exact raw device instead of metadata-only listing.
-    #[arg(long, value_name = "PATH", requires = "allow_raw_device")]
+    /// Requires the global --allow-raw-device confirmation.
+    #[arg(long, value_name = "PATH")]
     source: Option<PathBuf>,
-
-    /// Confirm physical-device access for --source. Never opens a device by itself.
-    #[arg(long, requires = "source")]
-    allow_raw_device: bool,
 }
 
 #[derive(Debug, Args)]
 struct DoctorArgs {
     /// Test this exact raw device read-only. Omit for a no-device-access self-test.
-    #[arg(long, value_name = "PATH", requires = "allow_raw_device")]
+    /// Requires the global --allow-raw-device confirmation.
+    #[arg(long, value_name = "PATH")]
     raw_device: Option<PathBuf>,
-
-    /// Confirm the exact --raw-device path before opening and reading it.
-    #[arg(long, requires = "raw_device")]
-    allow_raw_device: bool,
 }
 
 #[derive(Debug, Args)]
@@ -494,7 +499,8 @@ struct ImageArgs {
     /// Disk image or raw device path.
     source: PathBuf,
 
-    /// New image file to create. Existing files are never overwritten.
+    /// New image file to create. Existing files are never overwritten except
+    /// by an explicitly requested native `--rescue --resume` checkpoint.
     #[arg(long, value_name = "FILE")]
     dest: PathBuf,
 
@@ -502,7 +508,8 @@ struct ImageArgs {
     #[arg(long)]
     no_verify: bool,
 
-    /// Resume from the last durable checkpoint in the existing `.partial` image.
+    /// Resume simple imaging from its `.partial` checkpoint. With --rescue,
+    /// resume the existing native image and selected/default native map in place.
     #[arg(long)]
     resume: bool,
 
@@ -520,14 +527,25 @@ struct ImageArgs {
 
     /// Use the full damaged-media rescue state machine (copy, trim, sweep,
     /// scrape, retry) instead of the simple copy pass. Recovers the most data
-    /// from failing drives, importing any existing mapfile.
-    #[arg(long, conflicts_with = "resume")]
+    /// from failing drives, importing any existing mapfile. Combine with
+    /// --resume to continue the existing native rescue image and map in place.
+    #[arg(long)]
     rescue: bool,
 
-    /// Import an existing ddrescue/Relift mapfile to skip already-rescued
-    /// blocks. Requires --rescue.
-    #[arg(long, value_name = "FILE", requires = "rescue")]
+    /// Import an existing ddrescue/Relift mapfile to seed rescue phases.
+    /// Imported good ranges are recopied because the destination is always new.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "rescue",
+        conflicts_with = "resume"
+    )]
     rescue_mapfile: Option<PathBuf>,
+
+    /// Restrict every rescue read to '+' runs in this ddrescue domain map.
+    /// Excluded output stays zero-filled and unknown in the new mapfile.
+    #[arg(long, value_name = "FILE", requires = "rescue")]
+    domain_mapfile: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -577,14 +595,35 @@ struct RescueDomainArgs {
 }
 
 #[derive(Debug, Args)]
+struct RescuePlanArgs {
+    /// Session directory produced by `relift scan`.
+    session: PathBuf,
+
+    /// New or empty output directory, separate from the evidence source.
+    /// Phase maps and manifest.json are created without replacing existing files.
+    #[arg(long, value_name = "DIR")]
+    out_dir: PathBuf,
+
+    /// Re-open this source instead of the path recorded in the session.
+    #[arg(long, value_name = "PATH")]
+    source: Option<PathBuf>,
+
+    /// Select candidates with the same filters used by list/recover (repeatable).
+    #[arg(long, value_name = "EXPR")]
+    filter: Vec<String>,
+
+    /// Exclude candidates below this confidence label.
+    #[arg(long, value_name = "LABEL")]
+    min_confidence: Option<String>,
+}
+
+#[derive(Debug, Args)]
 struct RaidArgs {
-    /// Action: detect (find md superblocks on members), assemble (build a
-    /// read-only virtual array and report geometry), or image (copy the
-    /// virtual array to a destination file).
+    /// Action: detect is supported; assemble/image are quarantined and fail closed.
     #[arg(value_enum)]
     action: RaidAction,
 
-    /// Component device or image paths (repeatable).
+    /// Component image paths (repeatable); raw members are not currently supported.
     #[arg(value_name = "MEMBER")]
     member: Vec<PathBuf>,
 
@@ -618,13 +657,11 @@ enum RaidAction {
 
 #[derive(Debug, Args)]
 struct LvmArgs {
-    /// Action: detect (scan for LVM2 PV labels on members), assemble (build
-    /// a read-only virtual LV source and report geometry), or scan (scan an
-    /// assembled LV for deleted files into a session).
+    /// Action: detect is supported; assemble/scan are quarantined and fail closed.
     #[arg(value_enum)]
     action: LvmAction,
 
-    /// Component physical volume device or image paths (repeatable).
+    /// Component physical-volume image paths (repeatable); raw PVs are unsupported.
     #[arg(value_name = "PV")]
     pv: Vec<PathBuf>,
 
@@ -942,9 +979,6 @@ enum EnginesSubcommand {
         /// domain map, such as one produced by `relift rescue-domain`.
         #[arg(long, value_name = "FILE")]
         domain_mapfile: Option<PathBuf>,
-        /// Explicitly confirm touching a raw physical device (read-only).
-        #[arg(long)]
-        allow_raw_device: bool,
     },
 }
 
@@ -1282,7 +1316,7 @@ struct TriageArgs {
 
 #[derive(Debug, Args)]
 struct SelfUpdateArgs {
-    /// Check for updates without applying.
+    /// Reserved status flag; no network update check is currently performed.
     #[arg(long)]
     check: bool,
 
@@ -1431,7 +1465,74 @@ fn main() -> ExitCode {
     }
 }
 
+thread_local! {
+    /// CLI-only consent context. Core users keep their own explicit gates; this
+    /// thread-local scope avoids a process-global flag leaking between tests or
+    /// invocations. HTTP workers install their own copied scope below.
+    static RAW_DEVICE_CONSENT: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(Debug)]
+struct RawConsentScope {
+    previous: bool,
+}
+
+impl RawConsentScope {
+    fn new(allowed: bool) -> Self {
+        let previous = RAW_DEVICE_CONSENT.with(|consent| consent.replace(allowed));
+        Self { previous }
+    }
+}
+
+impl Drop for RawConsentScope {
+    fn drop(&mut self) {
+        RAW_DEVICE_CONSENT.with(|consent| consent.set(self.previous));
+    }
+}
+
+fn raw_device_consent_given() -> bool {
+    RAW_DEVICE_CONSENT.with(Cell::get)
+}
+
+#[derive(Debug)]
+struct RawDeviceConsentRequired(PathBuf);
+
+impl std::fmt::Display for RawDeviceConsentRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} is a raw device; confirm this exact source and pass --allow-raw-device before Relift opens it. Imaging first is safer",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for RawDeviceConsentRequired {}
+
+fn ensure_raw_device_consent(path: &Path) -> anyhow::Result<()> {
+    if relift_core::source::looks_like_device(path) && !raw_device_consent_given() {
+        return Err(RawDeviceConsentRequired(path.to_path_buf()).into());
+    }
+    Ok(())
+}
+
+fn open_source_cli(path: impl AsRef<Path>) -> anyhow::Result<Box<dyn ReadOnlySource>> {
+    let path = path.as_ref();
+    ensure_raw_device_consent(path)?;
+    Ok(open_source(path)?)
+}
+
+fn open_source_with_domain_cli(
+    path: impl AsRef<Path>,
+    domain: &relift_core::mapfile::Mapfile,
+) -> anyhow::Result<Box<dyn ReadOnlySource>> {
+    let path = path.as_ref();
+    ensure_raw_device_consent(path)?;
+    Ok(open_source_with_domain(path, domain)?)
+}
+
 fn run(cli: Cli) -> anyhow::Result<u8> {
+    let _raw_consent = RawConsentScope::new(cli.allow_raw_device);
     match cli.command {
         Command::Scan(args) => {
             let config = config::load_config(cli.config.as_deref())?;
@@ -1468,6 +1569,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Identify(args) => cmd_identify(args),
         Command::Triage(args) => cmd_triage(args),
         Command::Session(args) => cmd_session(args, cli.json),
+        Command::Case(args) => case_cmd::run(args, cli.json),
         Command::Unlock(args) => cmd_unlock(args, cli.json),
         Command::Mount(args) => cmd_mount(args),
         Command::SelfUpdate(args) => cmd_self_update(args, cli.json),
@@ -1476,6 +1578,10 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::RescueDomain(args) => {
             let config = config::load_config(cli.config.as_deref())?;
             cmd_rescue_domain(args, cli.json, &config)
+        }
+        Command::RescuePlan(args) => {
+            let config = config::load_config(cli.config.as_deref())?;
+            cmd_rescue_plan(args, cli.json, &config)
         }
         Command::Raid(args) => cmd_raid(args, cli.json),
         Command::Lvm(args) => cmd_lvm(args, cli.json),
@@ -1503,7 +1609,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     // volume outputs, existing files, and symlink redirection before writing.
     if let Some(export_path) = &args.signature_db_export {
         let conf = relift_core::carve::export_signature_db();
-        let src = open_source(&args.source).with_context(|| {
+        let src = open_source_cli(&args.source).with_context(|| {
             format!("could not open source {} read-only", args.source.display())
         })?;
         let mut output = relift_core::safety::create_auxiliary_file(&src.identity(), export_path)
@@ -1542,7 +1648,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         (None, None) => None,
         _ => unreachable!("clap enforces --offset/--length together"),
     };
-    let mut src = open_source(&args.source)
+    let mut src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let identity = src.identity();
     if identity.kind == relift_core::source::SourceKind::RawDevice {
@@ -1613,7 +1719,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     if args.unlock.is_none() {
         if let Some((det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
             eprintln!(
-                "warning: {} appears to be {note}. Use --unlock {det_kind} with --unlock-cred to scan the decrypted volume, or unlock/convert a separate copy with a validated external tool first.",
+                "warning: {} appears to be {note} ({det_kind}). Credential-based unlock is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy.",
                 args.source.display()
             );
             return Ok(EXIT_USAGE);
@@ -1678,6 +1784,10 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         .recursive_depth
         .or(config.scan.recursive_depth)
         .unwrap_or(0);
+    request.embed_max_bytes = config
+        .scan
+        .embed_max_bytes
+        .unwrap_or_else(relift_core::session::default_embed_max_bytes);
     request.journal = !args.no_journal && config.scan.journal.unwrap_or(true);
 
     // Import signature DB(s) and merge with custom carvers.
@@ -1744,6 +1854,7 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
         .source
         .clone()
         .unwrap_or_else(|| PathBuf::from(&header.source.path));
+    ensure_raw_device_consent(&source_path)?;
     let recovery_map = args
         .mapfile
         .as_ref()
@@ -1766,7 +1877,7 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
                     source_path.display()
                 )
             })?,
-        None => open_source(&source_path)
+        None => open_source_cli(&source_path)
             .with_context(|| format!("could not open source {}", source_path.display()))?,
     };
     let min_confidence = match args.min_confidence.as_deref() {
@@ -1851,22 +1962,33 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
 }
 
 fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
-        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    // Load the domain before opening a raw source so identity sampling can be
+    // confined to selected ranges as well as the acquisition phases.
+    let domain_map = args
+        .domain_mapfile
+        .as_ref()
+        .map(|path| {
+            load_mapfile(path).with_context(|| {
+                format!(
+                    "could not import requested domain mapfile {}",
+                    path.display()
+                )
+            })
+        })
+        .transpose()?;
+    let src = if let Some(domain) = domain_map.as_ref() {
+        open_source_with_domain_cli(&args.source, domain).with_context(|| {
+            format!(
+                "could not open source {} with the requested domain",
+                args.source.display()
+            )
+        })?
+    } else {
+        open_source_cli(&args.source)
+            .with_context(|| format!("could not open source {}", args.source.display()))?
+    };
     let mut printer = Progress::new(!json);
     if args.rescue {
-        let existing_map = args
-            .rescue_mapfile
-            .as_ref()
-            .map(|path| {
-                load_mapfile(path).with_context(|| {
-                    format!(
-                        "could not import requested rescue mapfile {}",
-                        path.display()
-                    )
-                })
-            })
-            .transpose()?;
         let rescue_opts = RescueOptions {
             block_size: 128 * 1024,
             sector_size: 512,
@@ -1877,21 +1999,58 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
             sub_block_size: 4 * 1024,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let mut mapfile_out = args.mapfile.clone();
-        if mapfile_out.is_none() {
-            // Default mapfile next to the image.
-            mapfile_out = Some(args.dest.with_extension("relift-map"));
-        }
-        let result = {
+        let result = if args.resume {
+            let mapfile = args
+                .mapfile
+                .clone()
+                .unwrap_or_else(|| args.dest.with_extension("relift-map"));
             let mut progress = |p: relift_core::rescue::RescuePhaseSummary| {
                 printer.update(p.phase.as_str(), p.bytes, src.len().max(1));
             };
-            rescue_acquire(
+            rescue_resume(
+                src.as_ref(),
+                &args.dest,
+                &mapfile,
+                &rescue_opts,
+                &mut progress,
+                domain_map.as_ref(),
+                true,
+            )
+            .with_context(|| {
+                format!(
+                    "could not resume native rescue image {} with mapfile {}",
+                    args.dest.display(),
+                    mapfile.display()
+                )
+            })?
+        } else {
+            let existing_map = args
+                .rescue_mapfile
+                .as_ref()
+                .map(|path| {
+                    load_mapfile(path).with_context(|| {
+                        format!(
+                            "could not import requested rescue mapfile {}",
+                            path.display()
+                        )
+                    })
+                })
+                .transpose()?;
+            let mut mapfile_out = args.mapfile.clone();
+            if mapfile_out.is_none() {
+                // Default mapfile next to the image.
+                mapfile_out = Some(args.dest.with_extension("relift-map"));
+            }
+            let mut progress = |p: relift_core::rescue::RescuePhaseSummary| {
+                printer.update(p.phase.as_str(), p.bytes, src.len().max(1));
+            };
+            rescue_acquire_with_domain(
                 src.as_ref(),
                 &args.dest,
                 &rescue_opts,
                 &mut progress,
                 existing_map.as_ref(),
+                domain_map.as_ref(),
                 mapfile_out.as_deref(),
             )?
         };
@@ -1905,8 +2064,12 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
                 "good_bytes": result.good_bytes,
                 "bad_bytes": result.bad_bytes,
                 "unknown_bytes": result.unknown_bytes,
+                "domain_bytes": result.domain_bytes,
+                "excluded_bytes": result.excluded_bytes,
+                "domain_mapfile": args.domain_mapfile.as_ref().map(|p| p.display().to_string()),
                 "verified": false,
                 "rescued": true,
+                "resumed": args.resume,
                 "mapfile_path": result.mapfile_path.map(|p| p.display().to_string()),
                 "phases": result.phases.iter().map(|ph| serde_json::json!({
                     "phase": ph.phase.as_str(),
@@ -1926,6 +2089,16 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
             println!("good:      {} bytes", human_bytes(result.good_bytes));
             println!("bad:       {} bytes", human_bytes(result.bad_bytes));
             println!("unknown:   {} bytes", human_bytes(result.unknown_bytes));
+            if args.resume {
+                println!("resumed:   yes");
+            }
+            if let Some(selected) = result.domain_bytes {
+                println!("domain:    {} bytes selected", human_bytes(selected));
+                println!(
+                    "excluded:  {} bytes left unknown",
+                    human_bytes(result.excluded_bytes)
+                );
+            }
             for ph in &result.phases {
                 println!(
                     "phase {}: {} bytes in {:.2}s",
@@ -2081,7 +2254,7 @@ fn cmd_rescue_domain(
         .source
         .clone()
         .unwrap_or_else(|| PathBuf::from(&header.source.path));
-    let src = open_source(&source_path)
+    let src = open_source_cli(&source_path)
         .with_context(|| format!("could not open source {} read-only", source_path.display()))?;
     relift_core::source::ensure_same_source(&header.source, &src.identity())?;
 
@@ -2149,6 +2322,7 @@ fn cmd_rescue_domain(
             "source": src.identity(),
             "plan": plan,
             "ddrescue_option": format!("--domain-mapfile={}", output.path.display()),
+            "relift_option": format!("image --rescue --domain-mapfile={}", output.path.display()),
             "note": "The domain covers selected source extents and explicitly requested boot regions only; it is not a complete filesystem-metadata rescue plan."
         }))?;
     } else {
@@ -2165,9 +2339,166 @@ fn cmd_rescue_domain(
             eprintln!("warning: {warning}");
         }
         println!(
-            "use with GNU ddrescue: --domain-mapfile={}",
+            "use with Relift: image --rescue --domain-mapfile={} <SOURCE> --dest <IMAGE>",
             output.path.display()
         );
+        println!(
+            "or GNU ddrescue: --domain-mapfile={}",
+            output.path.display()
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_rescue_plan(
+    args: RescuePlanArgs,
+    json: bool,
+    config: &config::Config,
+) -> anyhow::Result<u8> {
+    let header = load_header(&args.session)
+        .with_context(|| format!("could not read session {}", args.session.display()))?;
+    let source_path = args
+        .source
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&header.source.path));
+    let src = open_source_cli(&source_path)
+        .with_context(|| format!("could not open source {} read-only", source_path.display()))?;
+    relift_core::source::ensure_same_source(&header.source, &src.identity())?;
+    if header.filesystems.is_empty() {
+        return Err(Error::unsupported(
+            "rescue-plan requires session filesystem reports; scan the source before planning NTFS metadata rescue",
+        )
+        .into());
+    }
+
+    let mut builder = relift_core::rescue_domain::RescuePlanBuilder::new(src.as_ref())?;
+    for filesystem in &header.filesystems {
+        let is_ntfs = filesystem
+            .info
+            .as_ref()
+            .map(|info| info.kind == FsKind::Ntfs)
+            .unwrap_or(filesystem.kind.as_deref() == Some("ntfs"));
+        if !is_ntfs {
+            let kind = filesystem
+                .info
+                .as_ref()
+                .map(|info| info.kind.as_str())
+                .or(filesystem.kind.as_deref())
+                .unwrap_or("unknown");
+            return Err(Error::unsupported(format!(
+                "metadata-first rescue planning for filesystem {kind} at volume offset {:#x} is not implemented; only NTFS is supported",
+                filesystem.offset
+            ))
+            .into());
+        }
+        let volume = VolumeRef {
+            offset: filesystem.offset,
+            length: filesystem.length,
+            label: filesystem.label.clone(),
+        };
+        builder
+            .add_ntfs_volume(src.as_ref(), filesystem.volume_index, &volume)
+            .with_context(|| {
+                format!(
+                    "could not map complete NTFS metadata for volume {} at {:#x}",
+                    filesystem.volume_index, filesystem.offset
+                )
+            })?;
+    }
+
+    let min_confidence = match args.min_confidence.as_deref() {
+        Some(value) => Some(parse_confidence(value)?),
+        None => config
+            .filter
+            .min_confidence
+            .as_deref()
+            .map(parse_confidence)
+            .transpose()?,
+    };
+    let filters = merge_filter_expressions(&args.filter, &config.filter);
+    let filter = CandidateFilter::parse_all(&filters)?;
+    let mut reader = relift_core::session::CandidateReader::open(&args.session)?;
+    while let Some(candidate) = reader.next_candidate() {
+        let candidate = candidate?;
+        if let Some(minimum) = min_confidence {
+            if confidence_rank(candidate.confidence.label) < confidence_rank(minimum) {
+                continue;
+            }
+        }
+        if filter
+            .as_ref()
+            .is_some_and(|filter| !filter.matches(&candidate))
+        {
+            continue;
+        }
+        builder.add_candidate(&candidate)?;
+    }
+    let plan = builder.finish(header.session_id.clone())?;
+
+    // Planning and source validation finish before any output is created. The
+    // safety layer proves volume/device separation, and this command additionally
+    // requires a new/empty directory and create-new semantics for every file.
+    let out_dir = relift_core::safety::open_auxiliary_directory(&src.identity(), &args.out_dir)
+        .with_context(|| {
+            format!(
+                "unsafe rescue-plan output directory {}",
+                args.out_dir.display()
+            )
+        })?;
+    let mut entries = std::fs::read_dir(out_dir.path())?;
+    if entries.next().transpose()?.is_some() {
+        return Err(Error::UnsafeDestination(format!(
+            "rescue-plan output {} is not empty; choose a new or empty directory",
+            out_dir.path().display()
+        ))
+        .into());
+    }
+    for phase in &plan.phases {
+        let mut output = out_dir.create_new_file(Path::new(&phase.mapfile))?;
+        output.file.write_all(phase.mapfile_text().as_bytes())?;
+        output.file.sync_all()?;
+    }
+    let mut instructions = out_dir.create_new_file(Path::new("04-remainder.txt"))?;
+    instructions
+        .file
+        .write_all(plan.remainder_instructions().as_bytes())?;
+    instructions.file.sync_all()?;
+    let mut manifest = out_dir.create_new_file(Path::new("manifest.json"))?;
+    serde_json::to_writer_pretty(&mut manifest.file, &plan)?;
+    manifest.file.write_all(b"\n")?;
+    manifest.file.sync_all()?;
+    let manifest_path = manifest.path.clone();
+    drop(manifest);
+
+    if json {
+        print_json(&serde_json::json!({
+            "session": args.session,
+            "output_directory": out_dir.path(),
+            "manifest": manifest_path,
+            "plan": &plan,
+        }))?;
+    } else {
+        println!("rescue plan: {}", out_dir.path().display());
+        println!("manifest:    {}", manifest_path.display());
+        for phase in &plan.phases {
+            println!(
+                "{:02} {:<16} {:>12} selected bytes, {:>12} new, {:>12} unknown",
+                phase.ordinal, phase.id, phase.selected_bytes, phase.new_bytes, phase.unknown_bytes
+            );
+        }
+        println!(
+            "candidates:  {} with direct ranges, {} without direct ranges",
+            plan.candidates_with_ranges, plan.candidates_uncovered
+        );
+        println!(
+            "priority:    {} unique bytes ({} repeated by independent phase maps)",
+            plan.overlap_accounting.unique_priority_bytes,
+            plan.overlap_accounting.duplicate_priority_bytes
+        );
+        println!("planning only: native ordered phase execution/resume is not implemented");
+        for warning in &plan.warnings {
+            eprintln!("warning: {warning}");
+        }
     }
     Ok(EXIT_OK)
 }
@@ -2175,7 +2506,8 @@ fn cmd_rescue_domain(
 fn cmd_devices(args: DeviceArgs, json: bool) -> anyhow::Result<u8> {
     let list = match args.source {
         Some(source) => {
-            let device = probe_raw_device(&source, args.allow_raw_device)
+            ensure_raw_device_consent(&source)?;
+            let device = probe_raw_device(&source, raw_device_consent_given())
                 .with_context(|| format!("could not probe raw device {}", source.display()))?;
             DeviceList {
                 platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
@@ -2226,10 +2558,13 @@ fn cmd_devices(args: DeviceArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_doctor(args: DoctorArgs, json: bool) -> anyhow::Result<u8> {
+    if let Some(source) = &args.raw_device {
+        ensure_raw_device_consent(source)?;
+    }
     let report = if args.raw_device.is_some() {
         doctor_with_options(DoctorOptions {
             raw_device: args.raw_device,
-            allow_raw_device: args.allow_raw_device,
+            allow_raw_device: raw_device_consent_given(),
         })?
     } else {
         doctor()
@@ -2257,9 +2592,11 @@ fn cmd_doctor(args: DoctorArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_report(args: ReportArgs, json: bool) -> anyhow::Result<u8> {
+    let header = load_header(&args.session)?;
+    ensure_raw_device_consent(Path::new(&header.source.path))?;
     let format = ReportFormat::parse(&args.format).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown report format {:?}; use json, html or csv",
+            "unknown report format {:?}; use json, html, csv or dfxml",
             args.format
         )
     })?;
@@ -2323,13 +2660,16 @@ fn cmd_formats(json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
-fn cmd_tui(args: TuiArgs, _json: bool) -> anyhow::Result<u8> {
-    tui::run(args.source, args.session)?;
-    Ok(EXIT_OK)
+fn cmd_tui(_args: TuiArgs, _json: bool) -> anyhow::Result<u8> {
+    Err(Error::Unsupported(
+        "the experimental TUI is temporarily disabled pending repair of its navigation, progress, and recovery-confirmation state machine; use the documented CLI commands or desktop GUI"
+            .into(),
+    )
+    .into())
 }
 
 fn cmd_strings(args: StringsArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let options = StringsOptions {
         offset: args
@@ -2392,7 +2732,7 @@ fn cmd_strings(args: StringsArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_artifacts(args: ArtifactsArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let kinds = ArtifactKind::parse_list(&args.kinds)?;
     // With --histogram and no explicit --limit, keep far more unique values so
@@ -2569,7 +2909,7 @@ fn render_wordlist_text(wordlist: &relift_core::triage::Wordlist) -> String {
 }
 
 fn cmd_hex(args: HexArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let offset = parse_bytes(&args.offset, "offset")?;
     let length = parse_bytes(&args.length, "length")?.min(src.len().saturating_sub(offset));
@@ -2689,7 +3029,7 @@ struct FileHashes {
 }
 
 fn cmd_exif(args: ExifArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let offset = parse_bytes(&args.offset, "offset")?;
     let length = parse_bytes(&args.length, "length")?;
@@ -2876,7 +3216,7 @@ fn collect_files(paths: &[PathBuf], recursive: bool, out: &mut Vec<PathBuf>) -> 
 }
 
 fn cmd_partitions(args: PartitionsArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
 
     if args.repair_plan {
@@ -2991,7 +3331,7 @@ fn cmd_partitions(args: PartitionsArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_partitions_scan(args: PartitionsScanArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
 
     let max_bytes = args
@@ -3284,7 +3624,7 @@ fn cmd_forensic_image(args: ForensicImageArgs, json: bool) -> anyhow::Result<u8>
 }
 
 fn cmd_info(args: InfoArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let identity = src.identity();
     let mut info = serde_json::json!({
@@ -3335,7 +3675,7 @@ fn cmd_info(args: InfoArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_health(args: HealthArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let identity = src.identity();
 
@@ -3660,7 +4000,7 @@ fn cmd_session(args: SessionArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
 
     let cred_type = args.unlock_cred_type;
@@ -4393,10 +4733,10 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 fn exit_code_for(error: &anyhow::Error) -> u8 {
-    if error
-        .chain()
-        .any(|cause| cause.downcast_ref::<clap::error::Error>().is_some())
-    {
+    if error.chain().any(|cause| {
+        cause.downcast_ref::<clap::error::Error>().is_some()
+            || cause.downcast_ref::<RawDeviceConsentRequired>().is_some()
+    }) {
         return EXIT_USAGE;
     }
     if error.chain().any(|cause| {
@@ -4683,6 +5023,337 @@ mod tests {
         let mut oversized = BufReader::new(&b"0123456789\nrest"[..]);
         assert!(read_http_line(&mut oversized, 5).is_err());
     }
+
+    #[test]
+    fn form_query_decoding_is_utf8_strict_and_bounded() {
+        let query = FormQuery::parse(
+            "%71=hello+world%20%E2%9C%93&filter=ext%3Ajpg&filter=path%3AC%3A%5CUsers%5CAlice&empty",
+        )
+        .unwrap();
+        assert_eq!(query_param(&query, "q"), Some("hello world ✓"));
+        assert_eq!(
+            query_params(&query, "filter"),
+            vec!["ext:jpg", r"path:C:\Users\Alice"]
+        );
+        assert_eq!(query_param(&query, "empty"), Some(""));
+
+        for malformed in [
+            "q=%",
+            "q=%0",
+            "q=%GG",
+            "q=%0G",
+            "%GG=value",
+            "q=%FF",
+            "q=%F0%28%8C%28",
+        ] {
+            assert!(
+                FormQuery::parse(malformed).is_err(),
+                "accepted malformed query {malformed:?}"
+            );
+        }
+        assert!(FormQuery::parse(&format!("q={}", "a".repeat(MAX_FORM_QUERY_BYTES))).is_err());
+        let too_many = (0..=MAX_FORM_QUERY_PARAMS)
+            .map(|index| format!("k{index}=v"))
+            .collect::<Vec<_>>()
+            .join("&");
+        assert!(FormQuery::parse(&too_many).is_err());
+    }
+
+    struct HttpFixture {
+        root: PathBuf,
+        session: PathBuf,
+        source: String,
+        recovered: PathBuf,
+    }
+
+    impl HttpFixture {
+        fn new() -> Self {
+            use relift_core::candidate::{
+                Candidate, Confidence, ConfidenceLabel, DataLocation, RecoveryMethod,
+            };
+
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("relift http api {}-{serial}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let session = root.join("session");
+            let recovery = root.join("recovery output");
+            std::fs::create_dir_all(&session).unwrap();
+            std::fs::create_dir_all(&recovery).unwrap();
+
+            let image = root.join("evidence image.bin");
+            std::fs::write(&image, b"small image used by local HTTP socket tests").unwrap();
+            let source = FileSource::open(&image).unwrap();
+
+            #[cfg(windows)]
+            let recovered = recovery.join("recovered file.txt");
+            #[cfg(not(windows))]
+            let recovered = recovery.join(r"C:\Recovery Tool\recovered file.txt");
+            std::fs::write(&recovered, b"encoded path preview").unwrap();
+            std::fs::write(
+                session.join(relift_core::session::RECOVERED_FILE),
+                format!(
+                    "{}\n",
+                    serde_json::json!({ "output_path": recovered.to_string_lossy() })
+                ),
+            )
+            .unwrap();
+
+            let mut photo = Candidate::new(
+                "family photo.jpg",
+                10,
+                "jpg",
+                DataLocation::resident(b"jpeg bytes".to_vec()),
+                RecoveryMethod::Metadata,
+                Confidence::new(ConfidenceLabel::Verified, 95, Vec::new()),
+                "test",
+            )
+            .with_path(r"Users\Alice\My Pictures");
+            photo.id = 1;
+            let mut notes = Candidate::new(
+                "family photo notes.txt",
+                5,
+                "txt",
+                DataLocation::resident(b"notes".to_vec()),
+                RecoveryMethod::Metadata,
+                Confidence::new(ConfidenceLabel::Likely, 70, Vec::new()),
+                "test",
+            )
+            .with_path("Documents");
+            notes.id = 2;
+            let mut other = Candidate::new(
+                "other.jpg",
+                4,
+                "jpg",
+                DataLocation::resident(b"jpeg".to_vec()),
+                RecoveryMethod::Metadata,
+                Confidence::new(ConfidenceLabel::Likely, 70, Vec::new()),
+                "test",
+            );
+            other.id = 3;
+            let mut candidates = String::new();
+            for candidate in [&photo, &notes, &other] {
+                candidates.push_str(&serde_json::to_string(candidate).unwrap());
+                candidates.push('\n');
+            }
+            std::fs::write(session.join("candidates.jsonl"), candidates).unwrap();
+
+            let header = SessionHeader {
+                schema: 1,
+                tool: "relift".into(),
+                tool_version: "test".into(),
+                session_id: "http-socket-fixture".into(),
+                created: "2026-12-16T00:00:00Z".into(),
+                finished: None,
+                status: SessionStatus::Complete,
+                source: source.identity(),
+                options: relift_core::session::SessionOptions::default(),
+                checkpoint: None,
+                partition_table: None,
+                filesystems: Vec::new(),
+                summary: relift_core::session::SessionSummary::default(),
+                destination: Some(recovery.to_string_lossy().into_owned()),
+                recovery: None,
+                warnings: Vec::new(),
+                error: None,
+            };
+            let source = header.source.path.clone();
+            std::fs::write(
+                session.join(relift_core::session::SESSION_FILE),
+                serde_json::to_vec(&header).unwrap(),
+            )
+            .unwrap();
+            Self {
+                root,
+                session,
+                source,
+                recovered,
+            }
+        }
+    }
+
+    impl Drop for HttpFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    struct SocketResponse {
+        status: u16,
+        headers: String,
+        body: Vec<u8>,
+    }
+
+    impl SocketResponse {
+        fn content_length(&self) -> u64 {
+            self.headers
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .and_then(|value| value.parse().ok())
+                .expect("response Content-Length")
+        }
+    }
+
+    fn socket_request(session: &Path, request: &str) -> SocketResponse {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let session = session.to_path_buf();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head_only = false;
+            if handle_http_connection(&mut stream, &session, &mut head_only).is_err() {
+                let _ = respond_with(
+                    &mut stream,
+                    500,
+                    "text/plain; charset=utf-8",
+                    &[],
+                    b"internal server error",
+                    head_only,
+                );
+            }
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        server.join().unwrap();
+
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("complete HTTP response headers");
+        let headers = String::from_utf8(response[..split].to_vec()).unwrap();
+        let status = headers
+            .split_whitespace()
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .expect("numeric HTTP status");
+        SocketResponse {
+            status,
+            headers,
+            body: response[split + 4..].to_vec(),
+        }
+    }
+
+    fn socket_get(session: &Path, method: &str, target: &str) -> SocketResponse {
+        socket_request(
+            session,
+            &format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+        )
+    }
+
+    fn form_encode(value: &str) -> String {
+        let mut encoded = String::new();
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    encoded.push(byte as char)
+                }
+                _ => encoded.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        encoded
+    }
+
+    #[test]
+    fn http_socket_decodes_spaces_filters_and_windows_paths() {
+        let fixture = HttpFixture::new();
+        let response = socket_get(
+            &fixture.session,
+            "GET",
+            "/candidates?q=family+photo&filter=ext%3Ajpg&brief=1",
+        );
+        assert_eq!(response.status, 200);
+        let page: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["candidates"][0]["name"], "family photo.jpg");
+
+        let response = socket_get(
+            &fixture.session,
+            "GET",
+            "/candidates?q=Users%5CAlice%5CMy+Pictures&brief=1",
+        );
+        assert_eq!(response.status, 200);
+        let page: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["candidates"][0]["id"], 1);
+
+        let target = format!(
+            "/preview?path={}",
+            form_encode(&fixture.recovered.to_string_lossy())
+        );
+        let response = socket_get(&fixture.session, "GET", &target);
+        assert_eq!(
+            response.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let preview: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(preview["data"]["content"], "encoded path preview");
+
+        let response = socket_get(&fixture.session, "GET", "/candidates?q=%GG");
+        assert_eq!(response.status, 400);
+        assert!(String::from_utf8_lossy(&response.body).contains("malformed percent encoding"));
+    }
+
+    #[test]
+    fn http_socket_head_has_headers_and_no_body_for_routes_and_errors() {
+        let fixture = HttpFixture::new();
+        let recovered = form_encode(&fixture.recovered.to_string_lossy());
+        let source = form_encode(&fixture.source);
+        let targets = vec![
+            ("/".to_string(), 200),
+            ("/api".to_string(), 200),
+            ("/session".to_string(), 200),
+            ("/candidates?filter=ext%3Ajpg&brief=1".to_string(), 200),
+            ("/candidates/1".to_string(), 200),
+            ("/candidates/1/content".to_string(), 200),
+            (format!("/raw?path={recovered}"), 200),
+            (format!("/preview?path={recovered}"), 200),
+            (format!("/evtx?source={source}&length=64"), 200),
+            (format!("/yara?source={source}"), 200),
+            ("/candidates/not-a-number".to_string(), 400),
+            ("/candidates/999".to_string(), 404),
+            ("/candidates?q=%GG".to_string(), 400),
+            ("/candidates?filter=unknown".to_string(), 400),
+            ("/preview".to_string(), 500),
+            ("/does-not-exist".to_string(), 404),
+        ];
+        for (target, expected_status) in targets {
+            let response = socket_get(&fixture.session, "HEAD", &target);
+            assert_eq!(response.status, expected_status, "HEAD {target}");
+            assert!(response.content_length() > 0, "HEAD {target}");
+            assert!(
+                response.body.is_empty(),
+                "HEAD {target} returned body {:?}",
+                String::from_utf8_lossy(&response.body)
+            );
+        }
+
+        let get_api = socket_get(&fixture.session, "GET", "/api");
+        let head_api = socket_get(&fixture.session, "HEAD", "/api");
+        assert_eq!(get_api.content_length(), head_api.content_length());
+        assert!(!get_api.body.is_empty());
+        assert!(head_api.body.is_empty());
+
+        for (request, expected_status) in [
+            ("HEAD /api HTTP/2.0\r\n\r\n", 400),
+            ("HEAD /api HTTP/1.1\r\nHost: example.com\r\n\r\n", 403),
+        ] {
+            let response = socket_request(&fixture.session, request);
+            assert_eq!(response.status, expected_status);
+            assert!(response.content_length() > 0);
+            assert!(response.body.is_empty());
+        }
+    }
 }
 
 /// Identify a file's type from its contents by running the carve validators.
@@ -4782,7 +5453,7 @@ fn cmd_triage(args: TriageArgs) -> anyhow::Result<u8> {
         // match the identified format.
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_ascii_lowercase();
-            if ext_lower != *format && !format.is_empty() {
+            if ext_lower != *format && !format.is_empty() && format != "unknown" {
                 // Allow common aliases.
                 let aliases = [("jpeg", "jpg"), ("mov", "mp4"), ("htm", "html")];
                 let is_alias = aliases.iter().any(|(a, b)| {
@@ -4961,6 +5632,24 @@ fn category_from_format(format: &str) -> String {
 }
 
 fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
+    if !matches!(args.action, RaidAction::Detect) {
+        return Err(Error::Unsupported(
+            "RAID assembly/imaging is quarantined pending correct per-level mapping, composite identity, destination separation, and unreadable-member reporting; only superblock detection is currently supported"
+                .into(),
+        )
+        .into());
+    }
+    if args
+        .member
+        .iter()
+        .any(|path| relift_core::source::looks_like_device(path))
+    {
+        return Err(Error::Unsupported(
+            "raw RAID members are not currently supported; image each member to a separate validated destination and run detection on the images"
+                .into(),
+        )
+        .into());
+    }
     if args.member.is_empty() {
         anyhow::bail!("raid: at least one --member is required");
     }
@@ -5099,7 +5788,9 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                     .write(true)
                     .create_new(true)
                     .open(dest)?;
-                let mut buf = [0u8; 1024 * 1024];
+                // Heap-allocate: a 1 MiB stack array overflowed the Windows
+                // main thread before any RAID command logic could run.
+                let mut buf = vec![0u8; 1024 * 1024];
                 let mut offset = 0u64;
                 let total = raid.array_len();
                 while offset < total {
@@ -5125,6 +5816,24 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
 
 /// Discover and assemble Linux LVM2 volume groups and logical volumes read-only.
 fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
+    if !matches!(args.action, LvmAction::Detect) {
+        return Err(Error::Unsupported(
+            "LVM assembly/scanning is quarantined pending composite identity, striped mapping, and destination-safety validation; only metadata detection is currently supported"
+                .into(),
+        )
+        .into());
+    }
+    if args
+        .pv
+        .iter()
+        .any(|path| relift_core::source::looks_like_device(path))
+    {
+        return Err(Error::Unsupported(
+            "raw LVM physical volumes are not currently supported; image each member to a separate validated destination and run detection on the images"
+                .into(),
+        )
+        .into());
+    }
     let pv_paths: Vec<String> = args
         .pv
         .iter()
@@ -5302,7 +6011,7 @@ fn source_window(
 }
 
 fn cmd_fuzzy(args: FuzzyArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
     let algorithm = args.algorithm.algorithm();
@@ -5416,7 +6125,7 @@ fn parse_digest_line(line: &str) -> Option<(String, String)> {
 }
 
 fn cmd_sqlite(args: SqliteArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
     let options = SqliteOptions {
@@ -5550,7 +6259,7 @@ fn cmd_sqlite(args: SqliteArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_salvage(args: SalvageArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
     let options = SalvageOptions {
@@ -5626,7 +6335,7 @@ fn cmd_salvage(args: SalvageArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_entropy(args: EntropyArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
     let options = EntropyOptions {
@@ -5714,7 +6423,7 @@ fn cmd_entropy(args: EntropyArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_fs_check(args: FsCheckArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
     let volume = VolumeRef::new(offset, length);
@@ -5763,7 +6472,7 @@ fn cmd_fs_check(args: FsCheckArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_winartifacts(args: WinArtifactsArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
     let options = WinArtifactOptions {
@@ -5852,6 +6561,8 @@ fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
     if !session_dir.is_dir() {
         anyhow::bail!("session directory {} does not exist", session_dir.display());
     }
+    let session_header = load_header(&session_dir)?;
+    ensure_raw_device_consent(Path::new(&session_header.source.path))?;
     let listen: std::net::SocketAddr = args
         .listen
         .parse()
@@ -5874,6 +6585,7 @@ fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
     eprintln!("local-only: non-loopback listeners and cross-site browser requests are refused");
     eprintln!("press Ctrl+C to stop");
     let session_dir = Arc::new(session_dir);
+    let raw_consent = raw_device_consent_given();
     let active = Arc::new(AtomicUsize::new(0));
     const MAX_CONNECTIONS: usize = 32;
     for stream in listener.incoming() {
@@ -5907,6 +6619,7 @@ fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
                 // A bounded worker set allows the UI's parallel preview requests
                 // without letting a web page exhaust process threads or memory.
                 std::thread::spawn(move || {
+                    let _raw_consent = RawConsentScope::new(raw_consent);
                     struct ConnectionGuard(Arc<AtomicUsize>);
                     impl Drop for ConnectionGuard {
                         fn drop(&mut self) {
@@ -5917,14 +6630,17 @@ fn cmd_serve(args: ServeArgs, _json: bool) -> anyhow::Result<u8> {
                     let mut stream = stream;
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
                     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-                    if let Err(e) = handle_http_connection(&mut stream, &session_dir) {
+                    let mut head_only = false;
+                    if let Err(e) =
+                        handle_http_connection(&mut stream, &session_dir, &mut head_only)
+                    {
                         let _ = respond_with(
                             &mut stream,
                             500,
                             "text/plain; charset=utf-8",
                             &[],
                             b"internal server error",
-                            false,
+                            head_only,
                         );
                         eprintln!("serve error: {e}");
                     }
@@ -6010,7 +6726,7 @@ fn open_recorded_source(
             bail!("requested source is not the source recorded by this session");
         }
     }
-    let source = open_source(Path::new(recorded))
+    let source = open_source_cli(Path::new(recorded))
         .with_context(|| format!("could not reopen source {recorded}"))?;
     relift_core::source::ensure_same_source(&header.source, &source.identity())
         .context("recorded source no longer matches this session")?;
@@ -6045,7 +6761,11 @@ fn recorded_recovery_output(session_dir: &Path, requested: &str) -> anyhow::Resu
     bail!("path is not a file recorded by this session's recovery log")
 }
 
-fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow::Result<()> {
+fn handle_http_connection(
+    stream: &mut TcpStream,
+    session_dir: &Path,
+    head_only_out: &mut bool,
+) -> anyhow::Result<()> {
     let mut reader = BufReader::new(&mut *stream);
     let request_line = match read_http_line(&mut reader, 8 * 1024) {
         Ok(line) => line,
@@ -6063,6 +6783,17 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let head_only = method == "HEAD";
+    *head_only_out = head_only;
+    // Once the method is known, every response (including parsing and routing
+    // errors) uses the same headers as GET but never writes a body for HEAD.
+    let respond = |stream: &mut TcpStream,
+                   status: u16,
+                   content_type: &str,
+                   body: &[u8]|
+     -> anyhow::Result<()> {
+        respond_with(stream, status, content_type, &[], body, head_only)
+    };
     let target = parts.next().unwrap_or("").to_string();
     let version = parts.next().unwrap_or("");
     if parts.next().is_some()
@@ -6154,8 +6885,11 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
             b"method not allowed",
         );
     }
-    let head_only = method == "HEAD";
     let (path, query) = split_query(&target);
+    let query = match FormQuery::parse(query) {
+        Ok(query) => query,
+        Err(error) => return respond(stream, 400, "text/plain; charset=utf-8", error.as_bytes()),
+    };
     match path {
         "/" | "/index.html" => respond_with(
             stream,
@@ -6192,15 +6926,18 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
             respond(stream, 200, "application/json", body.as_bytes())
         }
         "/candidates" => {
-            let limit: usize = query_param(query, "limit")
+            let limit: usize = query_param(&query, "limit")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(100)
                 .clamp(1, 2000);
-            let cursor = query_param(query, "cursor")
+            let cursor = query_param(&query, "cursor")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
-            let brief = query_param(query, "brief").as_deref() == Some("1");
-            let filters: Vec<String> = query_params(query, "filter");
+            let brief = query_param(&query, "brief") == Some("1");
+            let filters: Vec<String> = query_params(&query, "filter")
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             let filter = match CandidateFilter::parse_all(&filters) {
                 Ok(filter) => filter,
                 Err(error) => {
@@ -6212,12 +6949,12 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
                     )
                 }
             };
-            let needle = query_param(query, "q")
+            let needle = query_param(&query, "q")
                 .map(|q| q.to_lowercase())
                 .filter(|q| !q.is_empty());
-            let state_filter = query_param(query, "state");
-            let min_confidence = query_param(query, "min_confidence")
-                .map(|value| parse_confidence_label(&value))
+            let state_filter = query_param(&query, "state");
+            let min_confidence = query_param(&query, "min_confidence")
+                .map(parse_confidence_label)
                 .transpose();
             let min_confidence = match min_confidence {
                 Ok(value) => value,
@@ -6230,8 +6967,8 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
                     )
                 }
             };
-            let sort = query_param(query, "sort").unwrap_or_else(|| "id".into());
-            let order = query_param(query, "order").unwrap_or_else(|| "asc".into());
+            let sort = query_param(&query, "sort").unwrap_or("id");
+            let order = query_param(&query, "order").unwrap_or("asc");
             let mut candidates =
                 load_candidates(session_dir).with_context(|| "could not read candidates")?;
             if let Some(filter) = &filter {
@@ -6243,7 +6980,7 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
                         || candidate.path.to_lowercase().contains(needle)
                 });
             }
-            if let Some(state) = &state_filter {
+            if let Some(state) = state_filter {
                 candidates.retain(|candidate| candidate.state.as_str() == state);
             }
             if let Some(min) = min_confidence {
@@ -6251,7 +6988,7 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
                     confidence_rank(candidate.confidence.label) >= confidence_rank(min)
                 });
             }
-            sort_candidates(&mut candidates, &sort, &order);
+            sort_candidates(&mut candidates, sort, order);
             let total = candidates.len();
             let end = cursor.saturating_add(limit).min(total);
             let page: Vec<serde_json::Value> = candidates
@@ -6360,8 +7097,8 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
         }
         "/raw" => {
             let path =
-                query_param(query, "path").ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
-            let file_path = recorded_recovery_output(session_dir, &path)?;
+                query_param(&query, "path").ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
+            let file_path = recorded_recovery_output(session_dir, path)?;
             let metadata = match std::fs::metadata(&file_path) {
                 Ok(metadata) if metadata.is_file() => metadata,
                 _ => return respond(stream, 404, "text/plain; charset=utf-8", b"file not found"),
@@ -6402,11 +7139,11 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
         }
         "/preview" => {
             let path =
-                query_param(query, "path").ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
-            let max_bytes: u64 = query_param(query, "max_bytes")
-                .and_then(|v| parse_size(&v))
+                query_param(&query, "path").ok_or_else(|| anyhow::anyhow!("missing ?path="))?;
+            let max_bytes: u64 = query_param(&query, "max_bytes")
+                .and_then(parse_size)
                 .unwrap_or(1_048_576);
-            let path = recorded_recovery_output(session_dir, &path)?;
+            let path = recorded_recovery_output(session_dir, path)?;
             let preview = preview::preview_file(&path, max_bytes)
                 .with_context(|| format!("could not preview {}", path.display()))?;
             let body = serde_json::to_string_pretty(&preview)?;
@@ -6414,14 +7151,14 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
         }
         "/evtx" => {
             let source =
-                query_param(query, "source").ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
-            let offset: u64 = query_param(query, "offset")
+                query_param(&query, "source").ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
+            let offset: u64 = query_param(&query, "offset")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            let length: u64 = query_param(query, "length")
+            let length: u64 = query_param(&query, "length")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(64 * 1024 * 1024);
-            let src = open_recorded_source(session_dir, Some(&source))?;
+            let src = open_recorded_source(session_dir, Some(source))?;
             let (offset, length) =
                 source_window(&*src, Some(&offset.to_string()), Some(&length.to_string()))?;
             let buf = src.read_vec(offset, length)?;
@@ -6441,11 +7178,11 @@ fn handle_http_connection(stream: &mut TcpStream, session_dir: &Path) -> anyhow:
         }
         "/yara" => {
             let source =
-                query_param(query, "source").ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
-            let max_matches: usize = query_param(query, "max_matches")
+                query_param(&query, "source").ok_or_else(|| anyhow::anyhow!("missing ?source="))?;
+            let max_matches: usize = query_param(&query, "max_matches")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10);
-            let src = open_recorded_source(session_dir, Some(&source))?;
+            let src = open_recorded_source(session_dir, Some(source))?;
             let rules = yara::compile_rules(&[])?;
             let res = yara::scan_source(&rules, &*src, 4 * 1024 * 1024, max_matches)?;
             let body = serde_json::to_string_pretty(&yara::to_json(&res))?;
@@ -6706,7 +7443,89 @@ fn status_text(status: u16) -> &'static str {
     }
 }
 
-fn query_param(query: &str, key: &str) -> Option<String> {
+const MAX_FORM_QUERY_BYTES: usize = 8 * 1024;
+const MAX_FORM_QUERY_PARAMS: usize = 128;
+
+/// A fully decoded `application/x-www-form-urlencoded` query. Decoding once
+/// up front rejects malformed input before a route performs any I/O and keeps
+/// repeated parameters in their original order.
+struct FormQuery {
+    pairs: Vec<(String, String)>,
+}
+
+impl FormQuery {
+    fn parse(query: &str) -> Result<Self, String> {
+        if query.len() > MAX_FORM_QUERY_BYTES {
+            return Err(format!(
+                "query string exceeds the {MAX_FORM_QUERY_BYTES}-byte limit"
+            ));
+        }
+        let mut pairs = Vec::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            if pairs.len() == MAX_FORM_QUERY_PARAMS {
+                return Err(format!(
+                    "query string exceeds the {MAX_FORM_QUERY_PARAMS}-parameter limit"
+                ));
+            }
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            pairs.push((decode_form_component(key)?, decode_form_component(value)?));
+        }
+        Ok(Self { pairs })
+    }
+}
+
+/// Decode one form key or value without allocating beyond its bounded input.
+/// `+` means space, percent escapes must contain exactly two hexadecimal
+/// digits, and the resulting bytes must be valid UTF-8.
+fn decode_form_component(value: &str) -> Result<String, String> {
+    if value.len() > MAX_FORM_QUERY_BYTES {
+        return Err(format!(
+            "form component exceeds the {MAX_FORM_QUERY_BYTES}-byte limit"
+        ));
+    }
+    let input = value.as_bytes();
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut index = 0usize;
+    while index < input.len() {
+        match input[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                if index + 2 >= input.len() {
+                    return Err(format!(
+                        "malformed percent encoding at byte {index}: expected two hexadecimal digits"
+                    ));
+                }
+                let high = hex_digit(input[index + 1]).ok_or_else(|| {
+                    format!("malformed percent encoding at byte {index}: invalid hexadecimal digit")
+                })?;
+                let low = hex_digit(input[index + 2]).ok_or_else(|| {
+                    format!("malformed percent encoding at byte {index}: invalid hexadecimal digit")
+                })?;
+                decoded.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "decoded query component is not valid UTF-8".to_string())
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn query_param<'a>(query: &'a FormQuery, key: &str) -> Option<&'a str> {
     query_params(query, key).into_iter().next()
 }
 
@@ -6717,12 +7536,12 @@ fn split_query(target: &str) -> (&str, &str) {
     }
 }
 
-fn query_params(query: &str, key: &str) -> Vec<String> {
+fn query_params<'a>(query: &'a FormQuery, key: &str) -> Vec<&'a str> {
     query
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .filter(|(k, _)| *k == key)
-        .map(|(_, v)| v.to_string())
+        .pairs
+        .iter()
+        .filter(|(candidate, _)| candidate == key)
+        .map(|(_, value)| value.as_str())
         .collect()
 }
 
@@ -6982,7 +7801,7 @@ fn cmd_preview(args: PreviewArgs, json: bool) -> anyhow::Result<u8> {
 
 /// Parse Windows Event Log (EVTX) records from a source.
 fn cmd_evtx(args: EvtxArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, Some(&args.offset), Some(&args.length))?;
     let buf = src.read_vec(offset, length)?;
@@ -7076,9 +7895,8 @@ fn cmd_engines(args: EnginesArgs, json: bool) -> anyhow::Result<u8> {
             retry_passes,
             mapfile,
             domain_mapfile,
-            allow_raw_device,
         } => {
-            let src = open_source(&source)
+            let src = open_source_cli(&source)
                 .with_context(|| format!("could not open source {}", source.display()))?;
             let args = match engine {
                 ExternalEngineCli::Photorec => {
@@ -7126,7 +7944,7 @@ fn cmd_engines(args: EnginesArgs, json: bool) -> anyhow::Result<u8> {
             };
             // `run_engine` enforces the raw-device confirmation gate before
             // anything is executed.
-            let result = engines::run_engine(src.as_ref(), allow_raw_device, args)?;
+            let result = engines::run_engine(src.as_ref(), raw_device_consent_given(), args)?;
             if json {
                 print_json(&result)?;
             } else {
@@ -7158,7 +7976,7 @@ fn cmd_engines(args: EnginesArgs, json: bool) -> anyhow::Result<u8> {
 
 /// Scan a file or source with embedded YARA rules.
 fn cmd_yara(args: YaraArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let rule_files: Vec<&std::path::Path> = args.rule_file.iter().map(|p| p.as_path()).collect();
     let rules = yara::compile_rules(&rule_files)?;
@@ -7185,7 +8003,7 @@ fn cmd_yara(args: YaraArgs, json: bool) -> anyhow::Result<u8> {
 /// Recover browser history, cookies and downloads from Chrome/Edge/Firefox
 /// SQLite databases on a source.
 fn cmd_browser(args: BrowserArgs, json: bool) -> anyhow::Result<u8> {
-    let src = open_source(&args.source)
+    let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let result = browser::scan(&*src, args.max_hits).with_context(|| {
         format!(

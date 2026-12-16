@@ -2,9 +2,10 @@
 // Documentation consistency checker.
 //
 // Verifies that key implementation facts (test counts, registered carve format
-// count) agree across README.md, BUILD_STATUS.md, FINAL_REPORT.md,
-// PROJECT_SUMMARY.md, TEST_RESULTS.md, CHANGELOG.md, llms.txt, llms-full.txt,
-// AGENTS.md, docs/src support pages, and the carve.rs format stability test.
+// count) agree across README.md, PROJECT_SUMMARY.md, TEST_RESULTS.md,
+// VALIDATION/README.md, RELEASE_READINESS.md, CHANGELOG.md, llms.txt,
+// llms-full.txt, AGENTS.md, docs/src support pages, and the carve.rs format
+// stability test.
 // Run this in CI to prevent claim drift.
 //
 // Usage: node scripts/check-docs-consistency.mjs
@@ -65,9 +66,6 @@ function checkTestCount(name, text, expected) {
 // Historical reports retain the values that were true for their dated runs.
 // Only check the current portion of those records against today's source tree.
 function currentClaims(name, text) {
-  if (name === "FINAL_REPORT.md" && /Historical audit snapshot from\s+\d{4}-\d{2}-\d{2}/i.test(text)) {
-    return "";
-  }
   if (name === "TEST_RESULTS.md") {
     return text.split(/^The historical \d{4}-\d{2}-\d{2} run is retained below\b.*$/im, 1)[0];
   }
@@ -80,10 +78,10 @@ const docTestCounts = {};
 // --- Check files ---
 const files = {
   "README.md": read("README.md"),
-  "BUILD_STATUS.md": read("BUILD_STATUS.md"),
-  "FINAL_REPORT.md": read("FINAL_REPORT.md"),
   "PROJECT_SUMMARY.md": read("PROJECT_SUMMARY.md"),
   "TEST_RESULTS.md": read("docs/TEST_RESULTS.md"),
+  "VALIDATION/README.md": read("docs/VALIDATION/README.md"),
+  "RELEASE_READINESS.md": read("docs/RELEASE_READINESS.md"),
   "llms.txt": read("llms.txt"),
   "llms-full.txt": read("llms-full.txt"),
   "AGENTS.md": read("AGENTS.md"),

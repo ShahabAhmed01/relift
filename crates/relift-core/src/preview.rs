@@ -62,7 +62,12 @@ pub fn preview_file(path: &Path, max_bytes: u64) -> Result<Preview> {
     let kind = preview_kind_for_name(&path.to_string_lossy());
 
     let data = match kind {
-        PreviewKind::Image => preview_image(path, max_bytes)?,
+        PreviewKind::Image => {
+            // Use the same bounded-input policy as candidate-buffer previews:
+            // never let an image decoder open and read the host path directly.
+            let bytes = read_head(path, max_bytes)?;
+            return preview_bytes(&path.to_string_lossy(), &bytes, size, max_bytes);
+        }
         PreviewKind::Video => preview_video(path, max_bytes)?,
         PreviewKind::Audio => preview_audio(path, max_bytes)?,
         PreviewKind::Text => preview_text(path, max_bytes)?,
@@ -142,15 +147,6 @@ const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_PREVIEW_IMAGE_ALLOC: u64 = 256 * 1024 * 1024;
 
 /// Image preview: decode with resource limits and downscale to a bounded PNG.
-fn preview_image(path: &Path, max_bytes: u64) -> Result<Value> {
-    let reader = image::ImageReader::open(path).map_err(|e| Error::Io {
-        offset: 0,
-        source: e,
-    })?;
-    let img = decode_image(reader)?;
-    thumbnail_data(&img, max_bytes)
-}
-
 fn preview_image_bytes(bytes: &[u8], max_bytes: u64) -> Result<Value> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -433,6 +429,31 @@ mod tests {
         assert_eq!(preview.data["source_width"], 2);
         assert_eq!(preview.data["source_height"], 1);
         assert!(!preview.data["data_base64"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_image_preview_enforces_input_byte_cap() {
+        let image = image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(png.len() > 16);
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("tiny.png");
+        std::fs::write(&path, &png).unwrap();
+
+        let complete = preview_file(&path, 1024 * 1024).unwrap();
+        assert_eq!(complete.kind, PreviewKind::Image);
+        assert!(!complete.truncated);
+
+        let capped = preview_file(&path, 16).unwrap();
+        assert_eq!(capped.kind, PreviewKind::Hex);
+        assert!(capped.truncated);
+        assert_eq!(capped.data["bytes"], 16);
+        assert_eq!(capped.data["hex"].as_str().unwrap().len(), 32);
+        assert!(capped.data["note"].as_str().unwrap().contains("truncated"));
     }
 
     #[test]

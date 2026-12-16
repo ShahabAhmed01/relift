@@ -462,8 +462,8 @@ fn location_desc(data: &DataLocation) -> String {
 }
 
 /// Write one DFXML `fileobject` element for a candidate.
-fn write_dfxml_fileobject(
-    w: &mut BufWriter<File>,
+fn write_dfxml_fileobject<W: Write>(
+    w: &mut W,
     c: &crate::candidate::Candidate,
     source_path: &str,
 ) -> Result<()> {
@@ -501,75 +501,121 @@ fn write_dfxml_fileobject(
     if let Some(sha) = &c.content_sha256 {
         writeln!(w, "      <sha256>{}</sha256>", esc(sha))?;
     }
-    // Byte-run provenance: where the bytes live in the source image.
+    // Byte-run provenance: where the bytes live in the source image. Direct
+    // data runs describe logical file bytes, so cluster slack and any segments
+    // beyond the candidate's logical size must not appear in the report.
     w.write_all(b"      <byte_runs>\n")?;
     match &c.data {
         DataLocation::Extents { extents } => {
+            let mut file_off = 0u64;
             for e in extents {
+                if file_off >= c.size {
+                    break;
+                }
+                let length = e.length.min(c.size - file_off);
+                if length == 0 {
+                    continue;
+                }
                 writeln!(
                     w,
-                    "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"0\"/>",
-                    e.offset, e.length
+                    "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"{}\"/>",
+                    e.offset, length, file_off
                 )?;
+                file_off += length;
             }
         }
         DataLocation::Segments { segments } => {
             let mut file_off = 0u64;
             for seg in segments {
+                if file_off >= c.size {
+                    break;
+                }
+                let length = seg.length().min(c.size - file_off);
+                if length == 0 {
+                    continue;
+                }
                 match seg {
-                    crate::candidate::Segment::Data { offset, length } => {
+                    crate::candidate::Segment::Data { offset, .. } => {
                         writeln!(
                             w,
                             "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"{}\"/>",
                             offset, length, file_off
                         )?;
-                        file_off = file_off.saturating_add(*length);
                     }
-                    crate::candidate::Segment::Zero { length } => {
+                    crate::candidate::Segment::Zero { .. } => {
+                        // A hole advances the logical offset but has no physical
+                        // image range from which bytes could be invented.
                         writeln!(
                             w,
                             "        <byte_run len=\"{}\" fileoffset=\"{}\" sparse=\"true\"/>",
                             length, file_off
                         )?;
-                        file_off = file_off.saturating_add(*length);
                     }
                 }
+                file_off += length;
             }
         }
         DataLocation::Raw { offset, length } => {
-            writeln!(
-                w,
-                "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"0\"/>",
-                offset, length
-            )?;
+            let length = (*length).min(c.size);
+            if length > 0 {
+                writeln!(
+                    w,
+                    "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"0\"/>",
+                    offset, length
+                )?;
+            }
         }
         DataLocation::Resident { bytes } => {
-            writeln!(
-                w,
-                "        <byte_run len=\"{}\" fileoffset=\"0\" resident=\"true\"/>",
-                bytes.len()
-            )?;
+            let length = (bytes.len() as u64).min(c.size);
+            if length > 0 {
+                writeln!(
+                    w,
+                    "        <byte_run len=\"{}\" fileoffset=\"0\" resident=\"true\"/>",
+                    length
+                )?;
+            }
         }
         DataLocation::Extracted { path, length } => {
-            writeln!(
-                w,
-                "        <byte_run len=\"{length}\" fileoffset=\"0\" extracted=\"{}\"/>",
-                esc(path)
-            )?;
+            let length = (*length).min(c.size);
+            if length > 0 {
+                writeln!(
+                    w,
+                    "        <byte_run len=\"{length}\" fileoffset=\"0\" extracted=\"{}\"/>",
+                    esc(path)
+                )?;
+            }
         }
         DataLocation::NtfsCompressed { units } => {
             let mut file_off = 0u64;
             for unit in units {
+                if file_off >= c.size {
+                    break;
+                }
+                if unit.logical == 0 {
+                    continue;
+                }
+                // Segments within a unit are pieces of its stored LZNT1
+                // stream. Keep their stored-stream positions distinct rather
+                // than assigning every fragment the unit's starting offset.
+                let mut stored_off = 0u64;
                 for seg in &unit.segments {
                     if let crate::candidate::Segment::Data { offset, length } = seg {
-                        writeln!(
-                            w,
-                            "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"{}\" compressed=\"lznt1\"/>",
-                            offset, length, file_off
-                        )?;
+                        if *length > 0 {
+                            writeln!(
+                                w,
+                                "        <byte_run imgoffset=\"{:#x}\" len=\"{}\" fileoffset=\"{}\" compressed=\"lznt1\"/>",
+                                offset,
+                                length,
+                                file_off.saturating_add(stored_off)
+                            )?;
+                        }
                     }
+                    stored_off = stored_off.saturating_add(seg.length());
                 }
-                file_off = file_off.saturating_add(unit.logical);
+                // Even a final partial logical unit needs every stored segment
+                // for decompression, so compressed physical lengths are not
+                // clipped to the remaining logical file size.
+                file_off = file_off.saturating_add(unit.logical.min(c.size - file_off));
             }
         }
         DataLocation::None => {}
@@ -658,10 +704,137 @@ footer{margin-top:3rem;color:#5d6875;font-size:.85rem}";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::candidate::{Candidate, Confidence, RecoveryMethod};
+    use crate::candidate::{
+        Candidate, Confidence, Extent, NtfsCompressedUnit, RecoveryMethod, Segment,
+    };
     use crate::fs::CandidateSink;
     use crate::session::{Session, SessionOptions, SessionStatus};
     use crate::source::{FileSource, ReadOnlySource, SourceIdentity, SourceKind};
+
+    fn dfxml_for_data(size: u64, data: DataLocation) -> String {
+        let candidate = Candidate::new(
+            "test.bin",
+            size,
+            "bin",
+            data,
+            RecoveryMethod::FatDirectory,
+            Confidence::verified(90, "test"),
+            "test",
+        );
+        let mut bytes = Vec::new();
+        write_dfxml_fileobject(&mut bytes, &candidate, "test.img").unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn dfxml_fragmented_extents_have_logical_offsets_and_no_cluster_slack() {
+        let xml = dfxml_for_data(
+            6000,
+            DataLocation::extents(vec![Extent::new(4096, 4096), Extent::new(8192, 4096)]),
+        );
+
+        assert!(
+            xml.contains(r#"<byte_run imgoffset="0x1000" len="4096" fileoffset="0"/>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<byte_run imgoffset="0x2000" len="1904" fileoffset="4096"/>"#),
+            "{xml}"
+        );
+        assert_eq!(xml.matches("<byte_run ").count(), 2, "{xml}");
+    }
+
+    #[test]
+    fn dfxml_segmented_and_raw_runs_are_clipped_without_filling_holes() {
+        let xml = dfxml_for_data(
+            5000,
+            DataLocation::segments(vec![
+                Segment::data(0x3000, 2048),
+                Segment::zero(1024),
+                Segment::data(0x4000, 4096),
+                Segment::data(0x5000, 1),
+            ]),
+        );
+
+        assert!(
+            xml.contains(r#"<byte_run imgoffset="0x3000" len="2048" fileoffset="0"/>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<byte_run len="1024" fileoffset="2048" sparse="true"/>"#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<byte_run imgoffset="0x4000" len="1928" fileoffset="3072"/>"#),
+            "{xml}"
+        );
+        assert!(!xml.contains("imgoffset=\"0x5000\""), "{xml}");
+        assert_eq!(xml.matches("<byte_run ").count(), 3, "{xml}");
+
+        let raw = dfxml_for_data(100, DataLocation::raw(0x5000, 4096));
+        assert!(
+            raw.contains(r#"<byte_run imgoffset="0x5000" len="100" fileoffset="0"/>"#),
+            "{raw}"
+        );
+        assert_eq!(raw.matches("<byte_run ").count(), 1, "{raw}");
+    }
+
+    #[test]
+    fn dfxml_compressed_segments_advance_within_each_logical_unit() {
+        let xml = dfxml_for_data(
+            5000,
+            DataLocation::ntfs_compressed(vec![
+                NtfsCompressedUnit {
+                    segments: vec![
+                        Segment::data(0x6000, 128),
+                        Segment::zero(16),
+                        Segment::data(0x7000, 48),
+                    ],
+                    stored: 192,
+                    logical: 4096,
+                },
+                NtfsCompressedUnit {
+                    segments: vec![Segment::data(0x8000, 32), Segment::data(0x9000, 64)],
+                    stored: 96,
+                    logical: 4096,
+                },
+                NtfsCompressedUnit {
+                    segments: vec![Segment::data(0xa000, 8)],
+                    stored: 8,
+                    logical: 4096,
+                },
+            ]),
+        );
+
+        assert!(
+            xml.contains(
+                r#"<byte_run imgoffset="0x6000" len="128" fileoffset="0" compressed="lznt1"/>"#
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                r#"<byte_run imgoffset="0x7000" len="48" fileoffset="144" compressed="lznt1"/>"#
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                r#"<byte_run imgoffset="0x8000" len="32" fileoffset="4096" compressed="lznt1"/>"#
+            ),
+            "{xml}"
+        );
+        // The final unit is logically partial, but all of its stored segments
+        // remain necessary inputs to LZNT1 decompression.
+        assert!(
+            xml.contains(
+                r#"<byte_run imgoffset="0x9000" len="64" fileoffset="4128" compressed="lznt1"/>"#
+            ),
+            "{xml}"
+        );
+        assert!(!xml.contains("imgoffset=\"0xa000\""), "{xml}");
+        assert_eq!(xml.matches("<byte_run ").count(), 4, "{xml}");
+    }
 
     #[test]
     fn html_escapes_names_and_all_formats_are_written() {

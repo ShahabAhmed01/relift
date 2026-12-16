@@ -13,6 +13,7 @@ pub mod aff4;
 pub mod browser;
 pub mod candidate;
 pub mod carve;
+pub mod case;
 pub mod content;
 pub mod devices;
 pub mod dmg;

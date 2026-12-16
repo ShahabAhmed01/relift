@@ -9,6 +9,7 @@
 - [CLI Reference](CLI.md)
 - [MCP Server](mcp.md)
 - [GUI Usage](GUI.md)
+- [Case Journals](case.md)
 - [Filesystem Support](filesystems.md)
 - [Support Matrix](support-matrix.md)
 - [Supported Formats](formats.md)

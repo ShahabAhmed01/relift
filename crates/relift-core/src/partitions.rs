@@ -82,8 +82,10 @@ pub fn read_partition_table(src: &dyn ReadOnlySource) -> Result<PartitionTable> 
         return Ok(table);
     }
 
-    // Try GPT first (most modern)
-    if let Ok(gpt) = read_gpt(src, source_len) {
+    // Try GPT first (most modern). Once recognizable GPT metadata is present,
+    // integrity failures are fatal: falling back to a protective/hybrid MBR or
+    // the whole source could send a normal scan to unrelated, stale ranges.
+    if let Some(gpt) = read_gpt(src, source_len)? {
         table = gpt;
         if !table.volumes.is_empty() {
             return Ok(table);
@@ -195,14 +197,23 @@ fn read_mbr(src: &dyn ReadOnlySource, source_len: u64) -> Result<PartitionTable>
         });
     }
 
-    // Check for extended partitions and parse logical drives
+    // Check for extended partitions and parse logical drives. An extended
+    // partition with logical children is a container, not another filesystem
+    // volume; exposing both makes scans probe the same range twice.
+    let mut containers_with_children = HashSet::new();
     for i in 0..table.volumes.len() {
         if is_extended_partition(table.volumes[i].partition_type.unwrap_or(0)) {
             if let Ok(logical) = parse_extended_partition(src, &table.volumes[i], source_len) {
+                if !logical.is_empty() {
+                    containers_with_children.insert(table.volumes[i].offset);
+                }
                 table.volumes.extend(logical);
             }
         }
     }
+    table
+        .volumes
+        .retain(|volume| !containers_with_children.contains(&volume.offset));
 
     // Re-index
     for (idx, vol) in table.volumes.iter_mut().enumerate() {
@@ -330,98 +341,68 @@ fn mbr_type_name(t: u8) -> &'static str {
     }
 }
 
-/// Read GPT partition table
-fn read_gpt(src: &dyn ReadOnlySource, source_len: u64) -> Result<PartitionTable> {
+/// Read a CRC-validated GPT partition table. `Ok(None)` means that the source
+/// does not contain recognizable GPT metadata and may be tried as MBR or APM.
+fn read_gpt(src: &dyn ReadOnlySource, source_len: u64) -> Result<Option<PartitionTable>> {
     if source_len < 1024 {
-        return Err(Error::Corrupt("Source too small for GPT".into()));
+        return Ok(None);
     }
 
-    // Read protective MBR (sector 0)
+    // Read protective MBR (sector 0). Keep hybrid-MBR handling intact, but do
+    // not parse arbitrary sources without a valid sector signature as GPT.
     let mbr = src.read_vec(0, 512)?;
     if mbr.len() < 512 || mbr[510] != 0x55 || mbr[511] != 0xAA {
-        return Err(Error::Corrupt("Invalid protective MBR".into()));
+        return Ok(None);
     }
 
-    // Check for GPT signature in protective MBR (type 0xEE)
-    let has_protective = mbr[450] == 0xEE; // First partition entry type
+    let backup_header_lba = source_len / SECTOR_SIZE - 1;
+    let primary = validate_gpt_copy(src, 1);
+    let backup = if backup_header_lba > 1 {
+        validate_gpt_copy(src, backup_header_lba)
+    } else {
+        GptCopyValidation::Missing
+    };
 
-    // Read GPT header (sector 1)
-    let header = src.read_vec(512, 512)?;
-    if header.len() < 92 {
-        return Err(Error::Corrupt("GPT header too small".into()));
-    }
-    if &header[0..8] != b"EFI PART" {
-        if !has_protective {
-            return Err(Error::Corrupt("No GPT signature".into()));
+    let describe_copy = |copy: &GptCopyValidation| match copy {
+        GptCopyValidation::Missing => "header missing or unreadable".to_string(),
+        GptCopyValidation::Invalid(reason) => reason.clone(),
+        GptCopyValidation::Valid(_, _) => "valid".to_string(),
+    };
+
+    let mut warnings = Vec::new();
+    let (header, entries_data) = match (primary, backup) {
+        (GptCopyValidation::Valid(header, entries), backup) => {
+            if let GptCopyValidation::Invalid(reason) = backup {
+                warnings.push(format!(
+                    "backup GPT table is invalid ({reason}); using the valid primary GPT table"
+                ));
+            }
+            (header, entries)
         }
-        // Has protective MBR but no GPT header - might be hybrid MBR
-        return Err(Error::Corrupt("GPT header missing".into()));
-    }
+        (primary, GptCopyValidation::Valid(header, entries)) => {
+            warnings.push(format!(
+                "primary GPT table is invalid ({}); using the valid backup GPT table",
+                describe_copy(&primary)
+            ));
+            (header, entries)
+        }
+        (GptCopyValidation::Missing, GptCopyValidation::Missing) => return Ok(None),
+        (primary, backup) => {
+            return Err(Error::Corrupt(format!(
+                "GPT integrity validation failed: no valid primary or backup table (primary: {}; backup: {})",
+                describe_copy(&primary),
+                describe_copy(&backup)
+            )));
+        }
+    };
 
-    let header_size = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as u64;
-    if !(92..=512).contains(&header_size) {
-        return Err(Error::Corrupt("Invalid GPT header size".into()));
-    }
-
-    let current_lba = u64::from_le_bytes([
-        header[24], header[25], header[26], header[27], header[28], header[29], header[30],
-        header[31],
-    ]);
-    if current_lba != 1 {
-        return Err(Error::Corrupt("GPT header not at LBA 1".into()));
-    }
-
-    let _first_usable = u64::from_le_bytes([
-        header[40], header[41], header[42], header[43], header[44], header[45], header[46],
-        header[47],
-    ]);
-    let _last_usable = u64::from_le_bytes([
-        header[48], header[49], header[50], header[51], header[52], header[53], header[54],
-        header[55],
-    ]);
-
-    let partition_entry_lba = u64::from_le_bytes([
-        header[72], header[73], header[74], header[75], header[76], header[77], header[78],
-        header[79],
-    ]);
-    let num_entries = u32::from_le_bytes([header[80], header[81], header[82], header[83]]) as u64;
-    let entry_size = u32::from_le_bytes([header[84], header[85], header[86], header[87]]) as u64;
-
-    if !(128..=4096).contains(&entry_size)
-        || !entry_size.is_multiple_of(8)
-        || num_entries > 128 * 1024
-    {
-        return Err(Error::Corrupt("Invalid GPT entry size/count".into()));
-    }
-
-    // Read partition entries
-    let entries_offset = partition_entry_lba
-        .checked_mul(SECTOR_SIZE)
-        .ok_or_else(|| Error::Corrupt("GPT entry offset overflows".into()))?;
-    let entries_size = num_entries
-        .checked_mul(entry_size)
-        .ok_or_else(|| Error::Corrupt("GPT entry array size overflows".into()))?;
-    if entries_offset > source_len {
-        return Err(Error::Corrupt(
-            "GPT entry array is outside the source".into(),
-        ));
-    }
-    let bounded_entries_size = entries_size
-        .min(128 * 1024)
-        .min(source_len - entries_offset);
-    let entries_data = src.read_vec(entries_offset, bounded_entries_size)?;
-
+    let num_entries = header.num_entries as u64;
+    let entry_size = header.entry_size as u64;
     let mut table = PartitionTable {
         scheme: PartitionScheme::Gpt,
         volumes: Vec::new(),
-        warnings: Vec::new(),
+        warnings,
     };
-    if bounded_entries_size < entries_size {
-        table.warnings.push(format!(
-            "GPT partition entry array was truncated to {} bytes",
-            bounded_entries_size
-        ));
-    }
 
     for i in 0..num_entries as usize {
         let entry_off = i * entry_size as usize;
@@ -508,18 +489,7 @@ fn read_gpt(src: &dyn ReadOnlySource, source_len: u64) -> Result<PartitionTable>
         });
     }
 
-    // Check for backup GPT at end of disk
-    let backup_header_lba = (source_len / SECTOR_SIZE) - 1;
-    if backup_header_lba > 1 {
-        let backup_header = src.read_vec(backup_header_lba * SECTOR_SIZE, 512)?;
-        if backup_header.len() >= 8 && &backup_header[0..8] == b"EFI PART" {
-            table
-                .warnings
-                .push("Backup GPT header found at end of disk".into());
-        }
-    }
-
-    Ok(table)
+    Ok(Some(table))
 }
 
 fn gpt_type_name(guid: &[u8]) -> &'static str {
@@ -565,11 +535,22 @@ fn format_guid(bytes: &[u8]) -> String {
     }
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[3], bytes[2], bytes[1], bytes[0],
-        bytes[5], bytes[4],
-        bytes[7], bytes[6],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+        bytes[3],
+        bytes[2],
+        bytes[1],
+        bytes[0],
+        bytes[5],
+        bytes[4],
+        bytes[7],
+        bytes[6],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
     )
 }
 
@@ -1040,6 +1021,7 @@ struct GptHeaderView {
     bytes: Vec<u8>,
     header_size: usize,
     crc_ok: bool,
+    current_lba: u64,
     disk_guid: [u8; 16],
     entries_lba: u64,
     num_entries: u32,
@@ -1085,6 +1067,7 @@ fn read_gpt_header_view(src: &dyn ReadOnlySource, lba: u64) -> Option<GptHeaderV
     disk_guid.copy_from_slice(&bytes[56..72]);
     Some(GptHeaderView {
         disk_guid,
+        current_lba: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
         entries_lba: u64::from_le_bytes(bytes[72..80].try_into().ok()?),
         num_entries,
         entry_size,
@@ -1095,16 +1078,54 @@ fn read_gpt_header_view(src: &dyn ReadOnlySource, lba: u64) -> Option<GptHeaderV
     })
 }
 
+#[derive(Debug)]
+enum GptCopyValidation {
+    Missing,
+    Invalid(String),
+    Valid(GptHeaderView, Vec<u8>),
+}
+
+/// Validate a GPT header and its complete entry array before either normal
+/// scanning or repair planning trusts its locations. The same bounded entry
+/// reader is used by repair planning, so scans never accept a truncated array
+/// merely because its readable prefix looks plausible.
+fn validate_gpt_copy(src: &dyn ReadOnlySource, lba: u64) -> GptCopyValidation {
+    let Some(header) = read_gpt_header_view(src, lba) else {
+        let has_signature = lba
+            .checked_mul(SECTOR_SIZE)
+            .and_then(|offset| src.read_vec(offset, 8).ok())
+            .is_some_and(|bytes| bytes.len() == 8 && bytes == b"EFI PART");
+        return if has_signature {
+            GptCopyValidation::Invalid("header is malformed or unsupported".into())
+        } else {
+            GptCopyValidation::Missing
+        };
+    };
+
+    if header.current_lba != lba {
+        return GptCopyValidation::Invalid(format!(
+            "header location mismatch (expected LBA {lba}, recorded {})",
+            header.current_lba
+        ));
+    }
+    if !header.crc_ok {
+        return GptCopyValidation::Invalid("header CRC mismatch".into());
+    }
+
+    let Some(entries) = gpt_entries_bytes(src, &header) else {
+        return GptCopyValidation::Invalid(
+            "partition entry array is outside the source, truncated, or too large".into(),
+        );
+    };
+    if crc32fast::hash(&entries) != header.entries_crc {
+        return GptCopyValidation::Invalid("partition entry array CRC mismatch".into());
+    }
+
+    GptCopyValidation::Valid(header, entries)
+}
+
 fn gpt_entries_crc(src: &dyn ReadOnlySource, header: &GptHeaderView) -> Option<u32> {
-    let offset = header.entries_lba.checked_mul(SECTOR_SIZE)?;
-    let len = header.entries_bytes();
-    if len > 128 * 1024 || offset.checked_add(len)? > src.len() {
-        return None;
-    }
-    let bytes = src.read_vec(offset, len).ok()?;
-    if bytes.len() as u64 != len {
-        return None;
-    }
+    let bytes = gpt_entries_bytes(src, header)?;
     Some(crc32fast::hash(&bytes))
 }
 
@@ -1157,22 +1178,12 @@ fn proposed_action(
 /// protective MBR, but it never opens the source for writing.
 pub fn plan_partition_repair(src: &dyn ReadOnlySource) -> Result<PartitionRepairPlan> {
     let source_len = src.len();
-    let table = read_partition_table(src)?;
-    let mut plan = PartitionRepairPlan {
-        scheme: table.scheme,
-        source_bytes: source_len,
-        read_only: true,
-        actions: Vec::new(),
-        warnings: table.warnings.clone(),
-    };
-
     let last_lba = source_len / SECTOR_SIZE;
     let backup_lba = last_lba.saturating_sub(1);
     let primary = read_gpt_header_view(src, 1);
     let backup = (backup_lba > 1)
         .then(|| read_gpt_header_view(src, backup_lba))
         .flatten();
-
     let gpt_present = primary.is_some()
         || backup.is_some()
         || (source_len >= 512
@@ -1180,6 +1191,26 @@ pub fn plan_partition_repair(src: &dyn ReadOnlySource) -> Result<PartitionRepair
                 .read_vec(0, 512)
                 .map(|mbr| mbr.len() == 512 && mbr[450] == 0xEE)
                 .unwrap_or(false));
+
+    // Normal scans fail closed when neither GPT copy is valid. Repair planning
+    // must remain available for exactly that case, using only the inspected
+    // headers/entry arrays to propose (never apply) restorative actions.
+    let table = match read_partition_table(src) {
+        Ok(table) => table,
+        Err(error) if gpt_present => PartitionTable {
+            scheme: PartitionScheme::Gpt,
+            volumes: Vec::new(),
+            warnings: vec![error.to_string()],
+        },
+        Err(error) => return Err(error),
+    };
+    let mut plan = PartitionRepairPlan {
+        scheme: table.scheme,
+        source_bytes: source_len,
+        read_only: true,
+        actions: Vec::new(),
+        warnings: table.warnings.clone(),
+    };
 
     if gpt_present {
         plan.scheme = PartitionScheme::Gpt;
@@ -1463,6 +1494,13 @@ mod tests {
             .collect();
         disk[entry_off2 + 56..entry_off2 + 56 + 72].copy_from_slice(&name2_utf16);
 
+        // Normal GPT reads require both the entry-array and header CRCs.
+        let entries_crc = crc32fast::hash(&disk[2 * 512..2 * 512 + 4 * 128]);
+        disk[512 + 88..512 + 92].copy_from_slice(&entries_crc.to_le_bytes());
+        disk[512 + 16..512 + 20].fill(0);
+        let header_crc = crc32fast::hash(&disk[512..512 + 92]);
+        disk[512 + 16..512 + 20].copy_from_slice(&header_crc.to_le_bytes());
+
         file.write_all(&disk).unwrap();
         file.flush().unwrap();
 
@@ -1473,6 +1511,140 @@ mod tests {
         assert_eq!(table.volumes.len(), 2);
         assert_eq!(table.volumes[0].type_hint, "EFI System");
         assert_eq!(table.volumes[1].type_hint, "MS Basic Data");
+    }
+
+    fn write_test_gpt_header(
+        disk: &mut [u8],
+        lba: u64,
+        alternate_lba: u64,
+        entries_lba: u64,
+        entries: &[u8],
+    ) {
+        let total_sectors = (disk.len() / SECTOR_SIZE as usize) as u64;
+        let offset = lba as usize * SECTOR_SIZE as usize;
+        let header = &mut disk[offset..offset + SECTOR_SIZE as usize];
+        header[0..8].copy_from_slice(b"EFI PART");
+        header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        header[12..16].copy_from_slice(&92u32.to_le_bytes());
+        header[24..32].copy_from_slice(&lba.to_le_bytes());
+        header[32..40].copy_from_slice(&alternate_lba.to_le_bytes());
+        header[40..48].copy_from_slice(&34u64.to_le_bytes());
+        header[48..56].copy_from_slice(&(total_sectors - 34).to_le_bytes());
+        header[56..72].copy_from_slice(b"RELIFT-TEST-GUID");
+        header[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+        header[80..84].copy_from_slice(&((entries.len() / 128) as u32).to_le_bytes());
+        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        header[88..92].copy_from_slice(&crc32fast::hash(entries).to_le_bytes());
+        header[16..20].fill(0);
+        let crc = crc32fast::hash(&header[..92]);
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn valid_test_gpt_disk() -> Vec<u8> {
+        const TOTAL_SECTORS: usize = 256;
+        const BACKUP_ENTRIES_LBA: usize = TOTAL_SECTORS - 2;
+        let mut disk = vec![0u8; TOTAL_SECTORS * SECTOR_SIZE as usize];
+        disk[450] = 0xEE;
+        disk[454..458].copy_from_slice(&1u32.to_le_bytes());
+        disk[458..462].copy_from_slice(&((TOTAL_SECTORS - 1) as u32).to_le_bytes());
+        disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        let mut entries = vec![0u8; 4 * 128];
+        entries[0..16]
+            .copy_from_slice(b"\xA2\xA0\xD0\xEB\xE5\xB9\x33\x44\x87\xC0\x68\xB6\xB7\x26\x99\xC7");
+        entries[16..32].copy_from_slice(b"RELIFT-PART-GUID");
+        entries[32..40].copy_from_slice(&40u64.to_le_bytes());
+        entries[40..48].copy_from_slice(&80u64.to_le_bytes());
+        disk[2 * 512..2 * 512 + entries.len()].copy_from_slice(&entries);
+        disk[BACKUP_ENTRIES_LBA * 512..BACKUP_ENTRIES_LBA * 512 + entries.len()]
+            .copy_from_slice(&entries);
+        write_test_gpt_header(&mut disk, 1, (TOTAL_SECTORS - 1) as u64, 2, &entries);
+        write_test_gpt_header(
+            &mut disk,
+            (TOTAL_SECTORS - 1) as u64,
+            1,
+            BACKUP_ENTRIES_LBA as u64,
+            &entries,
+        );
+        disk
+    }
+
+    fn open_test_disk(disk: &[u8]) -> (NamedTempFile, FileSource) {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(disk).unwrap();
+        file.flush().unwrap();
+        let src = FileSource::open(file.path()).unwrap();
+        (file, src)
+    }
+
+    #[test]
+    fn valid_primary_gpt_passes_integrity_validation() {
+        let disk = valid_test_gpt_disk();
+        let (_file, src) = open_test_disk(&disk);
+        let table = read_partition_table(&src).unwrap();
+
+        assert_eq!(table.scheme, PartitionScheme::Gpt);
+        assert_eq!(table.volumes.len(), 1);
+        assert_eq!(table.volumes[0].offset, 40 * SECTOR_SIZE);
+        assert!(table.warnings.is_empty());
+    }
+
+    #[test]
+    fn corrupt_primary_gpt_header_uses_valid_backup() {
+        let mut disk = valid_test_gpt_disk();
+        disk[512 + 8] ^= 1; // Change the revision without updating the header CRC.
+        let (_file, src) = open_test_disk(&disk);
+        let table = read_partition_table(&src).unwrap();
+
+        assert_eq!(table.volumes.len(), 1);
+        assert_eq!(table.volumes[0].offset, 40 * SECTOR_SIZE);
+        assert!(table.warnings.iter().any(|warning| {
+            warning.contains("header CRC mismatch") && warning.contains("valid backup")
+        }));
+    }
+
+    #[test]
+    fn corrupt_primary_gpt_entry_array_uses_valid_backup_not_stale_ranges() {
+        let mut disk = valid_test_gpt_disk();
+        // The corrupt primary now points at a different range. Its recorded
+        // entry-array CRC no longer matches, so that range must not be scanned.
+        disk[2 * 512 + 32..2 * 512 + 40].copy_from_slice(&48u64.to_le_bytes());
+        let (_file, src) = open_test_disk(&disk);
+        let table = read_partition_table(&src).unwrap();
+
+        assert_eq!(table.volumes.len(), 1);
+        assert_eq!(table.volumes[0].offset, 40 * SECTOR_SIZE);
+        assert!(table.warnings.iter().any(|warning| {
+            warning.contains("entry array CRC mismatch") && warning.contains("valid backup")
+        }));
+    }
+
+    #[test]
+    fn invalid_primary_and_backup_gpt_are_rejected_but_repair_planning_remains_available() {
+        let mut disk = valid_test_gpt_disk();
+        let backup_entries = (disk.len() / SECTOR_SIZE as usize - 2) * SECTOR_SIZE as usize;
+        disk[2 * 512] ^= 1;
+        disk[backup_entries] ^= 1;
+        let (_file, src) = open_test_disk(&disk);
+
+        let error = read_partition_table(&src).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("GPT integrity validation failed"));
+        assert!(error
+            .to_string()
+            .contains("primary: partition entry array CRC mismatch"));
+        assert!(error
+            .to_string()
+            .contains("backup: partition entry array CRC mismatch"));
+
+        let plan = plan_partition_repair(&src).unwrap();
+        assert!(plan.read_only);
+        assert_eq!(plan.scheme, PartitionScheme::Gpt);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("both GPT entry arrays fail")));
     }
 
     #[test]
@@ -1520,10 +1692,15 @@ mod tests {
         disk[1024] = 1; // Non-empty partition type GUID
         disk[1056..1064].copy_from_slice(&1u64.to_le_bytes());
         disk[1064..1072].copy_from_slice(&u64::MAX.to_le_bytes());
+        let entries_crc = crc32fast::hash(&disk[1024..1024 + 128]);
+        disk[512 + 88..512 + 92].copy_from_slice(&entries_crc.to_le_bytes());
+        disk[512 + 16..512 + 20].fill(0);
+        let header_crc = crc32fast::hash(&disk[512..512 + 92]);
+        disk[512 + 16..512 + 20].copy_from_slice(&header_crc.to_le_bytes());
 
         file.write_all(&disk).unwrap();
         let src = FileSource::open(file.path()).unwrap();
-        let table = read_gpt(&src, disk.len() as u64).unwrap();
+        let table = read_gpt(&src, disk.len() as u64).unwrap().unwrap();
 
         assert!(table.volumes.is_empty());
         assert!(table
@@ -1560,6 +1737,33 @@ mod tests {
 
         let logical = parse_extended_partition(&src, &extended, disk.len() as u64).unwrap();
         assert!(logical.is_empty());
+    }
+
+    #[test]
+    fn extended_mbr_container_is_not_returned_alongside_logical_children() {
+        let mut disk = vec![0u8; 64 * SECTOR_SIZE as usize];
+        disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+        disk[450] = 0x0F;
+        disk[454..458].copy_from_slice(&4u32.to_le_bytes());
+        disk[458..462].copy_from_slice(&40u32.to_le_bytes());
+
+        let ebr = 4 * SECTOR_SIZE as usize;
+        disk[ebr + 450] = 0x07;
+        disk[ebr + 454..ebr + 458].copy_from_slice(&1u32.to_le_bytes());
+        disk[ebr + 458..ebr + 462].copy_from_slice(&10u32.to_le_bytes());
+        disk[ebr + 510..ebr + 512].copy_from_slice(&[0x55, 0xAA]);
+
+        let (_file, src) = open_test_disk(&disk);
+        let table = read_partition_table(&src).unwrap();
+
+        assert_eq!(table.scheme, PartitionScheme::Mbr);
+        assert_eq!(table.volumes.len(), 1);
+        assert_eq!(table.volumes[0].offset, 5 * SECTOR_SIZE);
+        assert_eq!(table.volumes[0].length, 10 * SECTOR_SIZE);
+        assert!(!table
+            .volumes
+            .iter()
+            .any(|volume| { is_extended_partition(volume.partition_type.unwrap_or(0)) }));
     }
 
     #[test]
@@ -1626,11 +1830,12 @@ mod tests {
             .actions
             .iter()
             .any(|a| matches!(a.kind, RepairActionKind::RestoreBackupGptEntries)));
-        assert!(plan.actions.iter().all(|a| a
-            .proposed_sha256
-            .as_ref()
-            .map(|h| h.len() == 64)
-            .unwrap_or(true)));
+        assert!(plan.actions.iter().all(|a| {
+            a.proposed_sha256
+                .as_ref()
+                .map(|h| h.len() == 64)
+                .unwrap_or(true)
+        }));
     }
 
     #[test]

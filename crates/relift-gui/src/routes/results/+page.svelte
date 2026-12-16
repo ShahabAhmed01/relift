@@ -5,6 +5,13 @@
   import { invoke } from '@tauri-apps/api/core';
   import { open } from '@tauri-apps/plugin-dialog';
   import { listen } from '@tauri-apps/api/event';
+  import {
+    recoveryCommandOptions,
+    runRecoveryDryRun,
+    type CandidateSelectionRule,
+    type RecoveryRequestInput,
+    type RecoveryRequestSnapshot
+  } from '../../lib/recovery-plan';
   import { 
     Search, 
     Filter, 
@@ -74,6 +81,9 @@
     bytes_written_human: string;
     bytes_planned: number;
     bytes_planned_human: string;
+    mapfile: string | null;
+    map_incomplete: number;
+    allow_map_partial: boolean;
     warnings: string[];
   }
 
@@ -114,22 +124,6 @@
     bytes: number;
   }
 
-  interface CandidateSelectionRule {
-    search: string;
-    category: string;
-    confidence: string;
-    high_confidence: boolean;
-  }
-
-  interface RecoveryRequestSnapshot {
-    readonly session_dir: string;
-    readonly dest: string;
-    readonly ids: readonly number[];
-    readonly selection_rules: readonly CandidateSelectionRule[];
-    readonly excluded_ids: readonly number[];
-    readonly verify: true;
-  }
-
   // State
   let candidates = $state<Candidate[]>([]);
   let selectedIds = new SvelteSet<number>();
@@ -165,6 +159,8 @@
   const GALLERY_MAX_PREVIEW_BYTES = 16 * 1024 * 1024;
   const galleryPreviews = new SvelteMap<number, GalleryPreviewState>();
   let destination = $state('');
+  let mapfile = $state('');
+  let allowMapPartial = $state(false);
   let recovering = $state(false);
   let planning = $state(false);
   let cancelRequested = $state(false);
@@ -730,18 +726,17 @@
     }
   }
 
-  function createRecoveryRequestSnapshot(): RecoveryRequestSnapshot {
+  function recoveryRequestInput(): RecoveryRequestInput {
     const session = sessionInfo();
-    // Clone and freeze every mutable collection so the reviewed plan and the
-    // eventual write cannot diverge if page state changes while the plan is open.
-    return Object.freeze({
+    return {
       session_dir: session.session_dir,
       dest: destination,
-      ids: Object.freeze(Array.from(selectedIds)),
-      selection_rules: Object.freeze(selectionRules.map((rule) => Object.freeze({ ...rule }))),
-      excluded_ids: Object.freeze(Array.from(excludedIds)),
-      verify: true as const
-    });
+      ids: selectedIds,
+      selection_rules: selectionRules,
+      excluded_ids: excludedIds,
+      mapfile,
+      allow_map_partial: allowMapPartial
+    };
   }
 
   async function runRecovery(
@@ -752,12 +747,7 @@
       throw new Error('Raw device access was not confirmed; recovery cancelled.');
     }
     return await invoke<RecoverySummary>('recover_cmd', {
-      options: {
-        ...request,
-        dry_run: dryRun,
-        confirm: !dryRun,
-        allow_raw_device: rawConfirmed
-      }
+      options: recoveryCommandOptions(request, dryRun, rawConfirmed)
     });
   }
 
@@ -774,33 +764,22 @@
     return true;
   }
 
-  // Always plan first: the Recover button runs a dry run and shows the plan;
-  // only the plan modal's "Start recovery" writes anything.
-  async function startRecovery() {
+  // Both recovery buttons create the same dry-run plan and pending snapshot.
+  // Only the plan modal's "Start recovery" can write, using that exact snapshot.
+  async function planRecovery() {
     if (!recoveryGuards()) return;
     planning = true;
     dryRunSummary = null;
-    const request = createRecoveryRequestSnapshot();
-    pendingRecoveryRequest = request;
+    pendingRecoveryRequest = null;
     try {
-      dryRunSummary = await runRecovery(request, true);
+      const plan = await runRecoveryDryRun(
+        recoveryRequestInput(),
+        (request) => runRecovery(request, true)
+      );
+      pendingRecoveryRequest = plan.request;
+      dryRunSummary = plan.summary;
     } catch (e) {
       pendingRecoveryRequest = null;
-      console.error('Dry run failed:', e);
-      alert(`Dry run failed: ${e}`);
-    } finally {
-      planning = false;
-    }
-  }
-
-  async function startDryRun() {
-    if (!recoveryGuards()) return;
-    planning = true;
-    dryRunSummary = null;
-    const request = createRecoveryRequestSnapshot();
-    try {
-      dryRunSummary = await runRecovery(request, true);
-    } catch (e) {
       console.error('Dry run failed:', e);
       alert(`Dry run failed: ${e}`);
     } finally {
@@ -850,6 +829,31 @@
     } catch (e) {
       console.error('Destination selection failed:', e);
     }
+  }
+
+  async function selectMapfile() {
+    try {
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        filters: [
+          { name: 'ddrescue mapfiles', extensions: ['map', 'txt'] },
+          { name: 'All files', extensions: ['*'] }
+        ]
+      });
+      if (!selected || Array.isArray(selected)) return;
+      mapfile = selected;
+      // Partial output always requires a fresh, explicit opt-in for this map.
+      allowMapPartial = false;
+    } catch (e) {
+      console.error('Mapfile selection failed:', e);
+      alert(`Could not select a mapfile: ${e}`);
+    }
+  }
+
+  function clearMapfile() {
+    mapfile = '';
+    allowMapPartial = false;
   }
 
   onMount(() => {
@@ -1194,6 +1198,50 @@
         </div>
       </div>
 
+      <!-- Damaged-media recovery map -->
+      <div class="border-t border-border px-3 py-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <label for="recovery-mapfile" class="text-xs text-text-muted">Rescue map</label>
+          <input
+            id="recovery-mapfile"
+            type="text"
+            value={mapfile}
+            title={mapfile || 'No mapfile'}
+            placeholder="No mapfile — read the whole source"
+            readonly
+            class="input w-64 bg-surface text-xs"
+          />
+          <button
+            class="btn-ghost p-2"
+            onclick={selectMapfile}
+            disabled={planning || recovering}
+            aria-label="Browse for recovery mapfile"
+          >
+            <MoreHorizontal class="w-4 h-4" />
+          </button>
+          {#if mapfile}
+            <button
+              class="btn-ghost p-2"
+              onclick={clearMapfile}
+              disabled={planning || recovering}
+              aria-label="Clear recovery mapfile"
+            >
+              <X class="w-4 h-4" />
+            </button>
+          {/if}
+        </div>
+        <label class="flex items-center gap-2 text-xs text-text-muted">
+          <input
+            type="checkbox"
+            bind:checked={allowMapPartial}
+            disabled={!mapfile || planning || recovering}
+            class="accent-accent"
+          />
+          <span>Zero-fill missing ranges <span class="text-text-subtle">(partial, never verified)</span></span>
+        </label>
+        <span class="text-xs text-text-subtle">Otherwise, files touching bad or unfinished ranges are skipped.</span>
+      </div>
+
       <!-- Recovery Bar -->
       <div class="border-t border-border p-3 bg-bg/80 backdrop-blur-sm flex items-center justify-between gap-4">
         <div class="flex items-center gap-3">
@@ -1223,7 +1271,7 @@
           {:else}
             <button
               class="btn-secondary min-w-[110px]"
-              onclick={startDryRun}
+              onclick={planRecovery}
               disabled={selectionBusy || loading || planning || totalSelected === 0 || !destination}
             >
               {#if planning}<Loader2 class="animate-spin w-4 h-4" />{:else}<Eye class="w-4 h-4" />{/if}
@@ -1232,7 +1280,7 @@
           {/if}
           <button
             class="btn-primary min-w-[160px]"
-            onclick={startRecovery}
+            onclick={planRecovery}
             disabled={selectionBusy || loading || recovering || planning || totalSelected === 0 || !destination}
           >
             {#if recovering}
@@ -1384,7 +1432,25 @@
           <dd class="text-text font-medium">{dryRunSummary.attempted}</dd>
           <dt class="text-text-muted">Planned bytes</dt>
           <dd class="text-text font-medium monospace">{dryRunSummary.bytes_planned_human}</dd>
+          {#if dryRunSummary.mapfile}
+            <dt class="text-text-muted">Mapfile</dt>
+            <dd class="text-text font-medium truncate" title={dryRunSummary.mapfile}>{dryRunSummary.mapfile}</dd>
+            <dt class="text-text-muted">Map-incomplete</dt>
+            <dd class="text-text font-medium">
+              {dryRunSummary.map_incomplete}{dryRunSummary.allow_map_partial ? ' (zero-filled, unverified)' : ' (skipped)'}
+            </dd>
+          {/if}
         </dl>
+        {#if dryRunSummary.map_incomplete > 0}
+          <div class="card p-3 border-border/50 bg-warning-muted/30 mb-4">
+            <p class="text-sm text-text-muted">
+              {dryRunSummary.map_incomplete} file(s) touch bad or unfinished ranges.
+              {dryRunSummary.allow_map_partial
+                ? 'Missing bytes will be zero-filled; outputs are partial and never verified.'
+                : 'Those files will be skipped.'}
+            </p>
+          </div>
+        {/if}
         {#if dryRunSummary.warnings.length}
           <div class="card p-3 border-border/50 bg-warning-muted/30 mb-4">
             <ul class="text-sm text-text-muted space-y-1">

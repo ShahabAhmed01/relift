@@ -79,6 +79,12 @@ tracked work list.
 ### Fragmentation
 - Bifragment gap carving is not implemented for most formats.
 - Fragmented MP4/MOV (`moof`/`mdat`) chains are not reassembled.
+- JPEG restart-marker reassembly requires a DRI interval, a contiguous
+  non-EOI prefix, and a unique chain of later ranges whose restart numbers
+  continue the sequence and end at a real EOI. All plausible chains are
+  explored; competing complete reconstructions, broken sequences, or missing
+  EOI produce no output. Reassembled files are labeled `likely`, never
+  `verified`, because bytes lost inside a gap cannot be proven absent.
 - JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
   over-extend.
 

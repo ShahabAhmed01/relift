@@ -5,6 +5,8 @@
 //! to partial output or silently exclude false positives.
 
 pub mod corpus;
+pub mod fragments;
+mod process;
 pub mod report;
 pub mod runner;
 pub mod tools;
@@ -16,4 +18,4 @@ pub use report::{
     write_html_report, AccuracyReport, PerFilesystemReport, PerToolReport, PrecisionRecallF1,
 };
 pub use runner::{BenchmarkRunner, FileRecoveryResult, MatchType, ToolConfig, ToolResult};
-pub use tools::{DdrescueTool, PhotoRecTool, ReliftTool, TSKTool};
+pub use tools::{PhotoRecTool, ReliftTool, TSKTool};

@@ -2,7 +2,49 @@
 
 This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.
 
-## Current full-workspace gate (2026-12-09)
+## Current full-workspace gate (2026-12-16)
+
+On Windows 11 x86_64, the hardened working tree passed
+`cargo test --workspace --all-targets --locked` with **749 tests**: 593 core,
+45 CLI unit, 29 CLI contract, 2 CLI case, 7 MCP stdio, 31 GUI backend, 6 testkit,
+35 benchmark library, and 1 benchmark CLI test. No test failed or was ignored.
+Fourteen configured Criterion smoke cases also completed. `cargo fmt --all --
+--check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
+`cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS='-D warnings'`
+passed. `cargo deny check` passed advisories, bans, licenses, and sources;
+transitive duplicate-version and unmatched-allowance warnings remain non-blocking.
+The GUI passed 19 frontend tests, Svelte diagnostics with zero errors or
+warnings, and a production Vite build; `npm audit --audit-level=low` reported
+zero vulnerabilities. Twenty Python recovery-lab helpers, six release-target
+checks, and eight signing/publication checks passed. Workflow pins (47 remote
+references), release metadata, documentation consistency (480 formats across 14
+files), links (70 Markdown files), encoding (258 text files), and diff whitespace
+checks passed. PowerShell structure validation (13 directories and 32 files) and
+the Git Bash structure script passed; the shell list now covers the imaging and
+rescue routes.
+
+New coverage includes enforced normal-parser quarantine, NTFS `$I30` and split
+attribute/MFT reconstruction, GPT CRC validation, ext/confidence consistency,
+adjusted-signature boundaries, bounded RST-JPEG reassembly with ambiguity
+fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
+compressed-chunk Adler checks, native domain-restricted identity and acquisition
+reads, checkpoint-matched mapfile resume, case-journal chain verification, MCP
+schema/paging/worker cancellation, HTTP/HEAD/form decoding, GUI
+imaging/recovery/rescue plans, benchmark process timeouts, and
+release-secret/publication ordering. The full engineering review is
+[`../research/HARDENING_2026-12-16.md`](../research/HARDENING_2026-12-16.md).
+
+An independent nine-case fragment corpus over 10 expected files measured 6 exact,
+0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs. It is a small
+synthetic regression corpus, not a general recovery rate.
+
+An operator-authorized TESTS-volume run additionally verified a byte-exact native
+priority-domain image, raw NTFS primary/`$MFTMirr` checks, and same-disk session
+refusal with exit 3 and no output. Direct `PhysicalDrive` access was denied by
+Windows before reading; no elevation bypass or internal raw device was attempted.
+These are focused safety checks, not failing-drive or recovery-rate evidence.
+
+## Earlier full-workspace gate (2026-12-09)
 
 On Windows 11 x86_64, the combined working tree passed
 `cargo test --workspace --all-targets --locked` with **561 tests**: 460 core,
@@ -18,18 +60,12 @@ formats across 14 files), Markdown-link (73 files), encoding (243 files),
 release-target, and project-structure checks passed. No physical device was
 accessed.
 
-New coverage in this run includes GUI mapfile selection and fail-closed
+New coverage in this earlier run included GUI mapfile selection and fail-closed
 `allow_map_partial` validation, GUI recovery through the shared geometry-aware
 map opener, the benchmark quarantine regression, and in-memory fuzz targets that
-remove per-iteration disk writes. Every GitHub Actions reference is pinned to a
-full commit SHA and protected by `node scripts/check-workflow-pins.mjs` (44
-remote references); `cargo-deny`, `cargo-fuzz`, and `cargo-tarpaulin` installs
-are version-pinned; fuzz duration defaults to 300 seconds per target with a
-`fuzz_seconds` workflow input. The separate `fuzz` workspace passed formatting
-and `cargo check --manifest-path fuzz/Cargo.toml --locked` after stale lock
-entries were pruned. The release workflow now requests build-provenance
-attestations for downloaded assets, but that step has not run for a published
-release and does not replace code signing or notarization.
+remove per-iteration disk writes. Every GitHub Actions reference was pinned to a
+full commit SHA; `cargo-deny`, `cargo-fuzz`, and `cargo-tarpaulin` installs were
+version-pinned. The release workflow had not yet published attested assets.
 
 The Nix expressions and Chocolatey package text were updated but could not be
 evaluated or installed on this host; clean-environment package evidence and a
@@ -259,7 +295,7 @@ unverified.
 |---|---|---|---|
 | G1 | Linux, macOS, and Windows CI | FAIL ON COMMITTED MAIN; FIX AWAITS CI | [Run 47729869660](https://github.com/ShahabAhmed01/relift/actions/runs/47729869660) was the last fully green run at `9367332`. Current [run 47990217697](https://github.com/ShahabAhmed01/relift/actions/runs/47990217697) fails non-Windows Clippy/tests on an unused `ensure_raw_path_confirmed` import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred. |
 | G2 | Metadata recall and precision targets | PARTIAL | Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. [Current-code OS-created run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. One physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records; TRIM erased the deleted content. No representative real-media corpus or comparative accuracy study exists. |
-| G3 | Carving recall and precision targets | PARTIAL | 480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet. |
+| G3 | Carving recall and precision targets | PARTIAL | 480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A nine-case independent fragment corpus (10 expected files) measured 6 exact, 0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs; contiguous and non-aligned JPEG/PNG, the RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks, plus read-only physical scans/recoveries from a raw NTFS volume. A full-device before/after hash was not performed, so this is not proof against every firmware or platform write path. |
 | G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes. One physical cross-device recovery (raw `\\.\E:` source to internal `D:` destination) succeeded; physical same-device rejection was not exercised. |
 | G6 | Throughput targets | PARTIAL | Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet. |

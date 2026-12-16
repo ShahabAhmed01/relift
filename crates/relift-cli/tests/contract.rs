@@ -8,7 +8,9 @@ use serde_json::Value;
 use relift_core::candidate::{
     Candidate, Confidence, ConfidenceLabel, DataLocation, RecoveryMethod,
 };
-use relift_core::session::{SessionHeader, SessionOptions, SessionStatus, SessionSummary};
+use relift_core::session::{
+    FilesystemReport, SessionHeader, SessionOptions, SessionStatus, SessionSummary,
+};
 use relift_core::source::{FileSource, ReadOnlySource};
 
 struct TestDirectory(PathBuf);
@@ -58,9 +60,17 @@ fn version_json_has_stable_contract_fields() {
 
 #[test]
 fn device_and_doctor_raw_access_is_opt_in() {
+    // The flag alone is harmless: enumeration and the default doctor remain
+    // Safety: metadata-only. Supplying an exact path without consent is an error.
     let output = run_cli(&["devices", "--allow-raw-device"]);
+    assert_eq!(output.status.code(), Some(0));
+    #[cfg(windows)]
+    let raw_source = r"\\.\PhysicalDrive2147483647";
+    #[cfg(not(windows))]
+    let raw_source = "/dev/relift-contract-device-that-does-not-exist";
+    let output = run_cli(&["devices", "--source", raw_source]);
     assert_eq!(output.status.code(), Some(2));
-    let output = run_cli(&["doctor", "--raw-device", "/dev/sda"]);
+    let output = run_cli(&["doctor", "--raw-device", raw_source]);
     assert_eq!(output.status.code(), Some(2));
 
     let output = run_cli(&["--json", "doctor"]);
@@ -80,12 +90,181 @@ fn device_and_doctor_raw_access_is_opt_in() {
 }
 
 #[test]
+fn raw_device_scan_requires_explicit_confirmation_before_opening() {
+    let temp = TestDirectory::new();
+    let session = temp.path().join("session");
+    #[cfg(windows)]
+    let raw_source = r"\\.\PhysicalDrive2147483647";
+    #[cfg(not(windows))]
+    let raw_source = "/dev/relift-contract-device-that-does-not-exist";
+
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .arg("scan")
+        .arg(raw_source)
+        .arg("--session")
+        .arg(&session)
+        .output()
+        .expect("launch relift CLI");
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--allow-raw-device"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("confirm this exact source"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !session.exists(),
+        "refused raw scan created a session directory"
+    );
+}
+
+#[test]
+fn rescue_resume_is_accepted_but_foreign_map_import_is_rejected() {
+    let temp = TestDirectory::new();
+    let missing = temp.path().join("missing-source.img");
+    let dest = temp.path().join("rescue.img");
+    let imported = temp.path().join("imported.map");
+
+    // The combination must reach normal source opening, not fail as a Clap
+    // conflict. A missing source exits 1 and never creates the destination.
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .arg("image")
+        .arg(&missing)
+        .arg("--dest")
+        .arg(&dest)
+        .args(["--rescue", "--resume"])
+        .output()
+        .expect("launch native rescue resume");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("could not open source"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dest.exists());
+
+    // Imported acquisition maps are create-new only; combining one with
+    // resume must be rejected by argument validation before opening a source.
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .arg("image")
+        .arg(&missing)
+        .arg("--dest")
+        .arg(&dest)
+        .args(["--rescue", "--resume"])
+        .arg("--rescue-mapfile")
+        .arg(&imported)
+        .output()
+        .expect("launch invalid rescue resume import");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot be used with"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dest.exists());
+}
+
+#[test]
+fn every_raw_source_command_requires_consent_before_opening() {
+    let temp = TestDirectory::new();
+    #[cfg(windows)]
+    let raw_source = r"\\.\PhysicalDrive2147483647";
+    #[cfg(not(windows))]
+    let raw_source = "/dev/relift-contract-device-that-does-not-exist";
+
+    let image = temp.path().join("must-not-exist.img");
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .arg("image")
+        .arg(raw_source)
+        .arg("--dest")
+        .arg(&image)
+        .output()
+        .expect("launch raw image command");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--allow-raw-device"));
+    assert!(!image.exists());
+
+    let engine_dest = temp.path().join("engine-output");
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .args(["engines", "run", "ddrescue", "--source", raw_source])
+        .arg("--dest")
+        .arg(&engine_dest)
+        .output()
+        .expect("launch external engine command");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--allow-raw-device"));
+    assert!(!engine_dest.exists());
+}
+
+#[test]
+fn broken_tui_fails_closed_instead_of_starting_recovery_workflows() {
+    let output = run_cli(&["tui"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("temporarily disabled"));
+}
+
+#[test]
+fn quarantined_raid_and_lvm_outputs_fail_before_opening_members() {
+    let temp = TestDirectory::new();
+    let missing = temp.path().join("missing-member.img");
+    let raid_dest = temp.path().join("raid-output.img");
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .arg("raid")
+        .arg("image")
+        .arg(&missing)
+        .arg("--dest")
+        .arg(&raid_dest)
+        .output()
+        .expect("launch quarantined RAID action");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("quarantined"));
+    assert!(!raid_dest.exists());
+
+    let session = temp.path().join("lvm-session");
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .arg("lvm")
+        .arg("scan")
+        .arg(&missing)
+        .args(["--vg", "vg0", "--lv", "lv0", "--session"])
+        .arg(&session)
+        .output()
+        .expect("launch quarantined LVM action");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("quarantined"));
+    assert!(!session.exists());
+
+    // Detection must also work on Windows without overflowing the main stack.
+    let member = temp.path().join("member.img");
+    fs::write(&member, vec![0u8; 4096]).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .arg("raid")
+        .arg("detect")
+        .arg(&member)
+        .output()
+        .expect("launch RAID detection");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+#[test]
 fn image_help_exposes_checkpoint_resume() {
     let output = run_cli(&["image", "--help"]);
 
     assert_eq!(output.status.code(), Some(0));
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("--resume"), "image help was:\n{help}");
+    assert!(help.contains("--domain-mapfile"), "image help was:\n{help}");
+
+    let output = run_cli(&[
+        "image",
+        "source.img",
+        "--dest",
+        "out.img",
+        "--domain-mapfile",
+        "priority.map",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--rescue"));
 }
 
 #[test]
@@ -238,6 +417,117 @@ fn rescue_domain_help_and_source_overwrite_guard() {
     ]);
     assert_eq!(output.status.code(), Some(3));
     assert_eq!(fs::read(&image).unwrap(), original);
+}
+
+#[test]
+fn rescue_plan_rejects_unsupported_filesystems_without_creating_output() {
+    let help = run_cli(&["rescue-plan", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--out-dir"));
+    assert!(help_text.contains("--filter"));
+
+    let temp = TestDirectory::new();
+    let image = temp.path().join("fat-source.img");
+    let original = vec![0x5Au8; 8192];
+    fs::write(&image, &original).unwrap();
+    let source = FileSource::open(&image).unwrap();
+    let session = temp.path().join("session");
+    fs::create_dir(&session).unwrap();
+    let header = SessionHeader {
+        schema: 1,
+        tool: "relift".into(),
+        tool_version: "test".into(),
+        session_id: "rescue-plan-unsupported".into(),
+        created: "2026-12-16T00:00:00Z".into(),
+        finished: None,
+        status: SessionStatus::Complete,
+        source: source.identity(),
+        options: SessionOptions::default(),
+        checkpoint: None,
+        partition_table: None,
+        filesystems: vec![FilesystemReport {
+            volume_index: 0,
+            offset: 0,
+            length: original.len() as u64,
+            label: None,
+            kind: Some("fat32".into()),
+            info: None,
+            scan: None,
+            carving: None,
+        }],
+        summary: SessionSummary::default(),
+        destination: None,
+        recovery: None,
+        warnings: Vec::new(),
+        error: None,
+    };
+    fs::write(
+        session.join("session.json"),
+        serde_json::to_vec(&header).unwrap(),
+    )
+    .unwrap();
+    let out_dir = temp.path().join("plan");
+    let output = run_cli(&[
+        "rescue-plan",
+        session.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unsupported"), "stderr: {stderr}");
+    assert!(stderr.contains("fat32"), "stderr: {stderr}");
+    assert!(!out_dir.exists(), "unsupported plan created output");
+    assert_eq!(fs::read(&image).unwrap(), original);
+}
+
+#[test]
+fn rescue_plan_validates_override_source_before_planning_or_output() {
+    let temp = TestDirectory::new();
+    let original = temp.path().join("original.img");
+    let replacement = temp.path().join("replacement.img");
+    fs::write(&original, b"source A").unwrap();
+    fs::write(&replacement, b"source B").unwrap();
+    let source = FileSource::open(&original).unwrap();
+    let session = temp.path().join("session");
+    fs::create_dir(&session).unwrap();
+    let header = SessionHeader {
+        schema: 1,
+        tool: "relift".into(),
+        tool_version: "test".into(),
+        session_id: "rescue-plan-source-mismatch".into(),
+        created: "2026-12-16T00:00:00Z".into(),
+        finished: None,
+        status: SessionStatus::Complete,
+        source: source.identity(),
+        options: SessionOptions::default(),
+        checkpoint: None,
+        partition_table: None,
+        filesystems: Vec::new(),
+        summary: SessionSummary::default(),
+        destination: None,
+        recovery: None,
+        warnings: Vec::new(),
+        error: None,
+    };
+    fs::write(
+        session.join("session.json"),
+        serde_json::to_vec(&header).unwrap(),
+    )
+    .unwrap();
+    let out_dir = temp.path().join("plan");
+    let output = run_cli(&[
+        "rescue-plan",
+        session.to_str().unwrap(),
+        "--source",
+        replacement.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fingerprint"));
+    assert!(!out_dir.exists(), "source mismatch created output");
 }
 
 #[test]

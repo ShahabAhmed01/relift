@@ -1,25 +1,26 @@
-//! Per-file recoverability triage: TRIM/UNMAP detection, SMART/health readout,
-//! and honest recoverability hints.
-//
-//! Relift never fabricates recovery probabilities. These helpers gather the
-//! evidence the OS actually exposes (TRIM state via ATA/NVMe commands, SMART
-//! attributes via smartctl when available, filesystem reuse observations) and
-//! expose them as structured, human-readable hints alongside candidates so an
-//! operator can prioritize before writing anything to a destination.
+//! Per-file recoverability triage: explicitly unknown TRIM/UNMAP state,
+//! SMART/health readout, and honest recoverability hints.
+//!
+//! Relift never fabricates recovery probabilities. With explicit consent these
+//! helpers can gather SMART attributes through smartctl and combine them with
+//! filesystem reuse observations. Device TRIM/UNMAP probing is not implemented:
+//! [`query_trim_state`] always returns unknown and performs neither storage
+//! commands nor content readback.
 //!
 //! # Safety
 //!
-//! TRIM/UNMAP queries issue read-only storage commands; they never write to
-//! the source. smartctl calls are read-only diagnostics on a separate copy of
-//! smartctl that Relift only locates—it never ships, installs, or runs it
-//! automatically on raw media without the caller's explicit consent.
+//! The TRIM/UNMAP query stub issues no ATA/NVMe commands and performs no I/O.
+//! smartctl calls are read-only diagnostics on a separate copy of smartctl that
+//! Relift only locates—it never ships, installs, or runs it automatically on raw
+//! media without the caller's explicit consent.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Which storage command was used to query TRIM/UNMAP state.
+/// Storage command associated with TRIM/UNMAP evidence. The built-in query is
+/// unimplemented and therefore always reports [`TrimQueryMethod::None`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrimQueryMethod {
@@ -38,10 +39,8 @@ pub struct TrimState {
     pub probed_bytes: u64,
     /// Method used, if any.
     pub method: TrimQueryMethod,
-    /// True when the device reports the range as unmapped/trimmed (device will
-    /// return zeros on readback). This is device-reported state, not a readback
-    /// measurement, so it is conservative: a device may return zeros even when
-    /// not formally trimmed.
+    /// True only with positive device-reported unmapped/trimmed evidence. False
+    /// also covers unknown and unprobed state; it does not mean "not trimmed".
     pub device_reported_trimmed: bool,
     /// Human-readable summary.
     pub summary: String,
@@ -54,10 +53,13 @@ impl TrimState {
             probed_bytes: 0,
             method: TrimQueryMethod::None,
             device_reported_trimmed: false,
-            summary: "TRIM state could not be determined".into(),
+            summary: "TRIM/UNMAP state unknown: device queries are not implemented and no bytes were probed".into(),
         }
     }
 
+    /// Zero-readback share for a completed probe. Zero when nothing was probed;
+    /// callers must check `probed_bytes` rather than treating that as evidence
+    /// that a range is not trimmed.
     pub fn fraction_trimmed(&self) -> f64 {
         if self.probed_bytes == 0 {
             return 0.0;
@@ -373,6 +375,9 @@ pub fn read_device_health(path: &Path, consent: bool) -> HealthReadout {
     let summary = if degraded {
         "Device health degraded: reallocated or pending sectors, or SMART overall status failed"
             .into()
+    } else if matches!(overall_health, OverallHealth::Unknown) {
+        "SMART overall health was not reported; available attributes do not establish device health"
+            .into()
     } else {
         "Device health readout available; no obvious reallocated/pending sectors reported".into()
     };
@@ -423,10 +428,14 @@ impl Default for HealthReadout {
     }
 }
 
-/// Query TRIM/UNMAP state for a byte range using OS-native ioctls where
-/// available. Currently a stub that reports unknown; platform implementations
-/// (ATA DATA SET MANAGEMENT / NVMe Dataset Management) are added per-platform
-/// without writing to the source.
+/// Report TRIM/UNMAP state for a byte range.
+///
+/// This is deliberately an unavailable-operation stub: Relift does not
+/// implement ATA DATA SET MANAGEMENT, NVMe Dataset Management, or an equivalent
+/// OS query. No device command or readback is attempted, the path and range are
+/// not inspected, and every call returns [`TrimState::unknown`] with zero probed
+/// bytes. The result must not be interpreted as `NotTrimmed` or as evidence that
+/// file content survived.
 pub fn query_trim_state(_source_path: &Path, _offset: u64, _length: u64) -> TrimState {
     TrimState::unknown()
 }
@@ -436,7 +445,7 @@ pub fn query_trim_state(_source_path: &Path, _offset: u64, _length: u64) -> Trim
 pub fn hint_for_candidate(
     candidate_id: u64,
     likelihood: crate::candidate::RecoveryLikelihood,
-    assessment: crate::candidate::AssessmentConfidence,
+    _assessment: crate::candidate::AssessmentConfidence,
     zeroed_fraction: f64,
     health: &HealthReadout,
 ) -> RecoverabilityHint {
@@ -452,12 +461,10 @@ pub fn hint_for_candidate(
         crate::candidate::RecoveryLikelihood::Partial => RecoverabilityClass::Partial,
         crate::candidate::RecoveryLikelihood::Overwritten => RecoverabilityClass::Overwritten,
         crate::candidate::RecoveryLikelihood::Unreadable => RecoverabilityClass::Unreadable,
-        crate::candidate::RecoveryLikelihood::Unknown => match assessment {
-            crate::candidate::AssessmentConfidence::High => RecoverabilityClass::Likely,
-            crate::candidate::AssessmentConfidence::Medium => RecoverabilityClass::Likely,
-            crate::candidate::AssessmentConfidence::Low => RecoverabilityClass::Partial,
-            crate::candidate::AssessmentConfidence::VeryLow => RecoverabilityClass::Unknown,
-        },
+        // Confidence in an assessment cannot substitute for missing recovery
+        // evidence. In particular, high confidence that content is unlocatable
+        // must not become a claim that original bytes are probable.
+        crate::candidate::RecoveryLikelihood::Unknown => RecoverabilityClass::Unknown,
     };
 
     let priority = match best_case {
@@ -555,5 +562,43 @@ mod tests {
     fn trim_fraction_zero_when_nothing_probed() {
         let state = TrimState::unknown();
         assert_eq!(state.fraction_trimmed(), 0.0);
+        assert_eq!(state.probed_bytes, 0);
+        assert_eq!(state.method, TrimQueryMethod::None);
+        assert!(!state.device_reported_trimmed);
+    }
+
+    #[test]
+    fn trim_query_is_explicitly_unknown_and_does_not_probe() {
+        let state = query_trim_state(Path::new("device-not-opened"), 123, 4096);
+        assert_eq!(state, TrimState::unknown());
+        assert_eq!(state.zeroed_bytes, 0);
+        assert_eq!(state.probed_bytes, 0);
+        assert_eq!(state.method, TrimQueryMethod::None);
+        assert!(!state.device_reported_trimmed);
+        assert!(state.summary.contains("unknown"));
+        assert!(state.summary.contains("not implemented"));
+        assert!(!state.summary.to_ascii_lowercase().contains("not trimmed"));
+    }
+
+    #[test]
+    fn unknown_likelihood_is_not_upgraded_by_assessment_confidence() {
+        for confidence in [
+            AssessmentConfidence::High,
+            AssessmentConfidence::Medium,
+            AssessmentConfidence::Low,
+            AssessmentConfidence::VeryLow,
+        ] {
+            let hint = hint_for_candidate(
+                3,
+                RecoveryLikelihood::Unknown,
+                confidence,
+                0.0,
+                &HealthReadout::default(),
+            );
+            assert_eq!(hint.best_case, RecoverabilityClass::Unknown);
+            assert_eq!(hint.priority, RecoveryPriority::Low);
+            assert!(hint.summary.contains("Insufficient evidence"));
+            assert!(!hint.summary.contains("probable"));
+        }
     }
 }

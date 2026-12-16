@@ -1,10 +1,10 @@
 //! Accuracy Report Generation
 
 use std::collections::HashMap;
-use std::fs;
+use std::io::Write;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use jiff::Timestamp;
 use prettytable::{format, row, Cell, Table};
 use serde::{Deserialize, Serialize};
@@ -94,6 +94,51 @@ fn ratio(numerator: usize, denominator: usize) -> f64 {
     } else {
         numerator as f64 / denominator as f64
     }
+}
+
+/// Atomically replace one report or result file.
+///
+/// Bytes are written to a unique temporary file in the destination directory,
+/// flushed and synced before publication. `persist` uses an atomic rename with
+/// a defined replace-existing policy on supported platforms. On Unix the parent
+/// directory is synced after publication as well. A failure before or during
+/// publication leaves an existing destination untouched. Separate report files
+/// are intentionally not presented as a multi-file transaction.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temporary report in {}", parent.display()))?;
+    temporary
+        .write_all(bytes)
+        .with_context(|| format!("write temporary report for {}", path.display()))?;
+    temporary
+        .flush()
+        .with_context(|| format!("flush temporary report for {}", path.display()))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("sync temporary report for {}", path.display()))?;
+    temporary
+        .persist(path)
+        .with_context(|| format!("publish report {}", path.display()))?;
+    sync_parent_directory(parent)
+}
+
+#[cfg(unix)]
+fn sync_parent_directory(parent: &Path) -> Result<()> {
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("sync report directory {}", parent.display()))
+}
+
+#[cfg(not(unix))]
+fn sync_parent_directory(_parent: &Path) -> Result<()> {
+    // Windows does not permit opening a directory as a std::fs::File for this
+    // purpose. The temporary file itself has still been synced before rename.
+    Ok(())
 }
 
 /// Per-filesystem breakdown
@@ -298,8 +343,7 @@ impl AccuracyReport {
     /// Write JSON report
     pub fn write_json(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
-        Ok(())
+        write_atomic(path, json.as_bytes())
     }
 
     /// Write human-readable text report
@@ -487,13 +531,13 @@ impl AccuracyReport {
             output.push_str(&format!("- {}\n", note));
         }
 
-        fs::write(path, output)?;
-        Ok(())
+        write_atomic(path, output.as_bytes())
     }
 
     /// Write CSV summary for spreadsheet analysis
     pub fn write_csv(&self, path: &Path) -> Result<()> {
-        let mut wtr = csv::Writer::from_path(path)?;
+        let mut bytes = Vec::new();
+        let mut wtr = csv::Writer::from_writer(&mut bytes);
 
         // Tool overall metrics
         wtr.write_record([
@@ -523,7 +567,8 @@ impl AccuracyReport {
         }
 
         wtr.flush()?;
-        Ok(())
+        drop(wtr);
+        write_atomic(path, &bytes)
     }
 }
 
@@ -700,12 +745,13 @@ pub fn write_html_report(report: &AccuracyReport, path: &Path) -> Result<()> {
         report.notes.iter().map(|n| format!("<li>{}</li>", n)).collect::<Vec<_>>().join("\n")
     );
 
-    fs::write(path, html)?;
-    Ok(())
+    write_atomic(path, html.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn result(kind: MatchType, state: RecoveryState, ground_truth: bool) -> FileRecoveryResult {
@@ -759,5 +805,57 @@ mod tests {
         assert_eq!(metrics.precision, 0.0);
         assert_eq!(metrics.recall, 0.0);
         assert_eq!(metrics.f1, 0.0);
+    }
+
+    #[test]
+    fn every_report_format_atomically_replaces_a_complete_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut report = AccuracyReport::generate(&[], &[], "first".into());
+        let json = directory.path().join("report.json");
+        let text = directory.path().join("report.txt");
+        let csv = directory.path().join("report.csv");
+        let html = directory.path().join("report.html");
+        for path in [&json, &text, &csv, &html] {
+            fs::write(path, "stale partial contents that must disappear").unwrap();
+        }
+
+        report.write_json(&json).unwrap();
+        report.write_text(&text).unwrap();
+        report.write_csv(&csv).unwrap();
+        write_html_report(&report, &html).unwrap();
+
+        let decoded: AccuracyReport = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        assert_eq!(decoded.relift_version, "first");
+        assert!(fs::read_to_string(&text)
+            .unwrap()
+            .starts_with("Relift Accuracy Report\n"));
+        assert!(fs::read_to_string(&csv)
+            .unwrap()
+            .starts_with("Tool,Precision,Recall,F1"));
+        assert!(fs::read_to_string(&html)
+            .unwrap()
+            .starts_with("<!DOCTYPE html>"));
+        for path in [&json, &text, &csv, &html] {
+            assert!(!fs::read_to_string(path).unwrap().contains("stale partial"));
+        }
+
+        // Replacement is deliberate and remains atomic; this is not a
+        // no-clobber API and existing report-generation workflows keep working.
+        report.relift_version = "second".into();
+        report.write_json(&json).unwrap();
+        let decoded: AccuracyReport = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+        assert_eq!(decoded.relift_version, "second");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 4);
+    }
+
+    #[test]
+    fn failed_atomic_publication_does_not_leave_temporary_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("destination-is-a-directory");
+        fs::create_dir(&destination).unwrap();
+
+        assert!(write_atomic(&destination, b"new report").is_err());
+        assert!(destination.is_dir());
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

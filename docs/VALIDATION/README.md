@@ -53,12 +53,52 @@ Metrics are strict:
 - the fast in-process `relift` path applies the same production
   `metadata_supported` gate as `run_scan`, so quarantined experimental parsers
   cannot contribute candidates to a `relift` score. Ground truth for such an
-  image is still scored as missed.
+  image is still scored as missed;
+- external tools have wall-clock deadlines with partial-output capture. Timeout
+  or nonzero exit sets `success=false` even when already-produced files are
+  harvested and scored. Reports and raw tool results publish atomically.
 
 Generated images, original payloads, work directories, and reports are ignored
 by Git. The earlier committed accuracy artifacts were withdrawn because they
 reused unchanged images under different scenario labels and used incompatible,
 misleading metrics. They must not be cited.
+
+### Independent fragment corpus — 2026-12-16
+
+`cargo run -p relift-benchmark --locked -- fragments --output DIR --jobs N`
+materializes nine byte-built cases and ten expected files, each with an
+independent image and original SHA-256. Exact recovery requires complete
+byte equality; partial prefixes, duplicates, unexpected outputs, and unusable
+(zero/sparse-only) outputs are counted separately. Reports retain every
+output's hash, size, physical source runs, and classification.
+
+The run was executed with `--jobs 1` and `--jobs 2` into separate new
+directories. Both produced the same deterministic corpus manifest
+(SHA-256 `AF9EFB0CA949B618F5A4364AD7D3E3FD3AA9BC2858951E4D45B36F4D5B9553EE`)
+and the same scores:
+
+| Case | Expected | Exact | Missed | Duplicate | Unexpected |
+|---|---:|---:|---:|---:|---:|
+| png-contiguous | 1 | 1 | 0 | 0 | 0 |
+| png-non-aligned | 1 | 1 | 0 | 0 | 0 |
+| png-sequential-two-fragments | 1 | 0 | 1 | 0 | 0 |
+| jpeg-contiguous | 1 | 1 | 0 | 0 | 0 |
+| jpeg-non-aligned | 1 | 1 | 0 | 0 | 0 |
+| jpeg-sequential-two-fragments | 1 | 1 | 0 | 0 | 1 |
+| jpeg-braided-two-files | 2 | 0 | 2 | 0 | 1 |
+| jpeg-missing-restart-fragment | 1 | 0 | 1 | 0 | 2 |
+| jpeg-duplicate-content-decoy | 1 | 1 | 0 | 1 | 0 |
+| **Total** | **10** | **6** | **4** | **1** | **4** |
+
+There were 11 candidates; every case classified all candidates, with no
+unusable outputs. The braided pair is deliberately ambiguous at the
+restart-marker layer: both files' continuations begin with the same expected
+RST number and each yields a complete, validator-approved chain, so Relift
+emits neither rather than guessing. PNG fragmentation is not reconstructed,
+and the missing-fragment case must not complete. The duplicate decoy's second
+copy is classified as a duplicate, not exact or unexpected output. These
+counts are from one small synthetic corpus and do not establish a general
+recovery rate or a competitor ranking.
 
 ## Operating-system recovery lab
 
@@ -199,6 +239,34 @@ confirm the documented TRIM limitation rather than a Relift recovery rate:
 metadata can survive, but content on a TRIM-enabled SSD may disappear within
 seconds. Raw JSON and sessions remained in the local work directory and are not
 committed.
+
+### Authorized TESTS volume: domain imaging and raw safety — 2026-12-16
+
+A disposable 128 GB USB NTFS volume was made available for testing. No internal
+raw device was accessed, no source was formatted or repaired, and no deleted-file
+recovery rate is claimed from these checks.
+
+- **Native priority-domain imaging:** a generated 16 KiB regular-file source
+  (SHA-256 `4c58a94495e36f0e722ff754ae80da16d56f688873327a84c9a22d6c756ff931`)
+  was rescued with two selected ranges to the separate TESTS volume. The run
+  reported 6,144 good bytes, 10,240 excluded/unknown bytes, and zero bad bytes;
+  it correctly returned partial status. Every output byte matched an independently
+  constructed expected image (SHA-256
+  `43b6e2542a157e3d18c5fc7be61b227dcadc17da55dac9356f719e03ae731cea`),
+  and the ddrescue map validated as 37.5% good and 62.5% unknown. This is a
+  deterministic end-to-end CLI test, not failing-media evidence.
+- **Raw NTFS redundancy check:** `fs-check` on the explicitly authorized raw
+  TESTS volume succeeded read-only. It validated the NTFS primary boot sector
+  and `$MFTMirr` FILE record/update-sequence fixup. No files were scanned or
+  recovered by this command.
+- **Same-disk refusal:** a Quick scan of that raw volume with its session also
+  on TESTS was refused with destination-safety exit 3 before a session directory
+  was created. This directly exercised physical-disk output separation on the
+  authorized volume; it was not a metadata scan or recovery attempt.
+- **Access boundary:** direct `PhysicalDrive` access was denied by Windows with
+  os error 5 before any raw read. No elevation bypass or alternate internal disk
+  was attempted. The later successful checks used only the authorized raw TESTS
+  volume path.
 
 ### Latest complete matrix — 2026-12-08
 

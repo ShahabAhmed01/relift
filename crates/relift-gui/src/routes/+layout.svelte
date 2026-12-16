@@ -23,3 +23,12 @@
 </script>
 
 {@render children()}
+
+<button
+  class="theme-toggle btn-secondary"
+  onclick={toggleTheme}
+  aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+  title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
+>
+  {theme === 'dark' ? 'Light theme' : 'Dark theme'}
+</button>

@@ -3877,6 +3877,25 @@ const fn max_signature_len() -> usize {
 
 const OVERLAP: u64 = (max_signature_len() - 1) as u64;
 
+/// Bytes before a chunk that may contain the adjusted start of a file whose
+/// magic begins in that chunk. Without this look-behind, a negative marker
+/// adjustment underflows at the chunk boundary and the preceding chunk has
+/// already declined the magic as part of its forward overlap.
+const fn max_negative_adjust() -> usize {
+    let mut max = 0usize;
+    let mut i = 0;
+    while i < MARKERS.len() {
+        let adjust = MARKERS[i].adjust;
+        if adjust < 0 && (-adjust) as usize > max {
+            max = (-adjust) as usize;
+        }
+        i += 1;
+    }
+    max
+}
+
+const LOOKBEHIND: u64 = max_negative_adjust() as u64;
+
 /// How far into an archive the OOXML/iWork brand probes (`word/`, `xl/`,
 /// `[Content_Types].xml`, …) may search. These entries sit near the front of
 /// real documents; capping the window keeps shared-signature groups (every
@@ -4535,6 +4554,10 @@ pub fn scan_volume(
     } else {
         None
     };
+    // A range may look behind its first byte to validate a signature whose
+    // adjusted file start belongs to the preceding range. Merge by absolute
+    // start just as the sequential chunk loop does, independently of job count.
+    let mut seen_starts = HashSet::new();
     for result in results {
         let (candidates, range_summary) = result?;
         summary.signature_hits += range_summary.signature_hits;
@@ -4546,6 +4569,14 @@ pub fn scan_volume(
             summary.note(warning);
         }
         for candidate in candidates {
+            if candidate.filesystem == "carved"
+                && matches!(
+                    &candidate.data,
+                    DataLocation::Raw { offset, .. } if !seen_starts.insert(*offset)
+                )
+            {
+                continue;
+            }
             if summary.emitted as usize >= options.max_candidates {
                 summary.truncated = true;
                 summary.note("candidate limit reached during parallel carving");
@@ -4591,10 +4622,18 @@ fn range_is_unallocated(
     };
     let first = relative_start / block_size;
     let last = relative_end / block_size;
+    // Bytes beyond the bitmap are unknown, not free. Fail closed unless every
+    // touched block has a real allocation bit, including the final partial one.
+    let covered_blocks = u64::try_from(allocation.len())
+        .ok()
+        .and_then(|bytes| bytes.checked_mul(8));
+    if covered_blocks.map(|blocks| last >= blocks).unwrap_or(true) {
+        return false;
+    }
     for index in first..=last {
         let byte = index / 8;
         let bit = index % 8;
-        if (byte as usize) < allocation.len() && (allocation[byte as usize] >> bit) & 1 == 1 {
+        if (allocation[byte as usize] >> bit) & 1 == 1 {
             return false;
         }
     }
@@ -4657,8 +4696,15 @@ fn scan_volume_range(
         }
         let remaining = total - pos;
         let new_len = remaining.min(CHUNK);
-        let scan_len = (new_len + OVERLAP).min(remaining);
-        let buf = src.read_vec(start + pos, scan_len)?;
+        let chunk_start = start + pos;
+        // Include enough preceding bytes for the largest negative marker
+        // adjustment. This may cross a parallel worker's range boundary, but
+        // never the volume boundary; validators still read against `end`.
+        let read_start = chunk_start.saturating_sub(LOOKBEHIND).max(volume_offset);
+        let lookbehind = chunk_start - read_start;
+        let forward_len = (new_len + OVERLAP).min(remaining);
+        let scan_len = lookbehind + forward_len;
+        let buf = src.read_vec(read_start, scan_len)?;
         // (adjusted absolute start, marker index). Hits are grouped by start so
         // that formats sharing a signature compete on validation evidence
         // instead of the first marker winning by position.
@@ -4668,8 +4714,10 @@ fn scan_volume_range(
         // still reported.
         for m in automaton.find_overlapping_iter(&buf) {
             let hit = m.start() as u64;
-            if hit >= new_len {
-                continue; // belongs to the overlap; found again in the next chunk
+            // Each magic start is owned by exactly one logical chunk. Bytes in
+            // the look-behind/forward overlap provide context, not extra hits.
+            if hit < lookbehind || hit - lookbehind >= new_len {
+                continue;
             }
             let mi = selected[m.pattern().as_usize()];
             let marker = &MARKERS[mi];
@@ -4677,9 +4725,10 @@ fn scan_volume_range(
             if adjusted < 0 {
                 continue;
             }
-            let abs_start = start + pos + adjusted as u64;
-            if abs_start < start
-                || abs_start
+            let abs_magic = read_start + hit;
+            let abs_start = read_start + adjusted as u64;
+            if abs_start < volume_offset
+                || abs_magic
                     .checked_add(marker.magic.len() as u64)
                     .map(|e| e > end)
                     .unwrap_or(true)
@@ -5427,7 +5476,6 @@ fn establishes_exact_extent(format: &str) -> bool {
             | "keynote"
             | "cab"
             | "cdr"
-            | "aiff"
             | "mng"
             | "jng"
             | "jp2"
@@ -12626,6 +12674,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn negative_adjustments_cross_sequential_and_parallel_chunk_boundaries() {
+        let mut fixtures: Vec<(&str, u64, Vec<u8>)> = Vec::new();
+
+        // MP4's box walk must end at the validation limit, so its final mdat
+        // occupies the remainder of this two-chunk fixture.
+        let mp4_len = (CHUNK + 4) as usize;
+        let mut mp4 = vec![0u8; mp4_len];
+        mp4[0..4].copy_from_slice(&16u32.to_be_bytes());
+        mp4[4..8].copy_from_slice(b"ftyp");
+        mp4[8..12].copy_from_slice(b"isom");
+        mp4[16..20].copy_from_slice(&8u32.to_be_bytes());
+        mp4[20..24].copy_from_slice(b"moov");
+        mp4[24..28].copy_from_slice(&((mp4_len - 24) as u32).to_be_bytes());
+        mp4[28..32].copy_from_slice(b"mdat");
+        fixtures.push(("mp4", 4, mp4));
+
+        let mut tar = vec![0u8; 512];
+        tar[0] = b'A';
+        tar[124..136].copy_from_slice(b"00000000000\0");
+        tar[257..262].copy_from_slice(b"ustar");
+        fixtures.push(("tar", 257, tar));
+
+        let mut mobi = vec![0u8; 16 * 1024];
+        mobi[60..68].copy_from_slice(b"BOOKMOBI");
+        fixtures.push(("mobi", 60, mobi));
+
+        let mut dicom = vec![0u8; 144];
+        dicom[128..132].copy_from_slice(b"DICM");
+        dicom[132..144].copy_from_slice(b"\x02\x00\x00\x00UL\x04\x00\x00\x00\x00\x00");
+        fixtures.push(("dcm", 128, dicom));
+
+        let mut nifti = vec![0u8; 348];
+        nifti[0..4].copy_from_slice(&348u32.to_le_bytes());
+        nifti[344..348].copy_from_slice(b"ni1\0");
+        fixtures.push(("nii", 344, nifti));
+
+        let mut ufs = vec![0u8; 8192];
+        ufs[0x55C..0x560].copy_from_slice(b"\x54\x19\x01\x00");
+        fixtures.push(("ufs", 0x55C, ufs));
+
+        for (format, prefix, file) in fixtures {
+            // Two chunks make the sequential boundary and the two-worker range
+            // boundary coincide. The file starts before that boundary, while
+            // its registered magic starts exactly at the first byte after it.
+            let file_start = CHUNK - prefix;
+            let mut data = vec![0u8; (2 * CHUNK) as usize];
+            data[file_start as usize..file_start as usize + file.len()].copy_from_slice(&file);
+            let src = BufferSource::new(data);
+            let volume = VolumeRef::new(0, src.len());
+
+            for jobs in [1usize, 2] {
+                let options = CarveOptions {
+                    min_size: 16,
+                    formats: Some(vec![format.to_string()]),
+                    jobs,
+                    ..Default::default()
+                };
+                let mut sink = VecSink::default();
+                let mut progress = |_a: u64, _b: u64| {};
+                let summary = scan_volume(&src, &volume, &options, &mut sink, &mut progress)
+                    .unwrap_or_else(|error| {
+                        panic!("{format} scan with {jobs} jobs failed: {error}")
+                    });
+                assert_eq!(
+                    sink.items.len(),
+                    1,
+                    "{format} with {jobs} jobs must emit exactly one boundary candidate: {summary:?}"
+                );
+                assert_eq!(sink.items[0].format, format);
+                let actual_start = match &sink.items[0].data {
+                    DataLocation::Raw { offset, .. } => *offset,
+                    other => panic!("{format} candidate has non-raw data location: {other:?}"),
+                };
+                assert_eq!(
+                    actual_start, file_start,
+                    "{format} with {jobs} jobs returned the magic-relative rather than absolute file start"
+                );
+                assert_eq!(summary.emitted, 1);
+            }
+        }
+    }
+
     /// Build a minimal stored (uncompressed) ZIP with the given entry names.
     /// The carver's ZIP validator checks structure and offsets, not CRCs.
     fn build_zip(entries: &[&str]) -> Vec<u8> {
@@ -13153,6 +13284,14 @@ mod tests {
         assert!(!range_is_unallocated(&allocation, 0, 1024, 0, 512));
         assert!(!range_is_unallocated(&allocation, 512, 512, 0, 512));
         assert!(range_is_unallocated(&allocation, 2048, 512, 0, 512));
+        assert!(
+            !range_is_unallocated(&allocation, 4096, 512, 0, 512),
+            "a block beyond the one-byte bitmap is unknown, not free"
+        );
+        assert!(
+            !range_is_unallocated(&allocation, 3584, 1024, 0, 512),
+            "a range extending past bitmap coverage must fail closed"
+        );
         assert!(!range_is_unallocated(&allocation, 0, 512, 512, 512));
     }
 
@@ -13180,6 +13319,26 @@ mod tests {
         let src = source(nifti);
         assert!(validate_nii(&src, 0, src.len()).is_some());
         assert!(validate_nii(&src, 344, src.len()).is_none());
+    }
+
+    #[test]
+    fn aiff_header_probe_is_not_promoted_to_a_complete_extent() {
+        let mut aiff = vec![0u8; 512];
+        aiff[0..4].copy_from_slice(b"FORM");
+        aiff[4..8].copy_from_slice(&504u32.to_be_bytes());
+        aiff[8..12].copy_from_slice(b"AIFF");
+        let src = BufferSource::new(aiff.clone());
+        let marker = MARKERS
+            .iter()
+            .find(|marker| marker.format == "aiff")
+            .expect("registered AIFF marker");
+        let validated = validate(&src, 0, src.len(), marker).expect("valid AIFF header");
+        assert_eq!(validated.length, 12);
+        assert!(
+            !validated.complete,
+            "a 12-byte FORM/AIFF header probe must remain Partial rather than Verified"
+        );
+        assert!(!establishes_exact_extent("aiff"));
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! Relift Benchmark CLI
 //!
 //! Builds a validation corpus and runs accuracy benchmarks against Relift
-//! and optionally other recovery tools (PhotoRec, TSK, ddrescue).
+//! and optionally other file-recovery tools (PhotoRec and TSK).
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
+use relift_benchmark::report::write_atomic;
 use relift_benchmark::{
     AccuracyReport, BenchmarkRunner, CorpusBuilder, CorpusImage, DeletionScenario, FilesystemType,
     ToolResult,
@@ -35,6 +36,8 @@ enum Command {
     Report(ReportArgs),
     /// Full pipeline: generate + run + report
     Full(FullArgs),
+    /// Run the independent fragmented-file corpus and write its raw evidence.
+    Fragments(FragmentsArgs),
 }
 
 #[derive(Parser)]
@@ -82,10 +85,6 @@ struct RunArgs {
     #[arg(long)]
     tsk: Option<PathBuf>,
 
-    /// Path to ddrescue binary
-    #[arg(long)]
-    ddrescue: Option<PathBuf>,
-
     /// Only run on specific image IDs (comma-separated)
     #[arg(long, value_delimiter = ',')]
     images: Option<Vec<String>>,
@@ -131,6 +130,17 @@ struct FullArgs {
     /// Seeds per combination
     #[arg(long, default_value = "2")]
     seeds: usize,
+}
+
+#[derive(Parser)]
+struct FragmentsArgs {
+    /// New or empty directory for images, originals, manifests, and the report
+    #[arg(long, default_value = "./fragment-benchmark")]
+    output: PathBuf,
+
+    /// Carver worker threads used for each case (also exercises jobs=2 when set)
+    #[arg(long, default_value_t = 1)]
+    jobs: usize,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
@@ -196,6 +206,20 @@ fn main() -> Result<()> {
         Command::Run(args) => run_benchmark(args),
         Command::Report(args) => generate_report(args),
         Command::Full(args) => run_full_pipeline(args),
+        Command::Fragments(args) => {
+            let report = relift_benchmark::fragments::run_and_write(&args.output, args.jobs)?;
+            println!("Fragment benchmark: {}", args.output.display());
+            println!(
+                "exact={} partial={} missed={} duplicates={} unexpected={} candidates={}",
+                report.totals.exact_matches,
+                report.totals.partial_matches,
+                report.totals.missed_files,
+                report.totals.duplicate_matches,
+                report.totals.unexpected_outputs,
+                report.totals.candidates
+            );
+            Ok(())
+        }
     }
 }
 
@@ -297,18 +321,8 @@ fn run_benchmark(args: RunArgs) -> Result<()> {
         println!("\n=== {} ===", corpus.id);
         let results = runner.run_all_tools(corpus)?;
 
-        for r in &results {
-            println!(
-                "  {}: {} candidates, {} exact, {} partial, {} unusable, {} FP, {} missed ({}ms)",
-                r.tool_name,
-                r.candidates_found,
-                r.exact_matches,
-                r.partial_matches,
-                r.unusable_matches,
-                r.false_positives,
-                r.missed_files,
-                r.duration_ms
-            );
+        for result in &results {
+            print_tool_result(result);
         }
         all_results.extend(results);
     }
@@ -316,7 +330,7 @@ fn run_benchmark(args: RunArgs) -> Result<()> {
     // Save raw results
     let results_path = args.output.join("tool_results.json");
     let json = serde_json::to_string_pretty(&all_results)?;
-    std::fs::write(&results_path, json)?;
+    write_atomic(&results_path, json.as_bytes()).context("write raw tool results")?;
     println!("\nRaw results written to: {}", results_path.display());
 
     // Generate report
@@ -388,6 +402,30 @@ fn generate_report(args: ReportArgs) -> Result<()> {
     Ok(())
 }
 
+fn print_tool_result(result: &ToolResult) {
+    let status = if result.timed_out {
+        "TIMEOUT"
+    } else if result.success {
+        "OK"
+    } else {
+        "FAILED"
+    };
+    println!(
+        "  {} [{status}]: {} candidates, {} exact, {} partial, {} unusable, {} FP, {} missed ({}ms)",
+        result.tool_name,
+        result.candidates_found,
+        result.exact_matches,
+        result.partial_matches,
+        result.unusable_matches,
+        result.false_positives,
+        result.missed_files,
+        result.duration_ms
+    );
+    if let Some(error) = &result.error {
+        println!("    {error}");
+    }
+}
+
 fn resolve_corpus_paths(corpus_dir: &std::path::Path, images: &mut [CorpusImage]) {
     for image in images {
         if image.image_path.is_absolute() {
@@ -447,18 +485,8 @@ fn run_full_pipeline(args: FullArgs) -> Result<()> {
         println!("\n=== {} ===", corpus.id);
         let results = runner.run_all_tools(corpus)?;
 
-        for r in &results {
-            println!(
-                "  {}: {} candidates, {} exact, {} partial, {} unusable, {} FP, {} missed ({}ms)",
-                r.tool_name,
-                r.candidates_found,
-                r.exact_matches,
-                r.partial_matches,
-                r.unusable_matches,
-                r.false_positives,
-                r.missed_files,
-                r.duration_ms
-            );
+        for result in &results {
+            print_tool_result(result);
         }
         all_results.extend(results);
     }
@@ -466,7 +494,7 @@ fn run_full_pipeline(args: FullArgs) -> Result<()> {
     // Save raw results
     let results_path = results_dir.join("tool_results.json");
     let json = serde_json::to_string_pretty(&all_results)?;
-    std::fs::write(&results_path, json)?;
+    write_atomic(&results_path, json.as_bytes()).context("write raw tool results")?;
 
     println!("\n=== Phase 3: Generate Reports ===");
     let reports_dir = args.output.join("reports");
@@ -501,5 +529,17 @@ fn scenario_name(s: DeletionScenario) -> &'static str {
         DeletionScenario::PartialOverwrite => "partial",
         DeletionScenario::TrimZeroed => "trim",
         DeletionScenario::FragmentedFiles => "frag",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn ddrescue_is_not_accepted_as_a_file_recovery_tool() {
+        let parsed = Cli::try_parse_from(["relift-benchmark", "run", "--ddrescue", "ddrescue"]);
+        assert!(parsed.is_err());
     }
 }

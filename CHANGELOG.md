@@ -6,6 +6,16 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Guided desktop imaging**: the GUI now supports standard create-new and
+  checkpoint-resume imaging with immutable plan review, separate raw-device and
+  destination confirmation, progress/cancel, SHA-256 verification, and explicit
+  manifest/bad-byte results. Staged rescue and priority-domain acquisition remain
+  available in the CLI.
+- **Native priority-domain rescue**: `image --rescue --domain-mapfile` consumes
+  Relift/GNU ddrescue domain maps without an external engine. Raw identity
+  sampling and all acquisition/retry phases stay within selected `+` ranges;
+  excluded output remains zero-filled and unknown with selected/excluded byte
+  accounting. Strict source-size and empty-domain checks fail before output.
 - **Bounded carving read cache**: deep carving now reuses source reads through a
   bounded 1 MiB read-through window instead of re-reading small validation
   ranges. On a 32 MiB random-image deep-scan microbenchmark the run fell from
@@ -13,13 +23,44 @@ Notable changes to Relift are recorded here.
   microbenchmark, not a general throughput claim. Chunk scans bypass the cache.
 - **Restart-marker fragmented JPEG recovery**: `scan --fragmented` can now
   reassemble a JPEG whose fragments live in separate free-space ranges when a
-  continuous RST0-RST7 restart-marker sequence proves fragment order. A DRI
-  segment and valid SOF are required, each free range is claimed at most once,
-  a real EOI must terminate the stream, and the assembled bytes are re-validated
-  as one complete JPEG. Results are always labeled `likely` (order is proven,
-  but bytes lost in gaps cannot be restored); ambiguous or broken sequences fail
-  closed. Covered by byte-exact and adversarial unit tests plus a FAT32
-  integration test that injects a fragmented JPEG into free clusters.
+  continuous RST sequence and a DRI segment agree on the next fragment. A valid
+  SOF is required, every plausible association is explored, and exactly one
+  chain must reach a real EOI and re-validate as a complete JPEG. Competing
+  complete chains, broken sequences, and missing EOI fail closed instead of
+  choosing the earliest guess. Results are always labeled `likely`; bytes lost
+  in gaps cannot be restored.
+  Covered by byte-exact, adversarial, and independent braided-corpus tests.
+- **Native rescue resume**: `relift image --rescue --resume` continues an
+  existing native rescue image and map after validating exact source and image
+  identity, complete map coverage, the saved domain, and committed good-byte
+  digests. Existing `+` ranges are never reread. A restricted domain may resume
+  with the same or broader domain, never a narrower one; foreign, legacy, torn,
+  or incomplete maps fail closed. `--rescue-mapfile` remains create-new only.
+- **Metadata-first rescue planning**: `relift rescue-plan SESSION --out-dir DIR`
+  writes planning-only boot, NTFS metadata, candidate-data, and optional
+  remainder domain maps plus a manifest with pairwise overlap and unique-byte
+  accounting. It performs no acquisition, cannot be used as resume state, and
+  fails closed for non-NTFS or incomplete NTFS metadata layouts.
+- **Case journals**: `relift case init|note|tag|review|show|verify|export`
+  records an append-only, SHA-256-linked history in the session. Appends use a
+  session lock and durable sync; review decisions must name an existing
+  candidate. The journal is tamper-evident, not a signature or certified chain
+  of custody. Corrupt/tampered journals exit 1; a journal from another session
+  exits 4.
+- **Independent fragment benchmark**: `relift-benchmark fragments` materializes
+  byte-built contiguous, non-aligned, sequential, braided, missing-fragment, and
+  duplicate-decoy cases with real image/original hashes and physical extents.
+  Reports retain every output's SHA-256, size, source runs, and
+  exact/partial/duplicate/unexpected/unusable classification; partial output
+  never receives exact credit.
+- **Bounded MCP results and cancellation**: read-only MCP tools accept
+  `cursor`/`page_size`, default to 100 records, cap at 1,000, and shrink pages to
+  keep each response within 256 KiB. Scan, image, and writing recovery are
+  exclusive and support request-ID cancellation; EOF cancels and joins workers.
+- **Desktop priority-domain rescue**: the GUI can review a domain map's
+  good/bad/unknown ranges and start a create-new native priority rescue with
+  independent raw-device and destination confirmation, progress, and cancel.
+  Native staged-rescue resume remains CLI-only.
 - **Zero-content recovery warning**: when a complete recovered file consists
   entirely of zero bytes, the recovery record explains that the source may have
   been trimmed (TRIM) by the storage device or overwritten. This was prompted by
@@ -255,6 +296,63 @@ Notable changes to Relift are recorded here.
 
 ### Fixed
 
+- **Normal-scan quarantine is now real**: HFS+, APFS, Btrfs, XFS, ZFS, F2FS,
+  ReFS, ReiserFS, ISO 9660, and UDF no longer bypass the documented disabled
+  parser boundary through `run_scan`, the public normal metadata dispatcher, or
+  the benchmark. Positive-control fixtures prove the research parsers still work
+  only when called explicitly. RAID/LVM output actions and the broken TUI now
+  fail closed rather than presenting unsafe workflows.
+- **NTFS `$I30` evidence**: index `LAST` flags are no longer misread as deletion;
+  live directories are examined for deleted-entry slack, INDX update-sequence
+  fixups and header-relative bounds are enforced, and parent/sequence correlation
+  is required. Slack results remain conservative metadata-only candidates.
+- **NTFS multi-record reconstruction**: nonresident attributes merge by type,
+  ID, name, and VCN with sequence/base-reference, gap, overlap, cycle, size, and
+  physical-run checks. Split `$MFT` runlists and MFT-mapped `$Bitmap` reads are
+  supported, with bounded nonresident `$ATTRIBUTE_LIST`; unsupported split lists
+  and unreachable bootstrap extensions withhold affected streams explicitly.
+- **Carving boundaries and allocation coverage**: adjusted markers such as MP4
+  `ftyp`, TAR `ustar`, DICOM, MOBI, NIfTI, and UFS are retained across sequential
+  and parallel chunk boundaries with absolute-start deduplication. Unallocated
+  carving now requires bitmap coverage for every touched block, and header-only
+  AIFF fragments no longer become verified complete files.
+- **Backing-chain and differencing safety**: QCOW2 merges every ancestor volume
+  identity, detects cycles/depth overflow, and refuses missing ancestors. VHDX
+  and VDI differencing images that cannot supply parent bytes now fail closed
+  instead of reading zeros. The chain-enumeration API really returns each QCOW2
+  ancestor. Compressed EWF chunks verify their zlib Adler-32 trailers.
+- **GPT, ext, and confidence consistency**: normal partition scans validate GPT
+  header/entry CRCs and use a valid backup when available; extended MBR containers
+  are not also scanned as children. Ext block bitmaps honor `first_data_block`,
+  uninitialized inode groups are unknown rather than deleted, and all scanner
+  confidence-label changes synchronize likelihood and assessment state.
+- **Reporting and artifact correctness**: DFXML records cumulative logical
+  offsets and clips extent slack, sparse holes remain unmapped, and compressed
+  runs advance correctly. Shell Link fields use the real 76-byte header layout,
+  preview input reads are bounded, and YARA-X multi-block scanning preserves
+  boundary matches with global deduplicated caps.
+- **GUI recovery integrity**: the primary results flow includes strict/partial
+  mapfile controls in one immutable dry-run/write snapshot, standalone dry runs
+  no longer lead to a no-op Start button, and the legacy unlinked recovery route
+  was removed. Windows enumeration returns directly openable volume-device paths.
+- **CLI and HTTP safety**: one global `--allow-raw-device` gate now runs before
+  every raw source open, including recorded-session and external-engine paths.
+  HTTP form queries receive strict bounded percent/UTF-8 decoding and every HEAD
+  route/error returns headers without a body. MCP rejects unknown arguments and
+  wrong types before dispatch, with exact docs/schema parity tests.
+- **Resumable imaging**: an existing `--mapfile` can be reused with `--resume`
+  only when its ranges exactly match the durable checkpoint; publication is
+  anchored, revalidated, and atomic.
+- **Release and CI security**: signing now precedes packaging and final hashing,
+  certificates cannot enter release asset directories, final assets are published
+  once after verification/attestation, and signing failures are not hidden.
+  Retired status-file requirements no longer break repository checks, and static
+  signing/publication regressions run in CI.
+- **Benchmark execution evidence**: external tools now have enforced wall-clock
+  deadlines, concurrent pipe draining, kill/reap and partial-output handling;
+  timed-out outputs can be scored without being called successful. JSON, text,
+  CSV, HTML, and raw-result reports publish atomically. The unused ddrescue option
+  was removed instead of accepting a no-op benchmark configuration.
 - **Windows raw-device unaligned reads**: recovery from a mounted volume or
   physical drive failed with `os error 87` whenever a file length was not a
   multiple of the device sector size, because unbuffered Windows volume handles

@@ -1,9 +1,11 @@
 //! Damaged-media acquisition with a persistent ddrescue-style map.
 //!
 //! The five phases are copy → trim → sweep → scrape → bounded retry. Every
-//! source read is read-only. The image and map are newly created below validated
-//! destination directories using the same anchored, no-follow writer as normal
-//! imaging; existing files are never truncated or replaced.
+//! source read is read-only. New acquisitions create the image and map below
+//! validated destination directories using the same anchored, no-follow writer
+//! as normal imaging; existing files are never truncated or replaced. The
+//! explicit, operator-consented resume API alone opens an existing Relift image
+//! and its identity-bearing map in place.
 //!
 //! Unreadable bytes are zero-filled in a newly allocated output image. Their
 //! map entries remain distinguishable from known-good bytes. This is a rescue
@@ -12,8 +14,9 @@
 
 use crate::error::{Error, Result};
 use crate::safety::{self, DestinationDirectory, DestinationFile};
-use crate::source::ReadOnlySource;
-use std::io::{Seek, SeekFrom, Write};
+use crate::source::{files_are_same, ReadOnlySource, SourceIdentity};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,6 +24,48 @@ use std::time::{Duration, Instant};
 
 const MAX_RUNS: usize = 10_000_000;
 const MAX_BLOCK_ALLOCATION: u64 = 64 * 1024 * 1024;
+/// Internal status for ranges excluded by a domain map. It is never emitted to
+/// a ddrescue mapfile or public result; excluded ranges are reported as `?`.
+const DOMAIN_EXCLUDED: char = 'D';
+/// An imported good range in a create-new run is not good in the new image
+/// until its bytes have been copied and synced. It is serialized as `?`.
+const IMPORTED_GOOD: char = 'I';
+const GOOD_DIGEST_BLOCK: u64 = 4096;
+const RESCUE_MAP_SCHEMA: u32 = 1;
+const RESCUE_MAP_METADATA_PREFIX: &str = "Relift rescue metadata: ";
+
+/// Selected `+` runs from the acquisition domain. `None` in the enclosing
+/// metadata means the full source; `Some` is a sorted, non-overlapping subset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RescueDomainRun {
+    pos: u64,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RescueImageIdentity {
+    volume: u64,
+    index: u64,
+}
+
+/// Resume metadata stored as a mapfile comment. Maps without this record are
+/// not native Relift rescue checkpoints and are never modified by resume.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RescueMapMetadata {
+    schema: u32,
+    source: SourceIdentity,
+    /// Stable OS file identity binds this map to one rescued image, preventing
+    /// a valid map from being paired with a different same-length output.
+    /// Unsupported platforms write `None` and consequently cannot resume.
+    image: Option<RescueImageIdentity>,
+    /// XOR aggregate of position/mask/data hashes for blocks containing `+`
+    /// bytes. Unfinished output bytes are deliberately outside the digest.
+    good_digest: [u8; 32],
+    domain: Option<Vec<RescueDomainRun>>,
+}
 
 /// The current rescue phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +144,12 @@ pub struct RescueResult {
     pub good_bytes: u64,
     pub bad_bytes: u64,
     pub unknown_bytes: u64,
+    /// Bytes selected by the optional domain map. `None` means the full source
+    /// was eligible for acquisition.
+    pub domain_bytes: Option<u64>,
+    /// Bytes excluded by the domain map. Their output bytes remain zero-filled
+    /// and their map status remains unknown; they are not rescued evidence.
+    pub excluded_bytes: u64,
     pub phases: Vec<RescuePhaseSummary>,
     pub runs: Vec<RescueRun>,
     pub mapfile_path: Option<PathBuf>,
@@ -139,6 +190,27 @@ impl OutputTarget {
     fn create(&self) -> Result<DestinationFile> {
         self.root.create_new_file(&self.name)
     }
+
+    fn prepare_resume(src: &dyn ReadOnlySource, path: &Path, label: &str) -> Result<Self> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = safety::validate_destination(&src.identity(), parent)?;
+        let name = PathBuf::from(path.file_name().ok_or_else(|| {
+            Error::UnsafeDestination(format!("{label} {} does not name a file", path.display()))
+        })?);
+        let root = DestinationDirectory::open(&parent)?;
+        if !root.entry_exists(&name)? {
+            return Err(Error::UnsafeDestination(format!(
+                "resume {label} {} does not exist; refusing to create it",
+                path.display()
+            )));
+        }
+        let path = parent.join(&name);
+        Ok(Self { root, name, path })
+    }
+
+    fn open_resume(&self) -> Result<DestinationFile> {
+        self.root.open_existing_file(&self.name)
+    }
 }
 
 /// Run a full rescue acquisition from `src` into a new `dest`.
@@ -155,6 +227,34 @@ pub fn rescue_acquire(
     existing_map: Option<&crate::mapfile::Mapfile>,
     mapfile_out: Option<&Path>,
 ) -> Result<RescueResult> {
+    rescue_acquire_with_domain(
+        src,
+        dest,
+        options,
+        progress,
+        existing_map,
+        None,
+        mapfile_out,
+    )
+}
+
+/// Run rescue acquisition while restricting every source read to `+` runs in
+/// a ddrescue domain map. The domain must cover the exact source size so no
+/// unspecified range can be mistaken for selected evidence. Excluded bytes are
+/// left zero-filled in the new image and remain `?` in its output map.
+///
+/// `existing_map` describes acquisition state; `domain_map` only selects which
+/// ranges are eligible. The two inputs have deliberately separate semantics.
+#[allow(clippy::too_many_arguments)]
+pub fn rescue_acquire_with_domain(
+    src: &dyn ReadOnlySource,
+    dest: &Path,
+    options: &RescueOptions,
+    progress: &mut dyn FnMut(RescuePhaseSummary),
+    existing_map: Option<&crate::mapfile::Mapfile>,
+    domain_map: Option<&crate::mapfile::Mapfile>,
+    mapfile_out: Option<&Path>,
+) -> Result<RescueResult> {
     validate_options(options)?;
     let total = src.len();
     if existing_map.is_some_and(|map| map.total_size() > total) {
@@ -163,6 +263,7 @@ pub fn rescue_acquire(
             existing_map.map_or(0, |map| map.total_size())
         )));
     }
+    let encoded_domain = encode_domain(domain_map, total)?;
 
     // Validate every output before creating any of them. In particular, an
     // existing source/map/destination path can never reach File::create.
@@ -207,7 +308,7 @@ pub fn rescue_acquire(
                 pos: run.pos,
                 size: run.size,
                 status: match run.status {
-                    crate::mapfile::MapRunStatus::Good => '+',
+                    crate::mapfile::MapRunStatus::Good => IMPORTED_GOOD,
                     crate::mapfile::MapRunStatus::Bad => '-',
                     crate::mapfile::MapRunStatus::Unknown => '?',
                 },
@@ -220,21 +321,225 @@ pub fn rescue_acquire(
         }],
     };
     runs = normalize_rescue_runs(runs, total)?;
-    if let Some(map) = &mut map {
-        write_rescue_map(map, &runs, total)?;
+    if let Some(domain) = domain_map {
+        runs = apply_domain(runs, domain, total)?;
+    }
+    let image_identity = if map.is_some() {
+        rescue_image_identity(image_file(&mut image)?)?
+    } else {
+        None
+    };
+    let good_digest = rescue_good_digest(&mut image, &runs, total)?;
+    let mut metadata = RescueMapMetadata {
+        schema: RESCUE_MAP_SCHEMA,
+        source: src.identity(),
+        image: image_identity,
+        good_digest,
+        domain: encoded_domain,
+    };
+    execute_rescue(
+        src,
+        &mut image,
+        map.as_mut(),
+        runs,
+        domain_map,
+        options,
+        progress,
+        map_target.map(|target| target.path),
+        &mut metadata,
+        true,
+    )
+}
+
+/// Continue an existing native Relift rescue image and map in place.
+///
+/// `confirm_resume` is the operator's explicit consent to modify both existing
+/// files. Without it, neither destination is opened. The map must have been
+/// written by this module and contain the exact source identity, complete
+/// coverage of the source, and a domain compatible with `domain_map`.
+///
+/// `domain_map == None` selects the full source. A restricted domain may be
+/// resumed with the same or a broader domain, including the full source, but a
+/// narrower or disjoint replacement is rejected. Existing `+` ranges are never
+/// read again; excluded ranges stay unknown and are not read. Only a map created
+/// with `mapfile_out` can be resumed. Foreign and legacy maps fail closed.
+#[allow(clippy::too_many_arguments)]
+pub fn rescue_resume(
+    src: &dyn ReadOnlySource,
+    dest: &Path,
+    mapfile: &Path,
+    options: &RescueOptions,
+    progress: &mut dyn FnMut(RescuePhaseSummary),
+    domain_map: Option<&crate::mapfile::Mapfile>,
+    confirm_resume: bool,
+) -> Result<RescueResult> {
+    if !confirm_resume {
+        return Err(Error::UnsafeDestination(
+            "rescue resume requires explicit operator consent; existing outputs were not opened"
+                .into(),
+        ));
+    }
+    validate_options(options)?;
+    let total = src.len();
+    let requested_domain = encode_domain(domain_map, total)?;
+    let image_target = OutputTarget::prepare_resume(src, dest, "image")?;
+    let map_target = OutputTarget::prepare_resume(src, mapfile, "mapfile")?;
+    if map_target.path == image_target.path {
+        return Err(Error::UnsafeDestination(
+            "rescue image and mapfile must be different files".into(),
+        ));
+    }
+
+    // Open both leaves through their validated directory handles. No file is
+    // truncated or resized during resume preflight.
+    let mut image = image_target.open_resume()?;
+    let mut map = map_target.open_resume()?;
+    let image_identity = {
+        let image_handle = image_file(&mut image)?;
+        let map_handle = map
+            .file
+            .as_ref()
+            .ok_or_else(|| Error::Other("rescue mapfile did not contain a file handle".into()))?;
+        if src.is_same_file(image_handle)? {
+            return Err(Error::UnsafeDestination(
+                "rescue image is the same underlying file as the read-only source; refusing to resume"
+                    .into(),
+            ));
+        }
+        if src.is_same_file(map_handle)? {
+            return Err(Error::UnsafeDestination(
+                "rescue mapfile is the same underlying file as the read-only source; refusing to resume"
+                    .into(),
+            ));
+        }
+        if files_are_same(image_handle, map_handle)? {
+            return Err(Error::UnsafeDestination(
+                "rescue image and mapfile are the same underlying file; refusing to resume".into(),
+            ));
+        }
+        let output_len = image_handle
+            .metadata()
+            .map_err(|source| Error::Io { offset: 0, source })?
+            .len();
+        if output_len != total {
+            return Err(Error::Session(format!(
+                "rescue image is {output_len} bytes, expected exactly {total}; refusing to resume"
+            )));
+        }
+        rescue_image_identity(image_handle)?
+    };
+
+    let (parsed_map, metadata) = read_native_resume_map(&mut map)?;
+    let current_image = image_identity.ok_or_else(|| {
+        Error::UnsafeDestination(
+            "this platform cannot prove the rescued image's file identity; refusing resume".into(),
+        )
+    })?;
+    if metadata.image != Some(current_image) {
+        return Err(Error::Session(
+            "rescue map belongs to a different or replaced image file; refusing to resume".into(),
+        ));
+    }
+    crate::source::ensure_same_source(&metadata.source, &src.identity())?;
+    if metadata.source.size != total {
+        return Err(Error::SourceMismatch(format!(
+            "rescue map source size is {} bytes, expected {total}",
+            metadata.source.size
+        )));
+    }
+    crate::mapfile::validate_runs(&parsed_map.runs, total).map_err(|error| {
+        Error::SourceMismatch(format!(
+            "resume map must completely cover the exact {total}-byte source: {error}"
+        ))
+    })?;
+    validate_stored_domain(metadata.domain.as_deref(), total)?;
+    validate_domain_expansion(metadata.domain.as_deref(), requested_domain.as_deref())?;
+
+    let mut runs: Vec<RescueRun> = parsed_map
+        .runs
+        .iter()
+        .map(|run| RescueRun {
+            pos: run.pos,
+            size: run.size,
+            status: match run.status {
+                crate::mapfile::MapRunStatus::Good => '+',
+                crate::mapfile::MapRunStatus::Bad => '-',
+                crate::mapfile::MapRunStatus::Unknown => '?',
+            },
+        })
+        .collect();
+    validate_runs_against_domain(&runs, metadata.domain.as_deref())?;
+    runs = normalize_rescue_runs(runs, total)?;
+    // Verify committed output without touching source `+` ranges. Bytes still
+    // unfinished in the map are masked out, so an image write that preceded a
+    // lost map commit is safely retried instead of causing a false mismatch.
+    let good_digest = rescue_good_digest(&mut image, &runs, total)?;
+    if metadata.good_digest != good_digest {
+        return Err(Error::Session(
+            "rescued image content differs from the durable good-range checkpoint; refusing to resume"
+                .into(),
+        ));
+    }
+    if let Some(domain) = domain_map {
+        runs = apply_domain(runs, domain, total)?;
+    }
+    let mut metadata = RescueMapMetadata {
+        schema: RESCUE_MAP_SCHEMA,
+        source: src.identity(),
+        image: Some(current_image),
+        good_digest,
+        domain: requested_domain,
+    };
+    execute_rescue(
+        src,
+        &mut image,
+        Some(&mut map),
+        runs,
+        domain_map,
+        options,
+        progress,
+        Some(map_target.path),
+        &mut metadata,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_rescue(
+    src: &dyn ReadOnlySource,
+    image: &mut DestinationFile,
+    mut map: Option<&mut DestinationFile>,
+    mut runs: Vec<RescueRun>,
+    domain_map: Option<&crate::mapfile::Mapfile>,
+    options: &RescueOptions,
+    progress: &mut dyn FnMut(RescuePhaseSummary),
+    mapfile_path: Option<PathBuf>,
+    metadata: &mut RescueMapMetadata,
+    copy_imported_good: bool,
+) -> Result<RescueResult> {
+    let total = src.len();
+    if let Some(map) = map.as_deref_mut() {
+        write_rescue_map(map, &runs, total, metadata)?;
     }
 
     let mut phases = Vec::new();
+    let copy_statuses = if copy_imported_good {
+        vec!['?', IMPORTED_GOOD]
+    } else {
+        // A resumed `+` run describes bytes already synced before its map
+        // commit. Unlike create-new with an imported map, it must not be read.
+        vec!['?']
+    };
     for (phase, pass, statuses, width) in [
-        (RescuePhase::Copy, 1, vec!['?', '+'], options.block_size),
+        (RescuePhase::Copy, 1, copy_statuses, options.block_size),
         (RescuePhase::Trim, 1, vec!['*'], options.sub_block_size),
         (RescuePhase::Sweep, 1, vec!['?'], options.block_size),
         (RescuePhase::Scrape, 1, vec!['*', '/'], options.sector_size),
     ] {
         let summary = rescue_phase(
             src,
-            &mut image,
-            map.as_mut(),
+            image,
+            map.as_deref_mut(),
             &mut runs,
             phase,
             pass,
@@ -242,14 +547,15 @@ pub fn rescue_acquire(
             width,
             options,
             progress,
+            metadata,
         )?;
         phases.push(summary);
     }
     for pass in 1..=options.retry_passes {
         let summary = rescue_phase(
             src,
-            &mut image,
-            map.as_mut(),
+            image,
+            map.as_deref_mut(),
             &mut runs,
             RescuePhase::Retry,
             pass,
@@ -257,27 +563,289 @@ pub fn rescue_acquire(
             options.sub_block_size,
             options,
             progress,
+            metadata,
         )?;
         phases.push(summary);
     }
 
-    image_file(&mut image)?
+    image_file(image)?
         .sync_all()
         .map_err(|source| Error::Io { offset: 0, source })?;
-    if let Some(map) = &mut map {
-        write_rescue_map(map, &runs, total)?;
+    if let Some(map) = map {
+        write_rescue_map(map, &runs, total, metadata)?;
     }
 
     let (good_bytes, bad_bytes, unknown_bytes) = status_totals(&runs);
+    let domain_bytes = domain_map.map(|map| map.good_bytes());
+    let excluded_bytes = runs
+        .iter()
+        .filter(|run| run.status == DOMAIN_EXCLUDED)
+        .fold(0u64, |total, run| total.saturating_add(run.size));
+    let runs = runs
+        .into_iter()
+        .map(|mut run| {
+            if matches!(run.status, DOMAIN_EXCLUDED | IMPORTED_GOOD) {
+                run.status = '?';
+            }
+            run
+        })
+        .collect();
     Ok(RescueResult {
         total,
         good_bytes,
         bad_bytes,
         unknown_bytes,
+        domain_bytes,
+        excluded_bytes,
         phases,
         runs,
-        mapfile_path: map_target.map(|target| target.path),
+        mapfile_path,
     })
+}
+
+fn encode_domain(
+    domain: Option<&crate::mapfile::Mapfile>,
+    total: u64,
+) -> Result<Option<Vec<RescueDomainRun>>> {
+    let Some(domain) = domain else {
+        return Ok(None);
+    };
+    crate::mapfile::validate_runs(&domain.runs, total).map_err(|error| {
+        Error::SourceMismatch(format!(
+            "domain map must describe the exact {total}-byte source: {error}"
+        ))
+    })?;
+    if domain.good_bytes() == 0 {
+        return Err(Error::invalid(
+            "domain map selects no source bytes; refusing an empty rescue domain",
+        ));
+    }
+    if domain.good_bytes() == total {
+        return Ok(None);
+    }
+    let mut selected: Vec<RescueDomainRun> = Vec::new();
+    for run in domain
+        .runs
+        .iter()
+        .filter(|run| run.status == crate::mapfile::MapRunStatus::Good)
+    {
+        if let Some(last) = selected.last_mut() {
+            if last.pos.saturating_add(last.size) == run.pos {
+                last.size = last.size.saturating_add(run.size);
+                continue;
+            }
+        }
+        selected.push(RescueDomainRun {
+            pos: run.pos,
+            size: run.size,
+        });
+    }
+    Ok(Some(selected))
+}
+
+fn read_native_resume_map(
+    output: &mut DestinationFile,
+) -> Result<(crate::mapfile::Mapfile, RescueMapMetadata)> {
+    let file = output
+        .file
+        .as_mut()
+        .ok_or_else(|| Error::Other("rescue mapfile did not contain a file handle".into()))?;
+    let length = file
+        .metadata()
+        .map_err(|source| Error::Io { offset: 0, source })?
+        .len();
+    if length > crate::mapfile::MAX_MAPFILE_BYTES {
+        return Err(Error::Session(format!(
+            "resume mapfile is {length} bytes (limit {})",
+            crate::mapfile::MAX_MAPFILE_BYTES
+        )));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(crate::mapfile::MAX_MAPFILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    if bytes.len() as u64 > crate::mapfile::MAX_MAPFILE_BYTES {
+        return Err(Error::Session(
+            "resume mapfile exceeds its size limit".into(),
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::Session("resume mapfile is not valid UTF-8".into()))?;
+    let parsed = crate::mapfile::parse_mapfile(&text)
+        .map_err(|error| Error::Session(format!("could not parse resume mapfile: {error}")))?;
+    let mut records = parsed
+        .comments
+        .iter()
+        .filter_map(|comment| comment.strip_prefix(RESCUE_MAP_METADATA_PREFIX));
+    let record = records.next().ok_or_else(|| {
+        Error::Session(
+            "resume mapfile lacks Relift source/domain metadata; foreign and legacy maps are not resumable"
+                .into(),
+        )
+    })?;
+    if records.next().is_some() {
+        return Err(Error::Session(
+            "resume mapfile contains multiple Relift metadata records".into(),
+        ));
+    }
+    let metadata: RescueMapMetadata = serde_json::from_str(record)
+        .map_err(|error| Error::Session(format!("invalid Relift rescue metadata: {error}")))?;
+    if metadata.schema != RESCUE_MAP_SCHEMA {
+        return Err(Error::Session(format!(
+            "unsupported rescue map schema {}; expected {RESCUE_MAP_SCHEMA}",
+            metadata.schema
+        )));
+    }
+    Ok((parsed, metadata))
+}
+
+fn validate_stored_domain(domain: Option<&[RescueDomainRun]>, total: u64) -> Result<()> {
+    let Some(runs) = domain else {
+        return Ok(());
+    };
+    if runs.is_empty() {
+        return Err(Error::Session(
+            "resume metadata contains an empty rescue domain".into(),
+        ));
+    }
+    let mut previous_end = 0u64;
+    for run in runs {
+        let end = run
+            .pos
+            .checked_add(run.size)
+            .ok_or_else(|| Error::Session("resume domain range overflows".into()))?;
+        if run.size == 0 || run.pos < previous_end || end > total {
+            return Err(Error::Session(
+                "resume metadata contains an invalid or out-of-source domain".into(),
+            ));
+        }
+        previous_end = end;
+    }
+    Ok(())
+}
+
+fn validate_domain_expansion(
+    previous: Option<&[RescueDomainRun]>,
+    requested: Option<&[RescueDomainRun]>,
+) -> Result<()> {
+    match (previous, requested) {
+        (None, None) | (Some(_), None) => Ok(()),
+        (None, Some(_)) => Err(Error::SourceMismatch(
+            "resume cannot narrow a full-source rescue to a restricted domain".into(),
+        )),
+        (Some(previous), Some(requested)) => {
+            for old in previous {
+                let old_end = old.pos.saturating_add(old.size);
+                let contained = requested
+                    .iter()
+                    .any(|new| new.pos <= old.pos && new.pos.saturating_add(new.size) >= old_end);
+                if !contained {
+                    return Err(Error::SourceMismatch(format!(
+                        "resume domain does not contain the previous selected range {:#x}+{:#x}",
+                        old.pos, old.size
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_runs_against_domain(
+    runs: &[RescueRun],
+    domain: Option<&[RescueDomainRun]>,
+) -> Result<()> {
+    let Some(domain) = domain else {
+        return Ok(());
+    };
+    for run in runs.iter().filter(|run| run.status != '?') {
+        let end = run.pos.saturating_add(run.size);
+        let contained = domain.iter().any(|selected| {
+            selected.pos <= run.pos && selected.pos.saturating_add(selected.size) >= end
+        });
+        if !contained {
+            return Err(Error::Session(format!(
+                "resume map records acquired data outside its saved domain at {:#x}+{:#x}",
+                run.pos, run.size
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Intersect acquisition statuses with the domain's good runs. This is a
+/// linear walk over both already validated, contiguous maps. Keeping a private
+/// excluded status lets every existing phase skip non-domain ranges without
+/// ever presenting them as acquired bytes.
+fn apply_domain(
+    runs: Vec<RescueRun>,
+    domain: &crate::mapfile::Mapfile,
+    total: u64,
+) -> Result<Vec<RescueRun>> {
+    let mut output = Vec::new();
+    let mut domain_index = 0usize;
+    for run in runs {
+        let run_end = run.pos.saturating_add(run.size).min(total);
+        let mut cursor = run.pos;
+        while cursor < run_end {
+            while domain
+                .runs
+                .get(domain_index)
+                .is_some_and(|range| range.pos.saturating_add(range.size) <= cursor)
+            {
+                domain_index += 1;
+            }
+            let range = domain.runs.get(domain_index).ok_or_else(|| {
+                Error::Corrupt("domain map ended before the acquisition map".into())
+            })?;
+            if range.pos > cursor {
+                let end = range.pos.min(run_end);
+                output.push(RescueRun {
+                    pos: cursor,
+                    size: end - cursor,
+                    status: DOMAIN_EXCLUDED,
+                });
+                cursor = end;
+                continue;
+            }
+            let end = range.pos.saturating_add(range.size).min(run_end);
+            if end <= cursor {
+                return Err(Error::Corrupt(
+                    "domain map made no forward progress during intersection".into(),
+                ));
+            }
+            output.push(RescueRun {
+                pos: cursor,
+                size: end - cursor,
+                status: if range.status == crate::mapfile::MapRunStatus::Good {
+                    run.status
+                } else {
+                    DOMAIN_EXCLUDED
+                },
+            });
+            cursor = end;
+        }
+    }
+
+    let mut expected = 0u64;
+    for run in &output {
+        if run.pos != expected || run.size == 0 {
+            return Err(Error::Corrupt(
+                "domain intersection did not preserve contiguous source coverage".into(),
+            ));
+        }
+        expected = expected
+            .checked_add(run.size)
+            .ok_or_else(|| Error::Corrupt("domain intersection overflow".into()))?;
+    }
+    if expected != total {
+        return Err(Error::Corrupt(format!(
+            "domain intersection covers {expected} bytes, expected {total}"
+        )));
+    }
+    normalize_rescue_runs(output, total)
 }
 
 fn validate_options(options: &RescueOptions) -> Result<()> {
@@ -312,6 +880,7 @@ fn rescue_phase(
     width: u64,
     options: &RescueOptions,
     progress: &mut dyn FnMut(RescuePhaseSummary),
+    metadata: &mut RescueMapMetadata,
 ) -> Result<RescuePhaseSummary> {
     let started = Instant::now();
     let mut bytes = 0u64;
@@ -319,7 +888,7 @@ fn rescue_phase(
     while let Some((pos, len)) = next_chunk(runs, statuses, width, options.reverse, &mut cursor) {
         if options.cancelled.load(Ordering::Relaxed) {
             if let Some(map) = map.as_deref_mut() {
-                write_rescue_map(map, runs, src.len())?;
+                write_rescue_map(map, runs, src.len(), metadata)?;
             }
             return Err(Error::Cancelled);
         }
@@ -327,6 +896,14 @@ fn rescue_phase(
         if outcome.slow {
             set_run_status(runs, pos, len, '?')?;
         } else {
+            // Without a map there is no resume checkpoint to integrity-check;
+            // do not add output readback overhead to a create-only acquisition.
+            let track_digest = map.is_some();
+            let previous_digests = if track_digest {
+                good_digests_for_range(image, runs, pos, len, src.len())?
+            } else {
+                Vec::new()
+            };
             let file = image_file(image)?;
             file.seek(SeekFrom::Start(pos))
                 .map_err(|source| Error::Io {
@@ -353,9 +930,18 @@ fn rescue_phase(
             for (start, length) in outcome.bad {
                 set_run_status(runs, start, length, unfinished)?;
             }
+            if track_digest {
+                update_good_digest(
+                    image,
+                    runs,
+                    src.len(),
+                    previous_digests,
+                    &mut metadata.good_digest,
+                )?;
+            }
         }
         if let Some(map) = map.as_deref_mut() {
-            write_rescue_map(map, runs, src.len())?;
+            write_rescue_map(map, runs, src.len(), metadata)?;
         }
         bytes = bytes.saturating_add(len);
         if options.max_bad_blocks > 0 {
@@ -646,6 +1232,149 @@ fn status_totals(runs: &[RescueRun]) -> (u64, u64, u64) {
     (good, bad, unknown)
 }
 
+fn rescue_good_digest(
+    image: &mut DestinationFile,
+    runs: &[RescueRun],
+    total: u64,
+) -> Result<[u8; 32]> {
+    let mut aggregate = [0u8; 32];
+    let mut run_index = 0usize;
+    let mut cursor = 0u64;
+    while run_index < runs.len() {
+        while runs
+            .get(run_index)
+            .is_some_and(|run| run.status != '+' || run.pos.saturating_add(run.size) <= cursor)
+        {
+            run_index += 1;
+        }
+        let Some(run) = runs.get(run_index) else {
+            break;
+        };
+        let block_start = (run.pos.max(cursor) / GOOD_DIGEST_BLOCK) * GOOD_DIGEST_BLOCK;
+        if block_start >= total {
+            break;
+        }
+        if let Some(digest) = good_block_digest(image, runs, total, block_start)? {
+            xor_digest(&mut aggregate, &digest);
+        }
+        cursor = block_start.saturating_add(GOOD_DIGEST_BLOCK).min(total);
+        while runs
+            .get(run_index)
+            .is_some_and(|run| run.pos.saturating_add(run.size) <= cursor)
+        {
+            run_index += 1;
+        }
+    }
+    Ok(aggregate)
+}
+
+fn good_digests_for_range(
+    image: &mut DestinationFile,
+    runs: &[RescueRun],
+    pos: u64,
+    len: u64,
+    total: u64,
+) -> Result<Vec<(u64, Option<[u8; 32]>)>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| Error::Corrupt("rescue digest range overflow".into()))?;
+    let mut block = (pos / GOOD_DIGEST_BLOCK) * GOOD_DIGEST_BLOCK;
+    let mut output = Vec::new();
+    while block < end {
+        output.push((block, good_block_digest(image, runs, total, block)?));
+        block = block.saturating_add(GOOD_DIGEST_BLOCK);
+    }
+    Ok(output)
+}
+
+fn update_good_digest(
+    image: &mut DestinationFile,
+    runs: &[RescueRun],
+    total: u64,
+    previous: Vec<(u64, Option<[u8; 32]>)>,
+    aggregate: &mut [u8; 32],
+) -> Result<()> {
+    for (block, old) in previous {
+        if let Some(old) = old {
+            xor_digest(aggregate, &old);
+        }
+        if let Some(new) = good_block_digest(image, runs, total, block)? {
+            xor_digest(aggregate, &new);
+        }
+    }
+    Ok(())
+}
+
+/// Hash only map-committed bytes in one fixed block. The position and good-bit
+/// mask preserve offsets and prevent unfinished bytes from affecting resume
+/// validation. Blocks with no good bytes have no aggregate contribution.
+fn good_block_digest(
+    image: &mut DestinationFile,
+    runs: &[RescueRun],
+    total: u64,
+    block_start: u64,
+) -> Result<Option<[u8; 32]>> {
+    if block_start >= total {
+        return Ok(None);
+    }
+    let block_end = block_start.saturating_add(GOOD_DIGEST_BLOCK).min(total);
+    let block_len = (block_end - block_start) as usize;
+    let mut mask = [0u8; (GOOD_DIGEST_BLOCK / 8) as usize];
+    let first = runs.partition_point(|run| run.pos.saturating_add(run.size) <= block_start);
+    let mut has_good = false;
+    for run in &runs[first..] {
+        if run.pos >= block_end {
+            break;
+        }
+        if run.status != '+' {
+            continue;
+        }
+        let start = run.pos.max(block_start);
+        let end = run.pos.saturating_add(run.size).min(block_end);
+        for at in start..end {
+            let relative = (at - block_start) as usize;
+            mask[relative / 8] |= 1u8 << (relative % 8);
+        }
+        has_good = has_good || start < end;
+    }
+    if !has_good {
+        return Ok(None);
+    }
+
+    let mut data = vec![0u8; block_len];
+    let file = image_file(image)?;
+    file.seek(SeekFrom::Start(block_start))
+        .map_err(|source| Error::Io {
+            offset: block_start,
+            source,
+        })?;
+    file.read_exact(&mut data).map_err(|source| Error::Io {
+        offset: block_start,
+        source,
+    })?;
+    for (relative, byte) in data.iter_mut().enumerate() {
+        if mask[relative / 8] & (1u8 << (relative % 8)) == 0 {
+            *byte = 0;
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"relift-rescue-good-block-v1");
+    hasher.update(block_start.to_le_bytes());
+    hasher.update((block_len as u64).to_le_bytes());
+    hasher.update(mask);
+    hasher.update(&data);
+    Ok(Some(hasher.finalize().into()))
+}
+
+fn xor_digest(aggregate: &mut [u8; 32], contribution: &[u8; 32]) {
+    for (aggregate, contribution) in aggregate.iter_mut().zip(contribution) {
+        *aggregate ^= contribution;
+    }
+}
+
 fn image_file(image: &mut DestinationFile) -> Result<&mut std::fs::File> {
     image
         .file
@@ -653,8 +1382,60 @@ fn image_file(image: &mut DestinationFile) -> Result<&mut std::fs::File> {
         .ok_or_else(|| Error::Other("rescue image did not contain a file handle".into()))
 }
 
+#[cfg(unix)]
+fn rescue_image_identity(file: &std::fs::File) -> Result<Option<RescueImageIdentity>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = file
+        .metadata()
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    Ok(Some(RescueImageIdentity {
+        volume: metadata.dev(),
+        index: metadata.ino(),
+    }))
+}
+
+#[cfg(windows)]
+fn rescue_image_identity(file: &std::fs::File) -> Result<Option<RescueImageIdentity>> {
+    use std::os::windows::io::AsRawHandle;
+
+    let mut info = windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is a live handle and `info` is a writable output structure
+    // of the exact type required by GetFileInformationByHandle.
+    let succeeded = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle(
+            file.as_raw_handle(),
+            &mut info,
+        )
+    };
+    if succeeded == 0 {
+        return Err(Error::Io {
+            offset: 0,
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    Ok(Some(RescueImageIdentity {
+        volume: u64::from(info.dwVolumeSerialNumber),
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn rescue_image_identity(_file: &std::fs::File) -> Result<Option<RescueImageIdentity>> {
+    Ok(None)
+}
+
 /// Persist complete map coverage after each processed chunk.
-fn write_rescue_map(output: &mut DestinationFile, runs: &[RescueRun], total: u64) -> Result<()> {
+fn write_rescue_map(
+    output: &mut DestinationFile,
+    runs: &[RescueRun],
+    total: u64,
+    metadata: &RescueMapMetadata,
+) -> Result<()> {
+    // Encode before touching the durable checkpoint. Serialization failure must
+    // not destroy an otherwise resumable map.
+    let metadata = serde_json::to_string(metadata)
+        .map_err(|error| Error::Other(format!("could not encode rescue metadata: {error}")))?;
     let file = output
         .file
         .as_mut()
@@ -667,8 +1448,15 @@ fn write_rescue_map(output: &mut DestinationFile, runs: &[RescueRun], total: u64
         .map_err(|source| Error::Io { offset: 0, source })?;
     writeln!(file, "# Rescue domain: {total} bytes")
         .map_err(|source| Error::Io { offset: 0, source })?;
+    writeln!(file, "# {RESCUE_MAP_METADATA_PREFIX}{metadata}")
+        .map_err(|source| Error::Io { offset: 0, source })?;
     for run in runs {
-        writeln!(file, "0x{:08x} 0x{:08x} {}", run.pos, run.size, run.status)
+        let status = if matches!(run.status, DOMAIN_EXCLUDED | IMPORTED_GOOD) {
+            '?'
+        } else {
+            run.status
+        };
+        writeln!(file, "0x{:08x} 0x{:08x} {}", run.pos, run.size, status)
             .map_err(|source| Error::Io { offset: 0, source })?;
     }
     file.sync_all()
@@ -732,6 +1520,490 @@ mod tests {
             inner: SyntheticVolumeSource::new(FileSource::open(path).unwrap()),
             bad,
         }
+    }
+
+    struct RecordingSource {
+        inner: FaultSource,
+        reads: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl ReadOnlySource for RecordingSource {
+        fn len(&self) -> u64 {
+            self.inner.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.reads.lock().unwrap().push((offset, buf.len() as u64));
+            self.inner.read_at(offset, buf)
+        }
+
+        fn identity(&self) -> crate::source::SourceIdentity {
+            self.inner.identity()
+        }
+
+        fn is_same_file(&self, file: &std::fs::File) -> Result<bool> {
+            self.inner.is_same_file(file)
+        }
+    }
+
+    #[test]
+    fn domain_rescue_never_reads_or_claims_excluded_ranges() {
+        let dir = temp_dir("domain");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            // A failure outside the selected domain must never be touched.
+            inner: fault_source(&source_path, vec![(4096, 512)]),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let domain = crate::mapfile::parse_mapfile(
+            "0x0 0x400 ?\n\
+             0x400 0x800 +\n\
+             0xc00 0x1400 ?\n\
+             0x2000 0x1000 +\n\
+             0x3000 0x1000 ?\n",
+        )
+        .unwrap();
+        crate::mapfile::validate_runs(&domain.runs, 16 * 1024).unwrap();
+        let dest = dir.join("priority.img");
+        let map = dir.join("priority.map");
+        let options = RescueOptions {
+            block_size: 4096,
+            sub_block_size: 1024,
+            sector_size: 512,
+            retry_passes: 1,
+            ..Default::default()
+        };
+        let result = rescue_acquire_with_domain(
+            &source,
+            &dest,
+            &options,
+            &mut |_| {},
+            None,
+            Some(&domain),
+            Some(&map),
+        )
+        .unwrap();
+
+        let selected = [(0x400, 0x800), (0x2000, 0x1000)];
+        let reads = source.reads.lock().unwrap();
+        assert!(!reads.is_empty());
+        for &(offset, length) in reads.iter() {
+            let end = offset + length;
+            assert!(
+                selected
+                    .iter()
+                    .any(|&(start, size)| offset >= start && end <= start + size),
+                "read outside domain: {offset:#x}+{length:#x}"
+            );
+        }
+        drop(reads);
+
+        let mut expected = vec![0u8; original.len()];
+        for (start, length) in selected {
+            let start = start as usize;
+            let length = length as usize;
+            expected[start..start + length].copy_from_slice(&original[start..start + length]);
+        }
+        assert_eq!(fs::read(&dest).unwrap(), expected);
+        assert_eq!(fs::read(&source_path).unwrap(), original);
+        assert_eq!(result.good_bytes, 0x1800);
+        assert_eq!(result.bad_bytes, 0);
+        assert_eq!(result.unknown_bytes, 16 * 1024 - 0x1800);
+        assert_eq!(result.domain_bytes, Some(0x1800));
+        assert_eq!(result.excluded_bytes, 16 * 1024 - 0x1800);
+        assert!(result.runs.iter().all(|run| run.status != 'D'));
+
+        let output_map = crate::mapfile::parse_mapfile(&fs::read_to_string(&map).unwrap()).unwrap();
+        crate::mapfile::validate_runs(&output_map.runs, 16 * 1024).unwrap();
+        assert_eq!(output_map.good_bytes(), 0x1800);
+        assert_eq!(output_map.unknown_bytes(), 16 * 1024 - 0x1800);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn domain_must_match_source_and_select_data_before_output_is_created() {
+        let dir = temp_dir("domain-validation");
+        let source_path = dir.join("source.img");
+        fs::write(&source_path, vec![1u8; 8192]).unwrap();
+        let source = fault_source(&source_path, Vec::new());
+        let wrong_size = crate::mapfile::parse_mapfile("0x0 0x1000 +\n").unwrap();
+        let dest = dir.join("wrong-size.img");
+        let error = rescue_acquire_with_domain(
+            &source,
+            &dest,
+            &RescueOptions::default(),
+            &mut |_| {},
+            None,
+            Some(&wrong_size),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::SourceMismatch(_)), "{error}");
+        assert!(!dest.exists());
+
+        let empty = crate::mapfile::parse_mapfile("0x0 0x2000 ?\n").unwrap();
+        let dest = dir.join("empty.img");
+        let error = rescue_acquire_with_domain(
+            &source,
+            &dest,
+            &RescueOptions::default(),
+            &mut |_| {},
+            None,
+            Some(&empty),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("selects no source bytes"));
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_expands_priority_domain_without_rereading_good_data() {
+        let dir = temp_dir("resume-domain-full");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x5000).map(|i| (i % 251) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let domain = crate::mapfile::parse_mapfile(
+            "0x0 0x1000 ?\n\
+             0x1000 0x1000 +\n\
+             0x2000 0x1000 ?\n\
+             0x3000 0x1000 +\n\
+             0x4000 0x1000 ?\n",
+        )
+        .unwrap();
+        let dest = dir.join("priority.img");
+        let map = dir.join("priority.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            ..Default::default()
+        };
+        rescue_acquire_with_domain(
+            &source,
+            &dest,
+            &options,
+            &mut |_| {},
+            None,
+            Some(&domain),
+            Some(&map),
+        )
+        .unwrap();
+        source.reads.lock().unwrap().clear();
+
+        let result =
+            rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, true).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), original);
+        assert_eq!(result.good_bytes, 0x5000);
+        assert_eq!(result.unknown_bytes, 0);
+        assert_eq!(result.excluded_bytes, 0);
+        assert_eq!(result.domain_bytes, None);
+        let reads = source.reads.lock().unwrap();
+        assert_eq!(
+            *reads,
+            vec![(0, 0x1000), (0x2000, 0x1000), (0x4000, 0x1000)]
+        );
+        drop(reads);
+
+        let output_map = crate::mapfile::parse_mapfile(&fs::read_to_string(&map).unwrap()).unwrap();
+        crate::mapfile::validate_runs(&output_map.runs, 0x5000).unwrap();
+        assert_eq!(output_map.good_bytes(), 0x5000);
+        assert!(output_map.comments.iter().any(|comment| {
+            comment.starts_with(RESCUE_MAP_METADATA_PREFIX) && comment.contains("\"domain\":null")
+        }));
+
+        // A complete native checkpoint is idempotently resumable. Destination
+        // digest validation does not generate source reads, and no run is work.
+        source.reads.lock().unwrap().clear();
+        let complete =
+            rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, true).unwrap();
+        assert_eq!(complete.good_bytes, 0x5000);
+        assert_eq!(complete.unknown_bytes, 0);
+        assert!(source.reads.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_commits_each_chunk_before_cancellation_and_recovers_conservatively() {
+        let dir = temp_dir("resume-crash-accounting");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x4000).map(|i| (i % 239) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let dest = dir.join("partial.img");
+        let map = dir.join("partial.map");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            cancelled: Arc::clone(&cancelled),
+            ..Default::default()
+        };
+        let cancel_after_copy = Arc::clone(&cancelled);
+        let error = rescue_acquire(
+            &source,
+            &dest,
+            &options,
+            &mut |summary| {
+                if summary.phase == RescuePhase::Copy && summary.bytes == 0x1000 {
+                    cancel_after_copy.store(true, Ordering::Relaxed);
+                }
+            },
+            None,
+            Some(&map),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+
+        // The progress callback runs only after image.sync_all and the durable
+        // map commit. Exactly the first chunk may consequently be marked good.
+        let checkpoint_map = fs::read_to_string(&map).unwrap();
+        let parsed = crate::mapfile::parse_mapfile(&checkpoint_map).unwrap();
+        crate::mapfile::validate_runs(&parsed.runs, 0x4000).unwrap();
+        assert_eq!(parsed.good_bytes(), 0x1000);
+        assert_eq!(parsed.unknown_bytes(), 0x3000);
+        let partial = fs::read(&dest).unwrap();
+        assert_eq!(&partial[..0x1000], &original[..0x1000]);
+        assert!(partial[0x1000..].iter().all(|byte| *byte == 0));
+
+        // Model a crash after a later image chunk became durable but before its
+        // map commit: those bytes remain unknown and must be read again. Already
+        // committed good bytes still must not be touched.
+        {
+            use std::io::Write as _;
+            let mut output = fs::OpenOptions::new().write(true).open(&dest).unwrap();
+            output.seek(SeekFrom::Start(0x1000)).unwrap();
+            output.write_all(&original[0x1000..0x2000]).unwrap();
+            output.sync_all().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&map).unwrap(), checkpoint_map);
+        source.reads.lock().unwrap().clear();
+        cancelled.store(false, Ordering::Relaxed);
+        rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, true).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), original);
+        let reads = source.reads.lock().unwrap();
+        assert_eq!(
+            *reads,
+            vec![(0x1000, 0x1000), (0x2000, 0x1000), (0x3000, 0x1000)]
+        );
+        assert!(reads.iter().all(|(offset, _)| *offset >= 0x1000));
+        drop(reads);
+        let final_map = crate::mapfile::parse_mapfile(&fs::read_to_string(&map).unwrap()).unwrap();
+        assert_eq!(final_map.good_bytes(), 0x4000);
+        assert_eq!(final_map.unknown_bytes(), 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_refuses_source_mismatch_bad_coverage_length_and_aliases() {
+        let dir = temp_dir("resume-refusal");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x2000).map(|i| (i % 241) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let dest = dir.join("partial.img");
+        let map = dir.join("partial.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            ..Default::default()
+        };
+        let domain = crate::mapfile::parse_mapfile(
+            "0x0 0x1000 +\n\
+             0x1000 0x1000 ?\n",
+        )
+        .unwrap();
+        rescue_acquire_with_domain(
+            &source,
+            &dest,
+            &options,
+            &mut |_| {},
+            None,
+            Some(&domain),
+            Some(&map),
+        )
+        .unwrap();
+        let original_dest = fs::read(&dest).unwrap();
+        let original_map = fs::read(&map).unwrap();
+        source.reads.lock().unwrap().clear();
+
+        let error =
+            rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, false).unwrap_err();
+        assert!(matches!(error, Error::UnsafeDestination(_)));
+        assert_eq!(fs::read(&dest).unwrap(), original_dest);
+        assert_eq!(fs::read(&map).unwrap(), original_map);
+
+        let other_path = dir.join("other.img");
+        fs::write(&other_path, vec![0xa5; 0x2000]).unwrap();
+        let other = fault_source(&other_path, Vec::new());
+        let error =
+            rescue_resume(&other, &dest, &map, &options, &mut |_| {}, None, true).unwrap_err();
+        assert!(matches!(error, Error::SourceMismatch(_)), "{error}");
+        assert_eq!(fs::read(&dest).unwrap(), original_dest);
+        assert_eq!(fs::read(&map).unwrap(), original_map);
+
+        // Source identity and length alone are insufficient: a native map is
+        // also bound to the OS identity of the image created with it.
+        let mismatched_image = dir.join("mismatched.img");
+        fs::write(&mismatched_image, vec![0u8; 0x2000]).unwrap();
+        let error = rescue_resume(
+            &source,
+            &mismatched_image,
+            &map,
+            &options,
+            &mut |_| {},
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Session(_)), "{error}");
+        assert_eq!(fs::read(&mismatched_image).unwrap(), vec![0u8; 0x2000]);
+        assert_eq!(fs::read(&map).unwrap(), original_map);
+
+        // Replacing the inode is not the only detectable mismatch. Changing a
+        // committed good byte in place also invalidates the masked digest.
+        {
+            use std::io::Write as _;
+            let mut output = fs::OpenOptions::new().write(true).open(&dest).unwrap();
+            output.seek(SeekFrom::Start(0)).unwrap();
+            output.write_all(&[!original_dest[0]]).unwrap();
+            output.sync_all().unwrap();
+        }
+        let error =
+            rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, true).unwrap_err();
+        assert!(matches!(error, Error::Session(_)), "{error}");
+        assert_eq!(fs::read(&map).unwrap(), original_map);
+        fs::write(&dest, &original_dest).unwrap();
+
+        fs::write(&dest, vec![0u8; 0x1000]).unwrap();
+        let error =
+            rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, true).unwrap_err();
+        assert!(matches!(error, Error::Session(_)), "{error}");
+        assert_eq!(fs::metadata(&dest).unwrap().len(), 0x1000);
+        assert_eq!(fs::read(&map).unwrap(), original_map);
+        fs::write(&dest, &original_dest).unwrap();
+
+        let map_text = String::from_utf8(original_map.clone()).unwrap();
+        let metadata_line = map_text
+            .lines()
+            .find(|line| line.contains(RESCUE_MAP_METADATA_PREFIX))
+            .unwrap();
+        let incomplete =
+            format!("# Mapfile. Created by Relift rescue\n{metadata_line}\n0x0 0x1000 +\n");
+        fs::write(&map, incomplete).unwrap();
+        let error =
+            rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, true).unwrap_err();
+        assert!(matches!(error, Error::SourceMismatch(_)), "{error}");
+        assert_eq!(fs::read(&dest).unwrap(), original_dest);
+        fs::write(&map, &original_map).unwrap();
+
+        let error = rescue_resume(
+            &source,
+            &source_path,
+            &map,
+            &options,
+            &mut |_| {},
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::UnsafeDestination(_)), "{error}");
+        assert_eq!(fs::read(&source_path).unwrap(), original);
+        assert_eq!(fs::read(&map).unwrap(), original_map);
+
+        let alias_map = dir.join("alias.map");
+        fs::hard_link(&dest, &alias_map).unwrap();
+        let error = rescue_resume(
+            &source,
+            &dest,
+            &alias_map,
+            &options,
+            &mut |_| {},
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::UnsafeDestination(_)), "{error}");
+        assert_eq!(fs::read(&dest).unwrap(), original_dest);
+        assert_eq!(fs::read(&map).unwrap(), original_map);
+        assert!(source.reads.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resume_rejects_domain_narrowing_before_reading_or_writing() {
+        let dir = temp_dir("resume-domain-mismatch");
+        let source_path = dir.join("source.img");
+        fs::write(&source_path, vec![0x5a; 0x3000]).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let dest = dir.join("partial.img");
+        let map = dir.join("partial.map");
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            ..Default::default()
+        };
+        let initial = crate::mapfile::parse_mapfile(
+            "0x0 0x2000 +\n\
+             0x2000 0x1000 ?\n",
+        )
+        .unwrap();
+        rescue_acquire_with_domain(
+            &source,
+            &dest,
+            &options,
+            &mut |_| {},
+            None,
+            Some(&initial),
+            Some(&map),
+        )
+        .unwrap();
+        let original_dest = fs::read(&dest).unwrap();
+        let original_map = fs::read(&map).unwrap();
+        source.reads.lock().unwrap().clear();
+        let narrowed = crate::mapfile::parse_mapfile(
+            "0x0 0x1000 +\n\
+             0x1000 0x2000 ?\n",
+        )
+        .unwrap();
+        let error = rescue_resume(
+            &source,
+            &dest,
+            &map,
+            &options,
+            &mut |_| {},
+            Some(&narrowed),
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::SourceMismatch(_)), "{error}");
+        assert!(source.reads.lock().unwrap().is_empty());
+        assert_eq!(fs::read(&dest).unwrap(), original_dest);
+        assert_eq!(fs::read(&map).unwrap(), original_map);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -813,6 +2085,54 @@ mod tests {
         };
         rescue_acquire(&source, &dest, &options, &mut |_| {}, Some(&imported), None).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), original);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn imported_good_is_unknown_until_the_new_image_is_durable() {
+        let dir = temp_dir("resume-imported-good");
+        let source_path = dir.join("source.img");
+        let original: Vec<u8> = (0..0x2000).map(|i| (i % 233) as u8).collect();
+        fs::write(&source_path, &original).unwrap();
+        let source = RecordingSource {
+            inner: fault_source(&source_path, Vec::new()),
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+        let imported = crate::mapfile::parse_mapfile("0x0 0x2000 +\n").unwrap();
+        let dest = dir.join("new.img");
+        let map = dir.join("new.map");
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let options = RescueOptions {
+            block_size: 0x1000,
+            sub_block_size: 0x400,
+            sector_size: 0x200,
+            retry_passes: 0,
+            cancelled: Arc::clone(&cancelled),
+            ..Default::default()
+        };
+        let error = rescue_acquire(
+            &source,
+            &dest,
+            &options,
+            &mut |_| {},
+            Some(&imported),
+            Some(&map),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+        assert!(source.reads.lock().unwrap().is_empty());
+        assert_eq!(fs::read(&dest).unwrap(), vec![0u8; 0x2000]);
+        let checkpoint = crate::mapfile::parse_mapfile(&fs::read_to_string(&map).unwrap()).unwrap();
+        assert_eq!(checkpoint.good_bytes(), 0);
+        assert_eq!(checkpoint.unknown_bytes(), 0x2000);
+
+        cancelled.store(false, Ordering::Relaxed);
+        rescue_resume(&source, &dest, &map, &options, &mut |_| {}, None, true).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), original);
+        assert_eq!(
+            *source.reads.lock().unwrap(),
+            vec![(0, 0x1000), (0x1000, 0x1000)]
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

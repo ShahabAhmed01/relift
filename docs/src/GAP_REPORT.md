@@ -12,17 +12,24 @@ end-to-end fixtures. HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660
 and UDF are identified but quarantined from normal metadata recovery until
 independently produced real-format images prove their layout, extent mapping,
 and live/deleted semantics. LVM2/MD RAID recovery output is also quarantined
-pending striped/parity and composite-identity validation.
+pending striped/parity and composite-identity validation. CLI assemble/scan/
+image actions fail closed; only metadata detection on member images is exposed.
 
 VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
 readers. Ex01/L01 still require conversion. `relift rescue-domain` now exports
 filtered source-backed candidate extents and optional small boot regions as a
-ddrescue domain map. It does not yet provide a complete metadata-first phase
-planner or read-once cache. Core, CLI, MCP, and GUI recovery now enforce a
-supplied mapfile: non-rescued ranges are not read, incomplete candidates are
-skipped by default, and explicit zero-filled partial output is never marked
-verified.
+ddrescue domain map. Native `relift image --rescue --domain-mapfile` consumes
+that map without reading excluded ranges; non-selected output remains zero-filled
+and unknown. `relift rescue-plan` writes planning-only boot, NTFS metadata,
+candidate-data, and optional-remainder phase maps with overlap accounting; no
+native phase executor or read-once cache exists yet. Native rescue
+`--resume` continues an existing image and map in place without rereading
+committed `+` ranges, after validating source/image identity, full coverage,
+domain compatibility, and committed-byte digests. Core, CLI, MCP, and GUI
+recovery now enforce a supplied mapfile: non-rescued ranges are not read,
+incomplete candidates are skipped by default, and explicit zero-filled partial
+output is never marked verified.
 
 Damaged-device identity sampling now falls back to a stable degraded raw-device
 identity so unreadable media can be imaged; raw matching still requires size and
@@ -30,9 +37,10 @@ OS device identity. Regular/virtual images still fail on read errors. Simple-ima
 resume persists bad-range transitions with durable prefix checkpoints, masks those
 known zero-filled ranges during source-prefix validation, and retries them after
 resuming the copy. Schema-1 maps upgrade through an append-only schema marker.
-GUI mapfile controls are available; a dedicated map-coverage view, read-once
-caching, and raw-device power-loss validation
-remain open. Default device enumeration and doctor no longer open raw devices;
+Native rescue resume validates an intact native map and committed output digests
+before continuing; imported/foreign/torn maps are rejected rather than guessed.
+GUI mapfile controls and a bounded domain-map coverage view are available;
+read-once caching and raw-device power-loss validation remain open. Default device enumeration and doctor no longer open raw devices;
 exact-path raw probes require explicit confirmation. Other historical entries
 below describe research code and must not be read as
 normal-support claims.
@@ -50,9 +58,13 @@ normal-support claims.
   allocated when either FAT copy marks it allocated.
 
 ### NTFS
-- `$ATTRIBUTE_LIST`: multi-attribute records are followed (bounded to 64
-  references per base record); unnamed `$DATA`, named `$DATA`, and resident
-  data are recovered. Named alternate data streams are recovered as
+- `$ATTRIBUTE_LIST`: multi-attribute records are followed with bounded list
+  reads and reference/cycle checks. Nonresident DATA continuations are merged
+  by type/ID/name/VCN with overlap, gap, sequence, and physical-run validation;
+  split `$MFT` runlists and MFT-mapped `$Bitmap` reads are supported. Split
+  nonresident attribute lists and unreachable bootstrap extensions remain
+  unsupported and fail closed with warnings. Unnamed `$DATA`, named `$DATA`,
+  and resident data are recovered. Named alternate data streams are emitted as
   `file:stream` candidates.
 - Named alternate data streams: recovered via `$ATTRIBUTE_LIST` following and
   direct named `$DATA` attribute parsing. Emitted as `file:stream` with the
@@ -268,14 +280,19 @@ normal-support claims.
   recovery preflight uses the currently opened image identity before creating
   its destination. Reports reopen and verify the recorded image before writing.
 - The image-file check does not determine whether different volumes share one
-  physical disk, and no physical-device workflow has been validated on real
-  media. Cross-platform runtime coverage for these checks remains needed.
+  physical disk. One Windows raw NTFS source to separate internal-disk output
+  workflow was exercised on 2026-12-11. A separate authorized 2026-12-16 TESTS-
+  volume check refused a same-disk session with exit 3 and created no output.
+  Linux/macOS and more complex raw-device layouts still lack hardware validation.
 
 ## Interface gaps
 
-- `relift tui` exists, but its terminal rendering has no automated visual or
-  interaction tests. The CLI, Tauri desktop GUI, and the read-only local HTTP
-  API (`relift serve`) remain the primary supported interfaces.
+- `relift tui` is temporarily disabled and returns an explicit unsupported
+  error. The previous implementation had broken menu/progress state and lacked
+  dry-run/raw-consent recovery gates; it must not be used for real recovery.
+  The CLI, Tauri desktop GUI, and read-only local HTTP API (`relift serve`)
+  remain the supported interfaces. Re-enabling requires terminal interaction
+  tests and an end-to-end safety review.
 - GUI candidate results use keyset pagination with a 100-row page and a
   250-candidate backend heap cap. Search, type/confidence filters, and all
   supported sort columns apply globally; bulk selections use compact query
@@ -343,7 +360,9 @@ unit/fixture tested:
   prefetch, Amcache, registry hive headers.
 - **YARA scanning** (`relift yara`): embedded DFIR rules tuned for recovery
   triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
-  archives, browser cookies, Windows artifacts).
+  archives, browser cookies, Windows artifacts). YARA-X multi-block scanning
+  carries 64 KiB overlap with global deduplicated caps; longer/unbounded patterns
+  and whole-file module semantics are not guaranteed across blocks.
 - **File preview engine** (`relift preview`): bounded read-only image
   thumbnails, text, PDF info, video/audio head, hex dump.
 - **Browser URL triage** (`relift browser`): best-effort HTTP/HTTPS string

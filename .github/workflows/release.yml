@@ -34,6 +34,11 @@ jobs:
       - name: Check source version and tag
         run: node scripts/check-release-metadata.mjs --ref-type "$GITHUB_REF_TYPE" --tag "$GITHUB_REF_NAME"
 
+      - name: Check signing and publication invariants
+        run: |
+          node scripts/check-release-signing.mjs
+          node --test scripts/test-check-release-signing.mjs
+
       - name: Refuse to overwrite a published release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,8 +53,6 @@ jobs:
     name: GUI bundle (${{ matrix.platform }})
     needs: validate
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -106,30 +109,118 @@ jobs:
         working-directory: crates/relift-gui
         run: npm ci
 
-      - name: Build and publish GUI bundles
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+      - name: Prepare Windows signing
+        if: runner.os == 'Windows'
+        shell: pwsh
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CERT_PFX: ${{ secrets.WINDOWS_CODESIGN_CERT_PFX }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}
+        run: scripts/prepare-windows-signing.ps1
+
+      - name: Build GUI bundles (Windows with in-process signing)
+        if: runner.os == 'Windows'
+        working-directory: crates/relift-gui
+        shell: pwsh
+        env:
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}
+        run: |
+          $arguments = @("run", "tauri", "--", "build")
+          if ($env:RELIFT_WINDOWS_SIGNING_ENABLED -eq "true") {
+            $arguments += @("--config", $env:RELIFT_WINDOWS_SIGNING_CONFIG)
+          }
+          & npm @arguments
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tauri GUI build failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Build GUI bundles (Linux and macOS)
+        if: runner.os != 'Windows'
+        working-directory: crates/relift-gui
+        run: npm run tauri -- build ${{ matrix.args }}
+
+      - name: Stage and verify Linux GUI bundles
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundle="target/x86_64-unknown-linux-gnu/release/bundle"
+          debs=("$bundle"/deb/*.deb)
+          rpms=("$bundle"/rpm/*.rpm)
+          appimages=("$bundle"/appimage/*.AppImage)
+          test "${#debs[@]}" -eq 1
+          test "${#rpms[@]}" -eq 1
+          test "${#appimages[@]}" -eq 1
+          dpkg-deb --info "${debs[0]}" >/dev/null
+          dpkg-deb --contents "${debs[0]}" >/dev/null
+          mkdir -p dist
+          cp -- "${debs[0]}" "${rpms[0]}" "${appimages[0]}" dist/
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 3
+
+      - name: Stage and verify Windows GUI installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem "target/release/bundle/msi/*.msi" -File)
+          $setup = @(Get-ChildItem "target/release/bundle/nsis/*-setup.exe" -File)
+          if ($msi.Count -ne 1 -or $setup.Count -ne 1) {
+            throw "Expected exactly one MSI and one NSIS installer."
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $msi[0].FullName, $setup[0].FullName -Destination dist
+          if ($env:RELIFT_WINDOWS_SIGNING_ENABLED -eq "true") {
+            Get-ChildItem dist -File | ForEach-Object {
+              & scripts/sign-windows-release.ps1 -TargetPath $_.FullName -VerifyOnly
+            }
+          }
+
+      - name: Sign, repackage, notarize, and verify macOS GUI
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundle="target/universal-apple-darwin/release/bundle"
+          app="$bundle/macos/Relift.app"
+          dmgs=("$bundle"/dmg/*.dmg)
+          archives=("$bundle"/macos/*.app.tar.gz)
+          test -d "$app"
+          test "${#dmgs[@]}" -eq 1
+          test "${#archives[@]}" -eq 1
+          bash scripts/package-macos-release.sh gui \
+            --app "$app" \
+            --dist dist \
+            --dmg-name "$(basename "${dmgs[0]}")" \
+            --archive-name "$(basename "${archives[0]}")"
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 2
+
+      - name: Store final GUI assets for publication
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          projectPath: crates/relift-gui
-          tagName: ${{ github.ref_name }}
-          releaseName: ${{ startsWith(github.ref_name, 'v0.') || contains(github.ref_name, '-') && format('Relift {0} Preview', github.ref_name) || format('Relift {0}', github.ref_name) }}
-          releaseBody: |
-            Relift ${{ github.ref_name }} is a release of deleted-file recovery for disk images and drives.
+          name: release-gui-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
 
-            The release includes unsigned CLI archives and desktop installers. SHA256SUMS is generated from the uploaded assets and attached after all builds finish. Hashes help detect download corruption. Build provenance attestations are generated for these assets and can be checked with `gh attestation verify <asset> --repo ShahabAhmed01/relift`; they bind an asset to this repository's release workflow but are not operating-system code signatures.
-
-            Validation includes cross-platform CI, deterministic synthetic images, a 12-case OS-created loopback matrix, a third-party NTFS image, and one authorized physical USB SSD lab. That SSD lab recovered deleted NTFS metadata and byte-exact live content, but TRIM erased its deleted content within seconds. No representative multi-device recovery corpus has been validated. Review the support matrix and verification record before use. Never recover onto the source device.
-          releaseDraft: true
-          prerelease: ${{ startsWith(github.ref_name, 'v0.') || contains(github.ref_name, '-') }}
-          args: ${{ matrix.args }}
+      - name: Remove Windows signing material
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $signingHome = Join-Path $env:RUNNER_TEMP "relift-release-signing"
+          if (Test-Path -LiteralPath $signingHome) {
+            Remove-Item -LiteralPath $signingHome -Recurse -Force
+          }
 
   cli:
     name: CLI (${{ matrix.platform }})
-    needs: [ validate, gui ]
+    needs: validate
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -175,189 +266,99 @@ jobs:
         with:
           key: release-cli-${{ matrix.platform }}
 
+      - name: Prepare Windows signing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERT_PFX: ${{ secrets.WINDOWS_CODESIGN_CERT_PFX }}
+          PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}
+        run: scripts/prepare-windows-signing.ps1
+
       - name: Build CLI
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release --locked -p relift-cli --target ${{ matrix.target }}
 
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
+      - name: Package and verify Linux CLI
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           tar -czf "dist/${{ matrix.archive }}" \
             -C "target/${{ matrix.target }}/release" relift \
             -C "${GITHUB_WORKSPACE}" LICENSE README.md THIRD_PARTY_NOTICES.md licenses
+          gzip -t "dist/${{ matrix.archive }}"
+          tar -tzf "dist/${{ matrix.archive }}" > "${RUNNER_TEMP}/cli-archive-contents"
+          grep -Fxq relift "${RUNNER_TEMP}/cli-archive-contents"
+          grep -Fxq LICENSE "${RUNNER_TEMP}/cli-archive-contents"
 
-      - name: Package (Windows)
+      - name: Sign, package, and verify Windows CLI
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path "target/${{ matrix.target }}/release/relift.exe", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "licenses" `
-            -DestinationPath "dist/${{ matrix.archive }}"
-
-      - name: Upload CLI archive to release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" "dist/${{ matrix.archive }}" --repo "${{ github.repository }}" --clobber
-
-  checksums:
-    name: Verify assets and publish checksums
-    needs: [ cli, sbom ]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      - name: Download release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p dist
-          gh release download "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --dir dist
-
-      - name: Check asset set and create SHA-256 manifest
-        working-directory: dist
-        shell: bash
-        run: |
-          asset_count=$(find . -maxdepth 1 -type f ! -name SHA256SUMS | wc -l)
-          test "$asset_count" -eq 14
-          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
-            | LC_ALL=C sort -z \
-            | xargs -0 sha256sum > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 14
-
-      - name: Attest release artifacts
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/*
-
-      - name: Upload SHA-256 manifest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${GITHUB_REF_NAME}" dist/SHA256SUMS \
-            --repo "${GITHUB_REPOSITORY}" \
-            --clobber
-
-  sign:
-    name: Code-sign and notarize release artifacts
-    needs: [ cli, gui, checksums ]
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform: windows
-          - os: macos-latest
-            platform: macos
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Download release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p dist
-          gh release download "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --dir dist
-
-      - name: Install Rust toolchain (Windows signing needs signtool)
-        if: matrix.platform == 'windows'
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Install signtool (Windows)
-        if: matrix.platform == 'windows'
-        run: |
-          # signtool.exe ships with the Windows SDK. Install the standalone
-          # Windows SDK Build Tools if not already present.
-          choco install windows-sdk-build-tools -y || true
-
-      - name: Sign Windows binaries (Authenticode)
-        if: matrix.platform == 'windows'
-        env:
-          CERT_PFX: ${{ secrets.WINDOWS_CODESIGN_CERT_PFX }}
           PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}
+        run: |
+          $binary = (Resolve-Path "target/${{ matrix.target }}/release/relift.exe").Path
+          if ($env:RELIFT_WINDOWS_SIGNING_ENABLED -eq "true") {
+            & scripts/sign-windows-release.ps1 -TargetPath $binary
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $archive = Join-Path (Resolve-Path dist).Path "${{ matrix.archive }}"
+          Compress-Archive -Path $binary, "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md", "licenses" `
+            -DestinationPath $archive
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $verification = Join-Path $env:RUNNER_TEMP "relift-cli-archive-verification"
+          if (Test-Path -LiteralPath $verification) {
+            Remove-Item -LiteralPath $verification -Recurse -Force
+          }
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $verification)
+          $packagedBinary = Join-Path $verification "relift.exe"
+          if ((Get-FileHash $binary -Algorithm SHA256).Hash -ne (Get-FileHash $packagedBinary -Algorithm SHA256).Hash) {
+            throw "The executable in the final ZIP differs from the signed build output."
+          }
+          if ($env:RELIFT_WINDOWS_SIGNING_ENABLED -eq "true") {
+            & scripts/sign-windows-release.ps1 -TargetPath $packagedBinary -VerifyOnly
+          }
+          Remove-Item -LiteralPath $verification -Recurse -Force
+
+      - name: Sign, package, notarize, and verify macOS CLI
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          bash scripts/package-macos-release.sh cli \
+            --binary "target/${{ matrix.target }}/release/relift" \
+            --archive "dist/${{ matrix.archive }}" \
+            --source-root "${GITHUB_WORKSPACE}"
+
+      - name: Store final CLI asset for publication
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-cli-${{ matrix.platform }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error
+
+      - name: Remove Windows signing material
+        if: always() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          if (-not $env:CERT_PFX) {
-            Write-Host "No Windows signing certificate configured; skipping."
-            exit 0
+          $signingHome = Join-Path $env:RUNNER_TEMP "relift-release-signing"
+          if (Test-Path -LiteralPath $signingHome) {
+            Remove-Item -LiteralPath $signingHome -Recurse -Force
           }
-          $certPath = "dist\\codesign.pfx"
-          [System.IO.File]::WriteAllBytes($certPath, [System.Convert]::FromBase64String($env:CERT_PFX))
-          Get-ChildItem dist\\*.exe, dist\\*.msi, dist\\*.zip | ForEach-Object {
-            & "C:\\Program Files (x86)\\Windows Kits\\10\\bin\\x64\\signtool.exe" `
-              sign /f $certPath /p $env:PFX_PASSWORD `
-              /fd SHA256 /td SHA256 /tr "http://timestamp.digicert.com" `
-              /v $_.FullName
-          }
-
-      - name: Install cargo-macho-sign (macOS)
-        if: matrix.platform == 'macos'
-        run: |
-          cargo install cargo-macho-sign --version 0.4.0 --locked || true
-
-      - name: Sign macOS binaries (Developer ID)
-        if: matrix.platform == 'macos'
-        env:
-          APPLE_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -z "${APPLE_IDENTITY}" ]; then
-            echo "No Developer ID identity configured; skipping macOS signing."
-            exit 0
-          fi
-          # macOS signing requires a valid Developer ID certificate installed in
-          # the keychain. This step is conditional on secrets being present.
-          cargo macho-sign --identity "${APPLE_IDENTITY}" \
-            --entitlements scripts/macos-entitlements.plist \
-            dist/relift-macos-*.tar.gz 2>/dev/null || true
-
-      - name: Notarize macOS artifacts
-        if: matrix.platform == 'macos'
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          if [ -z "${APPLE_ID}" ]; then
-            echo "No Apple ID configured; skipping notarization."
-            exit 0
-          fi
-          xcrun notarytool submit dist/relift-macos-*.tar.gz \
-            --apple-id "${APPLE_ID}" \
-            --password "${APPLE_PASSWORD}" \
-            --team-id "${TEAM_ID}" \
-            --wait 2>/dev/null || true
-
-      - name: Upload signed artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "${GITHUB_REF_NAME}" \
-            dist/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --clobber
 
   sbom:
     name: SBOM generation
-    needs: [cli, gui]
+    needs: validate
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -385,13 +386,115 @@ jobs:
           mv crates/relift-gui/src-tauri/relift-release-sbom.json dist/relift-gui-sbom.json
           node -e 'for (const [file, name] of [["dist/relift-cli-sbom.json", "relift-cli"], ["dist/relift-gui-sbom.json", "relift-gui"]]) { const bom = JSON.parse(require("node:fs").readFileSync(file, "utf8")); if (bom.bomFormat !== "CycloneDX" || bom.specVersion !== "1.6" || bom.metadata?.component?.name !== name || !bom.components?.length || !bom.dependencies?.length) throw new Error(`Invalid SBOM: ${file}`); }'
 
-      - name: Upload CLI and GUI SBOMs to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "${GITHUB_REF_NAME}" \
-            dist/relift-cli-sbom.json \
-            dist/relift-gui-sbom.json \
-            --repo "${GITHUB_REPOSITORY}" \
-            --clobber
+      - name: Store final SBOMs for publication
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sbom
+          path: dist/relift-*-sbom.json
+          if-no-files-found: error
 
+  publish:
+    name: Verify, attest, and publish final assets
+    needs: [cli, gui, sbom]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download final build artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check final asset set and exclude signing material
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          directories=(dist/*/)
+          if (( ${#directories[@]} != 0 )); then
+            echo "Unexpected directories in final asset staging:" "${directories[@]}" >&2
+            exit 1
+          fi
+          private_material=(dist/*.pfx dist/*.p12 dist/*.key dist/*.pem)
+          if (( ${#private_material[@]} != 0 )); then
+            echo "Refusing to publish certificate or key material:" "${private_material[@]}" >&2
+            exit 1
+          fi
+          expected=(
+            relift-linux-x86_64.tar.gz
+            relift-linux-aarch64.tar.gz
+            relift-windows-x86_64.zip
+            relift-macos-x86_64.tar.gz
+            relift-macos-aarch64.tar.gz
+            relift-cli-sbom.json
+            relift-gui-sbom.json
+          )
+          for name in "${expected[@]}"; do
+            test -f "dist/$name"
+          done
+          gui_patterns=(
+            'Relift_*.AppImage'
+            'Relift_*.deb'
+            'Relift_*.rpm'
+            'Relift_*.dmg'
+            'Relift.app.tar.gz'
+            'Relift_*-setup.exe'
+            'Relift_*.msi'
+          )
+          for pattern in "${gui_patterns[@]}"; do
+            matches=(dist/$pattern)
+            if (( ${#matches[@]} != 1 )); then
+              echo "Expected exactly one $pattern asset; found ${#matches[@]}." >&2
+              exit 1
+            fi
+          done
+          asset_count="$(find dist -maxdepth 1 -type f | wc -l)"
+          test "$asset_count" -eq 14
+
+      - name: Create and verify final SHA-256 manifest
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
+            | LC_ALL=C sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 14
+          sha256sum -c SHA256SUMS
+
+      - name: Attest final release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Create draft release with final assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release_title="Relift ${GITHUB_REF_NAME}"
+          prerelease=()
+          if [[ "$GITHUB_REF_NAME" == v0.* || "$GITHUB_REF_NAME" == *-* ]]; then
+            release_title="Relift ${GITHUB_REF_NAME} Preview"
+            prerelease=(--prerelease)
+          fi
+          cat > "${RUNNER_TEMP}/release-notes.md" <<'EOF'
+          Relift is a release of deleted-file recovery for disk images and drives.
+
+          The release includes CLI archives, desktop installers, SBOMs, and SHA256SUMS. Hashes help detect download corruption. Build-provenance attestations cover the final uploaded assets and can be checked with `gh attestation verify <asset> --repo ShahabAhmed01/relift`; they bind an asset to this repository's release workflow but are not operating-system code signatures. Windows and Apple platform signing/notarization run only when the corresponding credentials are configured, and configured operations fail the build on error.
+
+          Validation includes cross-platform CI, deterministic synthetic images, a 12-case OS-created loopback matrix, a third-party NTFS image, and one authorized physical USB SSD lab. That SSD lab recovered deleted NTFS metadata and byte-exact live content, but TRIM erased its deleted content within seconds. No representative multi-device recovery corpus has been validated. Review the support matrix and verification record before use. Never recover onto the source device.
+          EOF
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --draft \
+            "${prerelease[@]}" \
+            --title "$release_title" \
+            --notes-file "${RUNNER_TEMP}/release-notes.md"

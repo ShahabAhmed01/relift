@@ -50,10 +50,6 @@ yara-x = { version = "1.25", default-features = false, features = ["string-modul
 # Compact base64 encoding for preview data URIs. MIT.
 base64 = "0.23"
 
-# TUI terminal interface (ratatui)
-ratatui = "0.30"
-crossterm = "0.29"
-
 # FUSE read-only mount for browsing recovered candidates (Linux/macOS).
 # Declared here as a workspace dependency.
 fuser = { version = "0.19" }

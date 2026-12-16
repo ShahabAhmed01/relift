@@ -263,6 +263,14 @@ impl Confidence {
         Self::new(ConfidenceLabel::Verified, score, vec![reason.into()])
     }
 
+    /// Update the legacy label and keep both evidence dimensions consistent
+    /// with it. Scanners must use this instead of assigning `label` directly.
+    pub fn set_label(&mut self, label: ConfidenceLabel) {
+        self.label = label;
+        self.likelihood = label.to_likelihood();
+        self.assessment = label.to_assessment();
+    }
+
     pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
         self.reasons.push(reason.into());
         self
@@ -703,6 +711,39 @@ mod tests {
         assert_eq!(Category::from_format("docx"), Category::Document);
         assert_eq!(Category::from_format("sqlite"), Category::Database);
         assert_eq!(Category::from_format("weird"), Category::Other);
+    }
+
+    #[test]
+    fn setting_a_label_synchronizes_likelihood_and_assessment() {
+        let mut confidence = Confidence::new(ConfidenceLabel::Likely, 80, vec![]);
+        assert_eq!(confidence.likelihood, RecoveryLikelihood::Likely);
+        assert_eq!(confidence.assessment, AssessmentConfidence::Medium);
+        assert!(confidence.is_recoverable());
+
+        confidence.set_label(ConfidenceLabel::Unverified);
+        assert_eq!(confidence.likelihood, RecoveryLikelihood::Unknown);
+        assert_eq!(confidence.assessment, AssessmentConfidence::VeryLow);
+        assert!(!confidence.is_recoverable());
+        assert!(!confidence.legacy_recoverable());
+        let serialized = serde_json::to_value(&confidence).unwrap();
+        assert_eq!(serialized["label"], "unverified");
+        assert_eq!(serialized["likelihood"], "unknown");
+        assert_eq!(serialized["assessment"], "very_low");
+
+        confidence.set_label(ConfidenceLabel::Partial);
+        assert_eq!(confidence.likelihood, RecoveryLikelihood::Partial);
+        assert_eq!(confidence.assessment, AssessmentConfidence::Low);
+        assert!(confidence.is_recoverable());
+
+        confidence.set_label(ConfidenceLabel::Verified);
+        assert_eq!(confidence.likelihood, RecoveryLikelihood::Intact);
+        assert_eq!(confidence.assessment, AssessmentConfidence::High);
+        assert!(confidence.is_recoverable());
+
+        confidence.set_label(ConfidenceLabel::Likely);
+        assert_eq!(confidence.likelihood, RecoveryLikelihood::Likely);
+        assert_eq!(confidence.assessment, AssessmentConfidence::Medium);
+        assert!(confidence.is_recoverable());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use relift_core::source::{BufferSource, ReadOnlySource};
 use walkdir::WalkDir;
 
 use crate::corpus::{CorpusImage, GroundTruthFile, RecoveryState};
+use crate::process::{run_bounded, BoundedOutput};
 
 const MAX_OUTPUT_FILES: usize = 100_000;
 const MAX_TOTAL_OUTPUT_BYTES: u64 = 1024 * 1024 * 1024;
@@ -82,6 +83,10 @@ pub struct ToolResult {
     /// Whether the tool completed its workflow. This is not a recovery-rate
     /// claim; per-file outcomes are recorded separately.
     pub success: bool,
+    /// Whether the configured per-process wall-clock deadline expired. Old
+    /// result files deserialize as `false` because they predate timeouts.
+    #[serde(default)]
+    pub timed_out: bool,
     pub duration_ms: u64,
     pub candidates_found: usize,
     pub candidates_recovered: usize,
@@ -272,77 +277,112 @@ impl BenchmarkRunner {
             .relift_path
             .as_ref()
             .context("Relift CLI path not configured")?;
+        let config = ToolConfig::relift_cli(relift_path.clone());
         let start = Instant::now();
         let work_dir = self.prepare_work_dir(corpus, "relift-cli")?;
         let session_dir = work_dir.join("session");
         let recovery_dir = work_dir.join("recovery");
         let before_hash = hash_file(&corpus.image_path)?;
 
-        let scan = Command::new(relift_path)
+        let mut scan_command = Command::new(relift_path);
+        scan_command
             .arg("scan")
             .arg(&corpus.image_path)
             .arg("--session")
             .arg(&session_dir)
             .arg("--mode")
             .arg("quick")
-            .arg("--json")
-            .output()
-            .context("run relift scan")?;
-        if !scan.status.success() {
+            .arg("--json");
+        let scan = match run_bounded(&config, scan_command) {
+            Ok(output) => output,
+            Err(error) => {
+                verify_source_unchanged("relift-cli", corpus, &before_hash)?;
+                return Ok(self.failed_external_result(
+                    "relift-cli",
+                    corpus,
+                    start,
+                    Vec::new(),
+                    Vec::new(),
+                    format!("could not execute relift scan: {error}"),
+                    false,
+                ));
+            }
+        };
+        if !scan.succeeded() {
+            verify_source_unchanged("relift-cli", corpus, &before_hash)?;
+            let error = external_failure("relift scan", &config, &scan);
             return Ok(self.failed_external_result(
                 "relift-cli",
                 corpus,
                 start,
                 scan.stdout,
                 scan.stderr,
-                format!("relift scan exited with {}", scan.status),
+                error,
+                scan.timed_out,
             ));
         }
 
-        let recover = Command::new(relift_path)
+        let mut recover_command = Command::new(relift_path);
+        recover_command
             .arg("recover")
             .arg(&session_dir)
             .arg("--dest")
             .arg(&recovery_dir)
-            .arg("--json")
-            .output()
-            .context("run relift recover")?;
-        let after_hash = hash_file(&corpus.image_path)?;
-        if before_hash != after_hash {
-            bail!("source image changed while running the Relift CLI");
-        }
-        // Exit 5 is Relift's documented partial-recovery result; partial files
-        // must still be harvested and scored instead of discarded.
-        let recover_completed = recover.status.success() || recover.status.code() == Some(5);
-        if !recover_completed {
-            return Ok(self.failed_external_result(
-                "relift-cli",
-                corpus,
-                start,
-                [scan.stdout.as_slice(), recover.stdout.as_slice()].concat(),
-                [scan.stderr.as_slice(), recover.stderr.as_slice()].concat(),
-                format!("relift recover exited with {}", recover.status),
-            ));
-        }
+            .arg("--json");
+        let recover = match run_bounded(&config, recover_command) {
+            Ok(output) => output,
+            Err(error) => {
+                verify_source_unchanged("relift-cli", corpus, &before_hash)?;
+                return Ok(self.failed_external_result(
+                    "relift-cli",
+                    corpus,
+                    start,
+                    scan.stdout,
+                    [
+                        scan.stderr.as_slice(),
+                        format!("could not execute relift recover: {error}\n").as_bytes(),
+                    ]
+                    .concat(),
+                    format!("could not execute relift recover: {error}"),
+                    false,
+                ));
+            }
+        };
+        verify_source_unchanged("relift-cli", corpus, &before_hash)?;
 
         let candidates = load_candidates(&session_dir).context("load CLI candidates")?;
         let deleted = candidates
             .iter()
             .filter(|candidate| candidate.state == EntryState::Deleted)
             .count();
-        let outputs = harvest_outputs(&recovery_dir)?;
+        // A failed or timed-out recovery can still leave useful partial files.
+        // Keep and score them, while marking the workflow itself unsuccessful.
+        let outputs = harvest_outputs_if_present(&recovery_dir)?;
         let file_results = match_recovery_results(corpus, outputs)?;
-        Ok(make_tool_result(
+        // Exit 5 is Relift's documented partial-recovery result; partial files
+        // must still be harvested and scored instead of discarded.
+        let recover_completed = !recover.timed_out
+            && recover.kill_error.is_none()
+            && (recover.status.success() || recover.status.code() == Some(5));
+        let error = if recover_completed {
+            None
+        } else {
+            Some(external_failure("relift recover", &config, &recover))
+        };
+        let timed_out = recover.timed_out;
+        let mut result = make_tool_result(
             "relift-cli",
             corpus,
-            true,
+            recover_completed,
             start.elapsed().as_millis() as u64,
             deleted,
             file_results,
             [scan.stdout.as_slice(), recover.stdout.as_slice()].concat(),
             [scan.stderr.as_slice(), recover.stderr.as_slice()].concat(),
-            None,
-        ))
+            error,
+        );
+        result.timed_out = timed_out;
+        Ok(result)
     }
 
     pub fn run_photorec(&self, corpus: &CorpusImage) -> Result<ToolResult> {
@@ -350,26 +390,38 @@ impl BenchmarkRunner {
             .photorec_path
             .as_ref()
             .context("PhotoRec path not configured")?;
+        let config = ToolConfig::photorec(executable.clone());
         let start = Instant::now();
         let work_dir = self.prepare_work_dir(corpus, "photorec")?;
         let output_dir = work_dir.join("output");
         fs::create_dir_all(&output_dir)?;
         let before_hash = hash_file(&corpus.image_path)?;
-        let output = photorec_command(executable, &corpus.image_path, &output_dir)
-            .current_dir(&work_dir)
-            .output()
-            .context("run photorec")?;
+        let mut command = photorec_command(executable, &corpus.image_path, &output_dir);
+        command.current_dir(&work_dir);
+        let output = match run_bounded(&config, command) {
+            Ok(output) => output,
+            Err(error) => {
+                verify_source_unchanged("photorec", corpus, &before_hash)?;
+                return Ok(self.failed_external_result(
+                    "photorec",
+                    corpus,
+                    start,
+                    Vec::new(),
+                    Vec::new(),
+                    format!("could not execute photorec: {error}"),
+                    false,
+                ));
+            }
+        };
         self.finish_external_result(
             "photorec",
             corpus,
             start,
-            &work_dir,
             &output_dir,
-            before_hash,
-            output.status.success(),
-            output.stdout,
-            output.stderr,
-            output.status.to_string(),
+            &before_hash,
+            &config,
+            "photorec",
+            output,
         )
     }
 
@@ -378,29 +430,42 @@ impl BenchmarkRunner {
             .tsk_path
             .as_ref()
             .context("tsk_recover path not configured")?;
+        let config = ToolConfig::tsk_recover(executable.clone());
         let start = Instant::now();
         let work_dir = self.prepare_work_dir(corpus, "tsk")?;
         let output_dir = work_dir.join("output");
         fs::create_dir_all(&output_dir)?;
         let before_hash = hash_file(&corpus.image_path)?;
-        let output = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg("-e")
             .arg(&corpus.image_path)
             .arg(&output_dir)
-            .current_dir(&work_dir)
-            .output()
-            .context("run tsk_recover")?;
+            .current_dir(&work_dir);
+        let output = match run_bounded(&config, command) {
+            Ok(output) => output,
+            Err(error) => {
+                verify_source_unchanged("tsk_recover", corpus, &before_hash)?;
+                return Ok(self.failed_external_result(
+                    "tsk_recover",
+                    corpus,
+                    start,
+                    Vec::new(),
+                    Vec::new(),
+                    format!("could not execute tsk_recover: {error}"),
+                    false,
+                ));
+            }
+        };
         self.finish_external_result(
             "tsk_recover",
             corpus,
             start,
-            &work_dir,
             &output_dir,
-            before_hash,
-            output.status.success(),
-            output.stdout,
-            output.stderr,
-            output.status.to_string(),
+            &before_hash,
+            &config,
+            "tsk_recover",
+            output,
         )
     }
 
@@ -410,46 +475,44 @@ impl BenchmarkRunner {
         tool_name: &str,
         corpus: &CorpusImage,
         start: Instant,
-        _work_dir: &Path,
         output_dir: &Path,
-        before_hash: String,
-        command_succeeded: bool,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-        status: String,
+        before_hash: &str,
+        config: &ToolConfig,
+        action: &str,
+        output: BoundedOutput,
     ) -> Result<ToolResult> {
-        let after_hash = hash_file(&corpus.image_path)?;
-        if before_hash != after_hash {
-            bail!("{tool_name} changed the source image during the benchmark");
-        }
-        if !command_succeeded {
-            return Ok(self.failed_external_result(
-                tool_name,
-                corpus,
-                start,
-                stdout,
-                stderr,
-                format!("external tool exited with {status}"),
-            ));
-        }
+        verify_source_unchanged(tool_name, corpus, before_hash)?;
+        let command_succeeded = output.succeeded();
+        let error = if command_succeeded {
+            None
+        } else {
+            Some(external_failure(action, config, &output))
+        };
+        let timed_out = output.timed_out;
+
+        // Nonzero and timed-out tools may have emitted valid files before the
+        // failure. Harvest them instead of discarding that evidence, but never
+        // mark the overall workflow as successful.
         let outputs = if tool_name == "photorec" {
             harvest_photorec_outputs(output_dir)?
         } else {
-            harvest_outputs(output_dir)?
+            harvest_outputs_if_present(output_dir)?
         };
         let candidates_found = outputs.len();
         let file_results = match_recovery_results(corpus, outputs)?;
-        Ok(make_tool_result(
+        let mut result = make_tool_result(
             tool_name,
             corpus,
-            true,
+            command_succeeded,
             start.elapsed().as_millis() as u64,
             candidates_found,
             file_results,
-            stdout,
-            stderr,
-            None,
-        ))
+            output.stdout,
+            output.stderr,
+            error,
+        );
+        result.timed_out = timed_out;
+        Ok(result)
     }
 
     fn failed_external_result(
@@ -460,10 +523,11 @@ impl BenchmarkRunner {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
         error: String,
+        timed_out: bool,
     ) -> ToolResult {
         let file_results = match_recovery_results(corpus, Vec::new())
             .unwrap_or_else(|match_error| panic!("failed to score empty output: {match_error}"));
-        make_tool_result(
+        let mut result = make_tool_result(
             tool_name,
             corpus,
             false,
@@ -473,7 +537,9 @@ impl BenchmarkRunner {
             stdout,
             stderr,
             Some(error),
-        )
+        );
+        result.timed_out = timed_out;
+        result
     }
 
     fn prepare_work_dir(&self, corpus: &CorpusImage, tool: &str) -> Result<PathBuf> {
@@ -507,6 +573,34 @@ impl BenchmarkRunner {
     }
 }
 
+fn verify_source_unchanged(tool_name: &str, corpus: &CorpusImage, before_hash: &str) -> Result<()> {
+    let after_hash = hash_file(&corpus.image_path)?;
+    if before_hash != after_hash {
+        bail!("{tool_name} changed the source image during the benchmark");
+    }
+    Ok(())
+}
+
+fn external_failure(action: &str, config: &ToolConfig, output: &BoundedOutput) -> String {
+    let mut error = if output.timed_out {
+        let termination = if output.kill_error.is_some() {
+            "reaped after a kill attempt"
+        } else {
+            "killed and reaped"
+        };
+        format!(
+            "{action} timed out after {} seconds; the direct child was {termination} (status {})",
+            config.timeout_seconds, output.status
+        )
+    } else {
+        format!("{action} exited with {}", output.status)
+    };
+    if let Some(kill_error) = &output.kill_error {
+        error.push_str(&format!("; kill reported: {kill_error}"));
+    }
+    error
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_tool_result(
     tool_name: &str,
@@ -531,6 +625,7 @@ fn make_tool_result(
         tool_name: tool_name.into(),
         corpus_image_id: corpus.id.clone(),
         success,
+        timed_out: false,
         duration_ms,
         candidates_found,
         candidates_recovered: exact_matches + partial_matches,
@@ -545,6 +640,14 @@ fn make_tool_result(
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         error,
         file_results,
+    }
+}
+
+fn harvest_outputs_if_present(root: &Path) -> Result<Vec<OutputFile>> {
+    if root.exists() {
+        harvest_outputs(root)
+    } else {
+        Ok(Vec::new())
     }
 }
 
@@ -977,6 +1080,60 @@ mod tests {
     }
 
     #[test]
+    fn timeout_result_preserves_logs_and_partial_recovery_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut corpus = corpus_with(&[RecoveryState::Exact]);
+        corpus.image_path = temp.path().join("source.img");
+        fs::write(&corpus.image_path, b"source image").unwrap();
+        let before_hash = hash_file(&corpus.image_path).unwrap();
+        let output_dir = temp.path().join("output");
+        fs::create_dir(&output_dir).unwrap();
+        let recovered = output_dir.join("deleted-0.bin");
+        fs::write(&recovered, b"original-content-0").unwrap();
+
+        let executable = std::env::current_exe().unwrap();
+        let config = ToolConfig {
+            name: "test-tool".into(),
+            command: executable.to_string_lossy().into_owned(),
+            args: vec!["--version".into()],
+            env: HashMap::new(),
+            timeout_seconds: 1,
+        };
+        let mut execution = run_bounded(&config, Command::new(&config.command)).unwrap();
+        // The actual deadline/kill path is tested in `process`; this runner
+        // conversion test supplies the resulting timeout marker directly.
+        execution.timed_out = true;
+        execution.stdout = b"partial stdout".to_vec();
+        execution.stderr = b"partial stderr".to_vec();
+        let runner = BenchmarkRunner::new(None, None, None, temp.path().join("bench")).unwrap();
+        let result = runner
+            .finish_external_result(
+                "test-tool",
+                &corpus,
+                Instant::now(),
+                &output_dir,
+                &before_hash,
+                &config,
+                "test-tool",
+                execution,
+            )
+            .unwrap();
+
+        assert!(!result.success);
+        assert!(result.timed_out);
+        assert_eq!(result.candidates_found, 1);
+        assert_eq!(result.exact_matches, 1);
+        assert_eq!(result.stdout, "partial stdout");
+        assert_eq!(result.stderr, "partial stderr");
+        assert!(result
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("timed out after 1 seconds"));
+        assert_eq!(fs::read(recovered).unwrap(), b"original-content-0");
+    }
+
+    #[test]
     fn photorec_numeric_output_siblings_are_harvested() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("recovered");
@@ -1111,11 +1268,16 @@ mod tests {
         let runner = BenchmarkRunner::new(None, None, None, temp.path().join("bench")).unwrap();
         let result = runner.run_relift_api(&corpus).unwrap();
         assert_eq!(result.tool_name, "relift");
-        // HFS+ is now metadata-supported and should contribute candidates.
-        assert!(
-            result.candidates_found > 0,
-            "HFS+ metadata parser should contribute candidates"
+        assert_eq!(
+            result.candidates_found, 0,
+            "quarantined parser contributed candidates"
         );
-        // `missed_files` is unsigned; scoring it is covered by the fields above.
+        assert!(result
+            .stderr
+            .contains("experimental metadata parser is disabled"));
+        assert!(
+            result.missed_files > 0,
+            "ground truth must still be scored as missed"
+        );
     }
 }

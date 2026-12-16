@@ -1497,6 +1497,9 @@ pub const EXT4_BLOCK_BITMAP: u32 = 3;
 pub const EXT4_INODE_BITMAP: u32 = 4;
 pub const EXT4_INODE_TABLE: u32 = 5;
 pub const EXT4_INODE_TABLE_BLOCKS: u32 = (EXT4_INODE_COUNT * EXT4_INODE_SIZE) / EXT4_BLOCK_SIZE;
+/// Superblock `s_first_data_block`: group 0 starts at block 1 for 1 KiB ext.
+pub const EXT4_GROUP_FIRST_BLOCK: u32 = 1;
+/// First block in this fixture's allocatable payload heap.
 pub const EXT4_FIRST_DATA_BLOCK: u32 = 21;
 pub const EXT4_TIMESTAMP: u32 = 1_704_164_646; // 2024-01-02T03:04:06Z
 
@@ -1608,8 +1611,11 @@ impl Ext4Builder {
         }
         let bitmap_off = EXT4_BLOCK_BITMAP as usize * EXT4_BLOCK_SIZE as usize;
         for (block, used) in self.block_used.iter().enumerate() {
-            if *used {
-                self.bytes[bitmap_off + block / 8] |= 1 << (block % 8);
+            if *used && block >= EXT4_GROUP_FIRST_BLOCK as usize {
+                // Block bitmap bits are group-relative. On 1 KiB ext volumes,
+                // group 0 starts at first_data_block (normally block 1), not 0.
+                let group_block = block - EXT4_GROUP_FIRST_BLOCK as usize;
+                self.bytes[bitmap_off + group_block / 8] |= 1 << (group_block % 8);
             }
         }
         let bitmap_off = EXT4_INODE_BITMAP as usize * EXT4_BLOCK_SIZE as usize;
@@ -1628,7 +1634,7 @@ fn write_ext4_superblock(bytes: &mut [u8]) {
     sb[8..12].copy_from_slice(&0u32.to_le_bytes());
     sb[12..16].copy_from_slice(&(EXT4_TOTAL_BLOCKS - EXT4_FIRST_DATA_BLOCK).to_le_bytes());
     sb[16..20].copy_from_slice(&(EXT4_INODE_COUNT - 8).to_le_bytes());
-    sb[20..24].copy_from_slice(&1u32.to_le_bytes()); // first data block (1 KiB blocks)
+    sb[20..24].copy_from_slice(&EXT4_GROUP_FIRST_BLOCK.to_le_bytes()); // first data block (1 KiB blocks)
     sb[24..28].copy_from_slice(&0u32.to_le_bytes()); // log block size
     sb[28..32].copy_from_slice(&0u32.to_le_bytes());
     sb[32..36].copy_from_slice(&8192u32.to_le_bytes());

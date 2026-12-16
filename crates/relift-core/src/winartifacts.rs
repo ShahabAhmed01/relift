@@ -228,32 +228,49 @@ fn parse_recycle_bin_i(source: &dyn ReadOnlySource, offset: u64) -> Result<Map<S
 
 /// Parse a Shell Link (`.lnk`) file header at `offset`.
 ///
-/// Link header magic: `L\x00\x00\x00` (u32 LE). We parse the shell link
-/// header and the link target ID list to extract target path, volume serial,
-/// MAC times, and file size.
+/// The fixed ShellLinkHeader is 76 bytes. If `HasLinkTargetIDList` is set, a
+/// 16-bit IDListSize follows at offset 76 and the bounded ID list starts at
+/// offset 78.
 fn parse_lnk(source: &dyn ReadOnlySource, offset: u64) -> Result<Map<String, Value>> {
-    let header = source.read_vec(offset, 76)?;
-    if header.len() < 76 || &header[0..4] != b"L\x00\x00\x00" {
+    const HEADER_SIZE: u64 = 76;
+    const HAS_LINK_TARGET_ID_LIST: u32 = 0x0000_0001;
+
+    let header = source.read_vec(offset, HEADER_SIZE)?;
+    if header.len() < HEADER_SIZE as usize || &header[0..4] != b"L\x00\x00\x00" {
         return Err(Error::Corrupt("not a valid .lnk header".into()));
     }
-    let link_target_id_list_size = u16_le(&header, 16).unwrap_or(0);
-    // Link flags (offset 16 is actually ID list size; flags at 20? We keep it
-    // simple and report what's safely readable.)
-    let file_size = u64_le(&header, 12).unwrap_or(0);
-    let creation_time = u64_le(&header, 20).unwrap_or(0);
-    let access_time = u64_le(&header, 24).unwrap_or(0);
-    let write_time = u64_le(&header, 28).unwrap_or(0);
-    let volume_serial = u32_le(&header, 36).unwrap_or(0);
-    // Read target ID list bytes to extract the local path.
-    let id_list = source.read_vec(offset + 76, link_target_id_list_size as u64)?;
+
+    let link_flags = u32_le(&header, 20).unwrap_or(0);
+    let creation_time = u64_le(&header, 28).unwrap_or(0);
+    let access_time = u64_le(&header, 36).unwrap_or(0);
+    let write_time = u64_le(&header, 44).unwrap_or(0);
+    let file_size = u32_le(&header, 52).unwrap_or(0) as u64;
+
+    let (id_list_size, id_list) = if link_flags & HAS_LINK_TARGET_ID_LIST != 0 {
+        let size_offset = offset
+            .checked_add(HEADER_SIZE)
+            .ok_or_else(|| Error::Corrupt(".lnk ID list offset overflow".into()))?;
+        let size_bytes = source.read_vec(size_offset, 2)?;
+        let size = u16_le(&size_bytes, 0).unwrap_or(0);
+        let data_offset = offset
+            .checked_add(HEADER_SIZE + 2)
+            .ok_or_else(|| Error::Corrupt(".lnk ID list offset overflow".into()))?;
+        // IDListSize is a u16, so this read can never exceed 65,535 bytes.
+        let bytes = source.read_vec(data_offset, size as u64)?;
+        (size, bytes)
+    } else {
+        (0, Vec::new())
+    };
     let target = extract_lnk_target(&id_list);
+
     Ok(map! {
         "magic" => "L\\0\\0\\0",
+        "link_flags" => link_flags,
         "file_size" => file_size,
         "creation_time_filetime" => creation_time,
         "access_time_filetime" => access_time,
         "write_time_filetime" => write_time,
-        "volume_serial" => format!("{volume_serial:08x}"),
+        "id_list_size" => id_list_size,
         "target_path" => target,
     })
 }
@@ -266,7 +283,10 @@ fn extract_lnk_target(bytes: &[u8]) -> String {
     let mut i = 0usize;
     while i + 2 <= bytes.len() {
         let sz = u16_le(bytes, i).unwrap_or(0) as usize;
-        if sz == 0 || i + sz > bytes.len() {
+        if sz == 0 {
+            break;
+        }
+        if sz < 2 || sz > bytes.len() - i {
             break;
         }
         let item = &bytes[i + 2..i + sz];
@@ -374,6 +394,76 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap()
             .contains("secret.docx"));
+    }
+
+    fn valid_lnk_fixture() -> Vec<u8> {
+        let mut lnk = vec![0u8; 76];
+        lnk[0..4].copy_from_slice(b"L\x00\x00\x00");
+        // {00021401-0000-0000-C000-000000000046}, stored in little-endian
+        // GUID field order as required for a ShellLinkHeader LinkCLSID.
+        lnk[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x46,
+        ]);
+        lnk[20..24].copy_from_slice(&1u32.to_le_bytes()); // HasLinkTargetIDList
+        lnk[24..28].copy_from_slice(&0x20u32.to_le_bytes()); // FILE_ATTRIBUTE_ARCHIVE
+        lnk[28..36].copy_from_slice(&133_485_408_000_000_000u64.to_le_bytes());
+        lnk[36..44].copy_from_slice(&133_485_408_100_000_000u64.to_le_bytes());
+        lnk[44..52].copy_from_slice(&133_485_408_200_000_000u64.to_le_bytes());
+        lnk[52..56].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        lnk[60..64].copy_from_slice(&1u32.to_le_bytes()); // SW_SHOWNORMAL
+
+        let item_data = b"C:\\Users\\Alice\\report.txt\0";
+        let item_size = (item_data.len() + 2) as u16;
+        let id_list_size = item_size + 2; // Include the terminal ID.
+        lnk.extend_from_slice(&id_list_size.to_le_bytes());
+        lnk.extend_from_slice(&item_size.to_le_bytes());
+        lnk.extend_from_slice(item_data);
+        lnk.extend_from_slice(&0u16.to_le_bytes());
+        lnk
+    }
+
+    #[test]
+    fn lnk_header_fields_and_id_list_use_spec_offsets() {
+        let fixture = valid_lnk_fixture();
+        let expected_id_list_size = (fixture.len() - 78) as u64;
+        let src = crate::source::BufferSource::new(fixture);
+        let fields = parse_lnk(&src, 0).unwrap();
+
+        assert_eq!(fields.get("link_flags").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            fields.get("creation_time_filetime").and_then(Value::as_u64),
+            Some(133_485_408_000_000_000)
+        );
+        assert_eq!(
+            fields.get("access_time_filetime").and_then(Value::as_u64),
+            Some(133_485_408_100_000_000)
+        );
+        assert_eq!(
+            fields.get("write_time_filetime").and_then(Value::as_u64),
+            Some(133_485_408_200_000_000)
+        );
+        assert_eq!(
+            fields.get("file_size").and_then(Value::as_u64),
+            Some(0x1234_5678)
+        );
+        assert_eq!(
+            fields.get("id_list_size").and_then(Value::as_u64),
+            Some(expected_id_list_size)
+        );
+        assert_eq!(
+            fields.get("target_path").and_then(Value::as_str),
+            Some("C:\\Users\\Alice\\report.txt")
+        );
+        assert!(fields.get("volume_serial").is_none());
+    }
+
+    #[test]
+    fn lnk_rejects_truncated_id_list() {
+        let mut fixture = valid_lnk_fixture();
+        fixture.truncate(82);
+        let src = crate::source::BufferSource::new(fixture);
+        assert!(parse_lnk(&src, 0).is_err());
     }
 
     #[test]

@@ -1,6 +1,38 @@
 # Test Results — Relift
 
-## Latest full-workspace run (2026-12-11)
+## Latest full-workspace run (2026-12-16)
+
+Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64).
+The run passed **749 tests** with no failures or ignored tests: 593 core,
+45 CLI unit, 29 CLI contract, 2 CLI case, 7 MCP stdio, 31 GUI backend, 6 testkit,
+35 benchmark library, and 1 benchmark CLI test. Fourteen configured Criterion
+smoke cases also completed. The same tree passed rustfmt, workspace Clippy and
+Rustdoc with warnings denied, 19 frontend tests, Svelte diagnostics with zero
+errors or warnings, the production frontend build, `npm audit`, `cargo deny check`
+(with non-blocking transitive duplicate/unmatched-allowance warnings), 20 Python
+recovery-lab helper tests, 6 release-target checks, 8 signing/publication checks,
+workflow pins, release metadata, documentation consistency, links, encoding, and
+diff whitespace checks. PowerShell structure validation (13 directories and 32
+files) and the Git Bash structure script passed; the shell list now covers the
+imaging and rescue routes.
+
+New regressions cover enforced parser quarantine, NTFS `$I30` and multi-record
+reconstruction, GPT CRCs, QCOW ancestry/cycles, adjusted carving boundaries,
+bounded restart-marker JPEG reassembly with ambiguity fail-closed, DFXML logical
+offsets, native priority-domain reads, mapped-image resume, case-journal chain
+verification, MCP paging/worker cancellation, confidence invariants, HTTP
+contracts, GUI imaging/recovery/rescue plans, benchmark timeouts, and
+release-secret/publication safety. The authorized TESTS-volume run verified a
+byte-exact native domain image, raw NTFS `fs-check`, and same-disk session
+refusal with exit 3; it is safety evidence, not a recovery-rate study. A separate
+nine-case fragment corpus over 10 expected files measured 6 exact, 0 partial,
+4 missed, 1 duplicate, and 4 unexpected outputs; that is small synthetic
+regression evidence, not a general recovery rate.
+See [`research/HARDENING_2026-12-16.md`](research/HARDENING_2026-12-16.md),
+[`VERIFICATION.md`](src/VERIFICATION.md), and
+[`VALIDATION/README.md`](VALIDATION/README.md).
+
+## Previous full-workspace run (2026-12-11)
 
 Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64).
 The run passed **619 tests**: 518 core, 28 CLI unit, 22 CLI contract,
@@ -286,7 +318,7 @@ Covering: source opening/read-only behavior, truncated reads, FAT/exFAT/NTFS/ext
 - **Fuzz smoke tests:** `cargo +nightly fuzz run` requires nightly toolchain and clang/libFuzzer; not executed in this local session. CI runs bounded in-memory fuzz targets on Linux, defaulting to five minutes per target with a `fuzz_seconds` override.
 - **Benchmark smoke test:** `cargo bench -p relift-bench -- --test` not executed locally. CI runs on schedule/workflow_dispatch.
 - **Frontend checks:** `npm ci`, `npm run check`, `npm run build`, `npm audit` not executed locally (Node.js script execution policy restricted in this PowerShell session). CI runs these on ubuntu-latest.
-- **Tauri GUI build:** `npm run tauri build` not executed locally. Previously verified on Windows (BUILD_STATUS.md).
+- **Tauri GUI build:** `npm run tauri build` was not executed in the latest local gate. The frontend production build and backend tests passed; no new installer was produced or installed.
 - **Rust 1.90.0 MSVC test suite:** Not re-run locally on 1.90 toolchain. CI runs the full matrix (stable + 1.90 on Windows/Linux/macOS).
 - **Cross-platform:** Only Windows local execution performed. Linux/macOS results come from CI history.
 

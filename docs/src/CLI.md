@@ -12,6 +12,7 @@ relift [GLOBAL_OPTIONS] <COMMAND> [COMMAND_OPTIONS]
 | `--help` | Show help |
 | `--version` | Print version |
 | `--config <FILE>` | Use a TOML config file; otherwise search `./relift.toml` and the user config directory. Applies to `scan`, `list`, `recover`, and `rescue-domain`. |
+| `--allow-raw-device` | Confirm every exact raw-device path referenced by this invocation before any raw open or identity sampling. Global and accepted before or after the subcommand; image files do not need it |
 
 Config values are defaults. Explicit command-line values take precedence. Unknown
 keys and invalid modes/confidence labels are rejected. Supported settings:
@@ -26,6 +27,7 @@ carve_formats = ["jpg", "png", "pdf"]  # optional; all when omitted
 dedup = false                 # skip duplicate carved content
 jobs = 1                      # worker threads for signature scan
 recursive_depth = 0           # container recursion levels; 0 disables
+embed_max_bytes = 33554432     # per-container/member bound; must be positive
 
 [recover]
 verify = true
@@ -78,6 +80,7 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `<SOURCE>` | Disk image path or raw device (e.g., `image.dd`, `\\.\PhysicalDrive1`) |
+| `--allow-raw-device` | Confirm the exact raw-device source path before Relift opens it; not needed for image files |
 | `--session <DIR>` | New or empty directory for session output; an existing interrupted session with `--resume` (required) |
 | `--resume` | Continue an interrupted session. Uses the session's recorded options and requires an unchanged source |
 | `--mode <MODE>` | Scan preset: `quick` (metadata only) or `deep` (metadata + validating carving). Default: config value or `quick`. |
@@ -100,8 +103,9 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 **Examples:**
 
 ```sh
-# Quick metadata scan (never reads the whole volume)
-relift scan /dev/sdb --session ./session
+# Quick metadata scan (never reads the whole volume). Confirm the exact raw
+# device and make sure the evidence destination is on separate storage.
+relift scan /dev/sdb --allow-raw-device --session ./session
 
 # Deep scan with validating signature carving
 relift scan image.dd --session ./session --mode deep
@@ -113,7 +117,7 @@ relift scan image.dd --session ./session --mode deep --carve-format jpg --carve-
 relift scan image.dd --session ./session --resume
 
 # Scan only a specific volume index
-relift scan /dev/sdb --session ./session --volume 2
+relift scan /dev/sdb --allow-raw-device --session ./session --volume 2
 
 # Manual volume range
 relift scan image.dd --session ./session --offset 1048576 --length 1000000000
@@ -272,19 +276,20 @@ relift image <SOURCE> --dest <FILE> [OPTIONS]
 |--------|-------------|
 | `<SOURCE>` | Disk image or raw device path |
 | `--dest <FILE>` | New image file to create (never overwrites existing) |
-| `--resume` | Resume from the last durable checkpoint in the existing `.partial` image and `.relift-map.jsonl` file |
+| `--resume` | Resume from the last durable checkpoint in the existing `.partial` image and `.relift-map.jsonl` file. With `--rescue`, continue the existing native rescue image and native map in place instead |
 | `--no-verify` | Do not re-read the finished image to verify its hash; known bad sectors still produce partial exit status |
 | `--retries <N>` | Retries per failed read before marking a sector bad (default 3) |
 | `--retry-passes <N>` | Additional passes over still-unreadable ranges (default 2) |
-| `--mapfile <FILE>` | Write a ddrescue-compatible good/bad mapfile |
-| `--rescue` | Run copy → trim → sweep → scrape → retry acquisition instead of simple imaging |
-| `--rescue-mapfile <FILE>` | Import an existing mapfile with `--rescue`; missing/malformed imports fail |
-| `--json` | Machine-readable JSON output |
+| `--mapfile <FILE>` | Write a ddrescue-compatible good/bad mapfile. With simple `--resume`, an existing map must exactly match the durable checkpoint and is atomically revalidated/replaced; arbitrary maps are never overwritten. With `--rescue --resume`, this names the existing native rescue map and defaults to `<DEST stem>.relift-map` |
+| `--rescue` | Run copy → trim → sweep → scrape → retry acquisition instead of simple imaging. Combine with `--resume` to continue an interrupted native rescue |
+| `--rescue-mapfile <FILE>` | Import an acquisition-state mapfile with `--rescue`; missing/malformed imports fail. Good ranges are recopied because the destination image is always new. Not valid with `--resume` |
+| `--domain-mapfile <FILE>` | With `--rescue`, read only `+` runs in a ddrescue domain map. The map must cover the exact source; excluded output stays zero-filled and unknown |
+| `--json` | Machine-readable JSON output, including selected and excluded domain byte counts and whether the rescue was resumed |
 
 **Example:**
 
 ```sh
-relift image /dev/sdb --dest /mnt/backup/drive.img
+relift image /dev/sdb --allow-raw-device --dest /mnt/backup/drive.img
 ```
 
 If imaging is interrupted, rerun the same command with `--resume`. Relift
@@ -297,7 +302,21 @@ its matching map file. It retries persisted bad ranges after the remaining copy
 using `--retry-passes`. Relift can import an existing ddrescue mapfile and
 implements the copy → trim → sweep → scrape → retry rescue state machine with
 `--rescue` on `relift image`, plus `relift mapfile` to inspect or import
-mapfiles.
+mapfiles. A separate `--domain-mapfile` restricts every phase and retry to the
+domain's `+` runs; it does not mark excluded bytes as rescued. Its output image
+has the full source size for offset preservation, but non-selected ranges remain
+zero-filled and `?` in the new mapfile, and the command exits with partial
+status while any selected or excluded range is not good.
+
+An interrupted native rescue can be continued with the same `--rescue` command,
+the same `--dest`, and `--resume`. Relift validates the native map's source
+identity, image-file identity, complete coverage, saved domain, and committed
+good-byte digest before writing. Existing `+` ranges are not reread; committed
+output bytes are rehashed from the destination. A restricted rescue may resume
+with the same or a broader `--domain-mapfile` (including none for the full
+source), but never with a narrower or disjoint domain. Foreign, legacy, torn, or
+otherwise incomplete maps fail closed. `--rescue-mapfile` is rejected with
+`--resume` because imported maps are create-new acquisition state.
 
 ### `relift mapfile`
 
@@ -325,7 +344,7 @@ relift mapfile copy.map --summary --validate --size 500G
 
 ### `relift rescue-domain`
 
-Build a GNU ddrescue `--domain-mapfile` from the source-backed extents of
+Build a ddrescue-compatible `--domain-mapfile` from the source-backed extents of
 selected candidates in an existing session. This lets an operator image valuable
 file data before a later full-device pass. Relift reopens the source read-only,
 verifies its identity against the session, streams candidates, aligns physical
@@ -343,7 +362,7 @@ relift rescue-domain <SESSION> --out <FILE> [OPTIONS]
 | `--filter <EXPR>` | Use the same repeatable candidate filters as `list`/`recover` |
 | `--min-confidence <LABEL>` | Exclude candidates below this confidence |
 | `--file-data-only` | Exclude source/GPT boot regions and each recorded volume's first 512 bytes |
-| `--json` | Machine-readable plan, source identity, warnings, and ddrescue option |
+| `--json` | Machine-readable plan, source identity, warnings, and Relift/ddrescue options |
 
 By default, the map includes the first and last 1 MiB of the source and each
 recorded volume's first 512 bytes. These small regions do **not** constitute a
@@ -352,11 +371,21 @@ and extracted candidates without direct physical extents are counted and
 reported as uncovered. No range is invented from a declared file size.
 
 ```sh
-relift rescue-domain ./session --out photos.map --filter 'ext:jpg,png'
-# After verifying the exact source and destination devices:
+relift rescue-domain ./session --allow-raw-device --out photos.map --filter 'ext:jpg,png'
+# After verifying the exact source and destination devices, use either engine:
+relift image /dev/sdX --allow-raw-device --dest /mnt/recovery/partial.img --rescue \
+  --domain-mapfile photos.map --mapfile /mnt/recovery/rescue.map
+# Or:
 ddrescue --domain-mapfile=photos.map /dev/sdX /mnt/recovery/partial.img /mnt/recovery/rescue.map
 # Continue later with a full pass using the same image and resume map.
 ```
+
+Native domain rescue never reads non-`+` domain ranges during raw-device
+identity sampling or acquisition. Regular image files retain their normal
+identity sampling; acquisition from them is still domain-restricted. The command
+reports `domain_bytes`, `excluded_bytes`, and the normal good/bad/unknown
+accounting in JSON. The domain map and `--rescue-mapfile` are independent inputs: the former
+selects eligible ranges, while the latter seeds acquisition status.
 
 The external-engine adapter also accepts `--domain-mapfile` for GNU ddrescue.
 An existing ddrescue destination is refused unless its resume mapfile is
@@ -406,6 +435,25 @@ relift report <SESSION> [OPTIONS]
 | `--out <FILE>` | Output file (defaults to `<session>/report.<format>`) |
 | `--limit <N>` | Maximum candidates to list (0 means all) (default: 0) |
 | `--json` | Machine-readable JSON output |
+
+### `relift case`
+
+Manage a session-local append-only case journal with examiner notes, tags,
+candidate review decisions, and SHA-256-linked history.
+
+| Action | Purpose |
+|--------|---------|
+| `relift case init <SESSION> [--actor NAME]` | Create the journal and its genesis event; never reinitialize an existing case |
+| `relift case show <SESSION> [--limit N]` | Verify and show tags, latest decisions, and up to 1,000 recent events (default 50) |
+| `relift case note <SESSION> <TEXT> [--actor NAME]` | Append an examiner note |
+| `relift case tag <SESSION> <TAG> [--remove] [--actor NAME]` | Add or remove a tag |
+| `relift case review <SESSION> --id N --decision LABEL --rationale TEXT [--actor NAME]` | Record a review for an existing candidate; labels are `approved`, `rejected`, `needs_review`, `recovered`, `partial`, `false_positive` |
+| `relift case verify <SESSION>` | Revalidate session identity, sequence, links, and every event hash |
+| `relift case export <SESSION> --out FILE` | Write the complete verified journal as JSON through destination-safety checks |
+
+All actions support global `--json`. See [Case journals](case.md) for durability,
+locking, resource limits, and why the hash chain is tamper-evident rather than a
+certified chain of custody.
 
 ### `relift version`
 
@@ -535,7 +583,7 @@ validated with its update-sequence fixup.
 
 ```sh
 relift fs-check image.dd
-relift fs-check /dev/sdX1 --volume 2 --json
+relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
 ```
 
@@ -627,11 +675,14 @@ relift session ./session --full
 
 ### `relift virtual-disk` and `relift forensic-image`
 
-These commands inspect container metadata. Supported containers (E01/S01,
-VHD/VHDX, VMDK, QCOW/QCOW2, and VDI) can also be passed directly to
+These commands inspect container metadata. Experimental fixture-tested E01/S01,
+VHD/VHDX, QCOW/QCOW2, and VDI containers can also be passed directly to
 `relift scan`, `relift image`, and `relift recover` through the read-only
-virtual-disk source. AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS remain
-unsupported; convert those to a raw image before scanning.
+virtual-disk source. VMDK, AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS are
+quarantined or unimplemented; convert a copy to raw with a validated external
+tool before scanning. Required QCOW2 backing files must open successfully;
+unsupported VHDX/VDI differencing layouts fail closed rather than substituting
+zeros for parent data.
 
 ### `relift mcp`
 
@@ -697,9 +748,9 @@ With `--include-wal` and/or `--include-journal`, the companion files
 
 - **WAL:** only checksum-valid committed frames are scanned; frames after the
   last commit are ignored, and the WAL header/frame checksums are verified.
-- **Rollback journal:** each page record's checksum is verified (a stored
-  checksum of zero skips verification, as SQLite specifies), and pre-transaction
-  page images are carved.
+- **Rollback journal:** each page record's checksum is verified, and pre-transaction
+  page images are carved. A stored zero checksum is rejected rather than treated
+  as a wildcard.
 
 Companion records carry `"source": "wal"` or `"source": "journal"` in JSON and
 keep the table/column attribution of the main database.
@@ -720,7 +771,7 @@ relift sqlite <SOURCE> [OPTIONS]
 | `--table <NAME>` | Only report rows from this table (repeatable) |
 | `--max-records <N>` | Stop after this many carved records (default: 100000) |
 | `--max-payload <BYTES>` | Reject payload lengths above this value |
-| `--limit <N>` | Maximum records to print (0 means all) (default: 5) |
+| `--limit <N>` | Maximum records to print (0 means all) (default: 200) |
 | `--json` | Machine-readable JSON output |
 
 ### `relift salvage`
@@ -756,8 +807,10 @@ relift entropy <SOURCE> [OPTIONS]
 | `--summary` | Print a compact text summary |
 | `--html <PATH>` | Write an HTML SVG heatmap report to this path |
 
-For image-file sources, `--html` may write the report beside the image. For
-raw-device sources, `--html` requires `--dest` on a different volume.
+`--html` is an auxiliary output and must be on a different storage volume from
+an image-file source, or a different physical disk from a raw source. Raw sources
+also require the global `--allow-raw-device`; there is no entropy `--dest`
+option. Existing files are never overwritten.
 
 ### `relift win-artifacts`
 

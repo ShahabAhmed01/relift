@@ -66,23 +66,28 @@ See SUBMISSION_GUIDE.md for links and current verification limits.
 5. **Stop using the drive** immediately after deletion. Continued use overwrites
    data.
 
+Every CLI command that opens a raw path—including recorded raw sources used by
+`recover`, `report`, `serve`, and external engines—requires the global
+`--allow-raw-device` flag before any device open or identity sampling. Image
+files do not need it. GUI and MCP retain their explicit per-operation gates.
+
 ## Canonical recipes
 
 ### 1. Quick scan (metadata only, fast, preserves names/paths)
 
 ```bash
-relift scan /dev/sdX --session ./session --mode quick
-relift recover ./session --dest /mnt/recovery --dry-run
+relift scan /dev/sdX --allow-raw-device --session ./session --mode quick
+relift recover ./session --allow-raw-device --dest /mnt/recovery --dry-run
 # If dry-run looks good:
-relift recover ./session --dest /mnt/recovery
+relift recover ./session --allow-raw-device --dest /mnt/recovery
 ```
 
 ### 2. Deep scan (carving + metadata, thorough)
 
 ```bash
-relift scan /dev/sdX --session ./session --mode deep
-relift recover ./session --dest /mnt/recovery --dry-run
-relift recover ./session --dest /mnt/recovery
+relift scan /dev/sdX --allow-raw-device --session ./session --mode deep
+relift recover ./session --allow-raw-device --dest /mnt/recovery --dry-run
+relift recover ./session --allow-raw-device --dest /mnt/recovery
 
 # Carve only selected formats (names from `relift formats`; repeatable)
 relift scan image.dd --session ./session --mode deep \
@@ -105,9 +110,9 @@ relift recover ./session --dest /mnt/recovery \
 ### 4. Image a failing drive first, then scan the image
 
 ```bash
-relift image /dev/sdX --dest /mnt/backup/drive.img
+relift image /dev/sdX --allow-raw-device --dest /mnt/backup/drive.img
 # If the command is interrupted, rerun the same command with --resume:
-relift image /dev/sdX --dest /mnt/backup/drive.img --resume
+relift image /dev/sdX --allow-raw-device --dest /mnt/backup/drive.img --resume
 relift scan /mnt/backup/drive.img --session ./session --carve
 relift recover ./session --dest /mnt/recovery
 ```
@@ -116,7 +121,7 @@ relift recover ./session --dest /mnt/recovery
 
 ```bash
 # Scan with JSON output
-relift scan /dev/sdX --session ./session --carve --json > scan.json
+relift scan /dev/sdX --allow-raw-device --session ./session --carve --json > scan.json
 
 # Recover selected IDs
 relift recover ./session --dest /mnt/recovery --id 123 --id 456 --json
@@ -148,10 +153,28 @@ relift list ./session --filter 'modified-after:2026-01-01'
 
 ```bash
 # Rescue a failing drive, importing any existing mapfile and exporting a new one
-relift image /dev/sdX --dest /mnt/backup/rescue.img --rescue \
-  --rescue-mapfile /mnt/backup/rescue.map --mapfile /mnt/backup/rescue.map
-relift mapfile /mnt/backup/rescue.map --summary --validate --size 500G
+relift image /dev/sdX --allow-raw-device --dest /mnt/backup/rescue-new.img --rescue \
+  --rescue-mapfile /mnt/backup/rescue.map --mapfile /mnt/backup/rescue-new.map
+relift mapfile /mnt/backup/rescue-new.map --summary --validate --size 500G
+# If interrupted, continue the same native image/map in place:
+relift image /dev/sdX --allow-raw-device --dest /mnt/backup/rescue-new.img \
+  --rescue --resume --mapfile /mnt/backup/rescue-new.map
 ```
+
+To acquire selected file extents first, generate a domain from an existing
+session, then use native rescue or GNU ddrescue. Native rescue confines raw
+identity samples and every acquisition phase to `+` domain ranges; excluded
+output remains zero-filled and unknown:
+
+```bash
+relift rescue-domain ./session --allow-raw-device --out /mnt/backup/photos.map --filter 'ext:jpg,png'
+relift image /dev/sdX --allow-raw-device --dest /mnt/backup/priority.img --rescue \
+  --domain-mapfile /mnt/backup/photos.map --mapfile /mnt/backup/priority.map
+```
+
+The domain must describe the exact source. It selects eligible ranges;
+`--rescue-mapfile` separately imports acquisition state. A domain-restricted
+image is partial until a later full pass rescues the remaining ranges.
 
 ### 9. DFXML forensic report
 
@@ -177,6 +200,22 @@ exit with partial status (5). Never describe zero-filled output as original data
 For raw sources, actual-geometry identity samples are preflighted before
 fingerprint reads; if this fails, open the rescued image instead of bypassing
 source verification.
+
+### 11. Case notes, tags, and review history
+
+```bash
+relift case init ./session --actor "Examiner"
+relift case note ./session "Preserved the original before analysis" --actor "Examiner"
+relift case tag ./session photos
+relift case review ./session --id 42 --decision approved \
+  --rationale "Structure and recovered bytes match the original"
+relift case verify ./session --json
+relift case export ./session --out /mnt/case-output/case-actions.json
+```
+
+The session-local journal is append-only and SHA-256-linked. It is tamper-evident,
+not a digital signature or certified chain of custody. Review decisions must
+reference an existing candidate. Export uses normal destination separation.
 
 Default device enumeration and `relift doctor` do not open raw devices. Raw
 probing/doctor checks require an exact path plus `--allow-raw-device` after human
@@ -265,7 +304,7 @@ relift completions powershell > relift.ps1
 
 The following are tracked in `docs/src/GAP_REPORT.md`:
 
-- **TUI**: `relift tui` exists, but automated tests cover its data paths rather than terminal rendering; CLI, GUI, and MCP remain the primary supported interfaces.
+- **TUI**: `relift tui` is temporarily disabled and returns an unsupported error. The former implementation had broken navigation/progress state and no safe recovery-confirmation workflow. CLI, GUI, and MCP remain the primary supported interfaces; do not use the TUI for device operations.
 - **Self-update** (`relift self-update`): status stub; no update check or install.
 - **Scanning virtual/forensic images**: E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2,
   and VDI are experimental fixture-tested readers through `VirtualDiskReader`.
@@ -317,7 +356,6 @@ Tools:
 | `relift_salvage` | Salvage ZIP entries |
 | `relift_entropy` | Map block-level Shannon entropy |
 | `relift_winartifacts` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
-| `relift_mount` | Mount a recovery session as a read-only FUSE filesystem (Linux/macOS) |
 
 Safety gates enforced by the server:
 
@@ -326,7 +364,13 @@ Safety gates enforced by the server:
 - recovery defaults to `dry_run: true` and refuses to write without
   `confirm: true`;
 - imaging a raw device requires `confirm: true`;
-- destination separation remains enforced by `relift-core`.
+- destination separation remains enforced by `relift-core`;
+- at most four tools run concurrently, and scan/image/writing recovery are
+  exclusive. `notifications/cancelled` targets a request ID; EOF cancels and joins
+  workers. Only those three operations are cooperatively cancellable mid-call;
+- result pages default to 100 records, cap at 1,000, and never exceed 256 KiB
+  serialized. Continue with `page.next_cursor` only on the same read-only tool
+  and unchanged non-pagination arguments.
 
 Example Claude Desktop or compatible MCP client configuration (Windows path
 shown; use the real absolute path):

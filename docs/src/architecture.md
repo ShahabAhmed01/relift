@@ -36,8 +36,9 @@ flowchart LR
 
 `ReadOnlySource` provides positional reads and identity information but has no
 write operation. The CLI and GUI open regular image files or platform raw
-devices through this abstraction. Raw-device access and physical-disk
-identification have platform-specific limits described in
+devices through this abstraction. Every CLI raw open first requires the global
+`--allow-raw-device`; GUI and MCP use per-operation consent. Raw-device access
+and physical-disk identification have platform-specific limits described in
 [`support-matrix.md`](support-matrix.md).
 
 The scanner probes partitions and supported filesystems. Quick mode scans
@@ -55,6 +56,8 @@ A session is a directory, not a database:
 - `candidates.jsonl` stores one candidate per line and is appended as results
   are produced.
 - `recovered.jsonl` records recovery results.
+- `case-actions.jsonl` optionally records notes, tags, review decisions, and a
+  SHA-256-linked action history. Its lock file is only a writer-coordination aid.
 - `README.txt` describes the session.
 
 Candidate records stream to disk rather than being accumulated into one
@@ -65,6 +68,12 @@ the volume index and the durable length of `candidates.jsonl`. `relift scan
 --resume` truncates back to that boundary, rebuilds the summary from the
 surviving records, and continues. The interrupted volume is rescanned from its
 start; there is no chunk-level checkpoint.
+
+The optional case journal is independent of candidate truth. It verifies every
+sequence/link/hash before use and uses durable append writes plus an exclusive
+writer lock. This makes history tampering visible, but it is not a signature or
+certified chain of custody; the original source and candidate extents remain the
+recovery evidence.
 
 ## Recovery and imaging writes
 
@@ -83,21 +92,27 @@ each volume. Platform details and remaining limits are in
 Recovered files are re-read and SHA-256 checked by default. `--no-verify`
 disables this post-write check. The `image` command copies from a read-only
 source to a new raw image destination and writes a SHA-256 manifest; it does not
-overwrite an existing destination.
+overwrite an existing destination. Rescue mode can restrict raw identity samples
+and all acquisition phases to a ddrescue domain map. Non-selected output remains
+zero-filled and unknown, so a partial image cannot masquerade as a full copy.
 
 ## Interfaces
 
 The CLI exposes the complete current command set and machine-readable JSON.
-The GUI covers source selection, scanning, checkpoint resume, result review,
-preview, JSON/CSV/HTML/DFXML report export, and recovery. Imaging remains
-CLI-only. The GUI can stop a scan and keep partial results; it does not pause a
-running scan. See [`CLI.md`](CLI.md) and [`GUI.md`](GUI.md) for user-facing
-behavior.
+The GUI covers source selection, standard imaging/resume, scanning, checkpoint
+resume, result review, preview, JSON/CSV/HTML/DFXML report export, and recovery.
+Staged rescue and priority-domain imaging remain CLI-only. The GUI can stop a
+scan and keep partial results; it does not pause a running scan. See
+[`CLI.md`](CLI.md) and [`GUI.md`](GUI.md) for user-facing behavior.
 
 ## Verification boundaries
 
 Tests prove behavior on deterministic synthetic fixtures, including byte-level
 recovery comparisons and destination safety cases. CI builds and tests the
-workspace on Windows, macOS, and Linux. No real physical disk or real deleted
-volume has been validated yet; no accuracy percentage or hardware performance
-target is claimed. See [`VERIFICATION.md`](VERIFICATION.md).
+workspace on Windows, macOS, and Linux. One operator-authorized physical NTFS
+USB SSD scan/recovery was performed on Windows on 2026-12-11: deleted metadata
+was recovered, while TRIM erased deleted content during the test. This single
+device run does not establish general recovery accuracy or failing-drive
+behavior. A separate 2026-12-16 TESTS-volume run verified raw NTFS redundancy
+checks and same-disk session refusal without creating output. See
+[`VERIFICATION.md`](VERIFICATION.md).

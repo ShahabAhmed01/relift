@@ -13,8 +13,11 @@
 //! * destination separation is still enforced by `relift-core`.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use anyhow::{bail, Context};
 use relift_core::carve::{registered_format_count, registered_formats};
@@ -56,6 +59,18 @@ const LATEST_PROTOCOL: &str = "2025-06-18";
 /// a bounded source window through the dedicated carving tools instead.
 const MCP_IDENTIFY_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
+const MCP_MAX_IN_FLIGHT: usize = 4;
+const MCP_DEFAULT_PAGE_RECORDS: usize = 100;
+const MCP_MAX_PAGE_RECORDS: usize = 1000;
+/// Includes the JSON-RPC envelope, textual content and structuredContent.
+/// Responses which cannot be paged below this limit fail rather than writing an
+/// unbounded line to the stdio transport.
+const MCP_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+/// Leave room for a normal request ID and JSON-RPC envelope while a worker
+/// chooses a page size. `write_response` still enforces the exact final limit.
+const MCP_RESPONSE_ENVELOPE_RESERVE: usize = 4096;
+const MCP_CURSOR_VERSION: &str = "r1";
+
 /// Serve MCP requests until stdin closes.
 pub(crate) fn serve(transport: &str, listen: &str) -> anyhow::Result<u8> {
     if transport != "stdio" {
@@ -69,59 +84,392 @@ pub(crate) fn serve(transport: &str, listen: &str) -> anyhow::Result<u8> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    for line in stdin.lock().lines() {
-        let line = line.context("read MCP request")?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(response) = handle_line(trimmed) {
-            serde_json::to_writer(&mut out, &response).context("serialize MCP response")?;
-            out.write_all(b"\n")?;
-            out.flush()?;
-        }
-    }
+    let dispatcher = |name: &str, args: &Value, cancelled: Arc<AtomicBool>| {
+        dispatch_tool_with_cancellation(name, args, cancelled)
+    };
+    run_server(std::io::BufReader::new(stdin), &mut out, &dispatcher)?;
+    out.flush().context("flush MCP responses")?;
     Ok(0)
 }
 
-/// Handle one JSON-RPC line. Returns `None` for notifications.
-fn handle_line(line: &str) -> Option<Value> {
+type ToolDispatcher = dyn Fn(&str, &Value, Arc<AtomicBool>) -> anyhow::Result<Value> + Send + Sync;
+
+#[derive(Debug)]
+struct PreparedToolCall {
+    name: String,
+    arguments: Value,
+    fingerprint: u64,
+    cursor_offset: usize,
+    page_size: usize,
+}
+
+struct ToolJob {
+    id: Value,
+    key: String,
+    call: PreparedToolCall,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct ActiveRequest {
+    cancelled: Arc<AtomicBool>,
+    exclusive: bool,
+}
+
+enum ServerEvent {
+    Line(std::io::Result<String>),
+    Eof,
+    Complete { key: String, response: Value },
+}
+
+enum RequestAction {
+    Respond(Option<Value>),
+    Tool { id: Value, params: Value },
+    Cancel(Value),
+}
+
+/// Run a bounded worker pool while a separate reader keeps cancellation and EOF
+/// responsive. Only the coordinator writes stdout, so JSON lines cannot race or
+/// interleave. The dispatcher is injectable for deterministic transport tests.
+fn run_server<R, W>(reader: R, out: &mut W, dispatcher: &ToolDispatcher) -> anyhow::Result<()>
+where
+    R: BufRead + Send,
+    W: Write,
+{
+    std::thread::scope(|scope| {
+        let (event_tx, event_rx) = mpsc::channel::<ServerEvent>();
+        let reader_tx = event_tx.clone();
+        let reader_handle = scope.spawn(move || {
+            for line in reader.lines() {
+                if reader_tx.send(ServerEvent::Line(line)).is_err() {
+                    return;
+                }
+            }
+            let _ = reader_tx.send(ServerEvent::Eof);
+        });
+
+        // The queue is bounded as well as the active-request registry. The
+        // registry is the authoritative cap because workers and queued jobs
+        // together must never exceed MCP_MAX_IN_FLIGHT.
+        let (job_tx, job_rx) = mpsc::sync_channel::<ToolJob>(MCP_MAX_IN_FLIGHT);
+        let mut job_tx = Some(job_tx);
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let mut workers = Vec::with_capacity(MCP_MAX_IN_FLIGHT);
+        for _ in 0..MCP_MAX_IN_FLIGHT {
+            let jobs = Arc::clone(&job_rx);
+            let completions = event_tx.clone();
+            workers.push(scope.spawn(move || loop {
+                let job = {
+                    let received = match jobs.lock() {
+                        Ok(receiver) => receiver.recv(),
+                        Err(_) => break,
+                    };
+                    match received {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    }
+                };
+                let key = job.key.clone();
+                let id = job.id.clone();
+                let cancelled = Arc::clone(&job.cancelled);
+                let response = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_prepared_tool(&job.call, &cancelled, dispatcher)
+                })) {
+                    Ok(Ok(result)) => success_response(id, result),
+                    Ok(Err(error)) => error_response(id, error.code, &error.message),
+                    Err(_) => error_response(id, -32603, "internal error: tool worker panicked"),
+                };
+                if completions
+                    .send(ServerEvent::Complete { key, response })
+                    .is_err()
+                {
+                    break;
+                }
+            }));
+        }
+        drop(event_tx);
+
+        let mut active = HashMap::<String, ActiveRequest>::new();
+        let mut shutting_down = false;
+        let mut result = anyhow::Result::Ok(());
+
+        while !shutting_down || !active.is_empty() {
+            let event = match event_rx.recv() {
+                Ok(event) => event,
+                Err(_) => {
+                    if result.is_ok() {
+                        result = Err(anyhow::anyhow!("MCP event channel closed unexpectedly"));
+                    }
+                    break;
+                }
+            };
+            match event {
+                ServerEvent::Line(Ok(line)) => {
+                    if shutting_down || line.trim().is_empty() {
+                        continue;
+                    }
+                    let immediate = match request_action(line.trim()) {
+                        RequestAction::Respond(response) => response,
+                        RequestAction::Cancel(request_id) => {
+                            if let Some(request) = active.get(&request_id_key(&request_id)) {
+                                request.cancelled.store(true, Ordering::Relaxed);
+                            }
+                            None
+                        }
+                        RequestAction::Tool { id, params } => {
+                            let key = request_id_key(&id);
+                            let mut response = None;
+                            if active.contains_key(&key) {
+                                response = Some(error_response(
+                                    id.clone(),
+                                    -32600,
+                                    "invalid request: a tools/call with this ID is already active",
+                                ));
+                            } else {
+                                match prepare_tool_call(&params) {
+                                    Err(error) => {
+                                        response = Some(error_response(
+                                            id.clone(),
+                                            error.code,
+                                            &error.message,
+                                        ));
+                                    }
+                                    Ok(call) => {
+                                        let exclusive = is_exclusive_operation(&call);
+                                        if active.len() >= MCP_MAX_IN_FLIGHT {
+                                            response = Some(error_response(
+                                                id.clone(),
+                                                -32000,
+                                                "MCP tool worker limit reached; retry after an active request completes",
+                                            ));
+                                        } else if exclusive
+                                            && active.values().any(|request| request.exclusive)
+                                        {
+                                            response = Some(error_response(
+                                                id.clone(),
+                                                -32000,
+                                                "another scan, image, or writing recovery is active; retry after it completes",
+                                            ));
+                                        } else {
+                                            let cancelled = Arc::new(AtomicBool::new(false));
+                                            let job = ToolJob {
+                                                id: id.clone(),
+                                                key: key.clone(),
+                                                call,
+                                                cancelled: Arc::clone(&cancelled),
+                                            };
+                                            let send_result = job_tx.as_ref().ok_or_else(|| {
+                                                anyhow::anyhow!("MCP worker queue is closed")
+                                            });
+                                            match send_result {
+                                                Err(error) => {
+                                                    if result.is_ok() {
+                                                        result = Err(error);
+                                                    }
+                                                    response = Some(error_response(
+                                                        id.clone(),
+                                                        -32603,
+                                                        "internal error: MCP worker queue is closed",
+                                                    ));
+                                                }
+                                                Ok(sender) => match sender.try_send(job) {
+                                                    Ok(()) => {
+                                                        active.insert(
+                                                            key,
+                                                            ActiveRequest {
+                                                                cancelled,
+                                                                exclusive,
+                                                            },
+                                                        );
+                                                    }
+                                                    Err(mpsc::TrySendError::Full(_)) => {
+                                                        response = Some(error_response(
+                                                            id.clone(),
+                                                            -32000,
+                                                            "MCP tool worker queue is full; retry after an active request completes",
+                                                        ));
+                                                    }
+                                                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                                                        response = Some(error_response(
+                                                            id.clone(),
+                                                            -32603,
+                                                            "internal error: MCP workers are unavailable",
+                                                        ));
+                                                    }
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            response
+                        }
+                    };
+                    if let Some(response) = immediate {
+                        if let Err(error) = write_response(out, response) {
+                            if result.is_ok() {
+                                result = Err(error);
+                            }
+                            cancel_all_workers(&active);
+                            job_tx.take();
+                            shutting_down = true;
+                        }
+                    }
+                }
+                ServerEvent::Line(Err(error)) => {
+                    if result.is_ok() {
+                        result = Err(error).context("read MCP request");
+                    }
+                    cancel_all_workers(&active);
+                    job_tx.take();
+                    shutting_down = true;
+                }
+                ServerEvent::Eof => {
+                    if !active.is_empty() {
+                        eprintln!(
+                            "MCP stdin closed; requesting cancellation of {} active tool(s)",
+                            active.len()
+                        );
+                    }
+                    cancel_all_workers(&active);
+                    job_tx.take();
+                    shutting_down = true;
+                }
+                ServerEvent::Complete { key, response } => {
+                    if active.remove(&key).is_none() {
+                        continue;
+                    }
+                    // The worker observes cancellation before dispatch and
+                    // before returning its result. Do not retroactively cancel
+                    // work that had already completed when EOF was processed.
+                    if let Err(error) = write_response(out, response) {
+                        if result.is_ok() {
+                            result = Err(error);
+                        }
+                        cancel_all_workers(&active);
+                        job_tx.take();
+                        shutting_down = true;
+                    }
+                }
+            }
+        }
+
+        job_tx.take();
+        cancel_all_workers(&active);
+        for worker in workers {
+            if worker.join().is_err() && result.is_ok() {
+                result = Err(anyhow::anyhow!("MCP tool worker terminated unexpectedly"));
+            }
+        }
+        if reader_handle.join().is_err() && result.is_ok() {
+            result = Err(anyhow::anyhow!("MCP input reader terminated unexpectedly"));
+        }
+        result
+    })
+}
+
+fn cancel_all_workers(active: &HashMap<String, ActiveRequest>) {
+    for request in active.values() {
+        request.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+fn request_id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_else(|_| "null".to_string())
+}
+
+fn success_response(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn response_for_outcome(id: Value, outcome: Result<Value, McpError>) -> Value {
+    match outcome {
+        Ok(result) => success_response(id, result),
+        Err(error) => error_response(id, error.code, &error.message),
+    }
+}
+
+/// Enforce the transport's hard byte cap even for control responses and errors.
+fn write_response(out: &mut dyn Write, response: Value) -> anyhow::Result<()> {
+    let id = response.get("id").cloned().unwrap_or(Value::Null);
+    let mut bytes = serde_json::to_vec(&response).context("serialize MCP response")?;
+    if bytes.len() > MCP_MAX_RESPONSE_BYTES {
+        bytes = serde_json::to_vec(&error_response(
+            id.clone(),
+            -32603,
+            "response exceeded the MCP response-size cap; retry with a smaller page_size or a narrower query",
+        ))
+        .context("serialize bounded MCP error")?;
+    }
+    if bytes.len() > MCP_MAX_RESPONSE_BYTES {
+        bytes = serde_json::to_vec(&error_response(
+            Value::Null,
+            -32603,
+            "response exceeded the MCP response-size cap",
+        ))
+        .context("serialize bounded MCP error")?;
+    }
+    out.write_all(&bytes).context("write MCP response")?;
+    out.write_all(b"\n").context("terminate MCP response")?;
+    out.flush().context("flush MCP response")
+}
+
+fn request_action(line: &str) -> RequestAction {
     let request: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => {
-            return Some(error_response(
+            return RequestAction::Respond(Some(error_response(
                 Value::Null,
                 -32700,
                 &format!("parse error: {error}"),
-            ))
+            )))
         }
     };
     let id = request.get("id").cloned();
     let method = match request.get("method").and_then(Value::as_str) {
         Some(method) => method,
         None => {
-            return id.map(|id| error_response(id, -32600, "invalid request: missing method"));
+            return RequestAction::Respond(
+                id.map(|id| error_response(id, -32600, "invalid request: missing method")),
+            )
         }
     };
-    // Notifications (including notifications/initialized and
-    // notifications/cancelled) never receive a response.
-    let id = id?;
     let params = request.get("params").cloned().unwrap_or(Value::Null);
+    // Notifications, including notifications/cancelled, never receive their
+    // own response. Cancellation targets the original request ID instead.
+    let Some(id) = id else {
+        if method == "notifications/cancelled" {
+            if let Some(request_id) = params.get("requestId") {
+                return RequestAction::Cancel(request_id.clone());
+            }
+        }
+        return RequestAction::Respond(None);
+    };
+    if method == "tools/call" {
+        return RequestAction::Tool { id, params };
+    }
     let outcome = match method {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => call_tool(&params),
         "resources/list" => Ok(json!({ "resources": resource_definitions() })),
         "resources/read" => read_resource(&params),
         other => Err(McpError::method_not_found(other)),
     };
-    Some(match outcome {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-        Err(error) => error_response(id, error.code, &error.message),
-    })
+    RequestAction::Respond(Some(response_for_outcome(id, outcome)))
 }
 
+/// Handle one JSON-RPC line synchronously for focused unit tests. The stdio
+/// server uses `request_action` and its worker pool instead.
+#[cfg(test)]
+fn handle_line(line: &str) -> Option<Value> {
+    match request_action(line) {
+        RequestAction::Respond(response) => response,
+        RequestAction::Cancel(_) => None,
+        RequestAction::Tool { id, params } => Some(response_for_outcome(id, call_tool(&params))),
+    }
+}
+
+#[derive(Debug)]
 struct McpError {
     code: i64,
     message: String,
@@ -139,6 +487,13 @@ impl McpError {
         Self {
             code: -32601,
             message: format!("method not found: {method}"),
+        }
+    }
+
+    fn cancelled() -> Self {
+        Self {
+            code: -32800,
+            message: "request cancelled".to_string(),
         }
     }
 }
@@ -181,24 +536,47 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
+#[cfg(test)]
 fn call_tool(params: &Value) -> Result<Value, McpError> {
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| McpError::invalid_params("tools/call requires a tool name"))?;
-    let arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    if !arguments.is_object() {
-        return Err(McpError::invalid_params(
-            "tools/call arguments must be a JSON object",
-        ));
+    let call = prepare_tool_call(params)?;
+    let dispatcher = |name: &str, args: &Value, cancelled: Arc<AtomicBool>| {
+        dispatch_tool_with_cancellation(name, args, cancelled)
+    };
+    run_prepared_tool(&call, &Arc::new(AtomicBool::new(false)), &dispatcher)
+}
+
+fn run_prepared_tool(
+    call: &PreparedToolCall,
+    cancelled: &Arc<AtomicBool>,
+    dispatcher: &ToolDispatcher,
+) -> Result<Value, McpError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(McpError::cancelled());
     }
-    Ok(match dispatch_tool(name, &arguments) {
-        Ok(value) => tool_success(value),
-        Err(error) => tool_failure(&error),
-    })
+    let value = match dispatcher(&call.name, &call.arguments, Arc::clone(cancelled)) {
+        Ok(value) => value,
+        Err(error) => {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(McpError::cancelled());
+            }
+            return Ok(tool_failure(&error));
+        }
+    };
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(McpError::cancelled());
+    }
+    bounded_tool_success(call, value)
+}
+
+fn is_exclusive_operation(call: &PreparedToolCall) -> bool {
+    match call.name.as_str() {
+        // Scans persist a session, imaging creates an image, and non-dry-run
+        // recovery writes files. Never let a second such operation slip past
+        // the worker queue or the per-tool consent/destination gates.
+        "relift_scan" | "relift_image" => true,
+        "relift_recover" => optional_bool(&call.arguments, "dry_run") == Some(false),
+        _ => false,
+    }
 }
 
 fn tool_success(value: Value) -> Value {
@@ -235,7 +613,411 @@ fn error_kind(error: &anyhow::Error) -> &'static str {
     }
 }
 
+/// Validate the JSON types advertised by `tools/list` before a tool can open a
+/// source or create output. This intentionally covers only the schema features
+/// used by the tool definitions: required properties, closed objects, scalar
+/// types, and typed array items. Semantic checks (ranges, enums, paths, and
+/// safety gates) remain in the individual tools.
+fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), McpError> {
+    let tools = tool_definitions();
+    let Some(tool) = tools.iter().find(|tool| tool["name"] == name) else {
+        // Preserve the existing tool-level error for unknown tool names.
+        return Ok(());
+    };
+    validate_against_input_schema(args, &tool["inputSchema"]).map_err(|message| {
+        McpError::invalid_params(format!("invalid arguments for {name}: {message}"))
+    })
+}
+
+fn validate_against_input_schema(args: &Value, schema: &Value) -> Result<(), String> {
+    let args = args
+        .as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "tool input schema has no properties object".to_string())?;
+
+    if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+        for key in args.keys() {
+            if !properties.contains_key(key) {
+                return Err(format!("unknown argument {key:?}"));
+            }
+        }
+    }
+
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !args.contains_key(key) {
+                return Err(format!("missing required argument {key:?}"));
+            }
+        }
+    }
+
+    for (key, value) in args {
+        let Some(property) = properties.get(key) else {
+            continue;
+        };
+        validate_argument_type(key, value, property)?;
+    }
+    Ok(())
+}
+
+fn validate_argument_type(key: &str, value: &Value, schema: &Value) -> Result<(), String> {
+    let expected = schema
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("argument {key:?} has no advertised type"))?;
+    if expected == "array" {
+        let items = value.as_array().ok_or_else(|| {
+            format!(
+                "argument {key:?} must be an array, got {}",
+                json_type_name(value)
+            )
+        })?;
+        if let Some(item_schema) = schema.get("items") {
+            let item_type = item_schema.get("type").and_then(Value::as_str);
+            for (index, item) in items.iter().enumerate() {
+                if let Some(item_type) = item_type {
+                    if !value_matches_type(item, item_type) {
+                        return Err(format!(
+                            "argument {key:?} item {index} must be {}, got {}",
+                            json_type_description(item_type),
+                            json_type_name(item)
+                        ));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if value_matches_type(value, expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "argument {key:?} must be {}, got {}",
+            json_type_description(expected),
+            json_type_name(value)
+        ))
+    }
+}
+
+fn value_matches_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        // Every MCP integer argument is read through Value::as_u64.
+        "integer" => value.as_u64().is_some(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "number" => value.is_number(),
+        "null" => value.is_null(),
+        _ => false,
+    }
+}
+
+fn json_type_description(expected: &str) -> &'static str {
+    match expected {
+        "string" => "a string",
+        "boolean" => "a boolean",
+        "integer" => "a non-negative integer",
+        "array" => "an array",
+        "object" => "an object",
+        "number" => "a number",
+        "null" => "null",
+        _ => "the advertised JSON type",
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn result_pagination_supported(name: &str) -> bool {
+    matches!(
+        name,
+        "relift_capabilities"
+            | "relift_devices"
+            | "relift_doctor"
+            | "relift_formats"
+            | "relift_list"
+            | "relift_session_info"
+            | "relift_partitions"
+            | "relift_strings"
+            | "relift_artifacts"
+            | "relift_exif"
+            | "relift_timeline"
+            | "relift_hash"
+            | "relift_identify"
+            | "relift_triage"
+            | "relift_fuzzy"
+            | "relift_sqlite"
+            | "relift_salvage"
+            | "relift_entropy"
+            | "relift_winartifacts"
+    )
+}
+
+fn prepare_tool_call(params: &Value) -> Result<PreparedToolCall, McpError> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| McpError::invalid_params("tools/call requires a tool name"))?;
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !arguments.is_object() {
+        return Err(McpError::invalid_params(
+            "tools/call arguments must be a JSON object",
+        ));
+    }
+    validate_tool_arguments(name, &arguments)?;
+
+    let mut dispatch_arguments = arguments.clone();
+    if let Some(object) = dispatch_arguments.as_object_mut() {
+        object.remove("cursor");
+        object.remove("page_size");
+    }
+    let fingerprint = tool_argument_fingerprint(name, &dispatch_arguments);
+    let page_size = match optional_u64(&arguments, "page_size") {
+        Some(value) if value == 0 || value > MCP_MAX_PAGE_RECORDS as u64 => {
+            return Err(McpError::invalid_params(format!(
+                "invalid arguments for {name}: \"page_size\" must be between 1 and {MCP_MAX_PAGE_RECORDS}"
+            )))
+        }
+        Some(value) => value as usize,
+        None => MCP_DEFAULT_PAGE_RECORDS,
+    };
+    let cursor_offset = match optional_str(&arguments, "cursor") {
+        Some(cursor) => parse_page_cursor(cursor, name, fingerprint)?,
+        None => 0,
+    };
+    Ok(PreparedToolCall {
+        name: name.to_string(),
+        arguments: dispatch_arguments,
+        fingerprint,
+        cursor_offset,
+        page_size,
+    })
+}
+
+fn tool_argument_fingerprint(name: &str, arguments: &Value) -> u64 {
+    let canonical = serde_json::to_string(arguments).unwrap_or_else(|_| "null".to_string());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    canonical.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn parse_page_cursor(cursor: &str, name: &str, fingerprint: u64) -> Result<usize, McpError> {
+    let invalid = || {
+        McpError::invalid_params(format!(
+            "invalid arguments for {name}: \"cursor\" is malformed or does not match this tool and its arguments"
+        ))
+    };
+    let mut parts = cursor.split('.');
+    let version = parts.next().ok_or_else(invalid)?;
+    let fingerprint_text = parts.next().ok_or_else(invalid)?;
+    let offset_text = parts.next().ok_or_else(invalid)?;
+    if parts.next().is_some()
+        || version != MCP_CURSOR_VERSION
+        || fingerprint_text.len() != 16
+        || offset_text.len() != 16
+    {
+        return Err(invalid());
+    }
+    let cursor_fingerprint = u64::from_str_radix(fingerprint_text, 16).map_err(|_| invalid())?;
+    let offset = u64::from_str_radix(offset_text, 16).map_err(|_| invalid())?;
+    if cursor_fingerprint != fingerprint {
+        return Err(invalid());
+    }
+    usize::try_from(offset).map_err(|_| invalid())
+}
+
+fn encode_page_cursor(fingerprint: u64, offset: usize) -> String {
+    format!("{MCP_CURSOR_VERSION}.{fingerprint:016x}.{offset:016x}")
+}
+
+fn result_array_paths(value: &Value) -> Vec<(Vec<String>, usize)> {
+    fn collect(value: &Value, prefix: &mut Vec<String>, arrays: &mut Vec<(Vec<String>, usize)>) {
+        let Some(object) = value.as_object() else {
+            return;
+        };
+        for (key, child) in object {
+            prefix.push(key.clone());
+            if let Some(array) = child.as_array() {
+                arrays.push((prefix.clone(), array.len()));
+            } else if child.is_object() {
+                collect(child, prefix, arrays);
+            }
+            prefix.pop();
+        }
+    }
+
+    let mut arrays = Vec::new();
+    collect(value, &mut Vec::new(), &mut arrays);
+    arrays
+}
+
+fn value_at_path<'a>(mut value: &'a Value, path: &[String]) -> Option<&'a Value> {
+    for key in path {
+        value = value.as_object()?.get(key)?;
+    }
+    Some(value)
+}
+
+fn value_at_path_mut<'a>(mut value: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    for key in path {
+        value = value.as_object_mut()?.get_mut(key)?;
+    }
+    Some(value)
+}
+
+/// Apply one record window across the collection arrays in a tool result. A
+/// global offset makes the page cap apply to the whole response rather than
+/// allowing every array (artifacts, histogram and wordlist, for example) to
+/// independently exceed it. Continuations rerun only read-only tools; write
+/// operations never advertise cursor arguments.
+fn page_tool_value(
+    call: &PreparedToolCall,
+    value: &Value,
+    limit: usize,
+) -> Result<(Value, usize, bool), McpError> {
+    if !result_pagination_supported(&call.name) {
+        return Ok((value.clone(), 0, false));
+    }
+
+    if value.is_array() {
+        let total = value.as_array().map_or(0, Vec::len);
+        if call.cursor_offset > total {
+            return Err(McpError::invalid_params(format!(
+                "invalid arguments for {}: \"cursor\" is beyond the current result set",
+                call.name
+            )));
+        }
+        let end = call.cursor_offset.saturating_add(limit).min(total);
+        let shown = end.saturating_sub(call.cursor_offset);
+        let next_offset = call.cursor_offset.saturating_add(shown);
+        let next_cursor =
+            (next_offset < total).then(|| encode_page_cursor(call.fingerprint, next_offset));
+        let paged = json!({
+            "items": value.as_array().unwrap()[call.cursor_offset..end].to_vec(),
+            "page": {
+                "offset": call.cursor_offset,
+                "limit": limit,
+                "shown": shown,
+                "total_records": total,
+                "next_cursor": next_cursor,
+            }
+        });
+        return Ok((paged, total, true));
+    }
+
+    if !value.is_object() {
+        return Ok((value.clone(), 0, false));
+    }
+    // Walk objects, but deliberately do not descend into arrays: columns or
+    // values inside one timeline/SQLite/artifact record are part of that record,
+    // not independent result collections. Nested histogram and wordlist arrays
+    // are therefore paged without splitting a record's own structure.
+    let arrays = result_array_paths(value);
+    if arrays.is_empty() {
+        return Ok((value.clone(), 0, false));
+    }
+    let total = arrays
+        .iter()
+        .fold(0usize, |total, (_, length)| total.saturating_add(*length));
+    if call.cursor_offset > total {
+        return Err(McpError::invalid_params(format!(
+            "invalid arguments for {}: \"cursor\" is beyond the current result set",
+            call.name
+        )));
+    }
+
+    let mut paged = value.clone();
+    let window_end = call.cursor_offset.saturating_add(limit);
+    let mut base = 0usize;
+    let mut shown = 0usize;
+    for (path, length) in arrays {
+        let end = base.saturating_add(length);
+        let start_in_window = call.cursor_offset.max(base);
+        let end_in_window = window_end.min(end);
+        let replacement = if start_in_window < end_in_window {
+            let local_start = start_in_window - base;
+            let local_end = end_in_window - base;
+            shown = shown.saturating_add(local_end - local_start);
+            let array = value_at_path(value, &path)
+                .and_then(Value::as_array)
+                .expect("result array path must remain valid");
+            array[local_start..local_end].to_vec()
+        } else {
+            Vec::new()
+        };
+        *value_at_path_mut(&mut paged, &path).expect("mutable result array path") =
+            Value::Array(replacement);
+        base = end;
+    }
+    let next_offset = call.cursor_offset.saturating_add(shown);
+    let next_cursor =
+        (next_offset < total).then(|| encode_page_cursor(call.fingerprint, next_offset));
+    paged["page"] = json!({
+        "offset": call.cursor_offset,
+        "limit": limit,
+        "shown": shown,
+        "total_records": total,
+        "next_cursor": next_cursor,
+    });
+    Ok((paged, total, true))
+}
+
+fn response_has_room(result: &Value) -> bool {
+    serde_json::to_vec(&success_response(Value::Null, result.clone()))
+        .map(|bytes| {
+            bytes.len().saturating_add(MCP_RESPONSE_ENVELOPE_RESERVE) <= MCP_MAX_RESPONSE_BYTES
+        })
+        .unwrap_or(false)
+}
+
+fn bounded_tool_success(call: &PreparedToolCall, value: Value) -> Result<Value, McpError> {
+    let mut limit = call.page_size.max(1);
+    loop {
+        let (paged, total, pageable) = page_tool_value(call, &value, limit)?;
+        let result = tool_success(paged);
+        if response_has_room(&result) {
+            return Ok(result);
+        }
+        if !pageable || limit == 1 || total == 0 {
+            return Err(McpError {
+                code: -32603,
+                message: format!(
+                    "{} result exceeds the {}-byte MCP response cap; narrow the query or use a smaller existing record limit",
+                    call.name, MCP_MAX_RESPONSE_BYTES
+                ),
+            });
+        }
+        limit = (limit / 2).max(1);
+    }
+}
+
+#[cfg(test)]
 fn dispatch_tool(name: &str, args: &Value) -> anyhow::Result<Value> {
+    dispatch_tool_with_cancellation(name, args, Arc::new(AtomicBool::new(false)))
+}
+
+fn dispatch_tool_with_cancellation(
+    name: &str,
+    args: &Value,
+    cancelled: Arc<AtomicBool>,
+) -> anyhow::Result<Value> {
     match name {
         "relift_capabilities" => Ok(capabilities()),
         "relift_devices" => tool_devices(args),
@@ -246,11 +1028,11 @@ fn dispatch_tool(name: &str, args: &Value) -> anyhow::Result<Value> {
             "note": "A registered format is not a guarantee. Candidates are emitted only when the \
                      format-specific structural validator accepts them."
         })),
-        "relift_scan" => tool_scan(args),
+        "relift_scan" => tool_scan(args, cancelled),
         "relift_list" => tool_list(args),
         "relift_session_info" => tool_session_info(args),
-        "relift_recover" => tool_recover(args),
-        "relift_image" => tool_image(args),
+        "relift_recover" => tool_recover(args, cancelled),
+        "relift_image" => tool_image(args, cancelled),
         "relift_partitions" => tool_partitions(args),
         "relift_strings" => tool_strings(args),
         "relift_artifacts" => tool_artifacts(args),
@@ -320,17 +1102,27 @@ fn capabilities() -> Value {
             "raw_device_gate": "enumeration is metadata-only; scan, recover, image and raw probes/doctor require allow_raw_device=true for an exact raw device",
             "raw_image_gate": "imaging a raw device additionally requires confirm=true"
         },
+        "mcp": {
+            "max_in_flight_tools": MCP_MAX_IN_FLIGHT,
+            "max_response_bytes": MCP_MAX_RESPONSE_BYTES,
+            "default_page_records": MCP_DEFAULT_PAGE_RECORDS,
+            "max_page_records": MCP_MAX_PAGE_RECORDS,
+            "cooperative_cancellation": ["relift_scan", "relift_recover", "relift_image"],
+            "other_tools": "Cancellation is observed before and after dispatch; the active core operation is not interruptible.",
+            "exclusive_operations": "scan, image, and writing recovery do not run concurrently with another exclusive operation"
+        },
         "limitations": [
             "SSD TRIM normally makes deleted content unrecoverable",
             "full-format or overwritten sectors cannot be recovered",
-            "BitLocker/LUKS/FileVault need credentials; Relift does not crack encryption",
+            "BitLocker/LUKS headers are detected only; credential-based unlock/decryption is unimplemented and Relift does not crack or bypass encryption",
             "fragmented files may be partial; confidence reflects the evidence",
-            "validation evidence currently comes from deterministic synthetic fixtures, not real media"
+            "validation evidence includes deterministic fixtures, a 12-case OS-created loopback run, and one user-authorized physical USB SSD run; these are not statistical recovery rates"
         ]
     })
 }
 
-fn tool_scan(args: &Value) -> anyhow::Result<Value> {
+fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> {
+    ensure_tool_not_cancelled(&cancelled)?;
     let source = required_str(args, "source")?;
     let session = required_str(args, "session")?;
     let src = open_mcp_source(source, args, "scan")?;
@@ -340,6 +1132,7 @@ fn tool_scan(args: &Value) -> anyhow::Result<Value> {
         bail!("mode must be \"quick\" or \"deep\"");
     }
     let mut request = ScanRequest::new(session);
+    request.cancelled = cancelled;
     request.include_live = optional_bool(args, "include_live").unwrap_or(false);
     request.carve =
         optional_bool(args, "carve").unwrap_or(false) || mode.eq_ignore_ascii_case("deep");
@@ -433,7 +1226,8 @@ fn tool_session_info(args: &Value) -> anyhow::Result<Value> {
     }))
 }
 
-fn tool_recover(args: &Value) -> anyhow::Result<Value> {
+fn tool_recover(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> {
+    ensure_tool_not_cancelled(&cancelled)?;
     let dry_run = optional_bool(args, "dry_run").unwrap_or(true);
     if !dry_run && !optional_bool(args, "confirm").unwrap_or(false) {
         bail!(
@@ -462,6 +1256,7 @@ fn tool_recover(args: &Value) -> anyhow::Result<Value> {
     }
 
     let mut options = RecoverOptions::new(destination);
+    options.cancelled = cancelled;
     options.dry_run = dry_run;
     options.verify = optional_bool(args, "verify").unwrap_or(true);
     options.min_confidence = optional_str(args, "min_confidence")
@@ -477,7 +1272,8 @@ fn tool_recover(args: &Value) -> anyhow::Result<Value> {
     Ok(serde_json::to_value(summary)?)
 }
 
-fn tool_image(args: &Value) -> anyhow::Result<Value> {
+fn tool_image(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> {
+    ensure_tool_not_cancelled(&cancelled)?;
     let source = required_str(args, "source")?;
     let destination = required_str(args, "dest")?;
     let src = open_mcp_source(source, args, "image")?;
@@ -493,6 +1289,7 @@ fn tool_image(args: &Value) -> anyhow::Result<Value> {
         retries: optional_u64(args, "retries").unwrap_or(3).min(100) as u32,
         retry_passes: optional_u64(args, "retry_passes").unwrap_or(2).min(100) as u32,
         mapfile: optional_str(args, "mapfile").map(PathBuf::from),
+        cancelled,
         ..ImageOptions::default()
     };
     let mut progress = |_done: u64, _total: u64| {};
@@ -941,7 +1738,10 @@ fn tool_triage(args: &Value) -> anyhow::Result<Value> {
 
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             let ext_lower = ext.to_ascii_lowercase();
-            if ext_lower != identified.format && !identified.format.is_empty() {
+            if ext_lower != identified.format
+                && !identified.format.is_empty()
+                && identified.format != "unknown"
+            {
                 let aliases = [("jpeg", "jpg"), ("mov", "mp4"), ("htm", "html")];
                 let is_alias = aliases.iter().any(|(a, b)| {
                     (ext_lower == *a && identified.format == *b)
@@ -1093,6 +1893,13 @@ fn parse_bytes(value: &str, field: &str) -> anyhow::Result<u64> {
             "invalid {field} byte size {value:?}; use decimal, 0x hex, or K/KiB/M/MiB/G/GiB suffixes"
         )
     })
+}
+
+fn ensure_tool_not_cancelled(cancelled: &AtomicBool) -> anyhow::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(relift_core::error::Error::Cancelled.into());
+    }
+    Ok(())
 }
 
 fn ensure_mcp_raw_path_confirmed(path: &Path, args: &Value, operation: &str) -> anyhow::Result<()> {
@@ -1470,6 +2277,7 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "paths": { "type": "array", "items": { "type": "string" } },
+                    "allow_raw_device": { "type": "boolean", "default": false }
                 },
                 "required": ["paths"],
                 "additionalProperties": false
@@ -1582,7 +2390,20 @@ fn tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn tool(name: &str, description: &str, input_schema: Value) -> Value {
+fn tool(name: &str, description: &str, mut input_schema: Value) -> Value {
+    if result_pagination_supported(name) {
+        input_schema["properties"]["cursor"] = json!({
+            "type": "string",
+            "description": "Opaque continuation returned as page.next_cursor. It is valid only for the same read-only tool and non-pagination arguments."
+        });
+        input_schema["properties"]["page_size"] = json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": MCP_MAX_PAGE_RECORDS,
+            "default": MCP_DEFAULT_PAGE_RECORDS,
+            "description": "Maximum total records across result collections; responses are further reduced to the hard byte cap."
+        });
+    }
     json!({
         "name": name,
         "description": description,
@@ -1596,6 +2417,193 @@ mod tests {
 
     fn request(id: u64, method: &str, params: Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    struct ChannelInput {
+        lines: mpsc::Receiver<Option<String>>,
+        current: Vec<u8>,
+        position: usize,
+        done: bool,
+    }
+
+    impl ChannelInput {
+        fn new(lines: mpsc::Receiver<Option<String>>) -> Self {
+            Self {
+                lines,
+                current: Vec::new(),
+                position: 0,
+                done: false,
+            }
+        }
+
+        fn refill(&mut self) -> std::io::Result<()> {
+            if self.position < self.current.len() {
+                return Ok(());
+            }
+            self.current.clear();
+            self.position = 0;
+            if self.done {
+                return Ok(());
+            }
+            match self.lines.recv() {
+                Ok(Some(line)) => {
+                    self.current.extend_from_slice(line.as_bytes());
+                    self.current.push(b'\n');
+                }
+                Ok(None) | Err(_) => self.done = true,
+            }
+            Ok(())
+        }
+    }
+
+    impl std::io::Read for ChannelInput {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.refill()?;
+            let available = &self.current[self.position..];
+            let count = available.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&available[..count]);
+            self.position += count;
+            Ok(count)
+        }
+    }
+
+    impl BufRead for ChannelInput {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            self.refill()?;
+            Ok(&self.current[self.position..])
+        }
+
+        fn consume(&mut self, amount: usize) {
+            self.position = (self.position + amount).min(self.current.len());
+        }
+    }
+
+    struct ChannelOutput {
+        current: Vec<u8>,
+        lines: mpsc::Sender<String>,
+    }
+
+    impl Write for ChannelOutput {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            for byte in buffer {
+                if *byte == b'\n' {
+                    let line =
+                        String::from_utf8(std::mem::take(&mut self.current)).map_err(|error| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                        })?;
+                    self.lines.send(line).map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "test output closed")
+                    })?;
+                } else {
+                    self.current.push(*byte);
+                }
+            }
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn spawn_test_server<D>(
+        dispatcher: D,
+    ) -> (
+        mpsc::Sender<Option<String>>,
+        mpsc::Receiver<String>,
+        std::thread::JoinHandle<anyhow::Result<()>>,
+    )
+    where
+        D: Fn(&str, &Value, Arc<AtomicBool>) -> anyhow::Result<Value> + Send + Sync + 'static,
+    {
+        let (input_tx, input_rx) = mpsc::channel();
+        let (output_tx, output_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let input = ChannelInput::new(input_rx);
+            let mut output = ChannelOutput {
+                current: Vec::new(),
+                lines: output_tx,
+            };
+            run_server(input, &mut output, &dispatcher)
+        });
+        (input_tx, output_rx, handle)
+    }
+
+    fn send_test_message(input: &mpsc::Sender<Option<String>>, message: Value) {
+        input
+            .send(Some(message.to_string()))
+            .expect("send test MCP message");
+    }
+
+    fn receive_test_response(output: &mpsc::Receiver<String>) -> Value {
+        let line = output
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("timed out waiting for MCP response");
+        serde_json::from_str(&line).expect("test MCP response is JSON")
+    }
+
+    fn test_tool_request(id: u64, name: &str, arguments: Value) -> Value {
+        request(
+            id,
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+    }
+
+    fn tool_call_response(name: &str, arguments: Value) -> Value {
+        handle_line(
+            &request(
+                99,
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
+            .to_string(),
+        )
+        .expect("tool call must respond")
+    }
+
+    fn assert_invalid_params(response: &Value, tool: &str, argument: &str) {
+        assert_eq!(
+            response["error"]["code"], -32602,
+            "{tool} argument {argument:?} was not rejected as invalid params: {response}"
+        );
+        assert!(response.get("result").is_none(), "{response}");
+        let message = response["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(tool) && message.contains(&format!("{argument:?}")),
+            "unclear error for {tool} argument {argument:?}: {message}"
+        );
+    }
+
+    fn valid_schema_value(schema: &Value) -> Value {
+        if let Some(value) = schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .and_then(|values| values.first())
+        {
+            return value.clone();
+        }
+        match schema["type"].as_str().unwrap() {
+            "string" => json!("placeholder"),
+            "boolean" => json!(false),
+            "integer" => json!(schema.get("minimum").and_then(Value::as_u64).unwrap_or(0)),
+            "array" => json!([valid_schema_value(&schema["items"])]),
+            other => panic!("unsupported test schema type {other}"),
+        }
+    }
+
+    fn valid_schema_arguments(schema: &Value, include_optional: bool) -> Value {
+        let mut arguments = serde_json::Map::new();
+        let properties = schema["properties"].as_object().unwrap();
+        for (key, property) in properties {
+            let required = schema["required"]
+                .as_array()
+                .is_some_and(|required| required.iter().any(|value| value == key));
+            if include_optional || required {
+                arguments.insert(key.clone(), valid_schema_value(property));
+            }
+        }
+        Value::Object(arguments)
     }
 
     #[test]
@@ -1680,6 +2688,124 @@ mod tests {
             assert!(tool["name"].is_string());
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
+    }
+
+    #[test]
+    fn every_tool_rejects_unknown_arguments_before_dispatch() {
+        for tool in tool_definitions() {
+            let name = tool["name"].as_str().unwrap();
+            let response = tool_call_response(name, json!({ "not_a_real_argument": true }));
+            assert_invalid_params(&response, name, "not_a_real_argument");
+            assert!(response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown argument"));
+        }
+    }
+
+    #[test]
+    fn every_tool_rejects_wrong_scalar_and_array_types_before_dispatch() {
+        let mut checked_scalars = 0usize;
+        let mut checked_arrays = 0usize;
+        for tool in tool_definitions() {
+            let name = tool["name"].as_str().unwrap();
+            let schema = &tool["inputSchema"];
+            let required = valid_schema_arguments(schema, false);
+            for (key, property) in schema["properties"].as_object().unwrap() {
+                let wrong = match property["type"].as_str().unwrap() {
+                    "string" => json!(true),
+                    "boolean" => json!("true"),
+                    "integer" => json!("1"),
+                    "array" => json!("not an array"),
+                    other => panic!("unsupported test schema type {other}"),
+                };
+                let mut arguments = required.as_object().unwrap().clone();
+                arguments.insert(key.clone(), wrong);
+                let response = tool_call_response(name, Value::Object(arguments));
+                assert_invalid_params(&response, name, key);
+                checked_scalars += 1;
+
+                if property["type"] == "array" {
+                    let wrong_item = match property["items"]["type"].as_str().unwrap() {
+                        "string" => json!(1),
+                        "integer" => json!("1"),
+                        other => panic!("unsupported test array item type {other}"),
+                    };
+                    let mut arguments = required.as_object().unwrap().clone();
+                    arguments.insert(
+                        key.clone(),
+                        json!([valid_schema_value(&property["items"]), wrong_item]),
+                    );
+                    let response = tool_call_response(name, Value::Object(arguments));
+                    assert_invalid_params(&response, name, key);
+                    assert!(response["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("item 1"));
+                    checked_arrays += 1;
+                }
+            }
+        }
+        assert!(checked_scalars >= 100, "schema coverage regressed");
+        assert!(checked_arrays >= 6, "array coverage regressed");
+    }
+
+    #[test]
+    fn schema_conformant_arguments_pass_runtime_validation() {
+        for tool in tool_definitions() {
+            let name = tool["name"].as_str().unwrap();
+            let arguments = valid_schema_arguments(&tool["inputSchema"], true);
+            validate_tool_arguments(name, &arguments).unwrap_or_else(|error| {
+                panic!(
+                    "valid {name} arguments rejected: {arguments} ({error})",
+                    error = error.message
+                )
+            });
+        }
+    }
+
+    #[test]
+    fn missing_required_arguments_are_invalid_params() {
+        for tool in tool_definitions() {
+            let name = tool["name"].as_str().unwrap();
+            let schema = &tool["inputSchema"];
+            let Some(required) = schema.get("required").and_then(Value::as_array) else {
+                continue;
+            };
+            for key in required.iter().filter_map(Value::as_str) {
+                let mut arguments = valid_schema_arguments(schema, true);
+                assert!(arguments.as_object_mut().unwrap().remove(key).is_some());
+                let response = tool_call_response(name, arguments);
+                assert_invalid_params(&response, name, key);
+                assert!(response["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing required argument"));
+            }
+        }
+    }
+
+    #[test]
+    fn capabilities_describe_current_decryption_and_validation_limits() {
+        let response = tool_call_response("relift_capabilities", json!({}));
+        assert_eq!(response["result"]["isError"], false);
+        let limitations = response["result"]["structuredContent"]["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            limitations.contains("decryption is unimplemented"),
+            "{limitations}"
+        );
+        assert!(limitations.contains("OS-created"), "{limitations}");
+        assert!(
+            limitations.contains("one user-authorized physical"),
+            "{limitations}"
+        );
+        assert!(!limitations.contains("not real media"), "{limitations}");
     }
 
     #[test]
@@ -1853,6 +2979,321 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("no physical device was opened"));
+    }
+
+    #[test]
+    fn cancellation_notification_stops_worker_without_a_notification_response() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let dispatcher = move |_name: &str, _args: &Value, cancelled: Arc<AtomicBool>| {
+            started_tx.send(()).expect("report worker start");
+            while !cancelled.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            Ok(json!({ "rows": [] }))
+        };
+        let (input, output, server) = spawn_test_server(dispatcher);
+        send_test_message(
+            &input,
+            test_tool_request(
+                41,
+                "relift_scan",
+                json!({ "source": "unused", "session": "unused" }),
+            ),
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker did not start");
+        send_test_message(
+            &input,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": 41, "reason": "deterministic test" }
+            }),
+        );
+        send_test_message(&input, request(42, "ping", json!({})));
+        let mut responses = [
+            receive_test_response(&output),
+            receive_test_response(&output),
+        ];
+        responses.sort_by_key(|response| response["id"].as_u64().unwrap());
+        assert_eq!(responses[0]["id"], 41);
+        assert_eq!(responses[0]["error"]["code"], -32800);
+        assert_eq!(responses[1]["id"], 42);
+        assert!(responses[1]["result"].is_object());
+        drop(input);
+        server.join().expect("server thread").unwrap();
+    }
+
+    #[test]
+    fn stdin_eof_cancels_and_joins_active_workers() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let dispatcher = move |_name: &str, _args: &Value, cancelled: Arc<AtomicBool>| {
+            started_tx.send(()).expect("report worker start");
+            while !cancelled.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            Ok(json!({ "rows": [] }))
+        };
+        let (input, output, server) = spawn_test_server(dispatcher);
+        send_test_message(
+            &input,
+            test_tool_request(
+                7,
+                "relift_scan",
+                json!({ "source": "unused", "session": "unused" }),
+            ),
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker did not start");
+        drop(input);
+        let response = receive_test_response(&output);
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["error"]["code"], -32800);
+        server.join().expect("server thread").unwrap();
+    }
+
+    #[test]
+    fn workers_can_complete_out_of_order() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let dispatcher = move |name: &str, _args: &Value, _cancelled: Arc<AtomicBool>| {
+            if name == "relift_capabilities" {
+                started_tx.send(()).expect("report slow worker start");
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv()
+                    .expect("release slow worker");
+                Ok(json!({ "slow": true }))
+            } else {
+                Ok(json!({ "fast": true }))
+            }
+        };
+        let (input, output, server) = spawn_test_server(dispatcher);
+        send_test_message(
+            &input,
+            test_tool_request(1, "relift_capabilities", json!({})),
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("slow worker did not start");
+        send_test_message(&input, test_tool_request(2, "relift_formats", json!({})));
+        let first = receive_test_response(&output);
+        assert_eq!(first["id"], 2, "fast response was head-of-line blocked");
+        release_tx.send(()).expect("release slow response");
+        let second = receive_test_response(&output);
+        assert_eq!(second["id"], 1);
+        assert_eq!(second["result"]["structuredContent"]["slow"], true);
+        drop(input);
+        server.join().expect("server thread").unwrap();
+    }
+
+    #[test]
+    fn in_flight_tools_are_capped_with_backpressure() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let worker_release = Arc::clone(&release);
+        let dispatcher = move |_name: &str, _args: &Value, _cancelled: Arc<AtomicBool>| {
+            started_tx.send(()).expect("report worker start");
+            while !worker_release.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            Ok(json!({ "done": true }))
+        };
+        let (input, output, server) = spawn_test_server(dispatcher);
+        for id in 0..MCP_MAX_IN_FLIGHT {
+            send_test_message(
+                &input,
+                test_tool_request(id as u64, "relift_capabilities", json!({})),
+            );
+        }
+        for _ in 0..MCP_MAX_IN_FLIGHT {
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker did not start");
+        }
+        send_test_message(&input, test_tool_request(99, "relift_formats", json!({})));
+        let busy = receive_test_response(&output);
+        assert_eq!(busy["id"], 99);
+        assert_eq!(busy["error"]["code"], -32000);
+        release.store(true, Ordering::Relaxed);
+        for _ in 0..MCP_MAX_IN_FLIGHT {
+            receive_test_response(&output);
+        }
+        drop(input);
+        server.join().expect("server thread").unwrap();
+    }
+
+    #[test]
+    fn second_exclusive_write_is_rejected_before_dispatch() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let worker_release = Arc::clone(&release);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_calls = Arc::clone(&calls);
+        let dispatcher = move |_name: &str, _args: &Value, _cancelled: Arc<AtomicBool>| {
+            worker_calls.fetch_add(1, Ordering::Relaxed);
+            started_tx.send(()).expect("report worker start");
+            while !worker_release.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            Ok(json!({ "done": true }))
+        };
+        let (input, output, server) = spawn_test_server(dispatcher);
+        send_test_message(
+            &input,
+            test_tool_request(
+                1,
+                "relift_scan",
+                json!({ "source": "unused", "session": "unused" }),
+            ),
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker did not start");
+        send_test_message(
+            &input,
+            test_tool_request(
+                2,
+                "relift_image",
+                json!({ "source": "unused", "dest": "unused-output" }),
+            ),
+        );
+        let busy = receive_test_response(&output);
+        assert_eq!(busy["error"]["code"], -32000);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        release.store(true, Ordering::Relaxed);
+        assert_eq!(receive_test_response(&output)["id"], 1);
+        drop(input);
+        server.join().expect("server thread").unwrap();
+    }
+
+    #[test]
+    fn result_pages_have_record_and_serialized_byte_caps() {
+        let call = prepare_tool_call(&json!({
+            "name": "relift_timeline",
+            "arguments": { "session": "in-memory", "page_size": 1000 }
+        }))
+        .unwrap();
+        let rows = (0..300)
+            .map(|id| json!({ "id": id, "path": "x".repeat(2048) }))
+            .collect::<Vec<_>>();
+        let value = json!({ "session": "in-memory", "rows": rows });
+        let result = bounded_tool_success(&call, value).unwrap();
+        let response = success_response(json!(1), result.clone());
+        assert!(serde_json::to_vec(&response).unwrap().len() <= MCP_MAX_RESPONSE_BYTES);
+        let page = &result["structuredContent"]["page"];
+        assert!(page["shown"].as_u64().unwrap() < 300);
+        assert!(page["shown"].as_u64().unwrap() <= MCP_MAX_PAGE_RECORDS as u64);
+        assert_eq!(page["total_records"], 300);
+        let cursor = page["next_cursor"].as_str().expect("continuation cursor");
+
+        let next = prepare_tool_call(&json!({
+            "name": "relift_timeline",
+            "arguments": { "session": "in-memory", "page_size": 1000, "cursor": cursor }
+        }))
+        .unwrap();
+        assert_eq!(
+            next.cursor_offset,
+            page["offset"].as_u64().unwrap() as usize + page["shown"].as_u64().unwrap() as usize
+        );
+        let rows = (0..300)
+            .map(|id| json!({ "id": id, "path": "x".repeat(2048) }))
+            .collect::<Vec<_>>();
+        let next_result =
+            bounded_tool_success(&next, json!({ "session": "in-memory", "rows": rows })).unwrap();
+        assert_eq!(
+            next_result["structuredContent"]["page"]["offset"],
+            next.cursor_offset
+        );
+    }
+
+    #[test]
+    fn artifact_histogram_and_wordlist_collections_share_the_page_budget() {
+        let baseline = prepare_tool_call(&json!({
+            "name": "relift_artifacts",
+            "arguments": { "source": "in-memory", "page_size": 2 }
+        }))
+        .unwrap();
+        // Two artifacts + three histogram values + eighteen kind totals place
+        // the five wordlist entries at global record offset 23.
+        let cursor = encode_page_cursor(baseline.fingerprint, 23);
+        let call = prepare_tool_call(&json!({
+            "name": "relift_artifacts",
+            "arguments": { "source": "in-memory", "page_size": 2, "cursor": cursor }
+        }))
+        .unwrap();
+        let value = json!({
+            "artifacts": [{ "value": "a" }, { "value": "b" }],
+            "histogram": {
+                "top": [{ "value": "a" }, { "value": "b" }, { "value": "c" }],
+                "totals": (0..18).map(|kind| json!({ "kind": kind })).collect::<Vec<_>>()
+            },
+            "wordlist": {
+                "words": (0..5).map(|word| json!({ "word": word })).collect::<Vec<_>>()
+            }
+        });
+        let result = bounded_tool_success(&call, value).unwrap();
+        let structured = &result["structuredContent"];
+        assert_eq!(structured["page"]["shown"], 2);
+        assert_eq!(structured["page"]["total_records"], 28);
+        assert!(structured["artifacts"].as_array().unwrap().is_empty());
+        assert!(structured["histogram"]["top"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(structured["wordlist"]["words"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn invalid_or_replayed_write_cursors_fail_before_dispatch() {
+        let baseline = prepare_tool_call(&json!({
+            "name": "relift_triage",
+            "arguments": { "dir": "one" }
+        }))
+        .unwrap();
+        let cursor = encode_page_cursor(baseline.fingerprint, 1);
+        for params in [
+            json!({
+                "name": "relift_triage",
+                "arguments": { "dir": "two", "cursor": cursor }
+            }),
+            json!({
+                "name": "relift_triage",
+                "arguments": { "dir": "one", "cursor": "not-a-cursor" }
+            }),
+        ] {
+            let error = prepare_tool_call(&params).unwrap_err();
+            assert_eq!(error.code, -32602);
+            assert!(error.message.contains("cursor"));
+        }
+        let wrong_type = tool_call_response("relift_triage", json!({ "dir": "one", "cursor": 7 }));
+        assert_eq!(wrong_type["error"]["code"], -32602);
+
+        for name in ["relift_scan", "relift_recover", "relift_image"] {
+            let tool = tool_definitions()
+                .into_iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap();
+            assert!(tool["inputSchema"]["properties"].get("cursor").is_none());
+            assert!(tool["inputSchema"]["properties"].get("page_size").is_none());
+        }
+    }
+
+    #[test]
+    fn transport_byte_cap_also_bounds_unpageable_responses() {
+        let response = success_response(
+            json!(1),
+            json!({ "text": "x".repeat(MCP_MAX_RESPONSE_BYTES * 2) }),
+        );
+        let mut bytes = Vec::new();
+        write_response(&mut bytes, response).unwrap();
+        assert!(bytes.len() <= MCP_MAX_RESPONSE_BYTES + 1);
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["error"]["code"], -32603);
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Virtual disk image format support.
 //!
-//! Supports reading VHD/VHDX (Hyper-V), VMDK (VMware), QCOW/QCOW2 (QEMU),
-//! VDI (VirtualBox), DMG/UDIF (macOS), AFF4 (Advanced Forensic Format),
-//! EWF/E01/S01 (EnCase), and Parallels HDD/HDS formats.
+//! The normal opener exposes experimental, fixture-tested raw, EWF/E01/S01,
+//! VHD/VHDX, QCOW2, and VDI readers. VMDK, DMG/UDIF, AFF4, and Parallels are
+//! quarantined. Required backing files must open successfully; unsupported
+//! differencing layouts fail closed instead of substituting parent data with zeros.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -224,6 +226,14 @@ impl VirtualDiskReader for RawDiskReader {
 }
 
 pub fn open_virtual_disk(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
+    let mut qcow_state = QcowOpenState::default();
+    open_virtual_disk_with_qcow_state(path, &mut qcow_state)
+}
+
+fn open_virtual_disk_with_qcow_state(
+    path: &Path,
+    qcow_state: &mut QcowOpenState,
+) -> Result<Box<dyn VirtualDiskReader>> {
     let format = VirtualDiskFormat::from_path(path).ok_or_else(|| {
         Error::invalid(format!("Unknown virtual disk format: {}", path.display()))
     })?;
@@ -241,9 +251,8 @@ pub fn open_virtual_disk(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
         | VirtualDiskFormat::Parallels => Err(Error::Unsupported(format!(
             "{format:?} reading is quarantined pending real-format conformance validation; convert a copy to raw with a validated external tool"
         ))),
-        VirtualDiskFormat::Qcow | VirtualDiskFormat::Qcow2 => {
-            QcowReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
-        }
+        VirtualDiskFormat::Qcow | VirtualDiskFormat::Qcow2 => QcowReader::open_with_state(path, qcow_state)
+            .map(|r| Box::new(r) as Box<dyn VirtualDiskReader>),
         VirtualDiskFormat::Vdi => {
             VdiReader::open(path).map(|r| Box::new(r) as Box<dyn VirtualDiskReader>)
         }
@@ -256,15 +265,46 @@ pub fn open_virtual_disk(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
     }
 }
 
-/// Open a virtual disk and all its snapshot chain
+/// Open a virtual disk and each declared ancestor, ordered child first.
+///
+/// QCOW2 readers already resolve their own backing chain. This enumeration API
+/// reopens each level for inspection, preserves the same cycle/depth limits, and
+/// never treats a one-element vector as proof that a declared parent was read.
 pub fn open_virtual_disk_chain(path: &Path) -> Result<Vec<Box<dyn VirtualDiskReader>>> {
-    let first = open_virtual_disk(path)?;
-    let chain = vec![first];
-
-    // For formats that support snapshot chains, follow parent links
-    // This is a simplified version - real implementation would parse parent UUIDs
-    // and locate parent files in the same directory
-
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current = path.to_path_buf();
+    loop {
+        let canonical = std::fs::canonicalize(&current).map_err(|error| Error::Io {
+            offset: 0,
+            source: error,
+        })?;
+        if !seen.insert(canonical) {
+            return Err(Error::Corrupt(format!(
+                "virtual-disk backing cycle detected at {}",
+                current.display()
+            )));
+        }
+        if chain.len() > QCOW_MAX_BACKING_DEPTH {
+            return Err(Error::Corrupt(format!(
+                "virtual-disk chain has more than {QCOW_MAX_BACKING_DEPTH} backing images"
+            )));
+        }
+        let reader = open_virtual_disk(&current)?;
+        let parent = reader.info().parent.clone();
+        chain.push(reader);
+        let Some(parent) = parent else {
+            break;
+        };
+        current = if parent.is_absolute() {
+            parent
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(parent)
+        };
+    }
     Ok(chain)
 }
 
@@ -844,11 +884,10 @@ impl VhdxReader {
             ));
         }
         if metadata.has_parent {
-            warnings.push(
-                "VHDX is a differencing disk. Blocks that live only in the parent are read as \
-                 zeros; flatten the chain with qemu-img for complete recovery."
-                    .to_string(),
-            );
+            return Err(Error::NotImplemented(
+                "VHDX differencing disks require parent-chain reads; flatten the chain with qemu-img instead of treating missing parent blocks as zeros"
+                    .into(),
+            ));
         }
 
         let info = VirtualDiskInfo {
@@ -1721,6 +1760,35 @@ const QCOW_L1_OFFSET_MASK: u64 = 0x00FF_FFFF_FFFF_FE00;
 const QCOW_L2_OFFSET_MASK: u64 = 0x00FF_FFFF_FFFF_FE00;
 const QCOW_OFLAG_COMPRESSED: u64 = 1 << 62;
 const QCOW_OFLAG_ZERO: u64 = 1;
+const QCOW_MAX_BACKING_DEPTH: usize = 8;
+
+#[derive(Default)]
+struct QcowOpenState {
+    active: Vec<PathBuf>,
+}
+
+impl QcowOpenState {
+    fn enter(&mut self, path: &Path) -> Result<()> {
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if self.active.contains(&canonical) {
+            return Err(Error::Corrupt(format!(
+                "QCOW2 backing-file cycle detected at {}",
+                path.display()
+            )));
+        }
+        if self.active.len() > QCOW_MAX_BACKING_DEPTH {
+            return Err(Error::Corrupt(format!(
+                "QCOW2 backing-file chain has more than {QCOW_MAX_BACKING_DEPTH} backing images"
+            )));
+        }
+        self.active.push(canonical);
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.active.pop();
+    }
+}
 
 struct QcowReader {
     file: FileSource,
@@ -1736,16 +1804,20 @@ struct QcowReader {
 }
 
 impl QcowReader {
+    #[cfg(test)]
     fn open(path: &Path) -> Result<Self> {
-        Self::open_depth(path, 0)
+        let mut state = QcowOpenState::default();
+        Self::open_with_state(path, &mut state)
     }
 
-    fn open_depth(path: &Path, depth: usize) -> Result<Self> {
-        if depth > 8 {
-            return Err(Error::Corrupt(
-                "QCOW2 backing-file chain is deeper than 8 images".into(),
-            ));
-        }
+    fn open_with_state(path: &Path, state: &mut QcowOpenState) -> Result<Self> {
+        state.enter(path)?;
+        let result = Self::open_inner(path, state);
+        state.leave();
+        result
+    }
+
+    fn open_inner(path: &Path, state: &mut QcowOpenState) -> Result<Self> {
         let file = FileSource::open(path)?;
         let file_len = file.len();
         if file_len < 72 {
@@ -1858,44 +1930,41 @@ impl QcowReader {
 
         let mut backing = None;
         let mut backing_path = None;
-        if backing_offset != 0 && backing_size > 0 && backing_size <= 1023 {
+        if backing_offset != 0 || backing_size != 0 {
+            if backing_offset == 0 || backing_size == 0 || backing_size > 1023 {
+                return Err(Error::Corrupt(format!(
+                    "QCOW2 backing file header is invalid (offset {backing_offset:#x}, size {backing_size})"
+                )));
+            }
             if backing_offset
                 .checked_add(backing_size as u64)
-                .is_some_and(|end| end <= file_len)
+                .is_none_or(|end| end > file_len)
             {
-                let name_bytes = file.read_vec(backing_offset, backing_size as u64)?;
-                let name = String::from_utf8_lossy(&name_bytes)
-                    .trim_end_matches('\0')
-                    .to_string();
-                if !name.is_empty() {
-                    let resolved = path.parent().unwrap_or_else(|| Path::new(".")).join(&name);
-                    backing_path = Some(resolved.clone());
-                    match VirtualDiskFormat::from_path(&resolved) {
-                        Some(_) => match open_virtual_disk(&resolved) {
-                            Ok(reader) => backing = Some(reader),
-                            Err(error) => warnings.push(format!(
-                                "QCOW2 backing file {} could not be opened ({error}); \
-                                 unallocated clusters will read as zeros",
-                                resolved.display()
-                            )),
-                        },
-                        None => match RawDiskReader::open(&resolved) {
-                            Ok(reader) => backing = Some(Box::new(reader)),
-                            Err(error) => warnings.push(format!(
-                                "QCOW2 backing file {} could not be opened ({error}); \
-                                 unallocated clusters will read as zeros",
-                                resolved.display()
-                            )),
-                        },
-                    }
-                }
-            } else {
-                warnings.push(
-                    "QCOW2 backing file name lies outside the image; unallocated clusters will \
-                     read as zeros"
-                        .to_string(),
-                );
+                return Err(Error::Corrupt(
+                    "QCOW2 backing file name lies outside the image".into(),
+                ));
             }
+            let name_bytes = file.read_vec(backing_offset, backing_size as u64)?;
+            let name = String::from_utf8_lossy(&name_bytes)
+                .trim_end_matches('\0')
+                .to_string();
+            if name.is_empty() {
+                return Err(Error::Corrupt("QCOW2 backing file name is empty".into()));
+            }
+            let resolved = path.parent().unwrap_or_else(|| Path::new(".")).join(&name);
+            backing_path = Some(resolved.clone());
+            let reader = match VirtualDiskFormat::from_path(&resolved) {
+                Some(_) => open_virtual_disk_with_qcow_state(&resolved, state),
+                None => RawDiskReader::open(&resolved)
+                    .map(|reader| Box::new(reader) as Box<dyn VirtualDiskReader>),
+            }
+            .map_err(|error| {
+                Error::Corrupt(format!(
+                    "QCOW2 backing file {} could not be opened: {error}",
+                    resolved.display()
+                ))
+            })?;
+            backing = Some(reader);
         }
 
         let info = VirtualDiskInfo {
@@ -2080,11 +2149,17 @@ impl ReadOnlySource for QcowReader {
     fn identity(&self) -> SourceIdentity {
         let mut identity =
             inherited_virtual_identity(&self.file, self.info.virtual_size, &self.fingerprint);
-        // The backing image is a separate file that may live on another
-        // volume; it contributes its storage ID so output placement refuses
-        // to overlap it.
+        // Every backing image is a separate file that may live on another
+        // volume. Include the complete inherited chain so output placement
+        // refuses to overlap any ancestor, not just the immediate parent.
         if let Some(backing) = &self.backing {
-            if let Some(id) = backing.identity().storage_id {
+            let backing_identity = backing.identity();
+            if let Some(id) = backing_identity.storage_id {
+                if !identity.backing_storage_ids.contains(&id) {
+                    identity.backing_storage_ids.push(id);
+                }
+            }
+            for id in backing_identity.backing_storage_ids {
                 if !identity.backing_storage_ids.contains(&id) {
                     identity.backing_storage_ids.push(id);
                 }
@@ -2212,13 +2287,12 @@ impl VdiReader {
             .map(|c| u32_le(c, 0))
             .collect();
 
-        let mut warnings = Vec::new();
+        let warnings = Vec::new();
         if image_type == 3 || image_type == 4 {
-            warnings.push(
-                "VDI is an undo/differencing image. Blocks stored only in the parent are read as \
-                 zeros; attach the parent in VirtualBox or convert the chain with VBoxManage."
-                    .to_string(),
-            );
+            return Err(Error::NotImplemented(
+                "VDI undo/differencing images require parent-chain reads; attach the parent in VirtualBox or convert the chain with VBoxManage instead of treating missing parent blocks as zeros"
+                    .into(),
+            ));
         }
         if image_type != 1 && image_type != 2 && image_type != 3 && image_type != 4 {
             return Err(Error::Corrupt(format!(
@@ -2226,10 +2300,10 @@ impl VdiReader {
             )));
         }
         if block_extra != 0 {
-            warnings.push(format!(
-                "VDI header declares {block_extra} bytes of per-block metadata; Relift uses the \
-                 standard block layout and ignores it"
-            ));
+            return Err(Error::NotImplemented(format!(
+                "VDI block_extra={block_extra} is not supported; per-block metadata changes the \
+                 data layout, so convert the image with VBoxManage before reading it"
+            )));
         }
 
         let info = VirtualDiskInfo {
@@ -2380,7 +2454,36 @@ fn open_aff(path: &Path) -> Result<Box<dyn VirtualDiskReader>> {
 mod tests {
     use super::*;
     use std::io::Write;
-    use tempfile::NamedTempFile;
+    use tempfile::{tempdir, NamedTempFile};
+
+    struct IdentityOnlyReader {
+        identity: SourceIdentity,
+        info: VirtualDiskInfo,
+    }
+
+    impl ReadOnlySource for IdentityOnlyReader {
+        fn len(&self) -> u64 {
+            0
+        }
+
+        fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize> {
+            Ok(0)
+        }
+
+        fn identity(&self) -> SourceIdentity {
+            self.identity.clone()
+        }
+    }
+
+    impl VirtualDiskReader for IdentityOnlyReader {
+        fn info(&self) -> &VirtualDiskInfo {
+            &self.info
+        }
+
+        fn format(&self) -> VirtualDiskFormat {
+            VirtualDiskFormat::Raw
+        }
+    }
 
     #[test]
     fn vhd_fixed_disk() {
@@ -2679,6 +2782,19 @@ mod tests {
         file.write_all(&disk).unwrap();
         file.flush().unwrap();
 
+        let mut differencing_disk = disk.clone();
+        put_u32_le(
+            &mut differencing_disk,
+            METADATA_OFFSET + 65540,
+            2, // has-parent: inherited blocks must not become synthetic zeros
+        );
+        let mut differencing = NamedTempFile::new().unwrap();
+        differencing.write_all(&differencing_disk).unwrap();
+        differencing.flush().unwrap();
+        let error = VhdxReader::open(differencing.path()).err().unwrap();
+        assert!(matches!(&error, Error::NotImplemented(_)), "{error}");
+        assert!(error.to_string().contains("parent-chain"), "{error}");
+
         let reader = VhdxReader::open(file.path()).unwrap();
         assert_eq!(reader.info.virtual_size, VIRTUAL);
         assert_eq!(reader.block_size, BLOCK as u64);
@@ -2709,6 +2825,136 @@ mod tests {
     // ------------------------------------------------------------------
     // QCOW2
     // ------------------------------------------------------------------
+
+    fn minimal_qcow2_image(backing_name: Option<&str>) -> Vec<u8> {
+        const CLUSTER: usize = 512;
+
+        let mut disk = vec![0u8; 2 * CLUSTER];
+        put_u32_be(&mut disk, 0, QCOW2_MAGIC);
+        put_u32_be(&mut disk, 4, 3);
+        disk[20] = 9; // cluster_bits
+        put_u64_be(&mut disk, 24, CLUSTER as u64);
+        put_u32_be(&mut disk, 36, 1); // one zero L1 entry: inherit the whole cluster
+        put_u64_be(&mut disk, 40, CLUSTER as u64);
+        put_u32_be(&mut disk, 96, 4);
+        put_u32_be(&mut disk, 100, 104);
+        if let Some(name) = backing_name {
+            assert!(name.len() <= 1023);
+            put_u64_be(&mut disk, 8, 112);
+            put_u32_be(&mut disk, 16, name.len() as u32);
+            disk[112..112 + name.len()].copy_from_slice(name.as_bytes());
+        }
+        disk
+    }
+
+    fn write_minimal_qcow2(path: &Path, backing_name: Option<&str>) {
+        std::fs::write(path, minimal_qcow2_image(backing_name)).unwrap();
+    }
+
+    fn write_qcow2_chain(directory: &Path, images: usize) -> PathBuf {
+        for index in (0..images).rev() {
+            let backing = (index + 1 < images).then(|| format!("{}.qcow2", index + 1));
+            write_minimal_qcow2(
+                &directory.join(format!("{index}.qcow2")),
+                backing.as_deref(),
+            );
+        }
+        directory.join("0.qcow2")
+    }
+
+    #[test]
+    fn qcow2_identity_includes_every_backing_ancestor() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&minimal_qcow2_image(None)).unwrap();
+        file.flush().unwrap();
+        let mut reader = QcowReader::open(file.path()).unwrap();
+
+        let mut backing_identity = reader.file.identity();
+        backing_identity.storage_id = Some("parent-volume".into());
+        backing_identity.backing_storage_ids = vec![
+            "grandparent-volume".into(),
+            "great-grandparent-volume".into(),
+            "grandparent-volume".into(),
+        ];
+        reader.backing = Some(Box::new(IdentityOnlyReader {
+            identity: backing_identity,
+            info: VirtualDiskInfo::default(),
+        }));
+
+        let identity = reader.identity();
+        assert_eq!(
+            identity.backing_storage_ids,
+            [
+                "parent-volume",
+                "grandparent-volume",
+                "great-grandparent-volume"
+            ]
+        );
+    }
+
+    #[test]
+    fn qcow2_missing_ancestor_fails_open_instead_of_zero_filling() {
+        let directory = tempdir().unwrap();
+        write_minimal_qcow2(
+            &directory.path().join("parent.qcow2"),
+            Some("missing.qcow2"),
+        );
+        write_minimal_qcow2(&directory.path().join("root.qcow2"), Some("parent.qcow2"));
+
+        let error = QcowReader::open(&directory.path().join("root.qcow2"))
+            .err()
+            .unwrap();
+        let message = error.to_string();
+        assert!(message.contains("could not be opened"), "{message}");
+        assert!(message.contains("missing.qcow2"), "{message}");
+    }
+
+    #[test]
+    fn qcow2_backing_cycle_is_rejected_across_nested_opens() {
+        let directory = tempdir().unwrap();
+        write_minimal_qcow2(&directory.path().join("a.qcow2"), Some("b.qcow2"));
+        write_minimal_qcow2(&directory.path().join("b.qcow2"), Some("a.qcow2"));
+
+        let error = QcowReader::open(&directory.path().join("a.qcow2"))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("cycle detected"), "{error}");
+    }
+
+    #[test]
+    fn qcow2_backing_depth_limit_spans_the_whole_chain() {
+        let allowed = tempdir().unwrap();
+        let allowed_root = write_qcow2_chain(allowed.path(), QCOW_MAX_BACKING_DEPTH + 1);
+        assert!(QcowReader::open(&allowed_root).is_ok());
+
+        let too_deep = tempdir().unwrap();
+        let too_deep_root = write_qcow2_chain(too_deep.path(), QCOW_MAX_BACKING_DEPTH + 2);
+        let error = QcowReader::open(&too_deep_root).err().unwrap();
+        assert!(
+            error.to_string().contains("more than 8 backing images"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn chain_api_enumerates_every_qcow2_ancestor_child_first() {
+        let directory = tempdir().unwrap();
+        let root = write_qcow2_chain(directory.path(), 3);
+        let chain = open_virtual_disk_chain(&root).unwrap();
+        assert_eq!(chain.len(), 3);
+        assert!(chain
+            .iter()
+            .all(|reader| reader.format() == VirtualDiskFormat::Qcow2));
+        assert_eq!(
+            chain[0].info().parent.as_deref().and_then(Path::file_name),
+            Some(std::ffi::OsStr::new("1.qcow2"))
+        );
+        assert_eq!(
+            chain[1].info().parent.as_deref().and_then(Path::file_name),
+            Some(std::ffi::OsStr::new("2.qcow2"))
+        );
+        assert_eq!(chain[2].info().parent, None);
+    }
 
     #[test]
     fn qcow2_reads_allocated_compressed_and_backing_clusters() {
@@ -2813,6 +3059,53 @@ mod tests {
     // ------------------------------------------------------------------
     // VDI
     // ------------------------------------------------------------------
+
+    fn minimal_vdi_image(block_extra: u32) -> Vec<u8> {
+        const BLOCK: usize = 512;
+        const DATA_OFFSET: usize = 1024;
+
+        let mut disk = vec![0u8; DATA_OFFSET + BLOCK];
+        let banner = b"<<< QEMU VM Virtual Disk Image >>>\n";
+        disk[..banner.len()].copy_from_slice(banner);
+        put_u32_le(&mut disk, 64, 0xBEDA_107F);
+        put_u32_le(&mut disk, 68, 0x0001_0001);
+        put_u32_le(&mut disk, 72, 0x180);
+        put_u32_le(&mut disk, 76, 1); // dynamic
+        put_u32_le(&mut disk, 340, 512); // block map
+        put_u32_le(&mut disk, 344, DATA_OFFSET as u32);
+        put_u32_le(&mut disk, 360, 512);
+        put_u64_le(&mut disk, 368, BLOCK as u64);
+        put_u32_le(&mut disk, 376, BLOCK as u32);
+        put_u32_le(&mut disk, 380, block_extra);
+        put_u32_le(&mut disk, 384, 1);
+        put_u32_le(&mut disk, 388, 1);
+        put_u32_le(&mut disk, 512, 0);
+        disk[DATA_OFFSET..].fill(0x5A);
+        disk
+    }
+
+    #[test]
+    fn vdi_rejects_nonzero_block_extra() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&minimal_vdi_image(16)).unwrap();
+        file.flush().unwrap();
+
+        let error = VdiReader::open(file.path()).err().unwrap();
+        assert!(matches!(&error, Error::NotImplemented(_)), "{error}");
+        assert!(error.to_string().contains("block_extra=16"), "{error}");
+    }
+
+    #[test]
+    fn vdi_differencing_images_fail_instead_of_zero_filling_parent_data() {
+        let mut disk = minimal_vdi_image(0);
+        put_u32_le(&mut disk, 76, 4);
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&disk).unwrap();
+        file.flush().unwrap();
+        let error = VdiReader::open(file.path()).err().unwrap();
+        assert!(matches!(&error, Error::NotImplemented(_)), "{error}");
+        assert!(error.to_string().contains("parent-chain"), "{error}");
+    }
 
     #[test]
     fn vdi_dynamic_disk_uses_block_numbers_not_offsets() {

@@ -32,31 +32,41 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 
 | Tool | Arguments | Purpose |
 |------|-----------|---------|
-| `relift_capabilities` | none | Version, filesystems, carve-format count, safety policy, limitations |
-| `relift_devices` | optional `source`, `allow_raw_device` | Metadata-only enumeration by default; exact-path raw probe only with confirmation |
-| `relift_doctor` | optional `raw_device`, `allow_raw_device` | Local self-tests without physical access by default; opt-in exact-path raw read |
-| `relift_formats` | none | Every registered carve format |
-| `relift_scan` | `source`, `session`, `mode`, `carve`, `include_live`, `max_candidates`, `offset`, `length`, `resume`, `allow_raw_device` | Read-only scan into a session |
-| `relift_list` | `session`, `limit`, `offset`, `min_confidence`, `filter` | Filter and page candidates |
-| `relift_session_info` | `session` | Session header and candidate count |
+| `relift_capabilities` | `cursor`, `page_size` | Version, filesystems, carve-format count, safety policy, limitations |
+| `relift_devices` | optional `source`, `allow_raw_device`, `cursor`, `page_size` | Metadata-only enumeration by default; exact-path raw probe only with confirmation |
+| `relift_doctor` | optional `raw_device`, `allow_raw_device`, `cursor`, `page_size` | Local self-tests without physical access by default; opt-in exact-path raw read |
+| `relift_formats` | `cursor`, `page_size` | Every registered carve format |
+| `relift_scan` | `source`, `session`, `mode`, `carve`, `include_live`, `max_candidates`, `offset`, `length`, `resume`, `carve_formats`, `jobs`, `recursive_depth`, `allow_raw_device` | Read-only scan into a session |
+| `relift_list` | `session`, `limit`, `offset`, `min_confidence`, `filter`, `cursor`, `page_size` | Filter and page candidates |
+| `relift_session_info` | `session`, `cursor`, `page_size` | Session header and candidate count |
 | `relift_recover` | `session`, `dest`, `source`, `dry_run`, `confirm`, `verify`, `ids`, `min_confidence`, `filter`, `mapfile`, `allow_map_partial`, `allow_raw_device` | Plan or perform recovery, optionally enforcing ddrescue map coverage |
 | `relift_image` | `source`, `dest`, `verify`, `retries`, `retry_passes`, `mapfile`, `allow_raw_device`, `confirm` | Create a verified image |
-| `relift_partitions` | `source`, `allow_raw_device` | Read MBR/GPT/APM and probe filesystems |
-| `relift_strings` | `source`, `offset`, `length`, `min_length`, `max_length`, `ascii_only`, `utf16_only`, `offsets`, `limit` | Extract ASCII and UTF-16LE strings |
-| `relift_artifacts` | `source`, `offset`, `length`, `type`, `min_length`, `limit`, `histogram`, `top`, `wordlist`, `word_min`, `word_max`, `word_limit`, `word_lowercase`, `out_dir` | Extract indicators (emails, URLs, cards, keys, etc.) |
-| `relift_exif` | `source`, `offset`, `length` | Read EXIF metadata from JPEG/TIFF |
-| `relift_timeline` | `session`, `format`, `out`, `include_undated` | Build a forensic timeline from a session |
-| `relift_hash` | `paths`, `algorithm`, `recursive`, `nsrl` | Hash files and match against NSRL |
-| `relift_identify` | `paths`, `json` | Identify file type from contents |
-| `relift_triage` | `dir`, `json` | Summarize a directory of recovered files |
-| `relift_fuzzy` | `source`, `offset`, `length`, `algorithm`, `compare`, `against`, `min_score`, `limit` | Compute or compare ssdeep/sdhash fuzzy hashes |
-| `relift_sqlite` | `source`, `offset`, `length`, `live`, `schema`, `include_wal`, `include_journal`, `table`, `max_records`, `max_payload`, `limit` | Carve deleted SQLite rows |
-| `relift_salvage` | `source`, `offset`, `length`, `dest`, `zip`, `allow_bad_crc`, `max_entry_bytes`, `max_entries` | Salvage ZIP entries |
-| `relift_entropy` | `source`, `offset`, `length`, `block_size`, `max_blocks`, `html`, `summary`, `limit` | Map block-level Shannon entropy |
-| `relift_winartifacts` | `source`, `offset`, `length`, `min_year`, `max_year`, `max_records` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
+| `relift_partitions` | `source`, `allow_raw_device`, `cursor`, `page_size` | Read MBR/GPT/APM and probe filesystems |
+| `relift_strings` | `source`, `offset`, `length`, `min_length`, `max_length`, `ascii_only`, `utf16_only`, `limit`, `allow_raw_device`, `cursor`, `page_size` | Extract ASCII and UTF-16LE strings |
+| `relift_artifacts` | `source`, `offset`, `length`, `types`, `min_length`, `limit`, `histogram`, `top`, `wordlist`, `word_min`, `word_max`, `word_limit`, `word_lowercase`, `allow_raw_device`, `cursor`, `page_size` | Extract indicators (emails, URLs, cards, keys, etc.) |
+| `relift_exif` | `source`, `offset`, `length`, `allow_raw_device`, `cursor`, `page_size` | Read EXIF metadata from JPEG/TIFF |
+| `relift_timeline` | `session`, `include_undated`, `cursor`, `page_size` | Build a forensic timeline from a session |
+| `relift_hash` | `paths`, `algorithm`, `recursive`, `nsrl`, `cursor`, `page_size` | Hash files and match against NSRL |
+| `relift_identify` | `paths`, `allow_raw_device`, `cursor`, `page_size` | Identify file type from contents |
+| `relift_triage` | `dir`, `cursor`, `page_size` | Summarize a directory of recovered files |
+| `relift_fuzzy` | `source`, `offset`, `length`, `algorithm`, `compare`, `allow_raw_device`, `cursor`, `page_size` | Compute or compare ssdeep/sdhash fuzzy hashes |
+| `relift_sqlite` | `source`, `offset`, `length`, `include_live`, `include_schema`, `include_wal`, `include_journal`, `tables`, `max_records`, `allow_raw_device`, `cursor`, `page_size` | Carve deleted SQLite rows |
+| `relift_salvage` | `source`, `offset`, `length`, `require_crc`, `max_entry_bytes`, `max_entries`, `allow_raw_device`, `cursor`, `page_size` | List salvageable ZIP entries without writing them |
+| `relift_entropy` | `source`, `offset`, `length`, `block_size`, `max_blocks`, `include_blocks`, `allow_raw_device`, `cursor`, `page_size` | Map block-level Shannon entropy |
+| `relift_winartifacts` | `source`, `offset`, `length`, `min_year`, `max_year`, `max_records`, `allow_raw_device`, `cursor`, `page_size` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
 
 Two resources are also available: `relift://capabilities` and
-`relift://formats`.
+`relift://formats`. Every tool except `relift_scan`, `relift_recover`, and
+`relift_image` accepts optional `cursor` and `page_size` for result pagination.
+Pages default to 100 records, are capped at 1,000, and are reduced further when
+needed to keep the complete JSON-RPC response within 256 KiB. Continue with the
+opaque `page.next_cursor` returned by the previous page. A cursor is valid only
+for the same tool and unchanged non-pagination arguments; malformed, replayed,
+wrong-query, or write-operation cursors fail before dispatch.
+
+Requests are validated against these schemas before a tool runs: unknown
+arguments, missing required values, and incorrect scalar or array item types
+return JSON-RPC `-32602` without opening a source or creating output.
 
 ## Safety gates
 
@@ -86,6 +96,14 @@ agents:
    actual device size are checked before fingerprint reads. Review
    `source_coverage` and `map_incomplete` in the result.
 
+7. **Work is bounded and cancellable.** At most four tools run concurrently;
+   excess calls receive a backpressure error. Scan, image, and writing recovery
+   are mutually exclusive. `notifications/cancelled` cancels the matching request
+   ID without producing a notification response. EOF requests cancellation of
+   active workers and the coordinator joins them before shutdown. Only scan,
+   recover, and image support cooperative mid-operation cancellation; other
+   active operations finish before cancellation can be reported.
+
 ## Typical agent flow
 
 1. `relift_capabilities` and `relift_devices` to establish the environment.
@@ -100,9 +118,11 @@ agents:
 ## Limitations
 
 - Only `stdio` is implemented. `--transport tcp` exits with code 2.
-- The server does not cancel an in-flight scan on `notifications/cancelled`;
-  close stdin or terminate the process to stop work.
-- Tool results are JSON text plus `structuredContent`. Large candidate lists
-  are bounded by `limit` (maximum 1000).
+- Only scan, recover, and image support cooperative mid-operation cancellation.
+  Other active core operations finish before cancellation is reported; queued
+  calls can be cancelled before dispatch and EOF may wait for those operations.
+- Tool results include JSON text plus `structuredContent`. Result pages and the
+  hard 256 KiB response cap bound large collections, but applications should still
+  use narrow filters for very large evidence sets.
 - The same recovery limitations apply: SSD TRIM, overwritten sectors,
   encryption, physical damage, and fragmented files.

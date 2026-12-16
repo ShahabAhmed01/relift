@@ -604,6 +604,34 @@ impl RawDeviceSource {
         Self::open_with_identity_preflight(path, |_| Ok(()))
     }
 
+    /// Open a raw source for domain-restricted rescue. Geometry is established
+    /// first, the domain is validated against it, and identity sampling is then
+    /// limited to the domain's good runs. No content sample is read outside the
+    /// selected ranges.
+    fn open_with_domain(path: impl AsRef<Path>, domain: &crate::mapfile::Mapfile) -> Result<Self> {
+        let p = path.as_ref();
+        let path_str = p.to_string_lossy().to_string();
+        let (inner, len, device_id) = raw::open(p)?;
+        crate::mapfile::validate_runs(&domain.runs, len).map_err(|error| {
+            Error::SourceMismatch(format!(
+                "domain map must describe the exact {len}-byte source: {error}"
+            ))
+        })?;
+        if domain.good_bytes() == 0 {
+            return Err(Error::invalid(
+                "domain map selects no source bytes; refusing to open a domain rescue",
+            ));
+        }
+        let ranges = domain_identity_sample_ranges(domain);
+        let identity = compute_raw_identity_in_ranges(p, len, device_id.clone(), &inner, &ranges)?;
+        Ok(Self {
+            inner,
+            path: path_str,
+            len,
+            identity,
+        })
+    }
+
     /// Open the handle far enough to establish its actual geometry, then run a
     /// guard before any identity-sample content is read. Map-aware recovery uses
     /// this to reject wrong-sized devices and non-rescued sample ranges without
@@ -682,6 +710,21 @@ pub fn open_source(path: impl AsRef<Path>) -> Result<Box<dyn ReadOnlySource>> {
     Ok(Box::new(FileSource::open(p)?))
 }
 
+/// Open a source for native domain-restricted rescue. Raw-device identity
+/// samples are confined to the domain just like acquisition reads. Regular
+/// image files use their normal identity algorithm because they are not
+/// failing block devices; the rescue itself still reads only selected ranges.
+pub fn open_source_with_domain(
+    path: impl AsRef<Path>,
+    domain: &crate::mapfile::Mapfile,
+) -> Result<Box<dyn ReadOnlySource>> {
+    let p = path.as_ref();
+    if looks_like_device(p) {
+        return Ok(Box::new(RawDeviceSource::open_with_domain(p, domain)?));
+    }
+    open_source(p)
+}
+
 pub fn looks_like_device(path: &Path) -> bool {
     let s = path.to_string_lossy();
     #[cfg(windows)]
@@ -718,6 +761,58 @@ fn compute_raw_identity(
         b"relift-source-identity-v2",
         None,
         true,
+        |offset, len| {
+            let mut bytes = vec![0u8; len as usize];
+            let mut done = 0usize;
+            while done < bytes.len() {
+                let at = offset + done as u64;
+                let n = inner
+                    .read_at(at, &mut bytes[done..])
+                    .map_err(|error| Error::io(at, error))?;
+                if n == 0 {
+                    return Err(Error::UnexpectedEof {
+                        offset: at,
+                        wanted: bytes.len() - done,
+                        got: 0,
+                    });
+                }
+                done += n;
+            }
+            Ok(bytes)
+        },
+    )?;
+    Ok(SourceIdentity {
+        kind: SourceKind::RawDevice,
+        path: path.to_string_lossy().to_string(),
+        device_id,
+        storage_id: None,
+        backing_storage_ids: Vec::new(),
+        size,
+        fingerprint,
+    })
+}
+
+fn compute_raw_identity_in_ranges(
+    path: &Path,
+    size: u64,
+    device_id: Option<String>,
+    inner: &raw::RawInner,
+    ranges: &[(u64, u64)],
+) -> Result<SourceIdentity> {
+    // Bind this domain-scoped fingerprint to the exact selected geometry. It is
+    // intentionally not interchangeable with the normal whole-source identity.
+    let mut domain = b"relift-source-identity-domain-v1".to_vec();
+    for (offset, length) in ranges {
+        domain.extend_from_slice(&offset.to_le_bytes());
+        domain.extend_from_slice(&length.to_le_bytes());
+    }
+    let fingerprint = fingerprint_sample_ranges(
+        size,
+        device_id.as_deref(),
+        &domain,
+        None,
+        true,
+        ranges,
         |offset, len| {
             let mut bytes = vec![0u8; len as usize];
             let mut done = 0usize;
@@ -836,12 +931,78 @@ pub fn identity_sample_ranges(size: u64) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// Bounded head/tail samples from each selected domain run. Every returned
+/// range is contained in a `+` run. The caller validates full map coverage and
+/// source size before using these offsets on a raw handle.
+fn domain_identity_sample_ranges(domain: &crate::mapfile::Mapfile) -> Vec<(u64, u64)> {
+    let mut candidates = Vec::new();
+    for run in domain
+        .runs
+        .iter()
+        .filter(|run| run.status == crate::mapfile::MapRunStatus::Good)
+    {
+        let first = run.size.min(IDENTITY_BLOCK_SIZE);
+        candidates.push((run.pos, first));
+        let remaining = run.size - first;
+        if remaining > 0 {
+            let tail = remaining.min(IDENTITY_BLOCK_SIZE);
+            candidates.push((run.pos + run.size - tail, tail));
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.len() <= IDENTITY_MAX_BLOCKS as usize {
+        return candidates;
+    }
+
+    // Match the whole-source sampler's bounded, deterministic quadratic spacing
+    // without allocating one work item per domain chunk.
+    let last = candidates.len() - 1;
+    let sample_count = IDENTITY_MAX_BLOCKS as usize;
+    let mut indices = vec![0usize, last];
+    for i in 1..sample_count - 1 {
+        let t = i as f64 / (sample_count - 1) as f64;
+        let index = (last as f64 * t * t) as usize;
+        if index > 0 && index < last {
+            indices.push(index);
+        }
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices.into_iter().map(|index| candidates[index]).collect()
+}
+
 fn fingerprint_samples<F>(
     size: u64,
     device_id: Option<&str>,
     domain: &[u8],
     fallback_path: Option<&Path>,
     tolerate_unreadable: bool,
+    read_sample: F,
+) -> Result<String>
+where
+    F: FnMut(u64, u64) -> Result<Vec<u8>>,
+{
+    let ranges = identity_sample_ranges(size);
+    fingerprint_sample_ranges(
+        size,
+        device_id,
+        domain,
+        fallback_path,
+        tolerate_unreadable,
+        &ranges,
+        read_sample,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fingerprint_sample_ranges<F>(
+    size: u64,
+    device_id: Option<&str>,
+    domain: &[u8],
+    fallback_path: Option<&Path>,
+    tolerate_unreadable: bool,
+    ranges: &[(u64, u64)],
     mut read_sample: F,
 ) -> Result<String>
 where
@@ -854,12 +1015,10 @@ where
         hasher.update(id.as_bytes());
     }
 
-    let block_indices = identity_block_indices(size);
     let mut hit_any = false;
     let mut degraded = false;
-    for &block_idx in &block_indices {
-        let offset = block_idx * IDENTITY_BLOCK_SIZE;
-        let len = (size - offset).min(IDENTITY_BLOCK_SIZE);
+    for &(offset, len) in ranges {
+        let block_idx = offset / IDENTITY_BLOCK_SIZE;
         match read_sample(offset, len) {
             Ok(bytes) => {
                 let mut block_hasher = Sha256::new();
@@ -1667,6 +1826,67 @@ mod tests {
             ),)
             .is_err()
         );
+    }
+
+    #[test]
+    fn explicit_identity_ranges_preserve_the_legacy_whole_source_fingerprint() {
+        let size = 3 * IDENTITY_BLOCK_SIZE + 17;
+        let read = |offset: u64, len: u64| {
+            Ok((0..len)
+                .map(|index| ((offset + index) % 251) as u8)
+                .collect::<Vec<u8>>())
+        };
+        let legacy =
+            fingerprint_samples(size, Some("disk"), b"identity-test", None, false, read).unwrap();
+        let ranges = identity_sample_ranges(size);
+        let explicit = fingerprint_sample_ranges(
+            size,
+            Some("disk"),
+            b"identity-test",
+            None,
+            false,
+            &ranges,
+            read,
+        )
+        .unwrap();
+        assert_eq!(legacy, explicit);
+    }
+
+    #[test]
+    fn domain_identity_samples_are_bounded_and_never_leave_good_runs() {
+        let mut runs = Vec::new();
+        let mut pos = 0u64;
+        for index in 0..2500 {
+            let good_size = if index == 0 { 200_000 } else { 1024 };
+            runs.push(crate::mapfile::MapRun {
+                pos,
+                size: good_size,
+                status: crate::mapfile::MapRunStatus::Good,
+            });
+            pos += good_size;
+            runs.push(crate::mapfile::MapRun {
+                pos,
+                size: 512,
+                status: crate::mapfile::MapRunStatus::Unknown,
+            });
+            pos += 512;
+        }
+        let domain = crate::mapfile::Mapfile {
+            runs,
+            ..Default::default()
+        };
+        crate::mapfile::validate_runs(&domain.runs, pos).unwrap();
+        let samples = domain_identity_sample_ranges(&domain);
+        assert!(samples.len() <= IDENTITY_MAX_BLOCKS as usize);
+        assert!(!samples.is_empty());
+        for (offset, length) in samples {
+            assert!(length > 0 && length <= IDENTITY_BLOCK_SIZE);
+            assert!(domain.runs.iter().any(|run| {
+                run.status == crate::mapfile::MapRunStatus::Good
+                    && offset >= run.pos
+                    && offset + length <= run.pos + run.size
+            }));
+        }
     }
 
     #[test]

@@ -577,7 +577,9 @@ impl<'a> ExtScan<'a> {
         let local = index % self.boot.inodes_per_group;
         let desc = self.groups.get(group as usize)?;
         if desc.flags & BG_INODE_UNINIT != 0 {
-            return Some(false);
+            // The bitmap has not been initialized, so its zero bits are not
+            // evidence that individual inodes are free.
+            return None;
         }
         if !self.inorder_bitmaps.contains_key(&group) {
             let block = desc.inode_bitmap;
@@ -1748,7 +1750,8 @@ pub fn allocation_bitmap(
         })?;
         let len = block_size.min(boot.block_size as usize);
         let data = src.read_vec(abs, len as u64)?;
-        let group_start_block = group * boot.blocks_per_group as usize;
+        let group_start_block =
+            boot.first_data_block as usize + group * boot.blocks_per_group as usize;
         for (byte_i, &byte) in data.iter().enumerate() {
             if byte == 0 {
                 continue;
@@ -1935,6 +1938,65 @@ mod tests {
         let inode = parse_inode(42, raw, 256).unwrap();
         assert!(inode.is_regular());
         assert_eq!(inode.size, 1234);
+    }
+
+    #[test]
+    fn one_kib_allocation_bitmap_includes_first_data_block() {
+        use crate::source::BufferSource;
+        use relift_testkit::{EXT4_BLOCK_BITMAP, EXT4_BLOCK_SIZE};
+
+        let fixture = relift_testkit::ext4_image();
+        let mut bytes = fixture.image().to_vec();
+        let bitmap_offset = EXT4_BLOCK_BITMAP as usize * EXT4_BLOCK_SIZE as usize;
+        bytes[bitmap_offset..bitmap_offset + EXT4_BLOCK_SIZE as usize].fill(0);
+        // Group bitmap bits are group-relative. On a 1 KiB filesystem group
+        // zero starts at physical block one, not physical block zero.
+        bytes[bitmap_offset] = 0b0000_0101;
+
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let (bitmap, block_size, offset) = allocation_bitmap(&src, &volume)
+            .unwrap()
+            .expect("ext allocation bitmap");
+        assert_eq!(block_size, EXT4_BLOCK_SIZE as u64);
+        assert_eq!(offset, 0);
+        assert_eq!(bitmap[0], 0b0000_1010, "physical blocks 1 and 3");
+    }
+
+    #[test]
+    fn uninitialized_inode_group_has_unknown_allocation() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        use relift_testkit::{EXT4_BLOCK_SIZE, EXT4_INODE_BITMAP};
+
+        let fixture = relift_testkit::ext4_image();
+        let mut bytes = fixture.image().to_vec();
+        let number = 42u32;
+        let local = number - 1;
+        let inode_bitmap = EXT4_INODE_BITMAP as usize * EXT4_BLOCK_SIZE as usize;
+        bytes[inode_bitmap + local as usize / 8] &= !(1 << (local % 8));
+
+        {
+            let src = BufferSource::new(bytes.clone());
+            let volume = VolumeRef::new(0, src.len());
+            let options = FsScanOptions::default();
+            let mut sink = VecSink::default();
+            let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+            assert_eq!(scanner.inode_allocated(number), Some(false));
+        }
+
+        let descriptor = 2 * EXT4_BLOCK_SIZE as usize;
+        bytes[descriptor + 18..descriptor + 20].copy_from_slice(&BG_INODE_UNINIT.to_le_bytes());
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        assert_eq!(scanner.inode_allocated(number), None);
+        assert!(
+            scanner.inorder_bitmaps.is_empty(),
+            "an uninitialized group bitmap must not be trusted or cached"
+        );
     }
 
     #[test]

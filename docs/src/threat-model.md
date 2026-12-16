@@ -92,10 +92,12 @@ destination volume.
 ## Forensic limits
 
 Relift is a recovery utility, not an evidence-acquisition or chain-of-custody
-system. Session fingerprints sample the source rather than hashing every byte;
-session files are not tamper-evident. No case-management mode, DFXML export, or
-source-range hashing is implemented. For forensic use, follow organizational
-procedures, use an appropriate write blocker, and independently acquire and
-hash evidence with validated tools.
+system. Session fingerprints sample the source rather than hashing every byte.
+The optional case journal is SHA-256-linked and detects edits, but it is not a
+signature: anyone able to rewrite the journal can recompute the chain. DFXML
+records candidate byte runs, not a complete source hash. For forensic use, follow
+organizational procedures, use an appropriate write blocker, independently
+acquire and hash evidence with validated tools, and use a trusted external
+attestation process for case history.
 
 See [`VERIFICATION.md`](VERIFICATION.md) for test results and release gates.

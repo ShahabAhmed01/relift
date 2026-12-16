@@ -118,10 +118,12 @@ impl FsKind {
     }
 
     pub fn metadata_supported(self) -> bool {
-        // All parsers with scan implementations run in the normal metadata
-        // recovery path. Filesystems with real-volume validation are marked
-        // with end-to-end fixtures; others are unit-tested with synthetic
-        // fixtures and should be treated as having partial validation.
+        // Only the parsers with end-to-end byte-exact fixtures and layouts that
+        // have received sustained correctness review run in the normal path.
+        // Secondary experimental parsers remain available to targeted tests but
+        // are quarantined until independent, real-format conformance images
+        // prove their extent mapping and deleted/live semantics. Identification
+        // and deep carving are still available for every recognized filesystem.
         matches!(
             self,
             Self::Ntfs
@@ -132,14 +134,6 @@ impl FsKind {
                 | Self::Ext2
                 | Self::Ext3
                 | Self::Ext4
-                | Self::HfsPlus
-                | Self::Apfs
-                | Self::Btrfs
-                | Self::Xfs
-                | Self::Zfs
-                | Self::F2fs
-                | Self::Refs
-                | Self::ReiserFs
         )
     }
 
@@ -372,6 +366,22 @@ pub fn scan_metadata(
             ..Default::default()
         });
     };
+    if !info.kind.metadata_supported() {
+        let mut warnings = info.warnings.clone();
+        let message = format!(
+            "{} is identified, but its experimental metadata parser is disabled pending real-format conformance validation; no files were enumerated",
+            info.kind.as_str()
+        );
+        if !warnings.contains(&message) {
+            warnings.push(message);
+        }
+        return Ok(FsSummary {
+            kind: Some(info.kind),
+            label: info.label,
+            warnings,
+            ..Default::default()
+        });
+    }
     match info.kind {
         FsKind::Ntfs => ntfs::scan(src, volume, options, sink),
         FsKind::ExFat => exfat::scan(src, volume, options, sink),

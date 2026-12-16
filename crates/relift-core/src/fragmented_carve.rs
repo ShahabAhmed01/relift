@@ -1,13 +1,17 @@
-//! Conservative validation for the fragmented-carving workflow.
+//! Conservative validation for fragment candidates and a narrow JPEG
+//! restart-marker reassembler.
 //!
 //! JPEG and MP4 candidates are bounded with the same structural validators used
 //! by normal signature carving. Offsets are absolute bytes in the opened source.
 //!
-//! Non-contiguous fragment stitching is **not implemented**. The former
-//! implementation joined isolated markers from unrelated free-space content,
-//! omitted intervening bytes, and could call the result complete. Ambiguous or
-//! truncated inputs now produce no reconstruction. This module never invents a
-//! fragment association merely to increase candidate counts.
+//! JPEG reassembly is deliberately narrow: it requires a DRI restart interval,
+//! an SOF, a contiguous non-EOI prefix, and a unique chain of later ranges
+//! whose restart numbers continue the sequence and end at a real EOI. Every
+//! plausible chain is explored; zero complete chains or multiple complete valid
+//! chains produce no reconstruction. No fragment association is invented merely
+//! to increase candidate counts. A successful reconstruction is still labeled
+//! `likely`, never `verified`, because missing bytes inside a gap cannot be
+//! proven absent from the original file.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -348,6 +352,12 @@ pub const MAX_REASSEMBLY_TOTAL: u64 = 64 * 1024 * 1024;
 const MAX_FRAGMENTS: u32 = 1024;
 /// Maximum SOI seeds offered to the reassembler per volume.
 const MAX_JPEG_SEEDS: usize = 512;
+/// Maximum candidate associations explored for one SOI. Exceeding the budget
+/// fails closed rather than reporting the first path found.
+const MAX_REASSEMBLY_NODES: u32 = 4096;
+/// Maximum EOI-terminated chains whose bytes are re-validated for one SOI.
+/// Two valid complete chains already prove the association ambiguous.
+const MAX_REASSEMBLY_LEAVES: u32 = 8;
 /// Maximum RST markers indexed from free space per volume.
 const MAX_RST_INDEX: usize = 1_000_000;
 
@@ -532,19 +542,121 @@ pub struct JpegReassembly {
     pub total_size: u64,
     /// Number of restart markers that established the fragment order.
     pub restart_markers: usize,
-    /// Steps where more than one unclaimed candidate carried the expected
-    /// RST number (the earliest was chosen; recorded for honesty).
-    pub ambiguities: u32,
+}
+
+/// One later free range that can continue an entropy scan starting at a
+/// specific restart-marker number.
+#[derive(Debug, Clone)]
+struct Continuation {
+    range_index: usize,
+    offset: u64,
+    length: u64,
+    rst_count: usize,
+    ends_at_eoi: bool,
+}
+
+struct ReassemblySearch<'a> {
+    src: &'a dyn ReadOnlySource,
+    continuations: &'a [Vec<Continuation>; 8],
+    segments: Vec<Segment>,
+    total: u64,
+    restart_markers: usize,
+    max_total: u64,
+    nodes: u32,
+    leaves: u32,
+    /// Budget exhaustion or another unmodelled failure. The caller must not
+    /// trust a partial search even if one solution was found.
+    aborted: bool,
+    solutions: Vec<(Vec<Segment>, u64, usize)>,
+}
+
+impl ReassemblySearch<'_> {
+    fn search(&mut self, next_index: usize, expected: u8, fragments: usize) {
+        if self.aborted || self.solutions.len() > 1 {
+            return;
+        }
+        if fragments as u32 >= MAX_FRAGMENTS {
+            return;
+        }
+        let candidate_count = self.continuations[expected as usize].len();
+        for candidate_index in 0..candidate_count {
+            let continuation = self.continuations[expected as usize][candidate_index].clone();
+            if continuation.range_index < next_index {
+                continue;
+            }
+            self.nodes += 1;
+            if self.nodes > MAX_REASSEMBLY_NODES {
+                self.aborted = true;
+                return;
+            }
+            let Some(new_total) = self.total.checked_add(continuation.length) else {
+                self.aborted = true;
+                return;
+            };
+            if new_total > self.max_total {
+                continue;
+            }
+
+            let saved_total = self.total;
+            let saved_markers = self.restart_markers;
+            self.segments
+                .push(Segment::data(continuation.offset, continuation.length));
+            self.total = new_total;
+            self.restart_markers += continuation.rst_count;
+
+            if continuation.ends_at_eoi {
+                self.leaves += 1;
+                if self.leaves > MAX_REASSEMBLY_LEAVES {
+                    self.aborted = true;
+                } else if self.segments.len() >= 2 && self.revalidates_as_complete_jpeg() {
+                    self.solutions
+                        .push((self.segments.clone(), self.total, self.restart_markers));
+                }
+            } else {
+                let next_expected = ((expected as usize + continuation.rst_count) % 8) as u8;
+                self.search(continuation.range_index + 1, next_expected, fragments + 1);
+            }
+
+            self.segments.pop();
+            self.total = saved_total;
+            self.restart_markers = saved_markers;
+            if self.aborted || self.solutions.len() > 1 {
+                return;
+            }
+        }
+    }
+
+    /// Re-validate the assembled stream end to end with the ordinary JPEG
+    /// validator: a claimed reconstruction must parse as one complete JPEG.
+    fn revalidates_as_complete_jpeg(&self) -> bool {
+        let mut assembled = Vec::with_capacity(self.total as usize);
+        for segment in &self.segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    let Ok(bytes) = self.src.read_vec(*offset, *length) else {
+                        return false;
+                    };
+                    assembled.extend_from_slice(&bytes);
+                }
+                Segment::Zero { .. } => return false,
+            }
+        }
+        if assembled.len() as u64 != self.total {
+            return false;
+        }
+        let check = crate::source::BufferSource::new(assembled);
+        crate::carve::jpeg_file_extent(&check, 0, check.len()) == Some(self.total)
+    }
 }
 
 /// Reassemble a fragmented JPEG using restart-marker sequence continuity.
 ///
 /// Evidence required: a DRI header, an SOF, a contiguous prefix inside the
 /// header's own free range without EOI, then continuation fragments that each
-/// begin with the exactly expected next RST number (mod 8), lie in strictly
-/// later free ranges, and end with a real EOI. The assembled bytes must
-/// re-validate as one complete JPEG through the ordinary validator. Anything
-/// ambiguous fails closed (`None`).
+/// begin with the exactly expected next RST number (mod 8) and lie in strictly
+/// later free ranges. Every possible association is explored; exactly one must
+/// reach a real EOI and re-validate as a complete JPEG through the ordinary
+/// validator. Zero or multiple complete chains fail closed (`None`).
 ///
 /// `free_ranges` are the searched (unallocated) byte ranges `(start, end)`.
 pub fn reassemble_fragmented_jpeg(
@@ -553,6 +665,13 @@ pub fn reassemble_fragmented_jpeg(
     free_ranges: &[(u64, u64)],
     max_total: u64,
 ) -> Option<JpegReassembly> {
+    let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+    // The range order and partition logic below require sorted, non-overlapping
+    // free ranges. Refuse malformed input instead of searching a different set
+    // than the caller believes it supplied.
+    if free_ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return None;
+    }
     let limit = src.len().min(header_offset.saturating_add(max_total));
     // The header must sit inside a searched range, and walks never cross a
     // range boundary: bytes outside free space cannot belong to a deleted
@@ -589,88 +708,63 @@ pub fn reassemble_fragmented_jpeg(
     if prefix_end <= header_offset {
         return None;
     }
-    let mut segments = vec![Segment::data(header_offset, prefix_end - header_offset)];
-    let mut total = prefix_end - header_offset;
-    let mut restart_markers = prefix.rst.len();
-    let mut ambiguities = 0u32;
-    let mut expected = (prefix.rst.len() % 8) as u8;
-    let mut complete = false;
+    let segments = vec![Segment::data(header_offset, prefix_end - header_offset)];
+    let total = prefix_end - header_offset;
+    let restart_markers = prefix.rst.len();
 
-    // Continuation fragments are whole free ranges after the header's own
-    // range, consumed in increasing offset order. A range qualifies only when
-    // its first restart marker carries exactly the expected RST number and
-    // the rest continue consecutively; that sequence continuity is the proof
-    // of fragment order, and each range is claimed at most once.
-    let mut range_idx = free_ranges.partition_point(|&(s, _)| s < header_range.1);
-    for _ in 0..MAX_FRAGMENTS {
-        if complete {
-            break;
+    // Continuations are whole free ranges after the header's own range. A range
+    // qualifies for an RST number only when that marker is first and the rest of
+    // its markers continue consecutively. Ranges that can serve multiple paths
+    // remain available to every path; the search below is what decides whether
+    // the source proves one association or several.
+    let mut continuations: [Vec<Continuation>; 8] = std::array::from_fn(|_| Vec::new());
+    let continuation_start = free_ranges.partition_point(|&(s, _)| s < header_range.1);
+    for (range_index, &(rs, re)) in free_ranges.iter().enumerate().skip(continuation_start) {
+        let walk_limit = limit.min(re);
+        if walk_limit <= rs {
+            continue;
         }
-        if total >= max_total {
-            return None;
-        }
-        let mut chosen: Option<(usize, u64, u64, ScanWalk)> = None;
-        let mut matches = 0u32;
-        for j in range_idx..free_ranges.len() {
-            let (rs, re) = free_ranges[j];
-            let walk_limit = limit.min(re);
-            if walk_limit <= rs {
-                continue;
-            }
-            let walk = find_scan_markers(src, rs, walk_limit);
-            let first_ok = walk.rst.first().is_some_and(|&(_, n)| n == expected)
-                && rst_sequence_ok(&walk.rst, expected);
-            if !first_ok {
-                continue;
-            }
-            matches += 1;
-            if chosen.is_none() {
-                chosen = Some((j, rs, walk_limit, walk));
-            }
-        }
-        if matches > 1 {
-            ambiguities += matches - 1;
-        }
-        let Some((next_idx, rs, walk_limit, walk)) = chosen else {
-            break; // no provable continuation left
+        let walk = find_scan_markers(src, rs, walk_limit);
+        let Some(&(_, first)) = walk.rst.first() else {
+            continue;
         };
-        range_idx = next_idx + 1; // consume only through the chosen range
-        let (frag_end, done) = match walk.term {
+        if !rst_sequence_ok(&walk.rst, first) {
+            continue;
+        }
+        let (end, ends_at_eoi) = match walk.term {
             Some(Terminator::Eoi(e)) => (e + 2, true),
             _ => (walk_limit, false),
         };
-        let frag_len = frag_end - rs;
-        if frag_len == 0 || total.checked_add(frag_len)? > max_total {
-            return None;
+        if end <= rs {
+            continue;
         }
-        segments.push(Segment::data(rs, frag_len));
-        total += frag_len;
-        restart_markers += walk.rst.len();
-        expected = ((expected as usize + walk.rst.len()) % 8) as u8;
-        if done {
-            complete = true;
-        }
+        continuations[first as usize].push(Continuation {
+            range_index,
+            offset: rs,
+            length: end - rs,
+            rst_count: walk.rst.len(),
+            ends_at_eoi,
+        });
     }
 
-    if !complete || segments.len() < 2 {
+    let mut search = ReassemblySearch {
+        src,
+        continuations: &continuations,
+        segments,
+        total,
+        restart_markers,
+        max_total,
+        nodes: 0,
+        leaves: 0,
+        aborted: false,
+        solutions: Vec::new(),
+    };
+    search.search(continuation_start, (restart_markers % 8) as u8, 1);
+    if search.aborted || search.solutions.len() != 1 {
         return None;
     }
-    if total > MAX_REASSEMBLY_TOTAL {
-        return None;
-    }
-    // Re-validate the assembled stream end to end with the ordinary JPEG
-    // validator: the reconstruction must parse as one complete JPEG.
-    let mut assembled = Vec::with_capacity(total as usize);
-    for segment in &segments {
-        match segment {
-            Segment::Data { offset, length } => {
-                assembled.extend_from_slice(&src.read_vec(*offset, *length).ok()?);
-            }
-            Segment::Zero { .. } => return None,
-        }
-    }
-    let check = crate::source::BufferSource::new(assembled);
-    if crate::carve::jpeg_file_extent(&check, 0, check.len()) != Some(total) {
+    let (segments, total, restart_markers) = search.solutions.pop()?;
+    if segments.len() < 2 || total > MAX_REASSEMBLY_TOTAL {
         return None;
     }
     Some(JpegReassembly {
@@ -678,7 +772,6 @@ pub fn reassemble_fragmented_jpeg(
         segments,
         total_size: total,
         restart_markers,
-        ambiguities,
     })
 }
 
@@ -820,12 +913,10 @@ impl FragmentedCarver {
                             confidence: ConfidenceLabel::Likely,
                             reason: format!(
                                 "restart-marker sequence continuous across {} fragments \
-                                 ({} RST markers, {} ambiguous steps); assembled bytes \
-                                 re-validate as a complete JPEG; fragment order proven, \
-                                 byte-exactness not guaranteed",
+                                 ({} RST markers); assembled bytes re-validate as a complete \
+                                 JPEG, but byte-exactness is not guaranteed",
                                 reassembly.segments.len(),
-                                reassembly.restart_markers,
-                                reassembly.ambiguities
+                                reassembly.restart_markers
                             ),
                             evidence: FragmentEvidence::RestartSequence,
                         });
@@ -1211,6 +1302,83 @@ mod tests {
         let src2 = BufferSource::new(image2);
         let ranges2 = vec![(0u64, src2.len())];
         assert!(reassemble_fragmented_jpeg(&src2, 0, &ranges2, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Case 3: unsorted or overlapping free ranges are rejected before any
+        // partition-point or forward-order assumption can misbehave.
+        let split = rst_positions(&jpeg)[1] + 2;
+        let (image3, mut ranges3) = fragmented_image(&jpeg, &[split], &[0x00; 13]);
+        ranges3.reverse();
+        let src3 = BufferSource::new(image3);
+        assert!(reassemble_fragmented_jpeg(&src3, 0, &ranges3, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn rst_reassembly_fails_closed_when_two_ranges_match_the_next_marker() {
+        let parts: Vec<Vec<u8>> = (0..3).map(|i| vec![0x40 + i as u8; 30]).collect();
+        let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
+        let jpeg = rst_jpeg(&refs);
+        let rst = rst_positions(&jpeg);
+        assert_eq!(rst.len(), 3);
+        let split = rst[1] + 2;
+
+        // One header followed by two independent free ranges that both begin
+        // with the expected RST2 sequence and end at a valid EOI. Choosing
+        // either would be a guess, so the reassembler must return nothing.
+        let mut image = jpeg[..split].to_vec();
+        image.extend_from_slice(&[0x77; 23]);
+        let second = image.len() as u64;
+        image.extend_from_slice(&jpeg[split..]);
+        image.extend_from_slice(&[0x66; 31]);
+        let third = image.len() as u64;
+        image.extend_from_slice(&jpeg[split..]);
+        let ranges = vec![
+            (0u64, split as u64),
+            (second, second + (jpeg.len() - split) as u64),
+            (third, third + (jpeg.len() - split) as u64),
+        ];
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn rst_reassembly_skips_a_matching_range_that_dead_ends() {
+        let parts: Vec<Vec<u8>> = (0..3).map(|i| vec![0x60 + i as u8; 30]).collect();
+        let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
+        let jpeg = rst_jpeg(&refs);
+        let rst = rst_positions(&jpeg);
+        let split = rst[1] + 2;
+
+        // A decoy range begins with the expected RST2 but hits a non-RST
+        // marker, so it cannot lead to an EOI. The true continuation later in
+        // the source also begins with RST2 and completes the file. A merely
+        // "take the earliest match" rule would fail here; a search that stops
+        // at the first match would too. Only the unique complete chain wins.
+        let mut image = jpeg[..split].to_vec();
+        image.extend_from_slice(&[0x77; 23]);
+        let decoy_start = image.len() as u64;
+        image.extend_from_slice(&[0xFF, 0xD2, 0x00, 0x11, 0x22, 0x33, 0xFF, 0xC0, 0x00, 0x02]);
+        let decoy_end = image.len() as u64;
+        image.extend_from_slice(&[0x66; 31]);
+        let tail_start = image.len() as u64;
+        image.extend_from_slice(&jpeg[split..]);
+        let tail_end = image.len() as u64;
+        let ranges = vec![
+            (0u64, split as u64),
+            (decoy_start, decoy_end),
+            (tail_start, tail_end),
+        ];
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        let mut assembled = Vec::new();
+        for segment in &re.segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    assembled.extend_from_slice(&src.read_vec(*offset, *length).unwrap())
+                }
+                Segment::Zero { .. } => panic!("no zero segments expected"),
+            }
+        }
+        assert_eq!(assembled, jpeg);
     }
 
     #[test]

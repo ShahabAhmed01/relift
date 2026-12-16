@@ -11,7 +11,7 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 | FAT32 | ✓ | Fixture-validated | End-to-end SHA-256 recovery; directory entries, LFN, cluster chains, first-character reconstruction, FAT2 fallback evidence |
 | FAT12/16 | Partial | Implemented; variant evidence pending | Shares the FAT parser, but no separate FAT12/FAT16 end-to-end recovery fixture |
 | exFAT | ✓ | Fixture-validated | Entry sets, allocation bitmap, NoFatChain |
-| NTFS | ✓ | Fixture-validated | MFT records, resident/non-resident data, sparse runs, attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative |
+| NTFS | ✓ | Fixture-validated | MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed |
 | ext4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, JBD2 recovery |
 | ext2/3 | Partial | Implemented; variant evidence pending | Shares the ext parser, but no separate ext2/ext3 end-to-end recovery fixture |
 | HFS+ | Disabled | Quarantined | Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media |
@@ -38,7 +38,7 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 
 | Platform | Build status | Runtime status | Notes |
 |----------|--------------|----------------|-------|
-| Windows x64 (MSVC) | Built locally and in CI | Synthetic fixtures run locally and in CI | Raw devices require elevation |
+| Windows x64 (MSVC) | Built locally and in CI | Synthetic fixtures run locally and in CI; one 128 GB USB NTFS SSD scan/recovery lab on 2026-12-11 | Raw devices require elevation; the lab observed deleted-cluster TRIM, not failing-drive behavior |
 | Windows ARM64 | Untested | Untested | No prebuilt artifact yet |
 | macOS CI runner | Built and tested in CI | Synthetic fixtures run in CI; no raw-device validation | Raw-device destination safety fails closed |
 | Linux x86_64 | Built and tested in CI | Synthetic fixtures run in CI; no physical-device validation | Raw devices may require root |
@@ -62,15 +62,17 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 | ddrescue-map enforcement on recovery reads | ✓ | Strict full-source map validation and source-adapter tests prove bad/unfinished ranges are not read; raw actual-size and identity-sample preflight runs before fingerprint content |
 | Candidate map coverage | ✓ | Good/bad/untried bytes account for logical size, overlap, sparse holes, compressed stored segments, resident/extracted data, and unused slack |
 | Partial map recovery | Opt-in | `--allow-map-partial` zero-fills missing ranges; output is partial and `verified=false` |
-| GUI mapfile selection | Not implemented | CLI and MCP support mapfiles; GUI selection is future work |
-| Physical failing-drive validation | Not performed | Tests use synthetic sources and injected bad ranges, not physical media |
+| GUI mapfile selection | Implemented | GUI supports mapfile selection and strict skip behavior; zero-filled partial recovery is opt-in and remains unverified |
+| Rescue-map coverage view | ✓ | Desktop domain inspection displays good/bad/unknown totals and a bounded 512-range table; all runs are included in accounting |
+| Physical raw destination separation | ✓ | One authorized 2026-12-16 Windows TESTS-volume check refused a same-disk session with exit 3 and created no output; this does not validate other OSes or device layouts |
+| Physical failing-drive validation | Not performed | Physical SSD labs were not failing-drive tests; damaged-range tests use synthetic sources and injected read errors |
 
 ## Image format support
 
 | Format | Read | Write | Notes |
 |--------|------|-------|-------|
 | Raw image (`.img`, `.dd`, `.001`, any block file) | ✓ | ✓ | Imaging writes a raw image plus SHA-256 manifest |
-| E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2, VDI | ✓ | Experimental fixture-tested | Read-only through `open_source`; real tool-produced corpus, backing-chain, and failing-container behavior remain incomplete |
+| E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2, VDI | ✓ | Experimental fixture-tested | Read-only through `open_source`; QCOW2 ancestry/cycle/missing-parent checks fail closed, while VHDX/VDI differencing layouts are rejected. Real tool-produced corpus and failing-container behavior remain incomplete |
 | VMDK, AFF4, DMG/UDIF, Parallels HDD/HDS | Quarantined | ✗ | Normal source opening rejects these formats pending real-format conformance validation; convert a copy to raw with a validated external tool |
 | Ex01 (EWF2), L01 | ✗ | ✗ | Not implemented; convert to raw first |
 
@@ -143,7 +145,7 @@ encryption, and it never modifies the encrypted source.
 | Unallocated-space carving | ✓ | ✗ | `--unallocated`; FAT/exFAT/NTFS/ext only |
 | Keep partial results after stopping a scan | ✓ | ✓ | Scan cancellation preserves candidates already written to the session |
 | Resume an interrupted scan from a checkpoint | ✓ | ✓ | CLI `--resume` or GUI **Resume scan** on cancelled/failed sessions; volume-level checkpoint. Completed volumes are skipped and the interrupted volume is rescanned from its start. Source kind, size, sampled fingerprint, and raw-device ID must match |
-| Resume interrupted imaging | ✓ | ✗ | CLI `relift image --resume` validates source identity and the saved prefix; checkpoints are 256 MiB by default |
+| Resume interrupted imaging | ✓ | ✓ | CLI `relift image --resume` or the desktop imaging page validates source identity and the saved prefix; checkpoints are 256 MiB by default |
 | Live file listing | ✓ | ✓ | `--live` |
 | Filter by extension/confidence | ✓ | ✓ | Filter expressions |
 | Advanced filters (size, entropy, state, method, dates) | ✓ | ✗ | `size:>=1M`, `entropy:7.0-8.0`, `state:carved`, `method:fat-directory`, `modified-after:2026-01-01` |
@@ -151,12 +153,14 @@ encryption, and it never modifies the encrypted source.
 | Preview (text/hex/metadata) | ✓ | ✓ | CLI previews files on disk; GUI reads bounded candidate extents directly from the source |
 | SHA-256 verification | ✓ | ✓ | Default on |
 | Destination safety | ✓ | ✓ | Raw-device same-disk session/recovery destinations are blocked; image-file session, report, image, and recovery output must use a different storage volume |
-| Disk imaging | ✓ | ✗ | CLI only |
+| Disk imaging | ✓ | ✓ | Standard imaging with reviewed create-new/resume, progress/cancel, raw consent, verification, and bad-byte status; native staged rescue resume remains CLI-only |
 | Lost-partition signature scan | ✓ | ✗ | `relift partitions-scan`; estimated candidates for review, no table repair |
 | Bad-sector retries and retry passes | ✓ | ✗ | `--retries` and `--retry-passes`; unreadable ranges are zero-filled |
-| Damaged-media rescue state machine | ✓ | ✗ | `relift image --rescue`: copy → trim → sweep → scrape → retry; mapfile import/export |
+| Damaged-media rescue state machine | ✓ | ✓ | CLI `relift image --rescue` (including native `--resume`) and desktop create-new priority rescue: copy → trim → sweep → scrape → retry; mapfile import/export |
 | ddrescue mapfile import | ✓ | ✗ | `relift mapfile --summary|--validate|--json`; `--rescue-mapfile` on `relift image`; malformed imports fail instead of being ignored |
-| Priority rescue domain | ✓ | ✗ | `relift rescue-domain SESSION --out MAP` exports filtered candidate extents and optional boot regions as a ddrescue `--domain-mapfile`; source is revalidated and uncovered entries are reported. This is not a complete metadata-first rescue plan |
+| Native rescue resume | ✓ | ✗ | `relift image --rescue --resume` validates the native source/image identity, complete map coverage, saved domain, and committed-byte digests; existing `+` ranges are never reread. Foreign or torn maps fail closed |
+| Priority rescue domain | ✓ | ✓ | `relift rescue-domain SESSION --out MAP` exports filtered candidate extents and optional boot regions. Native CLI/desktop create-new rescue and GNU ddrescue consume it; reads are restricted to `+` runs and excluded output remains unknown |
+| Metadata-first rescue plan | ✓ | ✗ | `relift rescue-plan SESSION --out-dir DIR` writes planning-only boot, NTFS metadata, candidate-data, and optional-remainder maps plus an overlap/accounting manifest. It performs no acquisition and is not a resume state |
 | TOML config defaults | ✓ | ✗ | `--config` applies to scan, list, recover, and rescue-domain; explicit CLI values override config, including lower `jobs` and `recursive_depth` |
 | JSON output | ✓ | ✗ | `--json` |
 | JSON/CSV/HTML reports | ✓ | ✓ | `relift report` or the GUI report-format picker |
@@ -173,7 +177,7 @@ encryption, and it never modifies the encrypted source.
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |
 | `relift entropy` (Shannon heatmap) | ✓ | ✗ | `--summary`, `--html`, JSON |
 | `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON |
-| `relift lvm` (LVM2 detect/assemble/scan) | ✓ | ✗ | `--pv`, `--vg`, `--lv`, `--session`, JSON |
+| `relift lvm` / `relift raid` | Detection only | ✗ | Metadata detection on member images; assemble/scan/image actions fail closed while composite identity, mappings, and destination safety are quarantined |
 | Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
 | Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks |
 | `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✓ | Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS $MFTMirr with cluster geometry + update-sequence validation |

@@ -2,7 +2,7 @@
 
 Relift's desktop interface uses Tauri 2 and Svelte 5. It calls the shared
 `relift-core` library through Tauri commands. The GUI is a subset of the CLI;
-see [`CLI.md`](CLI.md) for imaging, shell completions, and other commands.
+see [`CLI.md`](CLI.md) for staged rescue, shell completions, and other commands.
 
 ## Choose a source
 
@@ -101,12 +101,41 @@ selection as a recovery list, and **Import list** restores it after revalidating
 the session, source, and every candidate. Imported entries become explicit
 selection IDs, so the original filter rules are not presumed to be stable.
 
+## Create a disk image
+
+**Create image** on the start screen opens a guided standard-imaging workflow.
+The user selects an image or exact raw-device path and a destination on separate
+storage, chooses SHA-256 verification and create-new or resume mode, then reviews
+an immutable plan. Nothing opens or writes before that review. Raw access and the
+destination write require separate explicit confirmations; backend requests also
+fail closed when `confirm` or raw consent is missing.
+
+Progress events support cancellation at a durable checkpoint. Resume uses the
+original destination path and revalidates its partial image and checkpoint map.
+The result exposes image/manifest paths, SHA-256, verification state, bad-byte
+runs, retry-recovered bytes, and elapsed time. Create-new never overwrites an
+existing image, manifest, partial image, or checkpoint. This is standard imaging,
+not the CLI's staged rescue or priority-domain workflow.
+
+## Priority-domain rescue
+
+The imaging screen also links to **Priority-domain rescue**. This workflow takes
+an existing scan session and ddrescue domain map, inspects the map without
+opening the raw source, and presents a bounded range table with good/bad/unknown
+byte accounting. The operator reviews the session, domain, and both new output
+paths before writing. Raw-device and destination confirmations are independent.
+
+Native copy/trim/sweep/scrape/retry progress is shown with cancellation support.
+The result includes selected/excluded bytes, bad/unknown accounting, and the
+output map. Raw sessions are allowed only when every normal identity sample is
+inside the domain; otherwise the backend refuses rather than weakening source
+verification. This desktop workflow is create-new only and does not currently
+resume an existing rescue image.
+
 ## Current exclusions
 
-- No imaging workflow in the GUI; use `relift image` from the CLI.
-- No graphical map-coverage view; the recovery plan and result report
-  map-incomplete counts. Inspect the ddrescue mapfile directly for per-range
-  details.
+- No desktop staged-rescue resume or graphical rescue-map editor; use
+  `relift image --rescue` and `relift rescue-domain` from the CLI.
 - No folder-tree view.
 - No live pause control for a running scan; checkpoint resume is available after
   cancellation, failure, or a crash.

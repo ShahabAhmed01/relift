@@ -5,7 +5,9 @@
 //! Relift itself and are invoked only when explicitly supplied by the user.
 
 use std::path::PathBuf;
+use std::process::Command;
 
+use crate::process::run_bounded;
 use crate::ToolConfig;
 
 /// Relift CLI configuration.
@@ -33,12 +35,12 @@ impl PhotoRecTool {
         }
     }
 
-    /// Check if PhotoRec is available
+    /// Check if PhotoRec is available within the configured process deadline.
     pub fn is_available(&self) -> bool {
-        std::process::Command::new(&self.config.command)
-            .arg("/help")
-            .output()
-            .map(|o| o.status.success())
+        let mut command = Command::new(&self.config.command);
+        command.arg("/help");
+        run_bounded(&self.config, command)
+            .map(|output| output.succeeded())
             .unwrap_or(false)
     }
 }
@@ -55,39 +57,12 @@ impl TSKTool {
         }
     }
 
-    /// Check if TSK is available
+    /// Check if TSK is available within the configured process deadline.
     pub fn is_available(&self) -> bool {
-        std::process::Command::new(&self.config.command)
-            .arg("-V")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-}
-
-/// ddrescue wrapper
-pub struct DdrescueTool {
-    pub config: ToolConfig,
-}
-
-impl DdrescueTool {
-    pub fn new(ddrescue_path: PathBuf) -> Self {
-        Self {
-            config: ToolConfig {
-                name: "ddrescue".to_string(),
-                command: ddrescue_path.to_string_lossy().to_string(),
-                args: vec![],
-                env: std::collections::HashMap::new(),
-                timeout_seconds: 7200,
-            },
-        }
-    }
-
-    pub fn is_available(&self) -> bool {
-        std::process::Command::new(&self.config.command)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
+        let mut command = Command::new(&self.config.command);
+        command.arg("-V");
+        run_bounded(&self.config, command)
+            .map(|output| output.succeeded())
             .unwrap_or(false)
     }
 }

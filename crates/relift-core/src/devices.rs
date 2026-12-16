@@ -137,6 +137,10 @@ mod windows {
         String::from_utf16_lossy(&buf[..len]).trim().to_string()
     }
 
+    fn raw_volume_path(letter: char) -> String {
+        format!(r"\\.\{letter}:")
+    }
+
     pub fn list() -> DeviceList {
         let mut out = DeviceList::new();
         let mask = unsafe { GetLogicalDrives() };
@@ -197,7 +201,9 @@ mod windows {
                 _ => "volume",
             };
             out.devices.push(DeviceInfo {
-                path: root,
+                // A mount root such as C:\ is opened as a directory. Return the
+                // explicit volume device path so open_source selects raw I/O.
+                path: raw_volume_path(letter),
                 kind: "volume".into(),
                 label: (!label.is_empty()).then_some(label),
                 filesystem: (!fs.is_empty()).then_some(fs),
@@ -206,7 +212,7 @@ mod windows {
                 read_only: Some(flags & 0x0008_0000 != 0),
                 accessible: true,
                 access_probed: false,
-                note: Some(kind_note.into()),
+                note: Some(format!("{kind_note}; mounted at {root}")),
             });
         }
 
@@ -223,6 +229,21 @@ mod windows {
                 .into(),
         );
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::raw_volume_path;
+
+        #[test]
+        fn enumerated_volume_paths_use_the_openable_device_form() {
+            let path = raw_volume_path('C');
+            assert_eq!(path, r"\\.\C:");
+            assert_ne!(path, r"C:\");
+            assert!(crate::source::looks_like_device(std::path::Path::new(
+                &path
+            )));
+        }
     }
 }
 

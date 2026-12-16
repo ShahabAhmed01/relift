@@ -40,6 +40,8 @@ pub struct ScanConfig {
     pub jobs: Option<usize>,
     /// Container nesting levels descended during carving; `0` disables.
     pub recursive_depth: Option<u32>,
+    /// Maximum bytes read for one embedded container or persisted member.
+    pub embed_max_bytes: Option<u64>,
     /// Use the jbd2 journal for ext3/ext4 deleted-inode extent recovery.
     pub journal: Option<bool>,
 }
@@ -164,6 +166,9 @@ fn validate(config: &Config) -> anyhow::Result<()> {
     if config.scan.max_candidates == Some(0) {
         anyhow::bail!("scan.max_candidates must be greater than zero");
     }
+    if config.scan.embed_max_bytes == Some(0) {
+        anyhow::bail!("scan.embed_max_bytes must be greater than zero");
+    }
     if let Some(formats) = config.scan.carve_formats.as_ref() {
         for format in formats {
             if format.trim().is_empty() {
@@ -214,6 +219,7 @@ mod tests {
 mode = "deep"
 carve = true
 max_candidates = 500000
+embed_max_bytes = 16777216
 
 [recover]
 verify = false
@@ -226,6 +232,7 @@ ext = ["jpg", "png"]
         assert_eq!(c.scan.mode.as_deref(), Some("deep"));
         assert_eq!(c.scan.carve, Some(true));
         assert_eq!(c.scan.max_candidates, Some(500_000));
+        assert_eq!(c.scan.embed_max_bytes, Some(16 * 1024 * 1024));
         assert_eq!(c.recover.verify, Some(false));
         assert_eq!(c.recover.min_confidence.as_deref(), Some("likely"));
         assert_eq!(
@@ -242,5 +249,10 @@ ext = ["jpg", "png"]
             .unwrap_err()
             .to_string()
             .contains("scan.mode"));
+        let config: Config = toml::from_str("[scan]\nembed_max_bytes = 0\n").unwrap();
+        assert!(validate(&config)
+            .unwrap_err()
+            .to_string()
+            .contains("scan.embed_max_bytes"));
     }
 }

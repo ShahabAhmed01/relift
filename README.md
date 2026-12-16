@@ -8,7 +8,7 @@
 
 Relift scans disk images and raw devices without writing to them, records what it finds in a session directory, and recovers validated byte ranges only to a separate destination. Unsupported filesystems and unvalidated carves are reported, never silently presented as recovered.
 
-> **Release: v1.0.0 stable.** Recovery evidence includes deterministic fixtures and one 12-case OS-created loopback run at code revision `7dd08ca`: Quick recovered 40/40 simple-delete targets, 43/44 fragmented targets, and 0/44 quick-format targets; Deep recovered 40/40, 43/44, and 10/44 respectively, with duplicate and unexpected outputs. A separate project-run Quick scan of one third-party RELIC NTFS image at `42981d9` recovered 198/270 intact deleted files byte-exactly; this is one image and one run, not independent or representative validation. No physical drive has been validated. [Loopback report](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) · [Validation evidence](docs/VALIDATION/README.md). Release binaries are unsigned and not notarized. The published v1.0.0 bundles still report application version `0.1.0`; current source metadata is aligned at `1.0.0` for a future release. Do not rely on Relift as the only copy or recovery method for important data.
+> **Release: v1.0.0 stable.** Recovery evidence includes deterministic fixtures, one 12-case OS-created loopback run at code revision `7dd08ca` (Quick: 40/40 simple-delete, 43/44 fragmented, 0/44 quick-format; Deep: 40/40, 43/44, 10/44, with duplicate and unexpected outputs), one project-run Quick scan of a third-party RELIC NTFS image, and one operator-authorized physical-device lab. In that 2026-12-11 lab, a 128 GB USB NTFS SSD scan recovered 8/8 deleted metadata records and a live control byte-exactly; SSD TRIM zeroed the deleted content between +3 s and +15 s. These are narrow runs, not independent or representative recovery-rate estimates. [Loopback report](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) · [Validation evidence](docs/VALIDATION/README.md). Release binaries are unsigned and not notarized. The published v1.0.0 bundles still report application version `0.1.0`; current source metadata is aligned at `1.0.0` for a future release. Do not rely on Relift as the only copy or recovery method for important data.
 
 > **Safety first.** Never write to the source device. Always recover to a different physical volume than the one you are scanning. Use `--dry-run` before writing any recovered files. Stop using the drive immediately after deletion — continued use overwrites deleted data.
 
@@ -46,10 +46,10 @@ the safety of the evidence over the speed of the recovery.
   the recovery engine cannot modify the source. Imaging and recovery write only
   to an explicitly selected destination.
 - **Physical access requires an explicit path.** Device enumeration is
-  metadata-only and the default doctor does not open raw media. Raw scans
-  require the exact device path; raw device probes and doctor checks require an
-  additional confirmation flag, and MCP raw operations require an explicit
-  consent field.
+  metadata-only and the default doctor does not open raw media. Every CLI raw
+  source open—including imaging, recovery, recorded-session readers, and external
+  engines—requires the global `--allow-raw-device` confirmation before identity
+  sampling. GUI/MCP operations retain their own explicit consent fields.
 - **Raw-device output is checked before writes.** Relift refuses a session or
   recovery destination on the same physical disk as a raw source, including
   partition and stacked-device ancestry on Linux. For image-file sources,
@@ -78,6 +78,11 @@ the safety of the evidence over the speed of the recovery.
   untried/unfinished ranges, with per-file source coverage. Incomplete candidates
   are skipped by default; explicit `--allow-map-partial` output has zero-filled
   gaps and is never marked verified.
+- **Priority rescue works natively.** `rescue-domain` exports selected candidate
+  extents as a ddrescue-compatible domain map. `image --rescue
+  --domain-mapfile` consumes it without GNU ddrescue, confining raw-device
+  identity samples and every acquisition phase to selected `+` ranges. Excluded
+  output stays zero-filled and unknown, never silently counted as rescued.
 - **Offline by default.** Relift contains no network client and sends no
   telemetry. The optional MCP server is local stdio only and opens no port.
 
@@ -91,7 +96,8 @@ the safety of the evidence over the speed of the recovery.
 | Encrypted-media detection | BitLocker `-FVE-FS-` and LUKS1/LUKS2 headers | Detection only. Credential unlock/decryption is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers. Convert a separate copy with a validated external tool before scanning |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | Map-aware damaged-media recovery | Strict ddrescue map validation, per-candidate good/bad/untried coverage, blocked non-rescued reads, optional zero-filled partial output | Unit and recovery tests; no physical failing-drive validation |
-| CLI | scan (--deep/--carve/--fragmented/--unallocated), recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, health, mount, unlock, session, self-update, completions, mcp, tui | Process-level contract tests |
+| Native priority-domain rescue | `rescue-domain` plus `image --rescue --domain-mapfile`; raw identity samples and copy/trim/sweep/scrape/retry reads stay inside selected ranges, with excluded bytes explicitly unknown | Unit-tested read boundaries, source-size rejection, output offsets, and map accounting; no physical failing-drive validation |
+| CLI | scan (--deep/--carve/--fragmented/--unallocated), recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, health, mount, unlock, session, self-update, completions, mcp; `tui` is disabled pending safety repair | Process-level contract tests |
 | Boot-sector redundancy (`fs-check`) | FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS `$MFTMirr`; read-only, nothing written to media | Fixture-tested |
 | Lost-partition deep scan (`partitions-scan --deep`) | Signature-found ranges scanned into `{session}/lost-NN` sub-sessions; read-only | Fixture-tested end-to-end |
 | Recovery-chance scoring | FAT/exFAT/ext deleted files downgraded to Partial when clusters/blocks were reallocated | Fixture-tested |
@@ -100,7 +106,7 @@ the safety of the evidence over the speed of the recovery.
 | Extended artifacts (`artifacts --histogram/--wordlist/--out-dir`) | 18 indicator kinds; bulk_extractor-style histograms and wordlists | Unit-tested |
 | SQLite deleted-row carving | b-tree freeblocks, page gaps, freelist, plus checksum-verified WAL frames and rollback-journal page images (`--include-wal`/`--include-journal`) | Unit-tested |
 | MCP server | stdio JSON-RPC with 22 tools including `relift_fuzzy`, `relift_sqlite`, `relift_salvage`, `relift_entropy`, `relift_winartifacts`; raw-device and write gates | Process-level contract tests |
-| GUI | source selection, scan progress, filtering, preview, recovery | Tauri 2 + Svelte 5; see [GUI docs](docs/src/GUI.md) |
+| GUI | source selection, standard imaging/resume, create-new priority-domain rescue and map view, scan progress, filtering, previews, strict/partial map recovery | Tauri 2 + Svelte 5; reviewed immutable write plans and 19 frontend tests; see [GUI docs](docs/src/GUI.md) |
 | Windows artifact parsing | EVTX event logs, `.lnk` shortcuts, `$Recycle.Bin $I`, `$UsnJrnl`, prefetch, Amcache, registry hive headers | Unit-tested |
 | YARA scanning | Embedded DFIR rules (ransomware, keys, miners, exfiltration, cookies, Windows artifacts, BTC wallets) on files/sources | Unit-tested |
 | File preview engine | Bounded image thumbnails, text, PDF info, video/audio head, hex dump — read-only | Unit-tested |
@@ -155,9 +161,9 @@ npm run tauri build
 Work on an image, not a live volume, whenever possible:
 
 ```sh
-relift image /dev/sdX --dest /mnt/backup/evidence.dd
+relift image /dev/sdX --allow-raw-device --dest /mnt/backup/evidence.dd
 # If interrupted, resume from the last durable checkpoint:
-relift image /dev/sdX --dest /mnt/backup/evidence.dd --resume
+relift image /dev/sdX --allow-raw-device --dest /mnt/backup/evidence.dd --resume
 relift scan /mnt/backup/evidence.dd --session ./session
 relift recover ./session --dest /mnt/recovery --dry-run
 relift recover ./session --dest /mnt/recovery
@@ -190,9 +196,17 @@ relift exif recovered.jpg
 relift timeline ./session --format csv --out timeline.csv
 relift hash recovered/ --algorithm md5,sha1,sha256 --recursive
 relift partitions-scan image.dd --session ./partition-catalog
-relift rescue-domain ./session --out photos.map --filter 'ext:jpg,png'
+relift rescue-domain ./session --allow-raw-device --out photos.map --filter 'ext:jpg,png'
+relift image /dev/sdX --allow-raw-device --dest /mnt/backup/priority.img --rescue \
+  --domain-mapfile photos.map --mapfile /mnt/backup/priority.map
 relift verify ./session --json
 relift report ./session --format html --out report.html
+
+# Case notes, tags, and tamper-evident review history
+relift case init ./session --actor "Examiner"
+relift case note ./session "Preserved the original before analysis"
+relift case review ./session --id 42 --decision approved --rationale "Bytes and structure match"
+relift case verify ./session --json
 
 # Triage, preview, and evidence analysis
 relift win-artifacts image.dd --json
@@ -203,8 +217,8 @@ relift evtx image.dd --json
 relift serve --session ./session --listen 127.0.0.1:8765
 
 # Device health and per-file recoverability triage
-relift health /dev/sdX --consent                                    # SMART/NVMe health readout
-relift health /dev/sdX --consent --session ./session --json         # health + per-file recoverability hints
+relift health /dev/sdX --allow-raw-device --consent                                    # SMART/NVMe health readout
+relift health /dev/sdX --allow-raw-device --consent --session ./session --json         # health + per-file recoverability hints
 
 # Encrypted volumes: detection only. relift unlock/scan --unlock are reserved
 # and fail closed; unlock or convert a separate copy with an external tool.
@@ -260,7 +274,7 @@ powershell -File docs/assets/demo/scripts/run-demo.ps1 `
 
 ## GUI
 
-The desktop app uses Tauri 2 and Svelte 5. Its start screen explains Quick metadata scans and Deep scans with validated carving. It supports source selection, scan progress, checkpoint resume after interruption, result filtering, individual previews, a bounded photo-review grid, JSON/CSV/HTML/DFXML report export, destination selection, and recovery with hash verification. The photo grid reads up to six images per batch, capped at 16 MiB per image (96 MiB total). Imaging remains CLI-only, and a running scan cannot be paused live.
+The desktop app uses Tauri 2 and Svelte 5. Its start screen explains Quick metadata scans and Deep scans with validated carving. It supports source selection, standard disk imaging with reviewed create-new/resume, progress/cancel, scan checkpoint resume, result filtering, individual previews, a bounded photo-review grid, JSON/CSV/HTML/DFXML report export, and strict or explicitly partial map-aware recovery with hash verification. The photo grid reads up to six images per batch, capped at 16 MiB per image (96 MiB total). Staged rescue resume remains CLI-only; create-new priority-domain rescue and map inspection are also available on desktop. A running scan cannot be paused live.
 
 Legacy images under `docs/assets/screenshots/` have not been verified as captures
 of the application. The separate `verified-2026-11-28/` capture set is documented
@@ -268,8 +282,8 @@ above, but it still needs refreshing after major UI changes.
 
 ## Evidence and limitations
 
-- **Validation boundary:** Normal FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison; FAT12/16 and ext2/3 lack separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. A 12-case OS-created loopback matrix and one third-party RELIC NTFS Quick run add narrow evidence, but no physical media or representative public-corpus study has been validated.
-- **Not tested:** SSD TRIM/garbage collection, failing drives, hardware encryption, real-world fragmentation, and real-media virtual-disk chains. Ex01/L01 containers are not implemented; VMDK/AFF4/DMG/Parallels are quarantined and must be converted to raw. E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested readers.
+- **Validation boundary:** Normal FAT32, exFAT, NTFS, and ext4 recovery is proven on deterministic synthetic images with byte-exact SHA-256 comparison; FAT12/16 and ext2/3 lack separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. The 12-case OS-created loopback matrix, one third-party RELIC NTFS Quick run, and one physical NTFS USB SSD lab add narrow evidence; no representative public-corpus or multi-device accuracy study has been validated.
+- **Not tested:** Failing-drive behavior, broad SSD/TRIM behavior, hardware encryption, representative real-world fragmentation, and real-media virtual-disk chains. One SSD lab observed deleted clusters zeroed by TRIM within 15 seconds. Ex01/L01 containers are not implemented; VMDK/AFF4/DMG/Parallels are quarantined and must be converted to raw. E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested readers.
 - **Unsigned:** no Authenticode certificate, Apple Developer ID, or notarization credentials are configured.
 - **No telemetry:** Relift makes no network calls during scanning or recovery.
 
@@ -301,9 +315,11 @@ The sweep result is below its 4 GB/s target and regressed against the previous l
 
 - [Documentation site](https://shahabahmed01.github.io/relift/)
 - [CLI reference](docs/src/CLI.md)
+- [Case journals](docs/src/case.md)
 - [Architecture](docs/src/architecture.md)
 - [Support matrix](docs/src/support-matrix.md)
 - [Competitive analysis](docs/research/COMPETITIVE_ANALYSIS.md)
+- [2026-12-16 deep hardening and competitor review](docs/research/HARDENING_2026-12-16.md)
 - [Deep engineering audit and evidence-first roadmap](docs/research/S_TIER_AUDIT_2026-12-06.md)
 - [Threat model](docs/src/threat-model.md)
 - [Limitations](docs/src/limitations.md)

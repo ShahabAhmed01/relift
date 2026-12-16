@@ -775,6 +775,93 @@ fn append_json_line_in<T: Serialize>(
     Ok(())
 }
 
+/// Append one JSON value and make it durable before returning. Used for
+/// append-only evidence journals where returning after a buffered write would
+/// overstate persistence.
+pub fn append_json_line_durable<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
+    let dir_handle = open_session_dir(dir)?;
+    let path = dir.join(name);
+    let mut options = CapabilityOpenOptions::new();
+    options.create(true).append(true);
+    let mut file = open_session_file(&dir_handle, dir, name, options)?;
+    serde_json::to_writer(&mut file, value)
+        .map_err(|e| Error::Session(format!("serialize {}: {e}", path.display())))?;
+    file.write_all(b"\n")
+        .map_err(|e| Error::Session(format!("write {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| Error::Session(format!("sync {}: {e}", path.display())))
+}
+
+/// Read bounded JSONL session data through the same no-follow session-file
+/// boundary as headers and candidates. Both total bytes and record count are
+/// capped so an untrusted journal cannot cause unbounded allocation.
+pub fn read_json_lines<T: for<'de> Deserialize<'de>>(
+    dir: &Path,
+    name: &str,
+    max_bytes: u64,
+    max_records: usize,
+) -> Result<Vec<T>> {
+    let dir_handle = open_session_dir(dir)?;
+    let path = dir.join(name);
+    let mut options = CapabilityOpenOptions::new();
+    options.read(true);
+    let file = open_session_file(&dir_handle, dir, name, options)?;
+    let mut reader = BufReader::new(file.take(max_bytes.saturating_add(1)));
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::Session(format!("read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(Error::Session(format!(
+            "{} exceeds the {}-byte input limit",
+            path.display(),
+            max_bytes
+        )));
+    }
+    let mut values = Vec::new();
+    for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
+            continue;
+        }
+        if values.len() >= max_records {
+            return Err(Error::Session(format!(
+                "{} exceeds the {}-record input limit",
+                path.display(),
+                max_records
+            )));
+        }
+        let text = std::str::from_utf8(line).map_err(|e| {
+            Error::Session(format!(
+                "{} line {} is not UTF-8: {e}",
+                path.display(),
+                index + 1
+            ))
+        })?;
+        values.push(
+            serde_json::from_str(text).map_err(|e| {
+                Error::Session(format!("{} line {}: {e}", path.display(), index + 1))
+            })?,
+        );
+    }
+    Ok(values)
+}
+
+/// Create an exclusive short-lived lock file below an existing session.
+pub fn create_session_lock_file(dir: &Path, name: &str) -> Result<File> {
+    let dir_handle = open_session_dir(dir)?;
+    let mut options = CapabilityOpenOptions::new();
+    options.create_new(true).write(true);
+    open_session_file(&dir_handle, dir, name, options)
+}
+
+/// Remove a named lock file without following a final symlink.
+pub fn remove_session_lock_file(dir: &Path, name: &str) -> Result<()> {
+    let dir_handle = open_session_dir(dir)?;
+    dir_handle
+        .remove_file(name)
+        .map_err(|e| Error::Session(format!("remove lock {}: {e}", dir.join(name).display())))
+}
+
 pub fn load_header(dir: impl AsRef<Path>) -> Result<SessionHeader> {
     let dir = dir.as_ref();
     let path = dir.join(SESSION_FILE);

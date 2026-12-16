@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::candidate::{
     format_from_name, Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState,
-    EvidenceTag, NtfsCompressedUnit, RecoveryMethod, Segment,
+    EvidenceTag, Extent, NtfsCompressedUnit, RecoveryMethod, Segment,
 };
 use crate::error::{Error, Result};
 use crate::fs::{
@@ -45,6 +45,8 @@ const ROOT_RECORD: u64 = 5;
 
 /// Bound on extension records followed per base record via $ATTRIBUTE_LIST.
 const MAX_ATTRIBUTE_LIST_REFERENCES: usize = 64;
+const MAX_ATTRIBUTE_LIST_ENTRIES: usize = 4096;
+const MAX_ATTRIBUTE_LIST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct NtfsBoot {
@@ -243,12 +245,33 @@ impl NtfsData {
 }
 
 #[derive(Debug, Clone)]
+struct NonresidentAttribute {
+    attr_type: u32,
+    id: u16,
+    name: String,
+    lowest_vcn: u64,
+    highest_vcn: u64,
+    data: NtfsData,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttributeListEntry {
+    attr_type: u32,
+    lowest_vcn: u64,
+    record: u64,
+    sequence: u16,
+    id: u16,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
 struct ParsedRecord {
     number: u64,
     sequence: u16,
     in_use: bool,
     is_dir: bool,
     base_record: u64,
+    base_sequence: u16,
     fixup_ok: bool,
     names: Vec<NtfsName>,
     data: Option<NtfsData>,
@@ -258,6 +281,10 @@ struct ParsedRecord {
     /// Raw resident $ATTRIBUTE_LIST value, used to find attributes that live
     /// in extension records of this base record.
     attribute_list: Option<Vec<u8>>,
+    /// Non-resident extents retained until the complete attribute list can be
+    /// validated. A base extent by itself is never treated as a complete
+    /// multi-record stream.
+    nonresident_attributes: Vec<NonresidentAttribute>,
     /// Raw resident $I30 index root attribute value, if present.
     index_root: Option<Vec<u8>>,
     /// Non-resident $I30 index allocation attribute data, if present.
@@ -285,11 +312,13 @@ impl ParsedRecord {
             in_use,
             is_dir,
             base_record,
+            base_sequence: 0,
             fixup_ok,
             names: Vec::new(),
             data: None,
             streams: Vec::new(),
             attribute_list: None,
+            nonresident_attributes: Vec::new(),
             index_root: None,
             index_data: None,
             standard_created: None,
@@ -381,7 +410,9 @@ fn parse_record(
     }
 
     let flags = u16_le(&record, 22).unwrap_or(0);
-    let base_record = u64_le(&record, 32).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF;
+    let base_reference = u64_le(&record, 32).unwrap_or(0);
+    let base_record = base_reference & 0x0000_FFFF_FFFF_FFFF;
+    let base_sequence = (base_reference >> 48) as u16;
     let attrs_offset = u16_le(&record, 20).unwrap_or(0) as usize;
     let used_size = (u32_le(&record, 24).unwrap_or(0) as usize).min(record.len());
     if attrs_offset < 48 || attrs_offset >= used_size {
@@ -401,6 +432,7 @@ fn parse_record(
     let mut data: Option<NtfsData> = None;
     let mut streams: Vec<(String, NtfsData)> = Vec::new();
     let mut attribute_list: Option<Vec<u8>> = None;
+    let mut nonresident_attributes = Vec::new();
     let mut index_root: Option<Vec<u8>> = None;
     let mut index_data: Option<NtfsData> = None;
     let mut volume_name = None;
@@ -465,30 +497,79 @@ fn parse_record(
                     }
                 }
             }
-            ATTR_ATTRIBUTE_LIST if !non_resident => {
-                if let Some(value) = resident_value(attr, &record) {
-                    if value.len() <= 64 * 1024 * 1024 {
+            ATTR_ATTRIBUTE_LIST => {
+                if non_resident {
+                    match parse_nonresident_attribute(
+                        attr,
+                        attr_type,
+                        attr_name.clone(),
+                        boot,
+                        volume,
+                        number,
+                    ) {
+                        Some(extent) => nonresident_attributes.push(extent),
+                        None => {
+                            warnings.push("non-resident $ATTRIBUTE_LIST could not be parsed".into())
+                        }
+                    }
+                } else if let Some(value) = resident_value(attr, &record) {
+                    if value.len() as u64 <= MAX_ATTRIBUTE_LIST_BYTES {
                         attribute_list = Some(value.to_vec());
                     }
                 }
             }
-            ATTR_INDEX_ROOT if !non_resident => {
+            ATTR_INDEX_ROOT if !non_resident && attr_name == "$I30" => {
                 if let Some(value) = resident_value(attr, &record) {
                     if index_root.is_none() && value.len() <= 64 * 1024 * 1024 {
                         index_root = Some(value.to_vec());
                     }
                 }
             }
-            ATTR_INDEX_ALLOCATION => {
-                if non_resident {
-                    if index_data.is_none() {
-                        index_data = parse_nonresident_data(attr, boot, volume, number);
+            ATTR_INDEX_ALLOCATION if non_resident && attr_name == "$I30" => {
+                match parse_nonresident_attribute(
+                    attr,
+                    attr_type,
+                    attr_name.clone(),
+                    boot,
+                    volume,
+                    number,
+                ) {
+                    Some(extent) => {
+                        if extent.lowest_vcn == 0 && index_data.is_none() {
+                            index_data = Some(extent.data.clone());
+                        }
+                        nonresident_attributes.push(extent);
+                    }
+                    None => {
+                        warnings.push("non-resident $INDEX_ALLOCATION could not be parsed".into())
                     }
                 }
             }
             ATTR_DATA => {
+                let mut malformed_data = false;
                 let candidate = if non_resident {
-                    parse_nonresident_data(attr, boot, volume, number)
+                    match parse_nonresident_attribute(
+                        attr,
+                        attr_type,
+                        attr_name.clone(),
+                        boot,
+                        volume,
+                        number,
+                    ) {
+                        Some(extent) => {
+                            let candidate = if extent.lowest_vcn == 0 {
+                                Some(extent.data.clone())
+                            } else {
+                                None
+                            };
+                            nonresident_attributes.push(extent);
+                            candidate
+                        }
+                        None => {
+                            malformed_data = true;
+                            None
+                        }
+                    }
                 } else {
                     resident_value(attr, &record).map(|value| {
                         let mut d = NtfsData::empty();
@@ -511,7 +592,10 @@ fn parse_record(
                             data = Some(d);
                         }
                     }
-                    None => warnings.push("$DATA attribute could not be parsed".into()),
+                    None if malformed_data || !non_resident => {
+                        warnings.push("$DATA attribute could not be parsed".into())
+                    }
+                    None => {}
                 }
             }
             _ => {}
@@ -532,11 +616,13 @@ fn parse_record(
         in_use: flags & 1 != 0,
         is_dir: flags & 2 != 0,
         base_record,
+        base_sequence,
         fixup_ok: true,
         names,
         data,
         streams,
         attribute_list,
+        nonresident_attributes,
         index_root,
         index_data,
         standard_created,
@@ -547,35 +633,90 @@ fn parse_record(
     })
 }
 
-/// Parse a resident $ATTRIBUTE_LIST value into entries of
-/// (attribute type, base record number, stream name). The layout per entry is:
-/// type u32 @0, length u16 @4, name_len u8 @6, name_off u8 @7, vcn u64 @8,
-/// base file reference u64 @16, then the UTF-16LE name at name_off.
-fn parse_attribute_list(value: &[u8]) -> Vec<(u32, u64, String)> {
+/// Attribute names have explicit lengths, not FAT-style NUL/0xFFFF padding.
+/// Reject ill-formed UTF-16 rather than allowing two distinct names to collide
+/// through lossy replacement characters during extent matching.
+fn decode_attribute_name(bytes: &[u8]) -> Option<String> {
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
+/// Parse an $ATTRIBUTE_LIST value. The file reference contains both the MFT
+/// record number and its sequence; the attribute identifier at +24 is required
+/// to distinguish extents of different streams with the same type and name.
+fn parse_attribute_list(value: &[u8]) -> Result<Vec<AttributeListEntry>> {
     let mut out = Vec::new();
     let mut at = 0usize;
-    let mut steps = 0usize;
-    while at + 26 <= value.len() && steps < 4096 {
-        steps += 1;
-        let Some(entry_len) = u16_le(value, at + 4).map(|v| v as usize) else {
-            break;
-        };
-        if entry_len < 26 || at + entry_len > value.len() {
-            break;
+    while at < value.len() {
+        if out.len() >= MAX_ATTRIBUTE_LIST_ENTRIES {
+            return Err(Error::unsupported(
+                "$ATTRIBUTE_LIST has too many entries to validate safely",
+            ));
         }
-        let atype = u32_le(value, at).unwrap_or(0);
+        if value.len() - at < 26 {
+            return Err(Error::Corrupt(
+                "$ATTRIBUTE_LIST ends with a truncated entry".into(),
+            ));
+        }
+        let entry_len = u16_le(value, at + 4).unwrap_or(0) as usize;
+        let entry_end = at
+            .checked_add(entry_len)
+            .ok_or_else(|| Error::Corrupt("$ATTRIBUTE_LIST entry offset overflow".into()))?;
+        if entry_len < 26 || entry_end > value.len() {
+            return Err(Error::Corrupt(
+                "$ATTRIBUTE_LIST entry has an invalid length".into(),
+            ));
+        }
+        let attr_type = u32_le(value, at).unwrap_or(0);
+        if attr_type == 0 || attr_type == ATTR_END {
+            return Err(Error::Corrupt(
+                "$ATTRIBUTE_LIST entry has an invalid attribute type".into(),
+            ));
+        }
         let name_len = u8_at(value, at + 6).unwrap_or(0) as usize;
         let name_off = u8_at(value, at + 7).unwrap_or(0) as usize;
-        let base = u64_le(value, at + 16).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF;
-        let name = if name_len > 0 && name_off + name_len * 2 <= entry_len {
-            utf16le_to_string(&value[at + name_off..at + name_off + name_len * 2])
-        } else {
+        let name = if name_len == 0 {
             String::new()
+        } else {
+            let name_bytes = name_len
+                .checked_mul(2)
+                .ok_or_else(|| Error::Corrupt("$ATTRIBUTE_LIST name overflow".into()))?;
+            let name_start = at
+                .checked_add(name_off)
+                .ok_or_else(|| Error::Corrupt("$ATTRIBUTE_LIST name overflow".into()))?;
+            let name_end = name_start
+                .checked_add(name_bytes)
+                .ok_or_else(|| Error::Corrupt("$ATTRIBUTE_LIST name overflow".into()))?;
+            if name_off < 26 || name_end > entry_end {
+                return Err(Error::Corrupt(
+                    "$ATTRIBUTE_LIST entry name is outside the entry".into(),
+                ));
+            }
+            decode_attribute_name(&value[name_start..name_end]).ok_or_else(|| {
+                Error::Corrupt("$ATTRIBUTE_LIST entry name is not valid UTF-16".into())
+            })?
         };
-        out.push((atype, base, name));
-        at += entry_len;
+        let file_reference = u64_le(value, at + 16).unwrap_or(0);
+        out.push(AttributeListEntry {
+            attr_type,
+            lowest_vcn: u64_le(value, at + 8).unwrap_or(0),
+            record: file_reference & 0x0000_FFFF_FFFF_FFFF,
+            sequence: (file_reference >> 48) as u16,
+            id: u16_le(value, at + 24).unwrap_or(0),
+            name,
+        });
+        at = entry_end;
     }
-    out
+    if out.is_empty() {
+        return Err(Error::Corrupt("$ATTRIBUTE_LIST is empty".into()));
+    }
+    Ok(out)
 }
 
 /// Resident attribute values are stored inside the attribute record; their
@@ -626,29 +767,33 @@ fn parse_file_name(value: &[u8]) -> Option<NtfsName> {
     })
 }
 
-/// An index entry parsed from an NTFS `$I30` index block (root or allocation).
+const I30_ENTRY_HAS_SUBNODE: u32 = 0x0001;
+const I30_ENTRY_LAST: u32 = 0x0002;
+const I30_ENTRY_HEADER_SIZE: usize = 16;
+const I30_INDEX_HEADER_SIZE: usize = 16;
+
+/// An index entry parsed from an NTFS `$I30` index root or allocation record.
 ///
-/// Index entries live in directory index buffers. Each entry references an MFT
-/// record and carries a `$FILE_NAME` attribute. When a file is deleted from a
-/// directory, its index entry may remain in slack space between valid entries
-/// or after the last entry in the block.
+/// Active entries and entries recovered from unused index space are kept
+/// separate. In particular, `I30_ENTRY_LAST` terminates the active list; it is
+/// not a deletion flag.
 #[derive(Debug, Clone)]
 struct I30IndexEntry {
     /// MFT record number referenced by this entry.
     mft_ref: u64,
     /// Sequence number of the referenced MFT record.
     mft_seq: u16,
-    /// Offset of the next entry within the index block.
+    /// Total size of this index entry, including alignment and any subnode VCN.
     entry_size: u16,
-    /// Index entry flags: bit 0 = has subnode, bit 1 = deleted/last.
-    flags: u16,
+    /// Index entry flags: bit 0 = has subnode, bit 1 = last active entry.
+    flags: u32,
     /// Parent directory MFT reference (from the embedded $FILE_NAME).
     parent: u64,
     /// Parent sequence number.
     parent_sequence: u16,
     /// Recovered file name.
     name: String,
-    /// FILE_NAME namespace (1 = DOS 8.3, 2 = Win32).
+    /// FILE_NAME namespace (0 = POSIX, 1 = Win32, 2 = DOS, 3 = Win32 + DOS).
     namespace: u8,
     /// Timestamps from the embedded $FILE_NAME.
     created: Option<String>,
@@ -657,206 +802,212 @@ struct I30IndexEntry {
     /// File sizes from the embedded $FILE_NAME.
     real_size: u64,
     allocated_size: u64,
-    /// Whether the entry appears deleted (flag bit 1 set).
-    is_deleted: bool,
+    /// Whether this entry was outside the active, header-declared entry list.
+    from_slack: bool,
     /// Absolute source offset of the index block containing this entry.
     block_offset: u64,
     /// Offset of this entry's start within the index block.
     entry_offset: u64,
 }
 
-/// Parse `$I30` index entries from a single index block buffer.
+/// Parse a complete resident `$INDEX_ROOT` value or `$INDEX_ALLOCATION` record.
 ///
-/// Returns valid entries plus "slack" entries that appear to be deleted
-/// remnants found between valid entries or in the unused tail of the block.
-///
-/// `block_offset` is the absolute source offset of this block's start.
-/// `block_end` is the offset of the first byte past the last valid entry
-/// (i.e. the start of slack space).
+/// Only the allocated-but-unused tail described by the index header is treated
+/// as slack. Active entries, including the last-entry marker, are never used as
+/// deletion evidence. A malformed active list or an invalid INDX update
+/// sequence invalidates the whole block so that its tail is not misidentified
+/// as slack.
 fn parse_i30_block(
     buf: &[u8],
+    sector_size: usize,
     block_offset: u64,
-    block_end: u64,
     entries: &mut Vec<I30IndexEntry>,
     slack_entries: &mut Vec<I30IndexEntry>,
 ) {
-    if buf.len() < 16 {
-        return;
-    }
-    // Index block header (for allocation blocks). Root buffers start with
-    // entries directly; we detect this by checking for the "INDX" magic.
-    let mut at = 0usize;
-    if buf.get(0..4) == Some(b"INDX") {
-        at = u16_le(&buf, 4).unwrap_or(0) as usize;
-        if at < 16 {
-            at = 16;
-        }
-        if at > buf.len() {
+    let mut fixed = Vec::new();
+    let is_allocation = buf.get(0..4) == Some(b"INDX");
+    let (buf, index_header) = if is_allocation {
+        if sector_size < 2 || buf.len() % sector_size != 0 {
             return;
         }
+        fixed.extend_from_slice(buf);
+        if !apply_fixup(&mut fixed, sector_size) {
+            return;
+        }
+        (fixed.as_slice(), 24usize)
+    } else {
+        // $INDEX_ROOT starts with a 16-byte root header followed by the common
+        // index header. Restrict recovery to filename indexes ($I30).
+        if buf.len() < 16 + I30_INDEX_HEADER_SIZE || u32_le(buf, 0) != Some(ATTR_FILE_NAME) {
+            return;
+        }
+        (buf, 16usize)
+    };
+
+    let Some(header_end) = index_header.checked_add(I30_INDEX_HEADER_SIZE) else {
+        return;
+    };
+    if header_end > buf.len() {
+        return;
+    }
+    let entries_offset = u32_le(buf, index_header).unwrap_or(0) as usize;
+    let used_size = u32_le(buf, index_header + 4).unwrap_or(0) as usize;
+    let allocated_size = u32_le(buf, index_header + 8).unwrap_or(0) as usize;
+    if entries_offset < I30_INDEX_HEADER_SIZE
+        || entries_offset % 8 != 0
+        || used_size < entries_offset
+        || allocated_size < used_size
+    {
+        return;
+    }
+    let (Some(entries_start), Some(used_end), Some(allocated_end)) = (
+        index_header.checked_add(entries_offset),
+        index_header.checked_add(used_size),
+        index_header.checked_add(allocated_size),
+    ) else {
+        return;
+    };
+    if entries_start > used_end || used_end > allocated_end || allocated_end > buf.len() {
+        return;
     }
 
-    while at + 18 <= buf.len() {
-        let mft_ref = u64_le(&buf, at).unwrap_or(0);
-        if mft_ref == 0 {
-            // Zero entry: could be slack or a gap. Try to interpret as a
-            // deleted entry anyway if there's a plausible $FILE_NAME after
-            // the fixed header.
-            if let Some(entry) = try_parse_i30_slack_entry(&buf[at..], block_offset, at as u64) {
-                slack_entries.push(entry);
+    // Parse into locals: do not expose apparently valid entries or scan the
+    // tail unless the active list reaches a well-formed last-entry marker.
+    let mut parsed_entries = Vec::new();
+    let mut parsed_slack = Vec::new();
+    let mut at = entries_start;
+    let mut saw_last = false;
+    while at < used_end {
+        if used_end - at < I30_ENTRY_HEADER_SIZE {
+            return;
+        }
+        let entry_size = u16_le(buf, at + 8).unwrap_or(0) as usize;
+        let flags = u32_le(buf, at + 12).unwrap_or(u32::MAX);
+        if entry_size < I30_ENTRY_HEADER_SIZE
+            || entry_size % 8 != 0
+            || entry_size > used_end - at
+            || flags & !(I30_ENTRY_HAS_SUBNODE | I30_ENTRY_LAST) != 0
+        {
+            return;
+        }
+        let entry_end = at + entry_size;
+        if flags & I30_ENTRY_LAST != 0 {
+            // The last entry is structural metadata, even if stale bytes in it
+            // happen to resemble an MFT reference or a $FILE_NAME value.
+            if entry_end != used_end {
+                return;
             }
+            at = entry_end;
+            saw_last = true;
             break;
         }
-        let entry_size = u16_le(&buf, at + 8).unwrap_or(0) as usize;
-        let flags = u16_le(&buf, at + 10).unwrap_or(0);
-        if entry_size == 0 || entry_size > buf.len() - at {
-            // Corrupt entry size: try slack parsing from here.
-            if let Some(entry) = try_parse_i30_slack_entry(&buf[at..], block_offset, at as u64) {
-                slack_entries.push(entry);
-            }
-            at = buf.len(); // Prevent slack scanning from re-processing this region
-            break;
-        }
-        let is_deleted = (flags & 0x0002) != 0;
-
-        // Try to parse the embedded $FILE_NAME attribute (starts at +18).
-        let fname_start = at + 18;
-        let fname_buf = &buf[fname_start..at + entry_size];
-        let name_opt = parse_file_name_from_slice(fname_buf);
-
-        if let Some(name) = name_opt {
-            entries.push(I30IndexEntry {
-                mft_ref: mft_ref & 0x0000_FFFF_FFFF_FFFF,
-                mft_seq: (mft_ref >> 48) as u16,
-                entry_size: entry_size as u16,
-                flags,
-                parent: name.parent,
-                parent_sequence: name.parent_sequence,
-                name: name.name,
-                namespace: name.namespace,
-                created: name.created,
-                modified: name.modified,
-                accessed: name.accessed,
-                real_size: name.real_size,
-                allocated_size: name.allocated_size,
-                is_deleted,
-                block_offset,
-                entry_offset: at as u64,
-            });
-        } else if is_deleted {
-            // Deleted entry with unparseable name: still record it as slack.
-            slack_entries.push(I30IndexEntry {
-                mft_ref: mft_ref & 0x0000_FFFF_FFFF_FFFF,
-                mft_seq: (mft_ref >> 48) as u16,
-                entry_size: entry_size as u16,
-                flags,
-                parent: 0,
-                parent_sequence: 0,
-                name: String::new(),
-                namespace: 0,
-                created: None,
-                modified: None,
-                accessed: None,
-                real_size: 0,
-                allocated_size: 0,
-                is_deleted: true,
-                block_offset,
-                entry_offset: at as u64,
-            });
-        }
-
-        at += entry_size;
+        let Some(entry) = parse_i30_named_entry(&buf[at..used_end], block_offset, at as u64, false)
+        else {
+            return;
+        };
+        parsed_entries.push(entry);
+        at = entry_end;
+    }
+    if !saw_last || at != used_end {
+        return;
     }
 
-    // Anything from `at` to `block_end` is slack: try to recover $FILE_NAME
-    // attributes from it (deleted entries whose header was wiped but data
-    // remains).
-    if at < block_end as usize && at < buf.len() {
-        let slack_buf = &buf[at..block_end.min(buf.len() as u64) as usize];
-        let mut scan_at = 0usize;
-        while scan_at + 18 <= slack_buf.len() {
-            if let Some(entry) = try_parse_i30_slack_entry(
-                &slack_buf[scan_at..],
-                block_offset,
-                (at + scan_at) as u64,
-            ) {
-                let step = entry.entry_size.max(1) as usize;
-                slack_entries.push(entry);
-                scan_at += step;
-            } else {
-                scan_at += 1;
-            }
+    // Index entries are 8-byte aligned. Preserve that alignment while looking
+    // for complete old entries in the header-declared unused tail. A byte-wise
+    // scan would make it too easy to fabricate a name from overlapping data.
+    let mut scan_at = used_end;
+    while allocated_end - scan_at >= I30_ENTRY_HEADER_SIZE + 66 {
+        if let Some(entry) = parse_i30_named_entry(
+            &buf[scan_at..allocated_end],
+            block_offset,
+            scan_at as u64,
+            true,
+        ) {
+            scan_at += entry.entry_size as usize;
+            parsed_slack.push(entry);
+        } else {
+            scan_at += 8;
         }
     }
+
+    entries.extend(parsed_entries);
+    slack_entries.extend(parsed_slack);
 }
 
-/// Try to parse a deleted `$I30` entry from a buffer that may start mid-entry.
-/// Returns `None` if no plausible `$FILE_NAME` can be found.
+/// Parse a named, non-last `$I30` entry from active space or known slack.
+/// `from_slack` records the location evidence; the entry flags do not indicate
+/// deletion.
+fn parse_i30_named_entry(
+    buf: &[u8],
+    block_offset: u64,
+    entry_offset: u64,
+    from_slack: bool,
+) -> Option<I30IndexEntry> {
+    if buf.len() < I30_ENTRY_HEADER_SIZE + 66 {
+        return None;
+    }
+    let raw_mft_ref = u64_le(buf, 0)?;
+    let mft_ref = raw_mft_ref & 0x0000_FFFF_FFFF_FFFF;
+    if mft_ref == 0 {
+        return None;
+    }
+    let entry_size = u16_le(buf, 8)? as usize;
+    let stream_size = u16_le(buf, 10)? as usize;
+    let flags = u32_le(buf, 12)?;
+    if entry_size < I30_ENTRY_HEADER_SIZE + 66
+        || entry_size % 8 != 0
+        || entry_size > buf.len()
+        || flags & !(I30_ENTRY_HAS_SUBNODE | I30_ENTRY_LAST) != 0
+        || flags & I30_ENTRY_LAST != 0
+    {
+        return None;
+    }
+    let content_end = if flags & I30_ENTRY_HAS_SUBNODE != 0 {
+        entry_size.checked_sub(8)?
+    } else {
+        entry_size
+    };
+    let stream_end = I30_ENTRY_HEADER_SIZE.checked_add(stream_size)?;
+    if stream_size < 66 || stream_end > content_end {
+        return None;
+    }
+    let name_units = u8_at(buf, I30_ENTRY_HEADER_SIZE + 64)? as usize;
+    if name_units == 0
+        || name_units > MAX_NAME_UNITS
+        || 66usize.checked_add(name_units.checked_mul(2)?)? != stream_size
+        || u8_at(buf, I30_ENTRY_HEADER_SIZE + 65)? > 3
+    {
+        return None;
+    }
+    let name = parse_file_name_from_slice(&buf[I30_ENTRY_HEADER_SIZE..stream_end])?;
+
+    Some(I30IndexEntry {
+        mft_ref,
+        mft_seq: (raw_mft_ref >> 48) as u16,
+        entry_size: entry_size as u16,
+        flags,
+        parent: name.parent,
+        parent_sequence: name.parent_sequence,
+        name: name.name,
+        namespace: name.namespace,
+        created: name.created,
+        modified: name.modified,
+        accessed: name.accessed,
+        real_size: name.real_size,
+        allocated_size: name.allocated_size,
+        from_slack,
+        block_offset,
+        entry_offset,
+    })
+}
+
+/// Try to parse a complete old `$I30` entry from known index slack.
 fn try_parse_i30_slack_entry(
     buf: &[u8],
     block_offset: u64,
     entry_offset: u64,
 ) -> Option<I30IndexEntry> {
-    if buf.len() < 18 {
-        return None;
-    }
-    let mft_ref = u64_le(&buf, 0).unwrap_or(0);
-    if mft_ref == 0 {
-        return None;
-    }
-    let entry_size = u16_le(&buf, 8).unwrap_or(0) as usize;
-    let flags = u16_le(&buf, 10).unwrap_or(0);
-    let is_deleted = (flags & 0x0002) != 0;
-
-    let fname_buf = &buf[18..buf.len().min(18 + 120)];
-    let name_opt = parse_file_name_from_slice(fname_buf);
-
-    match name_opt {
-        Some(name) => Some(I30IndexEntry {
-            mft_ref: mft_ref & 0x0000_FFFF_FFFF_FFFF,
-            mft_seq: (mft_ref >> 48) as u16,
-            entry_size: entry_size as u16,
-            flags,
-            parent: name.parent,
-            parent_sequence: name.parent_sequence,
-            name: name.name,
-            namespace: name.namespace,
-            created: name.created,
-            modified: name.modified,
-            accessed: name.accessed,
-            real_size: name.real_size,
-            allocated_size: name.allocated_size,
-            is_deleted,
-            block_offset,
-            entry_offset,
-        }),
-        None => {
-            // Even without a parseable name, record deleted entries with a
-            // valid MFT reference.
-            if is_deleted {
-                Some(I30IndexEntry {
-                    mft_ref: mft_ref & 0x0000_FFFF_FFFF_FFFF,
-                    mft_seq: (mft_ref >> 48) as u16,
-                    entry_size: entry_size as u16,
-                    flags,
-                    parent: 0,
-                    parent_sequence: 0,
-                    name: String::new(),
-                    namespace: 0,
-                    created: None,
-                    modified: None,
-                    accessed: None,
-                    real_size: 0,
-                    allocated_size: 0,
-                    is_deleted: true,
-                    block_offset,
-                    entry_offset,
-                })
-            } else {
-                None
-            }
-        }
-    }
+    parse_i30_named_entry(buf, block_offset, entry_offset, true)
 }
 
 /// Parse a `$FILE_NAME` attribute from a slice that starts at the attribute
@@ -959,8 +1110,8 @@ fn scan_i30_slack(
         let block_offset = volume.offset;
         parse_i30_block(
             buf,
+            boot.bytes_per_sector as usize,
             block_offset,
-            u64::MAX,
             &mut entries,
             &mut slack_entries,
         );
@@ -969,15 +1120,15 @@ fn scan_i30_slack(
     // 2. Parse non-resident $I30 index allocation blocks (if present).
     if let Some(data) = &parsed.index_data {
         if let Ok(Some(bytes)) = read_data(data, src, boot, volume) {
-            let block_size = boot.index_record_size.max(boot.cluster_size);
+            let block_size = boot.index_record_size;
             let mut at = 0u64;
             while at + block_size <= bytes.len() as u64 {
                 let block = &bytes[at as usize..(at + block_size) as usize];
                 let block_offset = volume.offset.checked_add(at).unwrap_or(volume.offset);
                 parse_i30_block(
                     block,
+                    boot.bytes_per_sector as usize,
                     block_offset,
-                    u64::MAX,
                     &mut entries,
                     &mut slack_entries,
                 );
@@ -986,21 +1137,29 @@ fn scan_i30_slack(
         }
     }
 
-    // Emit candidates for deleted slack entries with parseable names.
-    for entry in slack_entries.iter().chain(entries.iter()) {
-        if !entry.is_deleted || entry.name.is_empty() {
+    // Only entries outside the active list are deletion/staleness evidence.
+    // Require the embedded parent to name this exact directory incarnation;
+    // otherwise a plausible name cannot be attributed to this directory.
+    for entry in &slack_entries {
+        if !entry.from_slack
+            || entry.parent != mft_index
+            || entry.parent_sequence != parsed.sequence
+        {
             continue;
         }
         if summary.emitted as usize >= options.max_candidates {
+            summary.truncated = true;
             break;
         }
 
         let mut reasons = vec![
-            "directory index slack entry ($I30 deleted record)".to_string(),
+            "complete entry in allocated but unused $I30 directory index space; likely deleted or stale"
+                .to_string(),
             format!(
                 "referenced MFT record {} (sequence {})",
                 entry.mft_ref, entry.mft_seq
             ),
+            "embedded parent reference matches this directory record and sequence".to_string(),
         ];
         if entry.namespace == 1 || entry.namespace == 3 {
             reasons.push("$FILE_NAME is a Win32 name".into());
@@ -1036,6 +1195,41 @@ fn scan_i30_slack(
     Ok(())
 }
 
+fn parse_nonresident_attribute(
+    attr: &[u8],
+    attr_type: u32,
+    name: String,
+    boot: &NtfsBoot,
+    volume: &VolumeRef,
+    record_number: u64,
+) -> Option<NonresidentAttribute> {
+    if u8_at(attr, 8)? != 1 {
+        return None;
+    }
+    let name_len = u8_at(attr, 9)? as usize;
+    let name_off = u16_le(attr, 10)? as usize;
+    let actual_name = if name_len == 0 {
+        String::new()
+    } else {
+        let name_end = name_off.checked_add(name_len.checked_mul(2)?)?;
+        if name_off < 64 || name_end > attr.len() {
+            return None;
+        }
+        decode_attribute_name(&attr[name_off..name_end])?
+    };
+    if actual_name != name {
+        return None;
+    }
+    Some(NonresidentAttribute {
+        attr_type,
+        id: u16_le(attr, 14)?,
+        name,
+        lowest_vcn: u64_le(attr, 16)?,
+        highest_vcn: u64_le(attr, 24)?,
+        data: parse_nonresident_data(attr, boot, volume, record_number)?,
+    })
+}
+
 fn parse_nonresident_data(
     attr: &[u8],
     boot: &NtfsBoot,
@@ -1058,9 +1252,11 @@ fn parse_nonresident_data(
     let mut at = mapping_off;
     let mut vcn = lowest_vcn;
     let mut lcn: i64 = 0;
+    let mut terminated = false;
     while at < attr.len() && runs.len() < MAX_RUNS {
         let header = attr[at];
         if header == 0 {
+            terminated = true;
             break;
         }
         let len_bytes = (header & 0x0F) as usize;
@@ -1093,11 +1289,12 @@ fn parse_nonresident_data(
         };
         if let Some(start) = lcn_value {
             let end = start.checked_add(cluster_count)?;
-            if end > boot.cluster_count {
+            let volume_clusters = volume.length / boot.cluster_size;
+            if end > boot.cluster_count.min(volume_clusters) {
                 return None;
             }
-            boot.cluster_offset(start)
-                .map(|v| v.saturating_add(volume.offset))?;
+            let relative = boot.cluster_offset(start)?;
+            volume.offset.checked_add(relative)?;
         }
         runs.push(Run {
             vcn,
@@ -1105,13 +1302,8 @@ fn parse_nonresident_data(
             lcn: lcn_value,
         });
         vcn = vcn.checked_add(cluster_count)?;
-        if at >= attr.len() {
-            break;
-        }
     }
-    // A continuation record carries lowest_vcn > 0. It is attached by
-    // $ATTRIBUTE_LIST, which this build does not follow.
-    if lowest_vcn > 0 {
+    if !terminated {
         return None;
     }
     Some(NtfsData {
@@ -1126,6 +1318,423 @@ fn parse_nonresident_data(
         sparse: flags & 0x8000 != 0,
         named: false,
     })
+}
+
+fn merge_nonresident_extents(
+    mut extents: Vec<NonresidentAttribute>,
+    boot: &NtfsBoot,
+    volume: &VolumeRef,
+) -> Result<NtfsData> {
+    if extents.is_empty() {
+        return Err(Error::Corrupt(
+            "non-resident attribute has no extents".into(),
+        ));
+    }
+    extents.sort_by_key(|extent| extent.lowest_vcn);
+    let description = format!(
+        "attribute type {:#x}, id {}, name {:?}",
+        extents[0].attr_type, extents[0].id, extents[0].name
+    );
+    if extents[0].lowest_vcn != 0 {
+        return Err(Error::Corrupt(format!(
+            "{description} has no extent starting at VCN 0"
+        )));
+    }
+
+    let first = &extents[0];
+    let mut merged = first.data.clone();
+    merged.runs.clear();
+    let mut expected_vcn = 0u64;
+    for extent in &extents {
+        if extent.lowest_vcn < expected_vcn {
+            return Err(Error::Corrupt(format!(
+                "{description} has duplicate or overlapping runs at VCN {}",
+                extent.lowest_vcn
+            )));
+        }
+        if extent.lowest_vcn > expected_vcn {
+            return Err(Error::Corrupt(format!(
+                "{description} has a VCN gap: expected {expected_vcn}, found {}",
+                extent.lowest_vcn
+            )));
+        }
+        if extent.data.compressed != merged.compressed
+            || extent.data.encrypted != merged.encrypted
+            || extent.data.sparse != merged.sparse
+        {
+            return Err(Error::Corrupt(format!(
+                "{description} has inconsistent flags between extents"
+            )));
+        }
+
+        let mut next_vcn = extent.lowest_vcn;
+        for run in &extent.data.runs {
+            if run.vcn != next_vcn || run.clusters == 0 {
+                return Err(Error::Corrupt(format!(
+                    "{description} has an invalid internal run at VCN {}",
+                    run.vcn
+                )));
+            }
+            next_vcn = next_vcn
+                .checked_add(run.clusters)
+                .ok_or_else(|| Error::Corrupt(format!("{description} VCN overflow")))?;
+            if let Some(lcn) = run.lcn {
+                let end = lcn
+                    .checked_add(run.clusters)
+                    .ok_or_else(|| Error::Corrupt(format!("{description} LCN overflow")))?;
+                let volume_clusters = volume.length / boot.cluster_size;
+                if end > boot.cluster_count.min(volume_clusters) {
+                    return Err(Error::Corrupt(format!(
+                        "{description} has a run outside the volume at LCN {lcn}"
+                    )));
+                }
+                let relative = boot
+                    .cluster_offset(lcn)
+                    .ok_or_else(|| Error::Corrupt(format!("{description} LCN overflow")))?;
+                volume
+                    .offset
+                    .checked_add(relative)
+                    .ok_or_else(|| Error::Corrupt(format!("{description} offset overflow")))?;
+            }
+        }
+        if extent.data.runs.is_empty() {
+            if extent.lowest_vcn != 0 || extent.highest_vcn != 0 || extent.data.real_size != 0 {
+                return Err(Error::Corrupt(format!(
+                    "{description} has an empty runlist with a nonzero VCN range or size"
+                )));
+            }
+        } else if extent.highest_vcn != next_vcn - 1 {
+            return Err(Error::Corrupt(format!(
+                "{description} declares highest VCN {} but its runs end at VCN {}",
+                extent.highest_vcn,
+                next_vcn - 1
+            )));
+        }
+        expected_vcn = next_vcn;
+        merged.runs.extend(extent.data.runs.iter().cloned());
+    }
+
+    let mapped_bytes = expected_vcn
+        .checked_mul(boot.cluster_size)
+        .ok_or_else(|| Error::Corrupt(format!("{description} mapped size overflow")))?;
+    if merged.initialized_size > merged.real_size || merged.real_size > mapped_bytes {
+        return Err(Error::Corrupt(format!(
+            "{description} sizes are invalid or its runs cover less than the declared data size"
+        )));
+    }
+    if merged.allocated_size != mapped_bytes {
+        return Err(Error::Corrupt(format!(
+            "{description} declares {} allocated bytes but its runs map {mapped_bytes}",
+            merged.allocated_size
+        )));
+    }
+    merged.named = !extents[0].name.is_empty();
+    Ok(merged)
+}
+
+fn read_attribute_list_value(
+    base: &ParsedRecord,
+    src: &dyn ReadOnlySource,
+    boot: &NtfsBoot,
+    volume: &VolumeRef,
+) -> Result<Option<Vec<u8>>> {
+    let nonresident: Vec<_> = base
+        .nonresident_attributes
+        .iter()
+        .filter(|extent| extent.attr_type == ATTR_ATTRIBUTE_LIST)
+        .cloned()
+        .collect();
+    if base.attribute_list.is_some() && !nonresident.is_empty() {
+        return Err(Error::Corrupt(
+            "both resident and non-resident $ATTRIBUTE_LIST attributes are present".into(),
+        ));
+    }
+    if let Some(value) = &base.attribute_list {
+        if value.len() as u64 > MAX_ATTRIBUTE_LIST_BYTES {
+            return Err(Error::unsupported("$ATTRIBUTE_LIST is too large to buffer"));
+        }
+        return Ok(Some(value.clone()));
+    }
+    if nonresident.is_empty() {
+        return Ok(None);
+    }
+    if nonresident.len() != 1 || nonresident[0].lowest_vcn != 0 {
+        return Err(Error::unsupported(
+            "a non-resident $ATTRIBUTE_LIST split across multiple attribute extents is not supported",
+        ));
+    }
+    let extent = &nonresident[0];
+    if extent.data.real_size > MAX_ATTRIBUTE_LIST_BYTES {
+        return Err(Error::unsupported(format!(
+            "non-resident $ATTRIBUTE_LIST is {} bytes; the safe read limit is {MAX_ATTRIBUTE_LIST_BYTES}",
+            extent.data.real_size
+        )));
+    }
+    if extent.data.compressed || extent.data.encrypted {
+        return Err(Error::unsupported(
+            "compressed or encrypted $ATTRIBUTE_LIST values are not supported",
+        ));
+    }
+    if extent.data.initialized_size != extent.data.real_size {
+        return Err(Error::Corrupt(
+            "$ATTRIBUTE_LIST has uninitialized bytes and cannot be validated".into(),
+        ));
+    }
+    let data = merge_nonresident_extents(nonresident, boot, volume)?;
+    let (segments, complete, note) = segments_from_data(&data, boot, volume);
+    if !complete || note.is_some() {
+        return Err(Error::Corrupt(
+            "$ATTRIBUTE_LIST runlist is incomplete".into(),
+        ));
+    }
+    let bytes = read_segments(src, &segments, 0, data.real_size)?;
+    Ok(Some(bytes))
+}
+
+/// Resolve every non-resident data/index stream as a transaction. In
+/// particular, a base extent is never combined with an extension merely
+/// because their record numbers appear in the same list: type, attribute ID,
+/// name, VCN, sequence and base-record ownership must all agree.
+fn resolve_record_attributes(
+    base: &ParsedRecord,
+    src: &dyn ReadOnlySource,
+    boot: &NtfsBoot,
+    volume: &VolumeRef,
+    read_record: &mut dyn FnMut(u64) -> Result<Vec<u8>>,
+) -> Result<ParsedRecord> {
+    let list_value = read_attribute_list_value(base, src, boot, volume)?;
+    let has_list = list_value.is_some();
+    let entries = if let Some(value) = list_value {
+        parse_attribute_list(&value)?
+    } else {
+        base.nonresident_attributes
+            .iter()
+            .filter(|extent| {
+                extent.attr_type == ATTR_DATA
+                    || (extent.attr_type == ATTR_INDEX_ALLOCATION && extent.name == "$I30")
+            })
+            .map(|extent| AttributeListEntry {
+                attr_type: extent.attr_type,
+                lowest_vcn: extent.lowest_vcn,
+                record: base.number,
+                sequence: base.sequence,
+                id: extent.id,
+                name: extent.name.clone(),
+            })
+            .collect()
+    };
+
+    let mut records: HashMap<u64, ParsedRecord> = HashMap::new();
+    records.insert(base.number, base.clone());
+    let mut list_keys = HashSet::new();
+    let mut followed = 0usize;
+    if has_list {
+        for entry in &entries {
+            if !list_keys.insert((
+                entry.attr_type,
+                entry.id,
+                entry.name.clone(),
+                entry.lowest_vcn,
+                entry.record,
+            )) {
+                return Err(Error::Corrupt(format!(
+                    "$ATTRIBUTE_LIST contains a duplicate entry for record {} VCN {}",
+                    entry.record, entry.lowest_vcn
+                )));
+            }
+            if entry.attr_type == ATTR_ATTRIBUTE_LIST
+                && (entry.record != base.number || entry.lowest_vcn != 0)
+            {
+                return Err(Error::unsupported(
+                    "$ATTRIBUTE_LIST extents in other records are not supported",
+                ));
+            }
+            if entry.record == base.number {
+                if entry.sequence != base.sequence {
+                    return Err(Error::Corrupt(format!(
+                        "$ATTRIBUTE_LIST base-reference sequence {} does not match record {} sequence {}",
+                        entry.sequence, base.number, base.sequence
+                    )));
+                }
+                continue;
+            }
+            followed += 1;
+            if followed > MAX_ATTRIBUTE_LIST_REFERENCES {
+                return Err(Error::unsupported(format!(
+                    "$ATTRIBUTE_LIST requires more than {MAX_ATTRIBUTE_LIST_REFERENCES} extension references"
+                )));
+            }
+            if let Some(extension) = records.get(&entry.record) {
+                if extension.sequence != entry.sequence {
+                    return Err(Error::Corrupt(format!(
+                        "$ATTRIBUTE_LIST reference sequence {} does not match extension record {} sequence {}",
+                        entry.sequence, entry.record, extension.sequence
+                    )));
+                }
+                continue;
+            }
+            let bytes = read_record(entry.record).map_err(|error| {
+                Error::Corrupt(format!(
+                    "could not read $ATTRIBUTE_LIST extension record {}: {error}",
+                    entry.record
+                ))
+            })?;
+            let extension = parse_record(bytes, entry.record, boot, volume).ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "$ATTRIBUTE_LIST reference {} is not a FILE record",
+                    entry.record
+                ))
+            })?;
+            if !extension.fixup_ok {
+                return Err(Error::Corrupt(format!(
+                    "$ATTRIBUTE_LIST extension record {} failed fixup validation",
+                    entry.record
+                )));
+            }
+            if extension.sequence != entry.sequence {
+                return Err(Error::Corrupt(format!(
+                    "$ATTRIBUTE_LIST reference sequence {} does not match extension record {} sequence {}",
+                    entry.sequence, entry.record, extension.sequence
+                )));
+            }
+            if extension.base_record == extension.number {
+                return Err(Error::Corrupt(format!(
+                    "$ATTRIBUTE_LIST ownership cycle: extension record {} points to itself",
+                    extension.number
+                )));
+            }
+            if extension.base_record != base.number || extension.base_sequence != base.sequence {
+                return Err(Error::Corrupt(format!(
+                    "extension record {} has base reference {}:{}; expected {}:{}",
+                    extension.number,
+                    extension.base_record,
+                    extension.base_sequence,
+                    base.number,
+                    base.sequence
+                )));
+            }
+            records.insert(entry.record, extension);
+        }
+    }
+
+    let mut groups: BTreeMap<(u32, u16, String), Vec<AttributeListEntry>> = BTreeMap::new();
+    for entry in entries {
+        if entry.attr_type != ATTR_DATA
+            && !(entry.attr_type == ATTR_INDEX_ALLOCATION && entry.name == "$I30")
+        {
+            continue;
+        }
+        groups
+            .entry((entry.attr_type, entry.id, entry.name.clone()))
+            .or_default()
+            .push(entry);
+    }
+    if has_list {
+        let listed_extents: HashSet<_> = groups
+            .values()
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.record,
+                    entry.attr_type,
+                    entry.id,
+                    entry.name.clone(),
+                    entry.lowest_vcn,
+                )
+            })
+            .collect();
+        for (record_number, record) in &records {
+            for extent in &record.nonresident_attributes {
+                if extent.attr_type != ATTR_DATA
+                    && !(extent.attr_type == ATTR_INDEX_ALLOCATION && extent.name == "$I30")
+                {
+                    continue;
+                }
+                let key = (
+                    *record_number,
+                    extent.attr_type,
+                    extent.id,
+                    extent.name.clone(),
+                    extent.lowest_vcn,
+                );
+                if !listed_extents.contains(&key) {
+                    return Err(Error::Corrupt(format!(
+                        "record {record_number} has unlisted non-resident attribute type {:#x}, id {}, name {:?} at VCN {}",
+                        extent.attr_type, extent.id, extent.name, extent.lowest_vcn
+                    )));
+                }
+            }
+        }
+    }
+
+    let mut resolved = base.clone();
+    resolved.data = base.data.as_ref().filter(|data| data.resident).cloned();
+    resolved.streams = base
+        .streams
+        .iter()
+        .filter(|(_, data)| data.resident)
+        .cloned()
+        .collect();
+    resolved.index_data = None;
+
+    for ((attr_type, id, name), mut group_entries) in groups {
+        group_entries.sort_by_key(|entry| entry.lowest_vcn);
+        let mut extents = Vec::with_capacity(group_entries.len());
+        for entry in group_entries {
+            let record = records.get(&entry.record).ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "$ATTRIBUTE_LIST record {} was not validated",
+                    entry.record
+                ))
+            })?;
+            let mut matching = record.nonresident_attributes.iter().filter(|extent| {
+                extent.attr_type == attr_type
+                    && extent.id == id
+                    && extent.name == name
+                    && extent.lowest_vcn == entry.lowest_vcn
+            });
+            let extent = matching.next().ok_or_else(|| {
+                Error::Corrupt(format!(
+                    "record {} has no attribute type {attr_type:#x}, id {id}, name {name:?} at VCN {}",
+                    entry.record, entry.lowest_vcn
+                ))
+            })?;
+            if matching.next().is_some() {
+                return Err(Error::Corrupt(format!(
+                    "record {} contains duplicate attribute extents for type {attr_type:#x}, id {id}, name {name:?} at VCN {}",
+                    entry.record, entry.lowest_vcn
+                )));
+            }
+            extents.push(extent.clone());
+        }
+        let data = merge_nonresident_extents(extents, boot, volume)?;
+        if attr_type == ATTR_DATA {
+            if name.is_empty() {
+                if resolved.data.is_some() {
+                    return Err(Error::Corrupt(
+                        "multiple unnamed $DATA attributes are present".into(),
+                    ));
+                }
+                resolved.data = Some(data);
+            } else {
+                if resolved
+                    .streams
+                    .iter()
+                    .any(|(existing, _)| existing == &name)
+                {
+                    return Err(Error::Corrupt(format!(
+                        "multiple named $DATA streams named {name:?} are present"
+                    )));
+                }
+                resolved.streams.push((name, data));
+            }
+        } else if resolved.index_data.replace(data).is_some() {
+            return Err(Error::Corrupt(
+                "multiple non-resident $I30 indexes are present".into(),
+            ));
+        }
+    }
+    Ok(resolved)
 }
 
 fn read_unsigned(bytes: &[u8]) -> u64 {
@@ -1148,6 +1757,9 @@ fn read_signed(bytes: &[u8]) -> i64 {
 struct MftReader<'a> {
     src: &'a dyn ReadOnlySource,
     segments: Vec<Segment>,
+    /// The $DATA attribute's declared real size. Rescue planning must not
+    /// substitute the allocated run length for this value.
+    declared_size: u64,
     size: u64,
     record_size: u64,
     resident: Option<Vec<u8>>,
@@ -1175,9 +1787,36 @@ impl<'a> MftReader<'a> {
                 "NTFS MFT record 0 failed the fixup check".into(),
             ));
         }
-        let data = parsed
-            .data
-            .ok_or_else(|| Error::Corrupt("NTFS MFT record 0 has no $DATA attribute".into()))?;
+        let initial_data = parsed.data.as_ref().ok_or_else(|| {
+            Error::Corrupt("NTFS MFT record 0 has no initial $DATA extent".into())
+        })?;
+
+        // Record 0's first extent is the only mapping available before the MFT
+        // can be read. It may be used to reach extension records, but never to
+        // claim that the complete MFT has been reconstructed.
+        let bootstrap = Self::from_data(src, volume, boot, initial_data, true)?;
+        let mut read_bootstrap_record = |index: u64| {
+            bootstrap.read_record(index).map_err(|error| {
+                Error::Corrupt(format!(
+                    "MFT extension record {index} is not readable through the record-0 bootstrap extent: {error}"
+                ))
+            })
+        };
+        let resolved =
+            resolve_record_attributes(&parsed, src, boot, volume, &mut read_bootstrap_record)?;
+        let data = resolved.data.as_ref().ok_or_else(|| {
+            Error::Corrupt("NTFS MFT has no reconstructed $DATA attribute".into())
+        })?;
+        Self::from_data(src, volume, boot, data, false)
+    }
+
+    fn from_data(
+        src: &'a dyn ReadOnlySource,
+        volume: &VolumeRef,
+        boot: &NtfsBoot,
+        data: &NtfsData,
+        allow_partial_bootstrap: bool,
+    ) -> Result<Self> {
         if data.encrypted || data.compressed {
             return Err(Error::unsupported(
                 "NTFS MFT is compressed or encrypted; this build cannot read it",
@@ -1190,48 +1829,71 @@ impl<'a> MftReader<'a> {
             size = data.resident_bytes.len() as u64;
             resident = Some(data.resident_bytes.clone());
         } else {
+            if data.sparse {
+                return Err(Error::unsupported("a sparse NTFS MFT is not supported"));
+            }
+            let mut expected_vcn = 0u64;
             let mut logical = 0u64;
             let mut runs = data.runs.clone();
-            runs.sort_by_key(|r| r.vcn);
+            runs.sort_by_key(|run| run.vcn);
             for run in &runs {
-                let run_vcn_bytes = run
-                    .vcn
-                    .checked_mul(boot.cluster_size)
-                    .ok_or_else(|| Error::Corrupt("NTFS MFT VCN overflow".into()))?;
-                if run_vcn_bytes > logical {
-                    let gap = run_vcn_bytes - logical;
-                    segments.push(Segment::zero(gap));
-                    logical = run_vcn_bytes;
+                if run.vcn != expected_vcn || run.clusters == 0 {
+                    return Err(Error::Corrupt(format!(
+                        "NTFS MFT runlist has a gap, overlap, or empty run at VCN {}; expected {expected_vcn}",
+                        run.vcn
+                    )));
                 }
+                expected_vcn = expected_vcn
+                    .checked_add(run.clusters)
+                    .ok_or_else(|| Error::Corrupt("NTFS MFT VCN overflow".into()))?;
                 let len = run
                     .clusters
                     .checked_mul(boot.cluster_size)
                     .ok_or_else(|| Error::Corrupt("NTFS MFT run length overflow".into()))?;
-                match run.lcn {
-                    Some(lcn) => {
-                        let rel = boot
-                            .cluster_offset(lcn)
-                            .ok_or_else(|| Error::Corrupt("NTFS MFT run LCN overflow".into()))?;
-                        let absolute = volume
-                            .offset
-                            .checked_add(rel)
-                            .ok_or_else(|| Error::Corrupt("NTFS MFT run offset overflow".into()))?;
-                        segments.push(Segment::data(absolute, len));
-                    }
-                    None => segments.push(Segment::zero(len)),
+                let lcn = run.lcn.ok_or_else(|| {
+                    Error::Corrupt("NTFS MFT runlist contains a sparse run".into())
+                })?;
+                let end = lcn
+                    .checked_add(run.clusters)
+                    .ok_or_else(|| Error::Corrupt("NTFS MFT run LCN overflow".into()))?;
+                if end > boot.cluster_count.min(volume.length / boot.cluster_size) {
+                    return Err(Error::Corrupt(
+                        "NTFS MFT runlist points outside the volume".into(),
+                    ));
                 }
-                logical = logical.saturating_add(len);
+                let rel = boot
+                    .cluster_offset(lcn)
+                    .ok_or_else(|| Error::Corrupt("NTFS MFT run LCN overflow".into()))?;
+                let absolute = volume
+                    .offset
+                    .checked_add(rel)
+                    .ok_or_else(|| Error::Corrupt("NTFS MFT run offset overflow".into()))?;
+                segments.push(Segment::data(absolute, len));
+                logical = logical
+                    .checked_add(len)
+                    .ok_or_else(|| Error::Corrupt("NTFS MFT mapped size overflow".into()))?;
+            }
+            if !allow_partial_bootstrap && logical < size {
+                return Err(Error::Corrupt(format!(
+                    "NTFS MFT runs cover {logical} bytes, less than its declared {size} bytes"
+                )));
             }
             if size == 0 {
                 size = logical;
             }
         }
-        if size == 0 {
+        if size == 0 || segments.is_empty() && resident.is_none() {
             return Err(Error::invalid("NTFS MFT is empty"));
+        }
+        if !allow_partial_bootstrap && size % boot.record_size != 0 {
+            return Err(Error::Corrupt(
+                "NTFS MFT size is not a multiple of the record size".into(),
+            ));
         }
         Ok(Self {
             src,
             segments,
+            declared_size: data.real_size,
             size,
             record_size: boot.record_size,
             resident,
@@ -1504,6 +2166,430 @@ fn data_location(
     }
 }
 
+/// One NTFS metadata stream and the exact source ranges selected by its parsed
+/// runlist. Extents are absolute offsets in the opened source, not volume-
+/// relative offsets. `declared_size` is the $DATA real size; it is never
+/// inferred from a file name or from the allocated cluster count.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NtfsMetadataRegion {
+    pub name: String,
+    pub record: u64,
+    pub declared_size: u64,
+    pub mapped_size: u64,
+    pub resident_in_mft: bool,
+    pub extents: Vec<Extent>,
+}
+
+/// Read-only NTFS bootstrap/metadata description used by the metadata-first
+/// rescue planner. The primary and backup boot extents belong to phase 1;
+/// `regions` belongs to phase 2.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NtfsVolumeRescuePlan {
+    pub volume_offset: u64,
+    pub volume_length: u64,
+    pub declared_volume_bytes: u64,
+    pub bytes_per_sector: u32,
+    pub cluster_size: u64,
+    pub mft_record_size: u64,
+    pub mft_record_count: u64,
+    pub primary_boot: Extent,
+    pub backup_boot: Extent,
+    pub regions: Vec<NtfsMetadataRegion>,
+    pub warnings: Vec<String>,
+}
+
+fn metadata_region_from_data(
+    name: String,
+    record: u64,
+    data: &NtfsData,
+    boot: &NtfsBoot,
+    volume: &VolumeRef,
+    source_size: u64,
+) -> Result<NtfsMetadataRegion> {
+    if data.resident {
+        return Ok(NtfsMetadataRegion {
+            name,
+            record,
+            declared_size: data.real_size,
+            mapped_size: data.resident_bytes.len() as u64,
+            resident_in_mft: true,
+            extents: Vec::new(),
+        });
+    }
+    if data.compressed || data.encrypted {
+        return Err(Error::unsupported(format!(
+            "{name} is compressed or encrypted; its complete metadata mapping is unavailable"
+        )));
+    }
+    if data.sparse {
+        return Err(Error::unsupported(format!(
+            "{name} is sparse; metadata-first rescue does not infer physical ranges for sparse metadata"
+        )));
+    }
+    if data.initialized_size > data.real_size {
+        return Err(Error::Corrupt(format!(
+            "{name} has an initialized size larger than its declared data size"
+        )));
+    }
+
+    let mut runs = data.runs.clone();
+    runs.sort_by_key(|run| run.vcn);
+    let mut expected_vcn = 0u64;
+    let mut mapped = 0u64;
+    let mut remaining = data.real_size;
+    let mut extents = Vec::with_capacity(runs.len());
+    for run in runs {
+        if run.vcn != expected_vcn || run.clusters == 0 {
+            return Err(Error::Corrupt(format!(
+                "{name} runlist has a gap, overlap, or empty run at VCN {}; expected {expected_vcn}",
+                run.vcn
+            )));
+        }
+        expected_vcn = expected_vcn
+            .checked_add(run.clusters)
+            .ok_or_else(|| Error::Corrupt(format!("{name} VCN overflow")))?;
+        let run_bytes = run
+            .clusters
+            .checked_mul(boot.cluster_size)
+            .ok_or_else(|| Error::Corrupt(format!("{name} run length overflow")))?;
+        mapped = mapped
+            .checked_add(run_bytes)
+            .ok_or_else(|| Error::Corrupt(format!("{name} mapped size overflow")))?;
+        let lcn = run.lcn.ok_or_else(|| {
+            Error::unsupported(format!(
+                "{name} contains a sparse run with no physical mapping"
+            ))
+        })?;
+        let run_end = lcn
+            .checked_add(run.clusters)
+            .ok_or_else(|| Error::Corrupt(format!("{name} LCN overflow")))?;
+        if run_end > boot.cluster_count.min(volume.length / boot.cluster_size) {
+            return Err(Error::Corrupt(format!(
+                "{name} runlist points outside the volume at LCN {lcn}"
+            )));
+        }
+        let relative = boot
+            .cluster_offset(lcn)
+            .ok_or_else(|| Error::Corrupt(format!("{name} LCN overflow")))?;
+        let absolute = volume
+            .offset
+            .checked_add(relative)
+            .ok_or_else(|| Error::Corrupt(format!("{name} absolute offset overflow")))?;
+
+        // The allocated run can include cluster slack. Select only the declared
+        // data size here; the domain builder performs source-sector alignment.
+        let take = run_bytes.min(remaining);
+        if take > 0 {
+            let end = absolute
+                .checked_add(take)
+                .ok_or_else(|| Error::Corrupt(format!("{name} extent overflow")))?;
+            if end > source_size {
+                return Err(Error::Corrupt(format!(
+                    "{name} extent {absolute:#x}+{take:#x} lies outside the source"
+                )));
+            }
+            extents.push(Extent::new(absolute, take));
+            remaining -= take;
+        }
+    }
+    if mapped < data.real_size || remaining != 0 {
+        return Err(Error::Corrupt(format!(
+            "{name} runs cover {mapped} bytes, less than its declared {} bytes",
+            data.real_size
+        )));
+    }
+    if data.allocated_size != mapped {
+        return Err(Error::Corrupt(format!(
+            "{name} declares {} allocated bytes but its runs map {mapped}",
+            data.allocated_size
+        )));
+    }
+    Ok(NtfsMetadataRegion {
+        name,
+        record,
+        declared_size: data.real_size,
+        mapped_size: data.real_size,
+        resident_in_mft: false,
+        extents,
+    })
+}
+
+fn required_metadata_region(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+    boot: &NtfsBoot,
+    mft: &MftReader<'_>,
+    record: u64,
+    name: &str,
+) -> Result<NtfsMetadataRegion> {
+    let bytes = mft.read_record(record).map_err(|error| {
+        Error::Corrupt(format!(
+            "could not read required NTFS {name} record {record}: {error}"
+        ))
+    })?;
+    let parsed = parse_record(bytes, record, boot, volume).ok_or_else(|| {
+        Error::Corrupt(format!(
+            "required NTFS {name} record {record} is not a FILE record"
+        ))
+    })?;
+    if !parsed.fixup_ok {
+        return Err(Error::Corrupt(format!(
+            "required NTFS {name} record {record} failed fixup validation"
+        )));
+    }
+    if parsed.base_record != 0 || parsed.base_sequence != 0 {
+        return Err(Error::Corrupt(format!(
+            "required NTFS {name} record {record} is an attribute extension, not the base system record"
+        )));
+    }
+    let mut read_mft_record = |index| mft.read_record(index);
+    let resolved = resolve_record_attributes(&parsed, src, boot, volume, &mut read_mft_record)
+        .map_err(|error| {
+            Error::Corrupt(format!(
+                "could not reconstruct required NTFS {name} record {record}: {error}"
+            ))
+        })?;
+    let data = resolved.data.as_ref().ok_or_else(|| {
+        Error::Corrupt(format!(
+            "required NTFS {name} record has no unnamed $DATA attribute"
+        ))
+    })?;
+    if data.real_size == 0 {
+        return Err(Error::Corrupt(format!(
+            "required NTFS {name} stream has a zero declared data size"
+        )));
+    }
+    metadata_region_from_data(name.to_string(), record, data, boot, volume, src.len())
+}
+
+/// Parse the NTFS boot sector, complete MFT mapping, and metadata streams used
+/// by normal recovery. No range is inferred from a candidate's file size and
+/// the MFT is never assumed to be contiguous. Failure to reconstruct bootstrap
+/// or required system metadata aborts planning rather than emitting a partial
+/// map labelled as complete.
+pub fn rescue_metadata(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Result<NtfsVolumeRescuePlan> {
+    let volume_end = volume
+        .offset
+        .checked_add(volume.length)
+        .ok_or_else(|| Error::Corrupt("NTFS volume bounds overflow".into()))?;
+    if volume_end > src.len() {
+        return Err(Error::Corrupt(format!(
+            "NTFS volume {:#x}+{:#x} lies outside the {}-byte source",
+            volume.offset,
+            volume.length,
+            src.len()
+        )));
+    }
+    let boot = NtfsBoot::parse(src, volume)?;
+    let mft = MftReader::open(src, volume, &boot)?;
+    if mft.resident.is_some() || mft.declared_size == 0 {
+        return Err(Error::unsupported(
+            "NTFS rescue planning requires a non-resident MFT with a nonzero declared data size",
+        ));
+    }
+    if mft.declared_size > MAX_MFT_RECORDS.saturating_mul(boot.record_size) {
+        return Err(Error::unsupported(format!(
+            "NTFS MFT has more than {MAX_MFT_RECORDS} records; auxiliary metadata planning would be incomplete"
+        )));
+    }
+
+    let bootstrap_absolute = volume
+        .offset
+        .checked_add(
+            boot.cluster_offset(boot.mft_lcn)
+                .ok_or_else(|| Error::Corrupt("NTFS MFT bootstrap offset overflow".into()))?,
+        )
+        .ok_or_else(|| Error::Corrupt("NTFS MFT bootstrap absolute offset overflow".into()))?;
+    if !matches!(
+        mft.segments.first(),
+        Some(Segment::Data { offset, .. }) if *offset == bootstrap_absolute
+    ) {
+        return Err(Error::Corrupt(
+            "NTFS MFT runlist does not map its first record at the boot sector's MFT LCN".into(),
+        ));
+    }
+
+    let mut remaining = mft.declared_size;
+    let mut mft_extents = Vec::with_capacity(mft.segments.len());
+    for segment in &mft.segments {
+        let Segment::Data { offset, length } = segment else {
+            return Err(Error::unsupported(
+                "NTFS MFT contains a non-physical segment",
+            ));
+        };
+        let take = (*length).min(remaining);
+        if take > 0 {
+            let end = offset
+                .checked_add(take)
+                .ok_or_else(|| Error::Corrupt("NTFS MFT extent overflow".into()))?;
+            if end > src.len() {
+                return Err(Error::Corrupt(
+                    "NTFS MFT extent lies outside the opened source".into(),
+                ));
+            }
+            mft_extents.push(Extent::new(*offset, take));
+            remaining -= take;
+        }
+    }
+    if remaining != 0 {
+        return Err(Error::Corrupt(
+            "NTFS MFT runlist ends before its declared data size".into(),
+        ));
+    }
+    let mut regions = vec![NtfsMetadataRegion {
+        name: "$MFT".into(),
+        record: 0,
+        declared_size: mft.declared_size,
+        mapped_size: mft.declared_size,
+        resident_in_mft: false,
+        extents: mft_extents,
+    }];
+    let mirror = required_metadata_region(src, volume, &boot, &mft, 1, "$MFTMirr")?;
+    let mirror_bootstrap = volume
+        .offset
+        .checked_add(
+            boot.cluster_offset(boot.mft_mirror_lcn)
+                .ok_or_else(|| Error::Corrupt("NTFS MFTMirr bootstrap offset overflow".into()))?,
+        )
+        .ok_or_else(|| Error::Corrupt("NTFS MFTMirr absolute offset overflow".into()))?;
+    if mirror.resident_in_mft
+        || mirror
+            .extents
+            .first()
+            .is_none_or(|extent| extent.offset != mirror_bootstrap)
+    {
+        return Err(Error::Corrupt(
+            "NTFS $MFTMirr runlist does not start at the boot sector's mirror LCN".into(),
+        ));
+    }
+    regions.push(mirror);
+    regions.push(required_metadata_region(
+        src, volume, &boot, &mft, 2, "$LogFile",
+    )?);
+    regions.push(required_metadata_region(
+        src, volume, &boot, &mft, 6, "$Bitmap",
+    )?);
+
+    // A non-resident $ATTRIBUTE_LIST and a directory's $I30 allocation live
+    // outside the MFT. Normal record reconstruction and index-slack recovery
+    // read them, so include their actual runlists as metadata too. Extension
+    // records themselves are already covered by the complete MFT.
+    for index in 0..mft.record_count() {
+        let bytes = mft.read_record(index).map_err(|error| {
+            Error::Corrupt(format!(
+                "could not audit MFT record {index} for external metadata runlists: {error}"
+            ))
+        })?;
+        let Some(parsed) = parse_record(bytes, index, &boot, volume) else {
+            continue;
+        };
+        if !parsed.fixup_ok {
+            return Err(Error::Corrupt(format!(
+                "MFT record {index} failed fixup validation during the external-metadata audit"
+            )));
+        }
+        if index != 0 && (parsed.base_record != 0 || parsed.base_sequence != 0) {
+            continue;
+        }
+        let lists: Vec<_> = parsed
+            .nonresident_attributes
+            .iter()
+            .filter(|attribute| attribute.attr_type == ATTR_ATTRIBUTE_LIST)
+            .cloned()
+            .collect();
+        if !lists.is_empty() {
+            if lists.len() != 1 || lists[0].lowest_vcn != 0 {
+                return Err(Error::unsupported(format!(
+                    "MFT record {index} has a split non-resident $ATTRIBUTE_LIST; complete metadata mapping is unavailable"
+                )));
+            }
+            let list = merge_nonresident_extents(lists, &boot, volume)?;
+            if list.real_size > 0 {
+                regions.push(metadata_region_from_data(
+                    format!("$ATTRIBUTE_LIST[{index}]"),
+                    index,
+                    &list,
+                    &boot,
+                    volume,
+                    src.len(),
+                )?);
+            }
+        }
+        if parsed.is_dir
+            && (parsed.attribute_list.is_some() || !parsed.nonresident_attributes.is_empty())
+        {
+            let mut read_mft_record = |record| mft.read_record(record);
+            let resolved =
+                resolve_record_attributes(&parsed, src, &boot, volume, &mut read_mft_record)
+                    .map_err(|error| {
+                        Error::Corrupt(format!(
+                            "could not map directory metadata in MFT record {index}: {error}"
+                        ))
+                    })?;
+            if let Some(index_data) = resolved
+                .index_data
+                .as_ref()
+                .filter(|data| data.real_size > 0)
+            {
+                regions.push(metadata_region_from_data(
+                    format!("$I30[{index}]"),
+                    index,
+                    index_data,
+                    &boot,
+                    volume,
+                    src.len(),
+                )?);
+            }
+        }
+    }
+
+    let declared_volume_bytes = boot
+        .total_sectors
+        .checked_mul(boot.bytes_per_sector as u64)
+        .ok_or_else(|| Error::Corrupt("NTFS volume size overflow".into()))?;
+    if declared_volume_bytes > volume.length {
+        return Err(Error::Corrupt(
+            "NTFS boot sector declares bytes beyond the session volume; the backup boot location is not safely mappable".into(),
+        ));
+    }
+    if declared_volume_bytes < boot.bytes_per_sector as u64 {
+        return Err(Error::Corrupt(
+            "NTFS volume is too small for its backup boot sector".into(),
+        ));
+    }
+    let primary_boot = Extent::new(volume.offset, boot.bytes_per_sector as u64);
+    let backup_boot = Extent::new(
+        volume
+            .offset
+            .checked_add(declared_volume_bytes - boot.bytes_per_sector as u64)
+            .ok_or_else(|| Error::Corrupt("NTFS backup boot offset overflow".into()))?,
+        boot.bytes_per_sector as u64,
+    );
+    for extent in [primary_boot, backup_boot] {
+        if extent.end().is_none_or(|end| end > src.len()) {
+            return Err(Error::Corrupt(
+                "NTFS boot extent lies outside the opened source".into(),
+            ));
+        }
+    }
+    Ok(NtfsVolumeRescuePlan {
+        volume_offset: volume.offset,
+        volume_length: volume.length,
+        declared_volume_bytes,
+        bytes_per_sector: boot.bytes_per_sector,
+        cluster_size: boot.cluster_size,
+        mft_record_size: boot.record_size,
+        mft_record_count: mft.record_count(),
+        primary_boot,
+        backup_boot,
+        regions,
+        warnings: boot.warnings.clone(),
+    })
+}
+
 /// Read the volume's `$Bitmap` attribute from MFT record 6 and return its raw
 /// allocation bits. Bit `lcn` of the bitmap is 1 when cluster `lcn` is currently
 /// allocated and 0 when it is free. Returns `Ok(None)` when the bitmap cannot be
@@ -1517,26 +2603,24 @@ fn read_volume_bitmap(
     volume: &VolumeRef,
     boot: &NtfsBoot,
 ) -> Result<Option<Vec<u8>>> {
-    let mft_offset = volume
-        .offset
-        .checked_add(
-            boot.cluster_offset(boot.mft_lcn)
-                .ok_or_else(|| Error::Corrupt("NTFS MFT offset overflow".into()))?,
-        )
-        .ok_or_else(|| Error::Corrupt("NTFS MFT absolute offset overflow".into()))?;
-    let record6_off = mft_offset
-        .checked_add(
-            6u64.checked_mul(boot.record_size)
-                .ok_or_else(|| Error::Corrupt("NTFS record 6 offset overflow".into()))?,
-        )
-        .ok_or_else(|| Error::Corrupt("NTFS record 6 absolute offset overflow".into()))?;
-    let record_size = boot.record_size as usize;
-    let mut record = vec![0u8; record_size];
-    if src.read_exact_at(record6_off, &mut record).is_err() {
-        return Ok(None);
-    }
+    // Record 6 is addressed through the reconstructed MFT runlist, not by
+    // adding 6 * record_size to the first MFT LCN: the MFT itself may be
+    // fragmented or described by continuation records.
+    let mft = match MftReader::open(src, volume, boot) {
+        Ok(mft) => mft,
+        Err(_) => return Ok(None),
+    };
+    let record = match mft.read_record(6) {
+        Ok(record) => record,
+        Err(_) => return Ok(None),
+    };
     let Some(parsed) = parse_record(record, 6, boot, volume) else {
         return Ok(None);
+    };
+    let mut read_mft_record = |index: u64| mft.read_record(index);
+    let parsed = match resolve_record_attributes(&parsed, src, boot, volume, &mut read_mft_record) {
+        Ok(parsed) => parsed,
+        Err(_) => return Ok(None),
     };
     let Some(data) = parsed.data else {
         return Ok(None);
@@ -1589,18 +2673,16 @@ fn read_volume_bitmap(
 /// deletion. If any of those clusters are currently allocated, another object
 /// has probably taken them over, so the bytes at those LCNs are no longer the
 /// original file's content. Reports the finding through `reasons` and adjusts
-/// `label`/`score`. A bitmap that cannot be read is reported as unknown and does
-/// not by itself change the classification.
+/// the confidence label/score. A bitmap that cannot be read is reported as
+/// unknown and does not by itself change the classification.
 fn assess_cluster_reuse(
     bitmap: &Option<Vec<u8>>,
     data: &NtfsData,
-    reasons: &mut Vec<String>,
-    label: &mut ConfidenceLabel,
-    score: &mut u8,
+    confidence: &mut Confidence,
     evidence: &mut Vec<EvidenceTag>,
 ) {
     let Some(bitmap) = bitmap else {
-        reasons.push(
+        confidence.reasons.push(
             "could not read the volume allocation bitmap; cluster-reuse status unknown".into(),
         );
         return;
@@ -1633,14 +2715,14 @@ fn assess_cluster_reuse(
         }
     }
     if reused > 0 {
-        reasons.push(format!(
+        confidence.reasons.push(format!(
             "allocation bitmap marks {reused} of {inspected} inspected data clusters as currently allocated; the clusters were likely reallocated to another object, so recovered bytes may not be the original content",
         ));
         evidence.push(EvidenceTag::AllocationBitmapReused);
-        *label = ConfidenceLabel::Partial;
-        *score = (*score).min(45);
+        confidence.set_label(ConfidenceLabel::Partial);
+        confidence.score = confidence.score.min(45);
     } else if inspected > 0 {
-        reasons.push(
+        confidence.reasons.push(
             "allocation bitmap shows all inspected data clusters are free; original content is likely intact but unprotected".into(),
         );
         evidence.push(EvidenceTag::AllocationBitmapFree);
@@ -1794,67 +2876,45 @@ pub fn scan(
             // Extension record; its base record owns the attributes.
             continue;
         }
-        // Collect named alternate data streams, following $ATTRIBUTE_LIST into
-        // extension records (bounded) when the base record references them.
-        let mut streams = parsed.streams.clone();
-        if let Some(al) = &parsed.attribute_list {
-            let mut followed = 0usize;
-            for (atype, base, name) in parse_attribute_list(al) {
-                if atype != ATTR_DATA || base == index || base >= scan_records {
-                    continue;
+        if parsed.attribute_list.is_some() || !parsed.nonresident_attributes.is_empty() {
+            let mut read_mft_record = |record: u64| mft.read_record(record);
+            match resolve_record_attributes(&parsed, src, &boot, volume, &mut read_mft_record) {
+                Ok(complete) => parsed = complete,
+                Err(error) => {
+                    let warning = format!(
+                        "non-resident attribute reconstruction failed; affected streams were withheld: {error}"
+                    );
+                    summary
+                        .warnings
+                        .push(format!("MFT record {index}: {warning}"));
+                    parsed.warnings.push(warning);
+                    parsed.data = parsed.data.as_ref().filter(|data| data.resident).cloned();
+                    parsed.streams.retain(|(_, data)| data.resident);
+                    parsed.index_data = None;
                 }
-                if followed >= MAX_ATTRIBUTE_LIST_REFERENCES {
-                    summary.warnings.push(format!(
-                        "MFT record {index} references more than {MAX_ATTRIBUTE_LIST_REFERENCES} extension records; the rest were not followed"
-                    ));
-                    break;
-                }
-                followed += 1;
-                let Ok(rec) = mft.read_record(base) else {
-                    continue;
-                };
-                let Some(ext) = parse_record(rec, base, &boot, volume) else {
-                    continue;
-                };
-                if name.is_empty() && parsed.data.is_none() {
-                    if let Some(d) = ext.data {
-                        // The unnamed $DATA lives in an extension record.
-                        streams.push((String::new(), d));
-                    }
-                }
-                streams.extend(ext.streams.iter().cloned());
             }
         }
-        // An unnamed $DATA found in an extension record belongs to the base
-        // record's main stream.
-        if parsed.data.is_none() {
-            if let Some(pos) = streams.iter().position(|(n, _)| n.is_empty()) {
-                let (_, d) = streams.remove(pos);
-                parsed.data = Some(d);
-            }
-        }
+        let streams = parsed.streams.clone();
         if parsed.is_dir {
             if parsed.in_use {
                 summary.live_entries += 1;
             } else {
                 summary.deleted_entries += 1;
             }
-            // Scan $I30 index root and allocation for deleted directory
-            // entries that linger in slack space. This recovers files whose
-            // MFT records are gone but whose $FILE_NAME attributes survive in
-            // directory index blocks.
-            if options.include_live || !parsed.in_use {
-                scan_i30_slack(
-                    src,
-                    volume,
-                    &boot,
-                    &parsed,
-                    index,
-                    options,
-                    sink,
-                    &mut summary,
-                )?;
-            }
+            // Live directories are where deleted children's $I30 slack most
+            // often survives. Scan them even during a deleted-only scan; the
+            // scanner emits only validated unused-space entries, not the live
+            // directory or its active children.
+            scan_i30_slack(
+                src,
+                volume,
+                &boot,
+                &parsed,
+                index,
+                options,
+                sink,
+                &mut summary,
+            )?;
             continue;
         }
         let Some(primary) = parsed.primary_name() else {
@@ -1939,7 +2999,7 @@ pub fn scan(
                 if let Some(note) = note {
                     candidate.confidence.reasons.push(note);
                     if !candidate.data.is_none() {
-                        candidate.confidence.label = ConfidenceLabel::Partial;
+                        candidate.confidence.set_label(ConfidenceLabel::Partial);
                         candidate.confidence.score = candidate.confidence.score.min(62);
                     }
                 }
@@ -1961,14 +3021,7 @@ pub fn scan(
                         .reasons
                         .push("data is described by non-resident runs".into());
                     let mut evidence_tags = Vec::new();
-                    assess_cluster_reuse(
-                        &bitmap,
-                        d,
-                        &mut candidate.confidence.reasons,
-                        &mut candidate.confidence.label,
-                        &mut candidate.confidence.score,
-                        &mut evidence_tags,
-                    );
+                    assess_cluster_reuse(&bitmap, d, &mut candidate.confidence, &mut evidence_tags);
                     candidate.confidence.evidence.extend(evidence_tags);
                 } else {
                     candidate
@@ -1977,7 +3030,7 @@ pub fn scan(
                         .push("data is described by non-resident runs".into());
                 }
                 if d.encrypted {
-                    candidate.confidence.label = ConfidenceLabel::Unverified;
+                    candidate.confidence.set_label(ConfidenceLabel::Unverified);
                     candidate.confidence.score = 25;
                     candidate.complete = false;
                     candidate.confidence =
@@ -2001,7 +3054,7 @@ pub fn scan(
                     );
                     candidate.data = DataLocation::None;
                     candidate.complete = false;
-                    candidate.confidence.label = ConfidenceLabel::Unverified;
+                    candidate.confidence.set_label(ConfidenceLabel::Unverified);
                     candidate.confidence.score = 30;
                 }
             }
@@ -2010,7 +3063,7 @@ pub fn scan(
                     .confidence
                     .reasons
                     .push("no $DATA attribute is present; content cannot be located".into());
-                candidate.confidence.label = ConfidenceLabel::Unverified;
+                candidate.confidence.set_label(ConfidenceLabel::Unverified);
                 candidate.confidence.score = 25;
                 candidate.data = DataLocation::None;
                 candidate.complete = primary.real_size == 0;
@@ -2023,7 +3076,7 @@ pub fn scan(
                 .reasons
                 .push("only a DOS 8.3 alias was preserved".into());
             candidate.confidence.score = candidate.confidence.score.min(55);
-            candidate.confidence.label = ConfidenceLabel::Partial;
+            candidate.confidence.set_label(ConfidenceLabel::Partial);
         } else if primary.namespace == 1 || primary.namespace == 3 {
             candidate
                 .confidence
@@ -2045,7 +3098,7 @@ pub fn scan(
                     .confidence
                     .reasons
                     .push("parent reference does not point at a directory".into());
-                candidate.confidence.label = ConfidenceLabel::Partial;
+                candidate.confidence.set_label(ConfidenceLabel::Partial);
                 candidate.confidence.score = candidate.confidence.score.min(60);
             }
             if parent.sequence != primary.parent_sequence {
@@ -2071,7 +3124,7 @@ pub fn scan(
                 .confidence
                 .reasons
                 .push("the parent chain contains a cycle; recovered path is empty".into());
-            candidate.confidence.label = ConfidenceLabel::Partial;
+            candidate.confidence.set_label(ConfidenceLabel::Partial);
             candidate.confidence.score = candidate.confidence.score.min(55);
         }
 
@@ -2154,6 +3207,234 @@ fn case_insensitive_eq(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reconstruction_boot() -> NtfsBoot {
+        NtfsBoot {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 1,
+            cluster_size: 512,
+            total_sectors: 100,
+            cluster_count: 100,
+            mft_lcn: 10,
+            mft_mirror_lcn: 3,
+            record_size: 1024,
+            index_record_size: 1024,
+            serial: 1,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn reconstruction_volume() -> VolumeRef {
+        VolumeRef::new(0, 100 * 512)
+    }
+
+    fn byte_built_resident_attribute(attr_type: u32, id: u16, value: &[u8]) -> Vec<u8> {
+        let value_offset = 24usize;
+        let length = (value_offset + value.len() + 7) & !7;
+        let mut attr = vec![0u8; length];
+        attr[0..4].copy_from_slice(&attr_type.to_le_bytes());
+        attr[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+        attr[14..16].copy_from_slice(&id.to_le_bytes());
+        attr[16..20].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        attr[20..22].copy_from_slice(&(value_offset as u16).to_le_bytes());
+        attr[value_offset..value_offset + value.len()].copy_from_slice(value);
+        attr
+    }
+
+    fn byte_built_nonresident_attribute(
+        attr_type: u32,
+        id: u16,
+        name: &str,
+        lowest_vcn: u64,
+        highest_vcn: u64,
+        allocated_size: u64,
+        real_size: u64,
+        initialized_size: u64,
+        mapping_pairs: &[u8],
+    ) -> Vec<u8> {
+        let name_units: Vec<u16> = name.encode_utf16().collect();
+        let name_bytes = name_units.len() * 2;
+        let mapping_offset = (64 + name_bytes + 7) & !7;
+        let length = (mapping_offset + mapping_pairs.len() + 1 + 7) & !7;
+        let mut attr = vec![0u8; length];
+        attr[0..4].copy_from_slice(&attr_type.to_le_bytes());
+        attr[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+        attr[8] = 1;
+        attr[9] = name_units.len() as u8;
+        attr[10..12].copy_from_slice(&64u16.to_le_bytes());
+        attr[14..16].copy_from_slice(&id.to_le_bytes());
+        attr[16..24].copy_from_slice(&lowest_vcn.to_le_bytes());
+        attr[24..32].copy_from_slice(&highest_vcn.to_le_bytes());
+        attr[32..34].copy_from_slice(&(mapping_offset as u16).to_le_bytes());
+        attr[40..48].copy_from_slice(&allocated_size.to_le_bytes());
+        attr[48..56].copy_from_slice(&real_size.to_le_bytes());
+        attr[56..64].copy_from_slice(&initialized_size.to_le_bytes());
+        for (index, unit) in name_units.iter().enumerate() {
+            attr[64 + index * 2..66 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        attr[mapping_offset..mapping_offset + mapping_pairs.len()].copy_from_slice(mapping_pairs);
+        // The zero-filled byte after mapping_pairs is the required terminator.
+        attr
+    }
+
+    fn byte_built_file_record(
+        number: u64,
+        sequence: u16,
+        base_reference: Option<(u64, u16)>,
+        attributes: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut record = vec![0u8; 1024];
+        record[0..4].copy_from_slice(b"FILE");
+        record[4..6].copy_from_slice(&48u16.to_le_bytes());
+        record[6..8].copy_from_slice(&3u16.to_le_bytes());
+        record[16..18].copy_from_slice(&sequence.to_le_bytes());
+        record[20..22].copy_from_slice(&56u16.to_le_bytes());
+        record[22..24].copy_from_slice(&1u16.to_le_bytes());
+        record[44..48].copy_from_slice(&(number as u32).to_le_bytes());
+        if let Some((base, base_sequence)) = base_reference {
+            let reference = base | ((base_sequence as u64) << 48);
+            record[32..40].copy_from_slice(&reference.to_le_bytes());
+        }
+        let mut at = 56usize;
+        for attr in attributes {
+            assert_eq!(attr.len() % 8, 0);
+            assert!(at + attr.len() + 8 <= record.len());
+            record[at..at + attr.len()].copy_from_slice(attr);
+            at += attr.len();
+        }
+        record[at..at + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        record[24..28].copy_from_slice(&((at + 8) as u32).to_le_bytes());
+
+        let update_sequence = 0x6c91u16;
+        record[48..50].copy_from_slice(&update_sequence.to_le_bytes());
+        for sector in 1..3usize {
+            let sector_end = sector * 512 - 2;
+            let original = [record[sector_end], record[sector_end + 1]];
+            record[48 + sector * 2..50 + sector * 2].copy_from_slice(&original);
+            record[sector_end..sector_end + 2].copy_from_slice(&update_sequence.to_le_bytes());
+        }
+        record
+    }
+
+    fn list_entry(
+        attr_type: u32,
+        id: u16,
+        name: &str,
+        lowest_vcn: u64,
+        record: u64,
+        sequence: u16,
+    ) -> AttributeListEntry {
+        AttributeListEntry {
+            attr_type,
+            lowest_vcn,
+            record,
+            sequence,
+            id,
+            name: name.to_string(),
+        }
+    }
+
+    fn byte_built_attribute_list(entries: &[AttributeListEntry]) -> Vec<u8> {
+        let mut value = Vec::new();
+        for entry in entries {
+            let name_units: Vec<u16> = entry.name.encode_utf16().collect();
+            let length = (26 + name_units.len() * 2 + 7) & !7;
+            let start = value.len();
+            value.resize(start + length, 0);
+            let bytes = &mut value[start..start + length];
+            bytes[0..4].copy_from_slice(&entry.attr_type.to_le_bytes());
+            bytes[4..6].copy_from_slice(&(length as u16).to_le_bytes());
+            bytes[6] = name_units.len() as u8;
+            bytes[7] = 26;
+            bytes[8..16].copy_from_slice(&entry.lowest_vcn.to_le_bytes());
+            let reference = entry.record | ((entry.sequence as u64) << 48);
+            bytes[16..24].copy_from_slice(&reference.to_le_bytes());
+            bytes[24..26].copy_from_slice(&entry.id.to_le_bytes());
+            for (index, unit) in name_units.iter().enumerate() {
+                bytes[26 + index * 2..28 + index * 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+        value
+    }
+
+    fn split_data_entries(
+        continuation_vcn: u64,
+        extension_sequence: u16,
+    ) -> Vec<AttributeListEntry> {
+        vec![
+            list_entry(ATTR_DATA, 5, "", 0, 40, 7),
+            list_entry(ATTR_DATA, 5, "", continuation_vcn, 41, extension_sequence),
+        ]
+    }
+
+    fn split_data_base_record(entries: &[AttributeListEntry]) -> Vec<u8> {
+        let list = byte_built_attribute_list(entries);
+        byte_built_file_record(
+            40,
+            7,
+            None,
+            &[
+                byte_built_resident_attribute(ATTR_ATTRIBUTE_LIST, 1, &list),
+                // Two clusters at LCN 10; the complete stream is four clusters.
+                byte_built_nonresident_attribute(
+                    ATTR_DATA,
+                    5,
+                    "",
+                    0,
+                    1,
+                    4 * 512,
+                    4 * 512,
+                    4 * 512,
+                    &[0x11, 0x02, 0x0A],
+                ),
+            ],
+        )
+    }
+
+    fn split_data_extension_record(
+        number: u64,
+        sequence: u16,
+        base_reference: (u64, u16),
+        continuation_vcn: u64,
+    ) -> Vec<u8> {
+        byte_built_file_record(
+            number,
+            sequence,
+            Some(base_reference),
+            &[
+                // LCN deltas restart in each extent: two clusters at LCN 20.
+                byte_built_nonresident_attribute(
+                    ATTR_DATA,
+                    5,
+                    "",
+                    continuation_vcn,
+                    continuation_vcn + 1,
+                    0,
+                    0,
+                    0,
+                    &[0x11, 0x02, 0x14],
+                ),
+            ],
+        )
+    }
+
+    fn resolve_byte_built_record(
+        source: &crate::source::BufferSource,
+        base_bytes: Vec<u8>,
+        extensions: &[(u64, Vec<u8>)],
+    ) -> Result<ParsedRecord> {
+        let boot = reconstruction_boot();
+        let volume = reconstruction_volume();
+        let base = parse_record(base_bytes, 40, &boot, &volume).unwrap();
+        let mut read_record = |number: u64| {
+            extensions
+                .iter()
+                .find(|(record, _)| *record == number)
+                .map(|(_, bytes)| bytes.clone())
+                .ok_or_else(|| Error::Corrupt(format!("missing test record {number}")))
+        };
+        resolve_record_attributes(&base, source, &boot, &volume, &mut read_record)
+    }
 
     #[test]
     fn signed_run_deltas_decode() {
@@ -2248,13 +3529,520 @@ mod tests {
         };
         push_entry(&mut value, ATTR_DATA, 30, "");
         push_entry(&mut value, ATTR_DATA, 31, "secret");
-        let entries = parse_attribute_list(&value);
+        let entries = parse_attribute_list(&value).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0], (ATTR_DATA, 30, String::new()));
-        assert_eq!(entries[1], (ATTR_DATA, 31, "secret".to_string()));
+        assert_eq!(entries[0].attr_type, ATTR_DATA);
+        assert_eq!(entries[0].record, 30);
+        assert_eq!(entries[0].name, String::new());
+        assert_eq!(entries[1].attr_type, ATTR_DATA);
+        assert_eq!(entries[1].record, 31);
+        assert_eq!(entries[1].name, "secret");
         // Garbage is rejected without panicking.
-        assert!(parse_attribute_list(&[0u8; 10]).is_empty());
-        assert!(parse_attribute_list(&[0xFFu8; 64]).is_empty());
+        assert!(parse_attribute_list(&[0u8; 10]).is_err());
+        assert!(parse_attribute_list(&[0xFFu8; 64]).is_err());
+    }
+
+    #[test]
+    fn multi_record_data_merges_matching_extents_and_reads_split_bytes() {
+        let mut image = vec![0u8; 100 * 512];
+        image[10 * 512..12 * 512].fill(0xA1);
+        image[20 * 512..22 * 512].fill(0xB2);
+        let source = crate::source::BufferSource::new(image);
+        let base = split_data_base_record(&split_data_entries(2, 9));
+        let extension = split_data_extension_record(41, 9, (40, 7), 2);
+        let resolved = resolve_byte_built_record(&source, base, &[(41, extension)]).unwrap();
+        let data = resolved.data.unwrap();
+        assert_eq!(data.real_size, 4 * 512);
+        assert_eq!(data.runs.len(), 2);
+        assert_eq!((data.runs[0].vcn, data.runs[0].lcn), (0, Some(10)));
+        assert_eq!((data.runs[1].vcn, data.runs[1].lcn), (2, Some(20)));
+
+        let (segments, complete, note) =
+            segments_from_data(&data, &reconstruction_boot(), &reconstruction_volume());
+        assert!(complete);
+        assert!(note.is_none());
+        let bytes = read_segments(&source, &segments, 0, 4 * 512).unwrap();
+        assert_eq!(&bytes[..2 * 512], &[0xA1; 2 * 512]);
+        assert_eq!(&bytes[2 * 512..], &[0xB2; 2 * 512]);
+    }
+
+    #[test]
+    fn multi_record_data_rejects_vcn_gaps() {
+        let source = crate::source::BufferSource::new(vec![0u8; 100 * 512]);
+        let base = split_data_base_record(&split_data_entries(3, 9));
+        let extension = split_data_extension_record(41, 9, (40, 7), 3);
+        let error = resolve_byte_built_record(&source, base, &[(41, extension)]).unwrap_err();
+        assert!(format!("{error}").contains("gap"), "{error}");
+    }
+
+    #[test]
+    fn multi_record_data_rejects_duplicate_list_entries() {
+        let source = crate::source::BufferSource::new(vec![0u8; 100 * 512]);
+        let mut entries = split_data_entries(2, 9);
+        entries.push(entries[1].clone());
+        let base = split_data_base_record(&entries);
+        let extension = split_data_extension_record(41, 9, (40, 7), 2);
+        let error = resolve_byte_built_record(&source, base, &[(41, extension)]).unwrap_err();
+        assert!(format!("{error}").contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn multi_record_data_rejects_overlapping_extents() {
+        let source = crate::source::BufferSource::new(vec![0u8; 100 * 512]);
+        let mut entries = split_data_entries(2, 9);
+        entries.push(list_entry(ATTR_DATA, 5, "", 2, 42, 4));
+        let base = split_data_base_record(&entries);
+        let first = split_data_extension_record(41, 9, (40, 7), 2);
+        let second = split_data_extension_record(42, 4, (40, 7), 2);
+        let error =
+            resolve_byte_built_record(&source, base, &[(41, first), (42, second)]).unwrap_err();
+        let message = format!("{error}");
+        assert!(
+            message.contains("overlap") || message.contains("duplicate"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn multi_record_data_rejects_ownership_cycles() {
+        let source = crate::source::BufferSource::new(vec![0u8; 100 * 512]);
+        let base = split_data_base_record(&split_data_entries(2, 9));
+        let extension = split_data_extension_record(41, 9, (41, 9), 2);
+        let error = resolve_byte_built_record(&source, base, &[(41, extension)]).unwrap_err();
+        assert!(format!("{error}").contains("cycle"), "{error}");
+    }
+
+    #[test]
+    fn multi_record_data_rejects_wrong_reference_sequence() {
+        let source = crate::source::BufferSource::new(vec![0u8; 100 * 512]);
+        let base = split_data_base_record(&split_data_entries(2, 8));
+        let extension = split_data_extension_record(41, 9, (40, 7), 2);
+        let error = resolve_byte_built_record(&source, base, &[(41, extension)]).unwrap_err();
+        assert!(format!("{error}").contains("sequence"), "{error}");
+    }
+
+    #[test]
+    fn multi_record_data_rejects_wrong_base_reference() {
+        let source = crate::source::BufferSource::new(vec![0u8; 100 * 512]);
+        let base = split_data_base_record(&split_data_entries(2, 9));
+        let extension = split_data_extension_record(41, 9, (39, 7), 2);
+        let error = resolve_byte_built_record(&source, base, &[(41, extension)]).unwrap_err();
+        assert!(format!("{error}").contains("base reference"), "{error}");
+    }
+
+    #[test]
+    fn nonresident_runs_outside_the_volume_are_rejected() {
+        let boot = reconstruction_boot();
+        let volume = reconstruction_volume();
+        let attr = byte_built_nonresident_attribute(
+            ATTR_DATA,
+            5,
+            "",
+            0,
+            0,
+            512,
+            512,
+            512,
+            &[0x11, 0x01, 0x64],
+        );
+        assert!(
+            parse_nonresident_attribute(&attr, ATTR_DATA, String::new(), &boot, &volume, 40)
+                .is_none()
+        );
+        let record = byte_built_file_record(40, 7, None, &[attr]);
+        let parsed = parse_record(record, 40, &boot, &volume).unwrap();
+        assert!(parsed.data.is_none());
+        assert!(parsed
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("could not be parsed")));
+    }
+
+    #[test]
+    fn nonresident_attribute_list_is_read_with_a_bounded_complete_mapping() {
+        let entries = split_data_entries(2, 9);
+        let list = byte_built_attribute_list(&entries);
+        let mut image = vec![0u8; 100 * 512];
+        image[8 * 512..8 * 512 + list.len()].copy_from_slice(&list);
+        let source = crate::source::BufferSource::new(image);
+        let base = byte_built_file_record(
+            40,
+            7,
+            None,
+            &[
+                byte_built_nonresident_attribute(
+                    ATTR_ATTRIBUTE_LIST,
+                    1,
+                    "",
+                    0,
+                    0,
+                    512,
+                    list.len() as u64,
+                    list.len() as u64,
+                    &[0x11, 0x01, 0x08],
+                ),
+                byte_built_nonresident_attribute(
+                    ATTR_DATA,
+                    5,
+                    "",
+                    0,
+                    1,
+                    4 * 512,
+                    4 * 512,
+                    4 * 512,
+                    &[0x11, 0x02, 0x0A],
+                ),
+            ],
+        );
+        let extension = split_data_extension_record(41, 9, (40, 7), 2);
+        let resolved = resolve_byte_built_record(&source, base, &[(41, extension)]).unwrap();
+        assert_eq!(resolved.data.unwrap().runs.len(), 2);
+
+        let oversized = byte_built_file_record(
+            40,
+            7,
+            None,
+            &[byte_built_nonresident_attribute(
+                ATTR_ATTRIBUTE_LIST,
+                1,
+                "",
+                0,
+                0,
+                512,
+                MAX_ATTRIBUTE_LIST_BYTES + 1,
+                MAX_ATTRIBUTE_LIST_BYTES + 1,
+                &[0x11, 0x01, 0x08],
+            )],
+        );
+        let error = resolve_byte_built_record(&source, oversized, &[]).unwrap_err();
+        assert!(format!("{error}").contains("safe read limit"), "{error}");
+    }
+
+    #[test]
+    fn split_mft_runlist_reads_fragmented_bitmap_record() {
+        let mut image = vec![0u8; 100 * 512];
+        let mft_entries = vec![
+            list_entry(ATTR_DATA, 2, "", 0, 0, 1),
+            list_entry(ATTR_DATA, 2, "", 8, 1, 1),
+        ];
+        let mft_list = byte_built_attribute_list(&mft_entries);
+        let record0 = byte_built_file_record(
+            0,
+            1,
+            None,
+            &[
+                byte_built_resident_attribute(ATTR_ATTRIBUTE_LIST, 1, &mft_list),
+                byte_built_nonresident_attribute(
+                    ATTR_DATA,
+                    2,
+                    "",
+                    0,
+                    7,
+                    8 * 1024,
+                    8 * 1024,
+                    8 * 1024,
+                    &[0x11, 0x08, 0x0A],
+                ),
+            ],
+        );
+        let record1 = byte_built_file_record(
+            1,
+            1,
+            Some((0, 1)),
+            &[byte_built_nonresident_attribute(
+                ATTR_DATA,
+                2,
+                "",
+                8,
+                15,
+                0,
+                0,
+                0,
+                &[0x11, 0x08, 0x1E],
+            )],
+        );
+        let bitmap = [0x5A, 0xC3, 0x00, 0xFF];
+        let record6 = byte_built_file_record(
+            6,
+            1,
+            None,
+            &[byte_built_resident_attribute(ATTR_DATA, 1, &bitmap)],
+        );
+        image[10 * 512..10 * 512 + 1024].copy_from_slice(&record0);
+        image[12 * 512..12 * 512 + 1024].copy_from_slice(&record1);
+        // Logical record 6 is in the second MFT extent, not at first_lcn + 6.
+        image[34 * 512..34 * 512 + 1024].copy_from_slice(&record6);
+        let source = crate::source::BufferSource::new(image);
+        let boot = reconstruction_boot();
+        let volume = reconstruction_volume();
+        let mft = MftReader::open(&source, &volume, &boot).unwrap();
+        assert_eq!(mft.record_count(), 8);
+        assert_eq!(
+            mft.segments,
+            vec![
+                Segment::data(10 * 512, 8 * 512),
+                Segment::data(30 * 512, 8 * 512),
+            ]
+        );
+        assert_eq!(mft.read_record(6).unwrap(), record6);
+        assert_eq!(
+            read_volume_bitmap(&source, &volume, &boot).unwrap(),
+            Some(bitmap.to_vec())
+        );
+    }
+
+    /// Independently byte-built NTFS geometry for rescue planning. The MFT has
+    /// two discontinuous runs, its continuation lives in record 16, and the
+    /// volume starts at a nonzero source offset. Required system streams have
+    /// different declared and allocated sizes where that distinction matters.
+    fn independent_rescue_fixture() -> (Vec<u8>, VolumeRef) {
+        const VOLUME_OFFSET: usize = 4096;
+        const VOLUME_CLUSTERS: usize = 160;
+        const VOLUME_BYTES: usize = VOLUME_CLUSTERS * 512;
+        const MFT_RECORDS: usize = 32;
+        let volume = VolumeRef::new(VOLUME_OFFSET as u64, VOLUME_BYTES as u64);
+        let mut image = vec![0u8; VOLUME_OFFSET + VOLUME_BYTES + 4096];
+        image[..VOLUME_OFFSET].fill(0xA7);
+        let boot_at = VOLUME_OFFSET;
+        image[boot_at..boot_at + 3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+        image[boot_at + 3..boot_at + 11].copy_from_slice(b"NTFS    ");
+        image[boot_at + 11..boot_at + 13].copy_from_slice(&512u16.to_le_bytes());
+        image[boot_at + 13] = 1;
+        image[boot_at + 40..boot_at + 48].copy_from_slice(&(VOLUME_CLUSTERS as u64).to_le_bytes());
+        image[boot_at + 48..boot_at + 56].copy_from_slice(&10u64.to_le_bytes());
+        image[boot_at + 56..boot_at + 64].copy_from_slice(&60u64.to_le_bytes());
+        image[boot_at + 64] = (-10i8) as u8;
+        image[boot_at + 68] = 1;
+        image[boot_at + 72..boot_at + 80].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        image[boot_at + 510..boot_at + 512].copy_from_slice(&[0x55, 0xAA]);
+        let backup_at = VOLUME_OFFSET + VOLUME_BYTES - 512;
+        image.copy_within(boot_at..boot_at + 512, backup_at);
+
+        let mft_entries = vec![
+            list_entry(ATTR_DATA, 2, "", 0, 0, 1),
+            list_entry(ATTR_DATA, 2, "", 40, 16, 1),
+        ];
+        let mft_list = byte_built_attribute_list(&mft_entries);
+        let record0 = byte_built_file_record(
+            0,
+            1,
+            None,
+            &[
+                byte_built_resident_attribute(ATTR_ATTRIBUTE_LIST, 1, &mft_list),
+                byte_built_nonresident_attribute(
+                    ATTR_DATA,
+                    2,
+                    "",
+                    0,
+                    39,
+                    (MFT_RECORDS * 1024) as u64,
+                    (MFT_RECORDS * 1024) as u64,
+                    (MFT_RECORDS * 1024) as u64,
+                    &[0x11, 0x28, 0x0A], // 40 clusters at LCN 10
+                ),
+            ],
+        );
+        let record16 = byte_built_file_record(
+            16,
+            1,
+            Some((0, 1)),
+            &[byte_built_nonresident_attribute(
+                ATTR_DATA,
+                2,
+                "",
+                40,
+                63,
+                0,
+                0,
+                0,
+                &[0x11, 0x18, 0x64], // 24 clusters at LCN 100
+            )],
+        );
+        let mirror = byte_built_file_record(
+            1,
+            1,
+            None,
+            &[byte_built_nonresident_attribute(
+                ATTR_DATA,
+                1,
+                "",
+                0,
+                7,
+                4096,
+                4096,
+                4096,
+                &[0x11, 0x08, 0x3C], // eight clusters at LCN 60
+            )],
+        );
+        let logfile = byte_built_file_record(
+            2,
+            1,
+            None,
+            &[byte_built_nonresident_attribute(
+                ATTR_DATA,
+                1,
+                "",
+                0,
+                1,
+                1024,
+                1024,
+                1024,
+                &[0x11, 0x02, 0x46], // two clusters at LCN 70
+            )],
+        );
+        let bitmap = byte_built_file_record(
+            6,
+            1,
+            None,
+            &[byte_built_nonresident_attribute(
+                ATTR_DATA,
+                1,
+                "",
+                0,
+                0,
+                512,
+                20,
+                20,
+                &[0x11, 0x01, 0x4B], // one cluster at LCN 75, only 20 data bytes
+            )],
+        );
+        let write_logical_record = |image: &mut [u8], index: usize, record: &[u8]| {
+            let relative = if index < 20 {
+                10 * 512 + index * 1024
+            } else {
+                100 * 512 + (index - 20) * 1024
+            };
+            let at = VOLUME_OFFSET + relative;
+            image[at..at + 1024].copy_from_slice(record);
+        };
+        for (index, record) in [
+            (0, record0),
+            (1, mirror),
+            (2, logfile),
+            (16, record16),
+            (6, bitmap),
+        ] {
+            write_logical_record(&mut image, index, &record);
+        }
+        (image, volume)
+    }
+
+    #[test]
+    fn rescue_plan_uses_fragmented_runlists_and_absolute_volume_offsets() {
+        let (image, volume) = independent_rescue_fixture();
+        let source = crate::source::BufferSource::new(image);
+        let metadata = rescue_metadata(&source, &volume).unwrap();
+        assert_eq!(metadata.volume_offset, 4096);
+        assert_eq!(metadata.mft_record_count, 32);
+        assert_eq!(metadata.regions[0].name, "$MFT");
+        assert_eq!(metadata.regions[0].declared_size, 32 * 1024);
+        assert_eq!(
+            metadata.regions[0].extents,
+            vec![
+                Extent::new(4096 + 10 * 512, 40 * 512),
+                Extent::new(4096 + 100 * 512, 24 * 512),
+            ]
+        );
+        let mirror = metadata
+            .regions
+            .iter()
+            .find(|region| region.name == "$MFTMirr")
+            .unwrap();
+        assert_eq!(mirror.extents, vec![Extent::new(4096 + 60 * 512, 4096)]);
+        let bitmap = metadata
+            .regions
+            .iter()
+            .find(|region| region.name == "$Bitmap")
+            .unwrap();
+        assert_eq!(bitmap.declared_size, 20);
+        assert_eq!(bitmap.extents, vec![Extent::new(4096 + 75 * 512, 20)]);
+        assert!(metadata
+            .regions
+            .iter()
+            .any(|region| region.name == "$LogFile"));
+
+        let mut builder = crate::rescue_domain::RescuePlanBuilder::new(&source).unwrap();
+        builder.add_ntfs_volume(&source, 7, &volume).unwrap();
+        let mut overlapping = Candidate::new(
+            "overlap.bin",
+            100,
+            "bin",
+            DataLocation::raw(4096 + 70 * 512 + 100, 100),
+            RecoveryMethod::Metadata,
+            Confidence::new(ConfidenceLabel::Likely, 50, Vec::new()),
+            "independent-fixture",
+        );
+        overlapping.id = 90;
+        builder.add_candidate(&overlapping).unwrap();
+        let mut separate = Candidate::new(
+            "separate.bin",
+            600,
+            "bin",
+            DataLocation::raw(4096 + 140 * 512, 600),
+            RecoveryMethod::Metadata,
+            Confidence::new(ConfidenceLabel::Likely, 50, Vec::new()),
+            "independent-fixture",
+        );
+        separate.id = 91;
+        builder.add_candidate(&separate).unwrap();
+        let mut resident = Candidate::new(
+            "resident.txt",
+            4,
+            "txt",
+            DataLocation::resident(b"data".to_vec()),
+            RecoveryMethod::NtfsMftResident,
+            Confidence::new(ConfidenceLabel::Likely, 50, Vec::new()),
+            "independent-fixture",
+        );
+        resident.id = 92;
+        builder.add_candidate(&resident).unwrap();
+        let plan = builder.finish("fragmented-offset-fixture").unwrap();
+        assert_eq!(plan.phases.len(), 4);
+        assert_eq!(plan.candidates_seen, 3);
+        assert_eq!(plan.candidates_with_ranges, 2);
+        assert_eq!(plan.candidates_uncovered, 1);
+        assert_eq!(plan.phases[2].overlap_with_previous_bytes, 512);
+        assert!(plan.overlap_accounting.duplicate_priority_bytes >= 512);
+        assert_eq!(plan.execution.native_phase_execution, "not_implemented");
+        assert_eq!(plan.execution.native_phase_resume, "not_implemented");
+        let manifest = serde_json::to_value(&plan).unwrap();
+        assert_eq!(manifest["planning_only"], true);
+        assert_eq!(manifest["execution"]["status"], "planned_not_acquired");
+        assert_eq!(manifest["phases"].as_array().unwrap().len(), 4);
+        assert!(manifest["unknown_coverage"]
+            .as_str()
+            .unwrap()
+            .contains("source_size"));
+        for phase in &plan.phases {
+            crate::mapfile::validate_runs(&phase.runs, source.len()).unwrap();
+            let parsed = crate::mapfile::parse_mapfile(&phase.mapfile_text()).unwrap();
+            crate::mapfile::validate_runs(&parsed.runs, source.len()).unwrap();
+            assert_eq!(parsed.good_bytes(), phase.selected_bytes);
+            assert_eq!(parsed.unknown_bytes(), phase.unknown_bytes);
+            assert_eq!(phase.selected_bytes + phase.unknown_bytes, source.len());
+        }
+        let metadata_runs = &plan.phases[1].runs;
+        assert!(metadata_runs.iter().any(|run| {
+            run.status == crate::mapfile::MapRunStatus::Good
+                && run.pos == 4096 + 100 * 512
+                && run.size == 24 * 512
+        }));
+        assert!(!metadata_runs.iter().any(|run| {
+            run.status == crate::mapfile::MapRunStatus::Good && run.pos == 100 * 512
+        }));
+        assert!(plan.remainder_instructions().contains("PLANNING ONLY"));
+    }
+
+    #[test]
+    fn rescue_plan_fails_closed_when_fragmented_mft_bootstrap_is_unreadable() {
+        let (mut image, volume) = independent_rescue_fixture();
+        // Record 16 owns the second MFT run. Invalidating it must not leave a
+        // boot-sector-only or first-run-only map presented as complete metadata.
+        let extension_at = volume.offset as usize + 10 * 512 + 16 * 1024;
+        image[extension_at..extension_at + 4].copy_from_slice(b"BAD!");
+        let source = crate::source::BufferSource::new(image);
+        let error = rescue_metadata(&source, &volume).unwrap_err();
+        assert!(error.to_string().contains("reference 16"), "{error}");
     }
 
     #[test]
@@ -2291,9 +4079,7 @@ mod tests {
 
     #[test]
     fn cluster_reuse_downgrades_to_partial() {
-        let mut label = ConfidenceLabel::Likely;
-        let mut score = 86u8;
-        let mut reasons = Vec::new();
+        let mut confidence = Confidence::new(ConfidenceLabel::Likely, 86, vec![]);
         // Cluster 10 is allocated in the bitmap (byte 1, bit 2).
         let mut bitmap = vec![0u8; 16];
         bitmap[1] |= 1 << 2;
@@ -2310,25 +4096,20 @@ mod tests {
             named: false,
         };
         let mut evidence_tags = Vec::new();
-        assess_cluster_reuse(
-            &Some(bitmap),
-            &data,
-            &mut reasons,
-            &mut label,
-            &mut score,
-            &mut evidence_tags,
+        assess_cluster_reuse(&Some(bitmap), &data, &mut confidence, &mut evidence_tags);
+        assert_eq!(confidence.label, ConfidenceLabel::Partial);
+        assert_eq!(
+            confidence.likelihood,
+            crate::candidate::RecoveryLikelihood::Partial
         );
-        assert_eq!(label, ConfidenceLabel::Partial);
-        assert!(score <= 45);
-        assert!(reasons.iter().any(|r| r.contains("allocated")));
+        assert!(confidence.score <= 45);
+        assert!(confidence.reasons.iter().any(|r| r.contains("allocated")));
         assert!(evidence_tags.contains(&EvidenceTag::AllocationBitmapReused));
     }
 
     #[test]
     fn cluster_free_keeps_likely() {
-        let mut label = ConfidenceLabel::Likely;
-        let mut score = 86u8;
-        let mut reasons = Vec::new();
+        let mut confidence = Confidence::new(ConfidenceLabel::Likely, 86, vec![]);
         let mut evidence_tags = Vec::new();
         // All-zero bitmap: clusters are free.
         let bitmap = vec![0u8; 16];
@@ -2344,24 +4125,15 @@ mod tests {
             sparse: false,
             named: false,
         };
-        assess_cluster_reuse(
-            &Some(bitmap),
-            &data,
-            &mut reasons,
-            &mut label,
-            &mut score,
-            &mut evidence_tags,
-        );
-        assert_eq!(label, ConfidenceLabel::Likely);
-        assert!(reasons.iter().any(|r| r.contains("free")));
+        assess_cluster_reuse(&Some(bitmap), &data, &mut confidence, &mut evidence_tags);
+        assert_eq!(confidence.label, ConfidenceLabel::Likely);
+        assert!(confidence.reasons.iter().any(|r| r.contains("free")));
         assert!(evidence_tags.contains(&EvidenceTag::AllocationBitmapFree));
     }
 
     #[test]
     fn bitmap_unavailable_reports_unknown() {
-        let mut label = ConfidenceLabel::Likely;
-        let mut score = 86u8;
-        let mut reasons = Vec::new();
+        let mut confidence = Confidence::new(ConfidenceLabel::Likely, 86, vec![]);
         let data = NtfsData {
             resident: false,
             resident_bytes: Vec::new(),
@@ -2375,165 +4147,287 @@ mod tests {
             named: false,
         };
         let mut evidence_tags = Vec::<EvidenceTag>::new();
-        assess_cluster_reuse(
-            &None,
-            &data,
-            &mut reasons,
-            &mut label,
-            &mut score,
-            &mut evidence_tags,
-        );
-        assert_eq!(label, ConfidenceLabel::Likely);
-        assert!(reasons.iter().any(|r| r.contains("unknown")));
+        assess_cluster_reuse(&None, &data, &mut confidence, &mut evidence_tags);
+        assert_eq!(confidence.label, ConfidenceLabel::Likely);
+        assert!(confidence.reasons.iter().any(|r| r.contains("unknown")));
     }
 
-    /// `$I30` slack parsing recovers deleted directory entries whose
-    /// `$FILE_NAME` attributes survive in index block slack space.
     #[test]
     fn i30_slack_recovers_deleted_directory_entries() {
-        // Build a resident $I30 index root with:
-        //   - one valid live entry for "keep.txt"
-        //   - slack space containing a deleted entry for "secret.txt"
-        let mut buf = Vec::new();
+        let keep = build_i30_entry_with_fname(100, 1, 0, "keep.txt", 5, 1);
+        let last = build_i30_last_entry();
+        let secret = build_i30_entry_with_fname(200, 3, 0, "secret.txt", 5, 1);
+        let mut active = keep;
+        active.extend_from_slice(&last);
+        let root = build_i30_root(&active, &secret);
 
-        // Valid entry for "keep.txt" at offset 0 (index root starts directly
-        // with entries; "INDX" magic is only in index allocation blocks).
-        let keep_entry = build_i30_entry_with_fname(
-            100,    // mft_ref
-            1,      // mft_seq
-            0x0001, // flags (not deleted)
-            "keep.txt", 5, // parent
-            1, // parent_seq
-        );
-        buf.extend_from_slice(&keep_entry);
-
-        // Slack: deleted entry for "secret.txt" right after the valid entry.
-        let secret_entry = build_i30_entry_with_fname(
-            200,    // mft_ref
-            1,      // mft_seq
-            0x0002, // flags (deleted bit set)
-            "secret.txt",
-            5, // parent
-            1, // parent_seq
-        );
-        buf.extend_from_slice(&secret_entry);
-
-        let mut valid_entries = Vec::new();
-        let mut slack_entries = Vec::new();
-        parse_i30_block(&buf, 0, u64::MAX, &mut valid_entries, &mut slack_entries);
-
-        // Valid entry should be in valid_entries, plus the deleted entry
-        // (it has a parseable name, so it's in entries not slack).
-        assert_eq!(valid_entries.len(), 2);
-        assert_eq!(valid_entries[0].name, "keep.txt");
-        assert!(!valid_entries[0].is_deleted);
-
-        // Deleted entry with parseable name is also in valid_entries.
-        let deleted: Vec<_> = valid_entries.iter().filter(|e| e.is_deleted).collect();
-        assert_eq!(deleted.len(), 1);
-        assert_eq!(deleted[0].name, "secret.txt");
-        assert_eq!(deleted[0].mft_ref, 200);
-        assert_eq!(deleted[0].mft_seq, 1);
-        assert_eq!(deleted[0].parent, 5);
-
-        // No pure slack entries (nothing without a name).
-        assert!(slack_entries.is_empty());
-    }
-
-    /// `$I30` slack parsing handles entries with no parseable name (deleted
-    /// entries whose `$FILE_NAME` was zeroed but header remains).
-    #[test]
-    fn i30_slack_records_deleted_entry_without_name() {
-        let mut buf = Vec::new();
-
-        // Deleted entry header with no valid $FILE_NAME after it.
-        let entry_size = 48u16;
-        buf.extend_from_slice(&42u64.to_le_bytes()); // mft_ref
-        buf.extend_from_slice(&entry_size.to_le_bytes());
-        buf.extend_from_slice(&0x0002u16.to_le_bytes()); // deleted flag
-        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved
-        buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
-
-        let mut valid_entries = Vec::new();
-        let mut slack_entries = Vec::new();
-        parse_i30_block(&buf, 0, u64::MAX, &mut valid_entries, &mut slack_entries);
-
-        assert!(valid_entries.is_empty());
-        assert_eq!(slack_entries.len(), 1);
-        assert!(slack_entries[0].is_deleted);
-        assert_eq!(slack_entries[0].mft_ref, 42);
-        assert!(slack_entries[0].name.is_empty());
-    }
-
-    /// `$I30` slack parsing recovers `$FILE_NAME` attributes found in raw
-    /// slack bytes, even without a valid entry header.
-    #[test]
-    fn i30_slack_recover_from_raw_bytes() {
-        // Raw slack containing a deleted $FILE_NAME with an entry header.
-        let fname = build_file_name_value(
-            5, // parent
-            1, // parent_seq
-            "recovered.txt",
-        );
+        let mut entries = Vec::new();
         let mut slack = Vec::new();
-        slack.extend_from_slice(&(300u64 | ((1u64) << 48)).to_le_bytes());
-        slack.extend_from_slice(&((18 + fname.len()) as u16).to_le_bytes());
-        slack.extend_from_slice(&0x0002u16.to_le_bytes()); // deleted flag
-        slack.extend_from_slice(&0u32.to_le_bytes()); // reserved 4 bytes
-        slack.extend_from_slice(&0u16.to_le_bytes()); // reserved 2 bytes (total 6 reserved)
-        slack.extend_from_slice(&fname);
+        parse_i30_block(&root, 512, 0, &mut entries, &mut slack);
 
-        let entry = try_parse_i30_slack_entry(&slack, 0, 0);
-        assert!(entry.is_some());
-        let entry = entry.unwrap();
-        assert_eq!(entry.name, "recovered.txt");
-        assert_eq!(entry.parent, 5);
-        assert_eq!(entry.mft_ref, 300);
-        assert_eq!(entry.mft_seq, 1);
-        assert!(entry.is_deleted);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "keep.txt");
+        assert!(!entries[0].from_slack);
+        assert_eq!(slack.len(), 1);
+        assert_eq!(slack[0].name, "secret.txt");
+        assert_eq!(slack[0].mft_ref, 200);
+        assert_eq!(slack[0].mft_seq, 3);
+        assert_eq!(slack[0].parent, 5);
+        assert_eq!(slack[0].flags, 0, "slack does not need a deletion flag");
+        assert!(slack[0].from_slack);
+    }
+
+    #[test]
+    fn i30_live_last_entry_is_not_deleted_or_recovered() {
+        let keep = build_i30_entry_with_fname(100, 1, 0, "keep.txt", 5, 1);
+        // Adversarial: a last marker containing plausible reference/name bytes.
+        // Bit 0x0002 still means LAST, never DELETED.
+        let last = build_i30_entry_with_fname(200, 1, I30_ENTRY_LAST, "ordinary-last.txt", 5, 1);
+        assert!(try_parse_i30_slack_entry(&last, 0, 0).is_none());
+        let mut active = keep;
+        active.extend_from_slice(&last);
+        let root = build_i30_root(&active, &[]);
+
+        let mut entries = Vec::new();
+        let mut slack = Vec::new();
+        parse_i30_block(&root, 512, 0, &mut entries, &mut slack);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "keep.txt");
+        assert!(slack.is_empty());
+        assert!(entries.iter().all(|entry| !entry.from_slack));
+    }
+
+    #[test]
+    fn i30_slack_rejects_incomplete_or_unnamed_entries() {
+        let mut unnamed = vec![0u8; 48];
+        unnamed[0..8].copy_from_slice(&42u64.to_le_bytes());
+        unnamed[8..10].copy_from_slice(&48u16.to_le_bytes());
+        // No stream length and no $FILE_NAME: an MFT reference alone is not
+        // defensible deletion evidence.
+        let root = build_i30_root(&build_i30_last_entry(), &unnamed);
+        let mut entries = Vec::new();
+        let mut slack = Vec::new();
+        parse_i30_block(&root, 512, 0, &mut entries, &mut slack);
+        assert!(entries.is_empty());
+        assert!(slack.is_empty());
+
+        let mut truncated = build_i30_entry_with_fname(200, 1, 0, "short.txt", 5, 1);
+        truncated.truncate(truncated.len() - 1);
+        assert!(try_parse_i30_slack_entry(&truncated, 0, 0).is_none());
+    }
+
+    #[test]
+    fn i30_indx_uses_fixup_and_index_header_offsets() {
+        // The character at UTF-16 code unit 190 occupies bytes 510..512 of
+        // this record. Its original bytes therefore live in the USA and must
+        // be restored before parsing the active entry's name.
+        let keep_name = format!("{}\u{1234}{}", "a".repeat(190), "b".repeat(33));
+        let keep = build_i30_entry_with_fname(100, 1, 0, &keep_name, 5, 1);
+        let last = build_i30_last_entry();
+        let secret = build_i30_entry_with_fname(200, 1, 0, "indx-slack.txt", 5, 1);
+        let mut active = keep;
+        active.extend_from_slice(&last);
+        let block = build_i30_allocation_record(1024, 512, &active, &secret);
+
+        let mut entries = Vec::new();
+        let mut slack = Vec::new();
+        parse_i30_block(&block, 512, 0, &mut entries, &mut slack);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, keep_name);
+        assert_eq!(slack.len(), 1);
+        assert_eq!(slack[0].name, "indx-slack.txt");
+
+        // A torn sector must fail closed, including for otherwise plausible
+        // slack later in the same INDX record.
+        let mut torn = block;
+        torn[1022] ^= 0x01;
+        let mut entries = Vec::new();
+        let mut slack = Vec::new();
+        parse_i30_block(&torn, 512, 0, &mut entries, &mut slack);
+        assert!(entries.is_empty());
+        assert!(slack.is_empty());
+    }
+
+    #[test]
+    fn deleted_only_i30_scan_checks_live_directory_and_emits_only_slack() {
+        let keep = build_i30_entry_with_fname(100, 1, 0, "keep.txt", 5, 7);
+        let last = build_i30_entry_with_fname(101, 1, I30_ENTRY_LAST, "ordinary-last.txt", 5, 7);
+        let secret = build_i30_entry_with_fname(200, 3, 0, "secret.txt", 5, 7);
+        let mut active = keep;
+        active.extend_from_slice(&last);
+        let root = build_i30_root(&active, &secret);
+
+        let mut parsed = ParsedRecord::bare(5, 7, true, true, 0, true, Vec::new());
+        parsed.index_root = Some(root);
+        let boot = NtfsBoot {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 1,
+            cluster_size: 512,
+            total_sectors: 0,
+            cluster_count: 0,
+            mft_lcn: 0,
+            mft_mirror_lcn: 0,
+            record_size: 1024,
+            index_record_size: 1024,
+            serial: 1,
+            warnings: Vec::new(),
+        };
+        let src = crate::source::BufferSource::new(Vec::new());
+        let volume = VolumeRef::new(0, 0);
+        let options = FsScanOptions::default();
+        assert!(!options.include_live);
+        let mut sink = crate::fs::VecSink::default();
+        let mut summary = FsSummary::default();
+        scan_i30_slack(
+            &src,
+            &volume,
+            &boot,
+            &parsed,
+            5,
+            &options,
+            &mut sink,
+            &mut summary,
+        )
+        .unwrap();
+
+        assert_eq!(sink.items.len(), 1);
+        assert_eq!(sink.items[0].name, "secret.txt");
+        assert_eq!(sink.items[0].state, EntryState::Deleted);
+        assert_eq!(sink.items[0].confidence.label, ConfidenceLabel::Partial);
+        assert!(sink.items[0].confidence.score <= 45);
+        assert_eq!(summary.emitted, 1);
+
+        // The same bytes are not attributable to a different incarnation of
+        // the parent directory and must not fabricate a candidate.
+        parsed.sequence = 8;
+        let mut sink = crate::fs::VecSink::default();
+        let mut summary = FsSummary::default();
+        scan_i30_slack(
+            &src,
+            &volume,
+            &boot,
+            &parsed,
+            5,
+            &options,
+            &mut sink,
+            &mut summary,
+        )
+        .unwrap();
+        assert!(sink.items.is_empty());
+        assert_eq!(summary.emitted, 0);
     }
 }
 
-/// Build an `$I30` index entry with an embedded `$FILE_NAME` attribute.
+/// Build an `$I30` index entry with an embedded `$FILE_NAME` value.
 fn build_i30_entry_with_fname(
     mft_ref: u64,
     mft_seq: u16,
-    flags: u16,
+    flags: u32,
     name: &str,
     parent: u64,
     parent_seq: u16,
 ) -> Vec<u8> {
     let fname = build_file_name_value(parent, parent_seq, name);
-    let entry_size = 18 + fname.len();
-    let mut e = Vec::new();
-    e.extend_from_slice(&(mft_ref | ((mft_seq as u64) << 48)).to_le_bytes());
-    e.extend_from_slice(&(entry_size as u16).to_le_bytes()); // offset 8
-    e.extend_from_slice(&flags.to_le_bytes()); // offset 10
-    e.extend_from_slice(&0u32.to_le_bytes()); // reserved 4 bytes (offset 12)
-    e.extend_from_slice(&0u16.to_le_bytes()); // reserved 2 bytes (offset 16, total 18)
-    e.extend_from_slice(&fname);
-    e
+    let subnode_size = if flags & I30_ENTRY_HAS_SUBNODE != 0 {
+        8
+    } else {
+        0
+    };
+    let entry_size = (I30_ENTRY_HEADER_SIZE + fname.len() + 7) & !7;
+    let total_size = entry_size + subnode_size;
+    let mut entry = vec![0u8; total_size];
+    entry[0..8].copy_from_slice(&(mft_ref | ((mft_seq as u64) << 48)).to_le_bytes());
+    entry[8..10].copy_from_slice(&(total_size as u16).to_le_bytes());
+    entry[10..12].copy_from_slice(&(fname.len() as u16).to_le_bytes());
+    entry[12..16].copy_from_slice(&flags.to_le_bytes());
+    entry[16..16 + fname.len()].copy_from_slice(&fname);
+    entry
+}
+
+fn build_i30_last_entry() -> Vec<u8> {
+    let mut last = vec![0u8; 16];
+    last[8..10].copy_from_slice(&16u16.to_le_bytes());
+    last[12..16].copy_from_slice(&I30_ENTRY_LAST.to_le_bytes());
+    last
+}
+
+/// Build a resident $INDEX_ROOT value with separate active and unused space.
+fn build_i30_root(active: &[u8], slack: &[u8]) -> Vec<u8> {
+    let entries_offset = I30_INDEX_HEADER_SIZE;
+    let used_size = entries_offset + active.len();
+    let allocated_size = used_size + slack.len();
+    let mut root = vec![0u8; 16 + allocated_size];
+    root[0..4].copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+    root[4..8].copy_from_slice(&1u32.to_le_bytes()); // Unicode filename collation
+    root[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    root[12] = 1;
+    root[16..20].copy_from_slice(&(entries_offset as u32).to_le_bytes());
+    root[20..24].copy_from_slice(&(used_size as u32).to_le_bytes());
+    root[24..28].copy_from_slice(&(allocated_size as u32).to_le_bytes());
+    root[32..32 + active.len()].copy_from_slice(active);
+    root[32 + active.len()..].copy_from_slice(slack);
+    root
+}
+
+/// Build an INDX record with a valid update-sequence array. The entry list
+/// starts after the USA, at the offset declared by the index header at +24.
+fn build_i30_allocation_record(
+    block_size: usize,
+    sector_size: usize,
+    active: &[u8],
+    slack: &[u8],
+) -> Vec<u8> {
+    assert!(block_size >= 512 && block_size % sector_size == 0);
+    let usa_offset = 40usize;
+    let usa_count = block_size / sector_size + 1;
+    let entries_start = (usa_offset + usa_count * 2 + 7) & !7;
+    let index_header = 24usize;
+    let entries_offset = entries_start - index_header;
+    let used_size = entries_offset + active.len();
+    let allocated_size = block_size - index_header;
+    assert!(index_header + used_size + slack.len() <= block_size);
+
+    let mut block = vec![0u8; block_size];
+    block[0..4].copy_from_slice(b"INDX");
+    block[4..6].copy_from_slice(&(usa_offset as u16).to_le_bytes());
+    block[6..8].copy_from_slice(&(usa_count as u16).to_le_bytes());
+    block[index_header..index_header + 4].copy_from_slice(&(entries_offset as u32).to_le_bytes());
+    block[index_header + 4..index_header + 8].copy_from_slice(&(used_size as u32).to_le_bytes());
+    block[index_header + 8..index_header + 12]
+        .copy_from_slice(&(allocated_size as u32).to_le_bytes());
+    block[entries_start..entries_start + active.len()].copy_from_slice(active);
+    block[entries_start + active.len()..entries_start + active.len() + slack.len()]
+        .copy_from_slice(slack);
+
+    let update_sequence = 0x4a3bu16;
+    block[usa_offset..usa_offset + 2].copy_from_slice(&update_sequence.to_le_bytes());
+    for index in 1..usa_count {
+        let sector_end = index * sector_size - 2;
+        let original = [block[sector_end], block[sector_end + 1]];
+        block[usa_offset + index * 2..usa_offset + index * 2 + 2].copy_from_slice(&original);
+        block[sector_end..sector_end + 2].copy_from_slice(&update_sequence.to_le_bytes());
+    }
+    block
 }
 
 /// Build a `$FILE_NAME` attribute value.
 fn build_file_name_value(parent: u64, parent_seq: u16, name: &str) -> Vec<u8> {
     let units: Vec<u16> = name.encode_utf16().collect();
     let name_len = units.len() as u8;
-    let mut v = vec![0u8; 66 + units.len() * 2];
-    v[0..8].copy_from_slice(&(parent | ((parent_seq as u64) << 48)).to_le_bytes());
-    v[8..16].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes()); // created
-    v[16..24].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes()); // modified
-    v[24..32].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes()); // accessed
-    v[32..40].copy_from_slice(&(name.len() as u64).to_le_bytes()); // real_size
-    v[40..48].copy_from_slice(&(name.len() as u64).to_le_bytes()); // allocated_size
-    v[48..52].copy_from_slice(&0u32.to_le_bytes()); // flags
-    v[52..56].copy_from_slice(&0u32.to_le_bytes()); // reserved
-    v[56..60].copy_from_slice(&0u32.to_le_bytes()); // reserved
-    v[60..64].copy_from_slice(&0u32.to_le_bytes()); // reserved
-    v[64] = name_len;
-    v[65] = 2; // Win32 namespace
-    for (i, u) in units.iter().enumerate() {
-        v[66 + i * 2..66 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+    let byte_len = name.len() as u64;
+    let mut value = vec![0u8; 66 + units.len() * 2];
+    value[0..8].copy_from_slice(&(parent | ((parent_seq as u64) << 48)).to_le_bytes());
+    value[8..16].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes());
+    value[16..24].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes());
+    value[24..32].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes());
+    value[32..40].copy_from_slice(&1_700_000_000_000_000_000u64.to_le_bytes());
+    value[40..48].copy_from_slice(&byte_len.to_le_bytes());
+    value[48..56].copy_from_slice(&byte_len.to_le_bytes());
+    value[64] = name_len;
+    value[65] = 1; // Win32 namespace
+    for (index, unit) in units.iter().enumerate() {
+        value[66 + index * 2..66 + index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
     }
-    v
+    value
 }
