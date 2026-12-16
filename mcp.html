@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html" class="active"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html" class="active"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="case.html"><strong aria-hidden="true">7.</strong> Case Journals</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">8.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">9.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">10.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">11.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">12.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">13.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">14.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">15.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">16.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">17.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">18.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">19.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">20.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">21.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -194,58 +194,88 @@ requested version falls back to the newest supported one.</p>
 <p>On Windows, use the absolute path to <code>relift.exe</code> and escape backslashes.</p>
 <h2 id="tools"><a class="header" href="#tools">Tools</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Tool</th><th>Arguments</th><th>Purpose</th></tr></thead><tbody>
-<tr><td><code>relift_capabilities</code></td><td>none</td><td>Version, filesystems, carve-format count, safety policy, limitations</td></tr>
-<tr><td><code>relift_devices</code></td><td>optional <code>source</code>, <code>allow_raw_device</code></td><td>Metadata-only enumeration by default; exact-path raw probe only with confirmation</td></tr>
-<tr><td><code>relift_doctor</code></td><td>optional <code>raw_device</code>, <code>allow_raw_device</code></td><td>Local self-tests without physical access by default; opt-in exact-path raw read</td></tr>
-<tr><td><code>relift_formats</code></td><td>none</td><td>Every registered carve format</td></tr>
-<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>allow_raw_device</code></td><td>Read-only scan into a session</td></tr>
-<tr><td><code>relift_list</code></td><td><code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code></td><td>Filter and page candidates</td></tr>
-<tr><td><code>relift_session_info</code></td><td><code>session</code></td><td>Session header and candidate count</td></tr>
+<tr><td><code>relift_capabilities</code></td><td><code>cursor</code>, <code>page_size</code></td><td>Version, filesystems, carve-format count, safety policy, limitations</td></tr>
+<tr><td><code>relift_devices</code></td><td>optional <code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Metadata-only enumeration by default; exact-path raw probe only with confirmation</td></tr>
+<tr><td><code>relift_doctor</code></td><td>optional <code>raw_device</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Local self-tests without physical access by default; opt-in exact-path raw read</td></tr>
+<tr><td><code>relift_formats</code></td><td><code>cursor</code>, <code>page_size</code></td><td>Every registered carve format</td></tr>
+<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>carve_formats</code>, <code>jobs</code>, <code>recursive_depth</code>, <code>allow_raw_device</code></td><td>Read-only scan into a session</td></tr>
+<tr><td><code>relift_list</code></td><td><code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code>, <code>cursor</code>, <code>page_size</code></td><td>Filter and page candidates</td></tr>
+<tr><td><code>relift_session_info</code></td><td><code>session</code>, <code>cursor</code>, <code>page_size</code></td><td>Session header and candidate count</td></tr>
 <tr><td><code>relift_recover</code></td><td><code>session</code>, <code>dest</code>, <code>source</code>, <code>dry_run</code>, <code>confirm</code>, <code>verify</code>, <code>ids</code>, <code>min_confidence</code>, <code>filter</code>, <code>mapfile</code>, <code>allow_map_partial</code>, <code>allow_raw_device</code></td><td>Plan or perform recovery, optionally enforcing ddrescue map coverage</td></tr>
 <tr><td><code>relift_image</code></td><td><code>source</code>, <code>dest</code>, <code>verify</code>, <code>retries</code>, <code>retry_passes</code>, <code>mapfile</code>, <code>allow_raw_device</code>, <code>confirm</code></td><td>Create a verified image</td></tr>
-<tr><td><code>relift_partitions</code></td><td><code>source</code>, <code>allow_raw_device</code></td><td>Read MBR/GPT/APM and probe filesystems</td></tr>
-<tr><td><code>relift_strings</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_length</code>, <code>max_length</code>, <code>ascii_only</code>, <code>utf16_only</code>, <code>offsets</code>, <code>limit</code></td><td>Extract ASCII and UTF-16LE strings</td></tr>
-<tr><td><code>relift_artifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>type</code>, <code>min_length</code>, <code>limit</code>, <code>histogram</code>, <code>top</code>, <code>wordlist</code>, <code>word_min</code>, <code>word_max</code>, <code>word_limit</code>, <code>word_lowercase</code>, <code>out_dir</code></td><td>Extract indicators (emails, URLs, cards, keys, etc.)</td></tr>
-<tr><td><code>relift_exif</code></td><td><code>source</code>, <code>offset</code>, <code>length</code></td><td>Read EXIF metadata from JPEG/TIFF</td></tr>
-<tr><td><code>relift_timeline</code></td><td><code>session</code>, <code>format</code>, <code>out</code>, <code>include_undated</code></td><td>Build a forensic timeline from a session</td></tr>
-<tr><td><code>relift_hash</code></td><td><code>paths</code>, <code>algorithm</code>, <code>recursive</code>, <code>nsrl</code></td><td>Hash files and match against NSRL</td></tr>
-<tr><td><code>relift_identify</code></td><td><code>paths</code>, <code>json</code></td><td>Identify file type from contents</td></tr>
-<tr><td><code>relift_triage</code></td><td><code>dir</code>, <code>json</code></td><td>Summarize a directory of recovered files</td></tr>
-<tr><td><code>relift_fuzzy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>algorithm</code>, <code>compare</code>, <code>against</code>, <code>min_score</code>, <code>limit</code></td><td>Compute or compare ssdeep/sdhash fuzzy hashes</td></tr>
-<tr><td><code>relift_sqlite</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>live</code>, <code>schema</code>, <code>include_wal</code>, <code>include_journal</code>, <code>table</code>, <code>max_records</code>, <code>max_payload</code>, <code>limit</code></td><td>Carve deleted SQLite rows</td></tr>
-<tr><td><code>relift_salvage</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>dest</code>, <code>zip</code>, <code>allow_bad_crc</code>, <code>max_entry_bytes</code>, <code>max_entries</code></td><td>Salvage ZIP entries</td></tr>
-<tr><td><code>relift_entropy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>block_size</code>, <code>max_blocks</code>, <code>html</code>, <code>summary</code>, <code>limit</code></td><td>Map block-level Shannon entropy</td></tr>
-<tr><td><code>relift_winartifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code></td><td>Carve Windows artifacts ($Recycle.Bin, USN journal)</td></tr>
+<tr><td><code>relift_partitions</code></td><td><code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read MBR/GPT/APM and probe filesystems</td></tr>
+<tr><td><code>relift_strings</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_length</code>, <code>max_length</code>, <code>ascii_only</code>, <code>utf16_only</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract ASCII and UTF-16LE strings</td></tr>
+<tr><td><code>relift_artifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>types</code>, <code>min_length</code>, <code>limit</code>, <code>histogram</code>, <code>top</code>, <code>wordlist</code>, <code>word_min</code>, <code>word_max</code>, <code>word_limit</code>, <code>word_lowercase</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract indicators (emails, URLs, cards, keys, etc.)</td></tr>
+<tr><td><code>relift_exif</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read EXIF metadata from JPEG/TIFF</td></tr>
+<tr><td><code>relift_timeline</code></td><td><code>session</code>, <code>include_undated</code>, <code>cursor</code>, <code>page_size</code></td><td>Build a forensic timeline from a session</td></tr>
+<tr><td><code>relift_hash</code></td><td><code>paths</code>, <code>algorithm</code>, <code>recursive</code>, <code>nsrl</code>, <code>cursor</code>, <code>page_size</code></td><td>Hash files and match against NSRL</td></tr>
+<tr><td><code>relift_identify</code></td><td><code>paths</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Identify file type from contents</td></tr>
+<tr><td><code>relift_triage</code></td><td><code>dir</code>, <code>cursor</code>, <code>page_size</code></td><td>Summarize a directory of recovered files</td></tr>
+<tr><td><code>relift_fuzzy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>algorithm</code>, <code>compare</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compute or compare ssdeep/sdhash fuzzy hashes</td></tr>
+<tr><td><code>relift_sqlite</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>include_live</code>, <code>include_schema</code>, <code>include_wal</code>, <code>include_journal</code>, <code>tables</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve deleted SQLite rows</td></tr>
+<tr><td><code>relift_salvage</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>require_crc</code>, <code>max_entry_bytes</code>, <code>max_entries</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>List salvageable ZIP entries without writing them</td></tr>
+<tr><td><code>relift_entropy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>block_size</code>, <code>max_blocks</code>, <code>include_blocks</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Map block-level Shannon entropy</td></tr>
+<tr><td><code>relift_winartifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve Windows artifacts ($Recycle.Bin, USN journal)</td></tr>
 </tbody></table>
 </div>
 <p>Two resources are also available: <code>relift://capabilities</code> and
-<code>relift://formats</code>.</p>
+<code>relift://formats</code>. Every tool except <code>relift_scan</code>, <code>relift_recover</code>, and
+<code>relift_image</code> accepts optional <code>cursor</code> and <code>page_size</code> for result pagination.
+Pages default to 100 records, are capped at 1,000, and are reduced further when
+needed to keep the complete JSON-RPC response within 256 KiB. Continue with the
+opaque <code>page.next_cursor</code> returned by the previous page. A cursor is valid only
+for the same tool and unchanged non-pagination arguments; malformed, replayed,
+wrong-query, or write-operation cursors fail before dispatch.</p>
+<p>Requests are validated against these schemas before a tool runs: unknown
+arguments, missing required values, and incorrect scalar or array item types
+return JSON-RPC <code>-32602</code> without opening a source or creating output.</p>
 <h2 id="safety-gates"><a class="header" href="#safety-gates">Safety gates</a></h2>
 <p>The server enforces the same rules as the CLI, plus explicit consent gates for
 agents:</p>
 <ol>
-<li><strong>Sources are opened read-only.</strong> There is no MCP tool that writes to a
-source.</li>
-<li><strong>Raw devices are gated.</strong> <code>relift_scan</code>, <code>relift_recover</code>, <code>relift_image</code>,
+<li>
+<p><strong>Sources are opened read-only.</strong> There is no MCP tool that writes to a
+source.</p>
+</li>
+<li>
+<p><strong>Raw devices are gated.</strong> <code>relift_scan</code>, <code>relift_recover</code>, <code>relift_image</code>,
 and <code>relift_partitions</code> reject a raw-device source unless
 <code>allow_raw_device: true</code> is supplied. <code>relift_devices</code> is metadata-only
 unless an exact <code>source</code> and the flag are supplied; <code>relift_doctor</code> performs
 no raw access unless an exact <code>raw_device</code> and the flag are supplied. Set the
-flag only after the human confirms the intended evidence path and mount state.</li>
-<li><strong>Recovery is a dry run by default.</strong> <code>relift_recover</code> defaults to
+flag only after the human confirms the intended evidence path and mount state.</p>
+</li>
+<li>
+<p><strong>Recovery is a dry run by default.</strong> <code>relift_recover</code> defaults to
 <code>dry_run: true</code>. Writing requires both <code>dry_run: false</code> and
 <code>confirm: true</code>, which should only follow human approval of the destination
-and file selection.</li>
-<li><strong>Raw-device imaging needs confirmation.</strong> <code>relift_image</code> requires
-<code>confirm: true</code> for a raw-device source.</li>
-<li><strong>Destination separation is still enforced by <code>relift-core</code>.</strong> A destination
-on the source's physical volume is refused even if every MCP flag is set.</li>
-<li><strong>Recovery maps are enforced.</strong> <code>relift_recover</code> accepts a <code>mapfile</code> for the
+and file selection.</p>
+</li>
+<li>
+<p><strong>Raw-device imaging needs confirmation.</strong> <code>relift_image</code> requires
+<code>confirm: true</code> for a raw-device source.</p>
+</li>
+<li>
+<p><strong>Destination separation is still enforced by <code>relift-core</code>.</strong> A destination
+on the source's physical volume is refused even if every MCP flag is set.</p>
+</li>
+<li>
+<p><strong>Recovery maps are enforced.</strong> <code>relift_recover</code> accepts a <code>mapfile</code> for the
 exact opened source. Bad/unfinished ranges are never read. Affected files are
 skipped unless <code>allow_map_partial: true</code>; that mode writes zero-filled gaps,
 returns <code>partial</code>, and leaves <code>verified=false</code>. Raw identity samples and
 actual device size are checked before fingerprint reads. Review
-<code>source_coverage</code> and <code>map_incomplete</code> in the result.</li>
+<code>source_coverage</code> and <code>map_incomplete</code> in the result.</p>
+</li>
+<li>
+<p><strong>Work is bounded and cancellable.</strong> At most four tools run concurrently;
+excess calls receive a backpressure error. Scan, image, and writing recovery
+are mutually exclusive. <code>notifications/cancelled</code> cancels the matching request
+ID without producing a notification response. EOF requests cancellation of
+active workers and the coordinator joins them before shutdown. Only scan,
+recover, and image support cooperative mid-operation cancellation; other
+active operations finish before cancellation can be reported.</p>
+</li>
 </ol>
 <h2 id="typical-agent-flow"><a class="header" href="#typical-agent-flow">Typical agent flow</a></h2>
 <ol>
@@ -261,10 +291,12 @@ after human confirmation.</li>
 <h2 id="limitations"><a class="header" href="#limitations">Limitations</a></h2>
 <ul>
 <li>Only <code>stdio</code> is implemented. <code>--transport tcp</code> exits with code 2.</li>
-<li>The server does not cancel an in-flight scan on <code>notifications/cancelled</code>;
-close stdin or terminate the process to stop work.</li>
-<li>Tool results are JSON text plus <code>structuredContent</code>. Large candidate lists
-are bounded by <code>limit</code> (maximum 1000).</li>
+<li>Only scan, recover, and image support cooperative mid-operation cancellation.
+Other active core operations finish before cancellation is reported; queued
+calls can be cancelled before dispatch and EOF may wait for those operations.</li>
+<li>Tool results include JSON text plus <code>structuredContent</code>. Result pages and the
+hard 256 KiB response cap bound large collections, but applications should still
+use narrow filters for very large evidence sets.</li>
 <li>The same recovery limitations apply: SSD TRIM, overwritten sectors,
 encryption, physical damage, and fragmented files.</li>
 </ul>

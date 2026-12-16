@@ -89,7 +89,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="case.html"><strong aria-hidden="true">7.</strong> Case Journals</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">8.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">9.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">10.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">11.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">12.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">13.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">14.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">15.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">16.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">17.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">18.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">19.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">20.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">21.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -175,7 +175,7 @@
                         <h1 id="relift-documentation"><a class="header" href="#relift-documentation">Relift Documentation</a></h1>
 <p>Welcome to the Relift documentation. Relift is a free, open-source, read-only deleted-file recovery tool for disk images and drives.</p>
 <blockquote>
-<p><strong>Validation boundary.</strong> Evidence includes deterministic fixtures, a 12-case OS-created loopback matrix, and one project-run Quick scan of a third-party RELIC NTFS image (198/270 intact deleted files exact). No physical drive or representative public-corpus study has been validated. Release binaries are unsigned. See <a href="VERIFICATION.html">Verification</a> for the current evidence boundary.</p>
+<p><strong>Validation boundary.</strong> Evidence includes deterministic fixtures, a 12-case OS-created loopback matrix, one project-run Quick scan of a third-party RELIC NTFS image (198/270 intact deleted files exact), and one operator-authorized physical NTFS USB SSD lab on 2026-12-11 (8/8 deleted metadata records; TRIM zeroed deleted content within 15 seconds). No representative public-corpus or multi-device accuracy study has been completed. Release binaries are unsigned. See <a href="VERIFICATION.html">Verification</a> for the current evidence boundary.</p>
 </blockquote>
 <h2 id="what-relift-does"><a class="header" href="#what-relift-does">What Relift Does</a></h2>
 <p>Relift scans disk images and raw devices without writing to them, records what it finds in a session directory, and recovers validated byte ranges only to a separate destination. Unsupported filesystems and unvalidated carves are reported, never silently presented as recovered.</p>
@@ -186,6 +186,8 @@
 <li><strong>Filesystem metadata recovery</strong> – FAT32, exFAT, NTFS, and ext4 are fixture-validated; FAT12/16 and ext2/3 are shared-parser variants pending separate fixtures. HFS+, APFS, Btrfs, XFS, and other secondary parsers are quarantined from normal scans</li>
 <li><strong>Signature carving</strong> – 480 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in <a href="formats.html">Supported Formats</a>)</li>
 <li><strong>Map-aware damaged-media recovery</strong> – ddrescue good/bad/untried coverage is enforced on every source read; optional zero-filled partial output is never marked verified</li>
+<li><strong>Native priority rescue</strong> – selected candidate extents can be imaged before a full pass, with raw identity samples and every rescue phase confined to the same domain</li>
+<li><strong>Guided desktop imaging</strong> – reviewed create-new/resume, progress/cancel, SHA-256 verification, and explicit bad-byte status</li>
 <li><strong>Consent-gated raw access</strong> – enumeration and default doctor do not open physical devices; exact-path raw operations require confirmation</li>
 <li><strong>Session-based workflow</strong> – scan → session → recover → report, with checkpoint resume</li>
 <li><strong>Cross-platform</strong> – Windows, macOS, and Linux</li>
@@ -197,11 +199,13 @@
 <li><a href="quickstart.html">Quick Start</a></li>
 <li><a href="CLI.html">CLI Reference</a></li>
 <li><a href="GUI.html">GUI Usage</a></li>
+<li><a href="case.html">Case Journals</a></li>
 <li><a href="filesystems.html">Filesystem Support</a></li>
 <li><a href="formats.html">Supported Formats</a></li>
 <li><a href="VERIFICATION.html">Verification</a></li>
 <li><a href="limitations.html">Limitations</a></li>
 <li><a href="GAP_REPORT.html">Gap Report</a></li>
+<li><a href="../research/HARDENING_2026-12-16.html">2026-12-16 Deep Hardening and Competitor Review</a></li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="installation"><a class="header" href="#installation">Installation</a></h1>
 <h2 id="from-source-rust"><a class="header" href="#from-source-rust">From Source (Rust)</a></h2>
@@ -284,6 +288,7 @@ different image-workflow volumes use different physical disks.</p>
 <tr><td><code>--help</code></td><td>Show help</td></tr>
 <tr><td><code>--version</code></td><td>Print version</td></tr>
 <tr><td><code>--config &lt;FILE&gt;</code></td><td>Use a TOML config file; otherwise search <code>./relift.toml</code> and the user config directory. Applies to <code>scan</code>, <code>list</code>, <code>recover</code>, and <code>rescue-domain</code>.</td></tr>
+<tr><td><code>--allow-raw-device</code></td><td>Confirm every exact raw-device path referenced by this invocation before any raw open or identity sampling. Global and accepted before or after the subcommand; image files do not need it</td></tr>
 </tbody></table>
 </div>
 <p>Config values are defaults. Explicit command-line values take precedence. Unknown
@@ -297,6 +302,7 @@ carve_formats = [&quot;jpg&quot;, &quot;png&quot;, &quot;pdf&quot;]  # optional;
 dedup = false                 # skip duplicate carved content
 jobs = 1                      # worker threads for signature scan
 recursive_depth = 0           # container recursion levels; 0 disables
+embed_max_bytes = 33554432     # per-container/member bound; must be positive
 
 [recover]
 verify = true
@@ -336,6 +342,7 @@ identifier that can be checked again during resume and recovery.</p>
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device (e.g., <code>image.dd</code>, <code>\\.\PhysicalDrive1</code>)</td></tr>
+<tr><td><code>--allow-raw-device</code></td><td>Confirm the exact raw-device source path before Relift opens it; not needed for image files</td></tr>
 <tr><td><code>--session &lt;DIR&gt;</code></td><td>New or empty directory for session output; an existing interrupted session with <code>--resume</code> (required)</td></tr>
 <tr><td><code>--resume</code></td><td>Continue an interrupted session. Uses the session's recorded options and requires an unchanged source</td></tr>
 <tr><td><code>--mode &lt;MODE&gt;</code></td><td>Scan preset: <code>quick</code> (metadata only) or <code>deep</code> (metadata + validating carving). Default: config value or <code>quick</code>.</td></tr>
@@ -357,8 +364,9 @@ identifier that can be checked again during resume and recovery.</p>
 </tbody></table>
 </div>
 <p><strong>Examples:</strong></p>
-<pre><code class="language-sh"># Quick metadata scan (never reads the whole volume)
-relift scan /dev/sdb --session ./session
+<pre><code class="language-sh"># Quick metadata scan (never reads the whole volume). Confirm the exact raw
+# device and make sure the evidence destination is on separate storage.
+relift scan /dev/sdb --allow-raw-device --session ./session
 
 # Deep scan with validating signature carving
 relift scan image.dd --session ./session --mode deep
@@ -370,7 +378,7 @@ relift scan image.dd --session ./session --mode deep --carve-format jpg --carve-
 relift scan image.dd --session ./session --resume
 
 # Scan only a specific volume index
-relift scan /dev/sdb --session ./session --volume 2
+relift scan /dev/sdb --allow-raw-device --session ./session --volume 2
 
 # Manual volume range
 relift scan image.dd --session ./session --offset 1048576 --length 1000000000
@@ -503,18 +511,19 @@ are never overwritten.</p>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image or raw device path</td></tr>
 <tr><td><code>--dest &lt;FILE&gt;</code></td><td>New image file to create (never overwrites existing)</td></tr>
-<tr><td><code>--resume</code></td><td>Resume from the last durable checkpoint in the existing <code>.partial</code> image and <code>.relift-map.jsonl</code> file</td></tr>
+<tr><td><code>--resume</code></td><td>Resume from the last durable checkpoint in the existing <code>.partial</code> image and <code>.relift-map.jsonl</code> file. With <code>--rescue</code>, continue the existing native rescue image and native map in place instead</td></tr>
 <tr><td><code>--no-verify</code></td><td>Do not re-read the finished image to verify its hash; known bad sectors still produce partial exit status</td></tr>
 <tr><td><code>--retries &lt;N&gt;</code></td><td>Retries per failed read before marking a sector bad (default 3)</td></tr>
 <tr><td><code>--retry-passes &lt;N&gt;</code></td><td>Additional passes over still-unreadable ranges (default 2)</td></tr>
-<tr><td><code>--mapfile &lt;FILE&gt;</code></td><td>Write a ddrescue-compatible good/bad mapfile</td></tr>
-<tr><td><code>--rescue</code></td><td>Run copy → trim → sweep → scrape → retry acquisition instead of simple imaging</td></tr>
-<tr><td><code>--rescue-mapfile &lt;FILE&gt;</code></td><td>Import an existing mapfile with <code>--rescue</code>; missing/malformed imports fail</td></tr>
-<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+<tr><td><code>--mapfile &lt;FILE&gt;</code></td><td>Write a ddrescue-compatible good/bad mapfile. With simple <code>--resume</code>, an existing map must exactly match the durable checkpoint and is atomically revalidated/replaced; arbitrary maps are never overwritten. With <code>--rescue --resume</code>, this names the existing native rescue map and defaults to <code>&lt;DEST stem&gt;.relift-map</code></td></tr>
+<tr><td><code>--rescue</code></td><td>Run copy → trim → sweep → scrape → retry acquisition instead of simple imaging. Combine with <code>--resume</code> to continue an interrupted native rescue</td></tr>
+<tr><td><code>--rescue-mapfile &lt;FILE&gt;</code></td><td>Import an acquisition-state mapfile with <code>--rescue</code>; missing/malformed imports fail. Good ranges are recopied because the destination image is always new. Not valid with <code>--resume</code></td></tr>
+<tr><td><code>--domain-mapfile &lt;FILE&gt;</code></td><td>With <code>--rescue</code>, read only <code>+</code> runs in a ddrescue domain map. The map must cover the exact source; excluded output stays zero-filled and unknown</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output, including selected and excluded domain byte counts and whether the rescue was resumed</td></tr>
 </tbody></table>
 </div>
 <p><strong>Example:</strong></p>
-<pre><code class="language-sh">relift image /dev/sdb --dest /mnt/backup/drive.img
+<pre><code class="language-sh">relift image /dev/sdb --allow-raw-device --dest /mnt/backup/drive.img
 </code></pre>
 <p>If imaging is interrupted, rerun the same command with <code>--resume</code>. Relift
 revalidates the source identity and checks the saved image prefix against the
@@ -526,7 +535,20 @@ its matching map file. It retries persisted bad ranges after the remaining copy
 using <code>--retry-passes</code>. Relift can import an existing ddrescue mapfile and
 implements the copy → trim → sweep → scrape → retry rescue state machine with
 <code>--rescue</code> on <code>relift image</code>, plus <code>relift mapfile</code> to inspect or import
-mapfiles.</p>
+mapfiles. A separate <code>--domain-mapfile</code> restricts every phase and retry to the
+domain's <code>+</code> runs; it does not mark excluded bytes as rescued. Its output image
+has the full source size for offset preservation, but non-selected ranges remain
+zero-filled and <code>?</code> in the new mapfile, and the command exits with partial
+status while any selected or excluded range is not good.</p>
+<p>An interrupted native rescue can be continued with the same <code>--rescue</code> command,
+the same <code>--dest</code>, and <code>--resume</code>. Relift validates the native map's source
+identity, image-file identity, complete coverage, saved domain, and committed
+good-byte digest before writing. Existing <code>+</code> ranges are not reread; committed
+output bytes are rehashed from the destination. A restricted rescue may resume
+with the same or a broader <code>--domain-mapfile</code> (including none for the full
+source), but never with a narrower or disjoint domain. Foreign, legacy, torn, or
+otherwise incomplete maps fail closed. <code>--rescue-mapfile</code> is rejected with
+<code>--resume</code> because imported maps are create-new acquisition state.</p>
 <h3 id="relift-mapfile"><a class="header" href="#relift-mapfile"><code>relift mapfile</code></a></h3>
 <p>Inspect or import a ddrescue-compatible bad-sector mapfile. Prints good/bad/
 unknown byte coverage, run counts, and (with <code>--validate</code>) contiguity
@@ -545,7 +567,7 @@ coverage for a given rescue-domain size.</p>
 <pre><code class="language-sh">relift mapfile copy.map --summary --validate --size 500G
 </code></pre>
 <h3 id="relift-rescue-domain"><a class="header" href="#relift-rescue-domain"><code>relift rescue-domain</code></a></h3>
-<p>Build a GNU ddrescue <code>--domain-mapfile</code> from the source-backed extents of
+<p>Build a ddrescue-compatible <code>--domain-mapfile</code> from the source-backed extents of
 selected candidates in an existing session. This lets an operator image valuable
 file data before a later full-device pass. Relift reopens the source read-only,
 verifies its identity against the session, streams candidates, aligns physical
@@ -559,7 +581,7 @@ ranges to source sectors, merges overlaps, and fails on out-of-source extents.</
 <tr><td><code>--filter &lt;EXPR&gt;</code></td><td>Use the same repeatable candidate filters as <code>list</code>/<code>recover</code></td></tr>
 <tr><td><code>--min-confidence &lt;LABEL&gt;</code></td><td>Exclude candidates below this confidence</td></tr>
 <tr><td><code>--file-data-only</code></td><td>Exclude source/GPT boot regions and each recorded volume's first 512 bytes</td></tr>
-<tr><td><code>--json</code></td><td>Machine-readable plan, source identity, warnings, and ddrescue option</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable plan, source identity, warnings, and Relift/ddrescue options</td></tr>
 </tbody></table>
 </div>
 <p>By default, the map includes the first and last 1 MiB of the source and each
@@ -567,11 +589,20 @@ recorded volume's first 512 bytes. These small regions do <strong>not</strong> c
 complete filesystem-metadata rescue plan. Resident, metadata-only, zero-length,
 and extracted candidates without direct physical extents are counted and
 reported as uncovered. No range is invented from a declared file size.</p>
-<pre><code class="language-sh">relift rescue-domain ./session --out photos.map --filter 'ext:jpg,png'
-# After verifying the exact source and destination devices:
+<pre><code class="language-sh">relift rescue-domain ./session --allow-raw-device --out photos.map --filter 'ext:jpg,png'
+# After verifying the exact source and destination devices, use either engine:
+relift image /dev/sdX --allow-raw-device --dest /mnt/recovery/partial.img --rescue \
+  --domain-mapfile photos.map --mapfile /mnt/recovery/rescue.map
+# Or:
 ddrescue --domain-mapfile=photos.map /dev/sdX /mnt/recovery/partial.img /mnt/recovery/rescue.map
 # Continue later with a full pass using the same image and resume map.
 </code></pre>
+<p>Native domain rescue never reads non-<code>+</code> domain ranges during raw-device
+identity sampling or acquisition. Regular image files retain their normal
+identity sampling; acquisition from them is still domain-restricted. The command
+reports <code>domain_bytes</code>, <code>excluded_bytes</code>, and the normal good/bad/unknown
+accounting in JSON. The domain map and <code>--rescue-mapfile</code> are independent inputs: the former
+selects eligible ranges, while the latter seeds acquisition status.</p>
 <p>The external-engine adapter also accepts <code>--domain-mapfile</code> for GNU ddrescue.
 An existing ddrescue destination is refused unless its resume mapfile is
 explicitly supplied. Nonzero engine exits are failures.</p>
@@ -607,6 +638,22 @@ path must still be accessible and match the session.</p>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
+<h3 id="relift-case"><a class="header" href="#relift-case"><code>relift case</code></a></h3>
+<p>Manage a session-local append-only case journal with examiner notes, tags,
+candidate review decisions, and SHA-256-linked history.</p>
+<div class="table-wrapper"><table><thead><tr><th>Action</th><th>Purpose</th></tr></thead><tbody>
+<tr><td><code>relift case init &lt;SESSION&gt; [--actor NAME]</code></td><td>Create the journal and its genesis event; never reinitialize an existing case</td></tr>
+<tr><td><code>relift case show &lt;SESSION&gt; [--limit N]</code></td><td>Verify and show tags, latest decisions, and up to 1,000 recent events (default 50)</td></tr>
+<tr><td><code>relift case note &lt;SESSION&gt; &lt;TEXT&gt; [--actor NAME]</code></td><td>Append an examiner note</td></tr>
+<tr><td><code>relift case tag &lt;SESSION&gt; &lt;TAG&gt; [--remove] [--actor NAME]</code></td><td>Add or remove a tag</td></tr>
+<tr><td><code>relift case review &lt;SESSION&gt; --id N --decision LABEL --rationale TEXT [--actor NAME]</code></td><td>Record a review for an existing candidate; labels are <code>approved</code>, <code>rejected</code>, <code>needs_review</code>, <code>recovered</code>, <code>partial</code>, <code>false_positive</code></td></tr>
+<tr><td><code>relift case verify &lt;SESSION&gt;</code></td><td>Revalidate session identity, sequence, links, and every event hash</td></tr>
+<tr><td><code>relift case export &lt;SESSION&gt; --out FILE</code></td><td>Write the complete verified journal as JSON through destination-safety checks</td></tr>
+</tbody></table>
+</div>
+<p>All actions support global <code>--json</code>. See <a href="case.html">Case journals</a> for durability,
+locking, resource limits, and why the hash chain is tamper-evident rather than a
+certified chain of custody.</p>
 <h3 id="relift-version"><a class="header" href="#relift-version"><code>relift version</code></a></h3>
 <p>Print version and schema information.</p>
 <pre><code>relift version [--json]
@@ -700,7 +747,7 @@ primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
 <code>$MFTMirr</code> resolved from its declared LCN using the BPB cluster geometry and
 validated with its update-sequence fixup.</p>
 <pre><code class="language-sh">relift fs-check image.dd
-relift fs-check /dev/sdX1 --volume 2 --json
+relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
@@ -770,11 +817,14 @@ relift verify ./session --json
 relift session ./session --full
 </code></pre>
 <h3 id="relift-virtual-disk-and-relift-forensic-image"><a class="header" href="#relift-virtual-disk-and-relift-forensic-image"><code>relift virtual-disk</code> and <code>relift forensic-image</code></a></h3>
-<p>These commands inspect container metadata. Supported containers (E01/S01,
-VHD/VHDX, VMDK, QCOW/QCOW2, and VDI) can also be passed directly to
+<p>These commands inspect container metadata. Experimental fixture-tested E01/S01,
+VHD/VHDX, QCOW/QCOW2, and VDI containers can also be passed directly to
 <code>relift scan</code>, <code>relift image</code>, and <code>relift recover</code> through the read-only
-virtual-disk source. AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS remain
-unsupported; convert those to a raw image before scanning.</p>
+virtual-disk source. VMDK, AFF4, Ex01/L01, DMG/UDIF, and Parallels HDD/HDS are
+quarantined or unimplemented; convert a copy to raw with a validated external
+tool before scanning. Required QCOW2 backing files must open successfully;
+unsupported VHDX/VDI differencing layouts fail closed rather than substituting
+zeros for parent data.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
@@ -826,9 +876,9 @@ Records are attributed to real table names and column names via <code>sqlite_sch
 <ul>
 <li><strong>WAL:</strong> only checksum-valid committed frames are scanned; frames after the
 last commit are ignored, and the WAL header/frame checksums are verified.</li>
-<li><strong>Rollback journal:</strong> each page record's checksum is verified (a stored
-checksum of zero skips verification, as SQLite specifies), and pre-transaction
-page images are carved.</li>
+<li><strong>Rollback journal:</strong> each page record's checksum is verified, and pre-transaction
+page images are carved. A stored zero checksum is rejected rather than treated
+as a wildcard.</li>
 </ul>
 <p>Companion records carry <code>&quot;source&quot;: &quot;wal&quot;</code> or <code>&quot;source&quot;: &quot;journal&quot;</code> in JSON and
 keep the table/column attribution of the main database.</p>
@@ -845,7 +895,7 @@ keep the table/column attribution of the main database.</p>
 <tr><td><code>--table &lt;NAME&gt;</code></td><td>Only report rows from this table (repeatable)</td></tr>
 <tr><td><code>--max-records &lt;N&gt;</code></td><td>Stop after this many carved records (default: 100000)</td></tr>
 <tr><td><code>--max-payload &lt;BYTES&gt;</code></td><td>Reject payload lengths above this value</td></tr>
-<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum records to print (0 means all) (default: 5)</td></tr>
+<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum records to print (0 means all) (default: 200)</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
@@ -874,8 +924,10 @@ HTML heatmap report.</p>
 <tr><td><code>--html &lt;PATH&gt;</code></td><td>Write an HTML SVG heatmap report to this path</td></tr>
 </tbody></table>
 </div>
-<p>For image-file sources, <code>--html</code> may write the report beside the image. For
-raw-device sources, <code>--html</code> requires <code>--dest</code> on a different volume.</p>
+<p><code>--html</code> is an auxiliary output and must be on a different storage volume from
+an image-file source, or a different physical disk from a raw source. Raw sources
+also require the global <code>--allow-raw-device</code>; there is no entropy <code>--dest</code>
+option. Existing files are never overwritten.</p>
 <h3 id="relift-win-artifacts"><a class="header" href="#relift-win-artifacts"><code>relift win-artifacts</code></a></h3>
 <p>Carve Windows forensic artifacts from a raw volume or image: <code>$Recycle.Bin</code>
 <code>$I</code> files (v1 and v2) and <code>$UsnJrnl:$J</code> records (v2 and v3).</p>
@@ -996,58 +1048,88 @@ requested version falls back to the newest supported one.</p>
 <p>On Windows, use the absolute path to <code>relift.exe</code> and escape backslashes.</p>
 <h2 id="tools"><a class="header" href="#tools">Tools</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Tool</th><th>Arguments</th><th>Purpose</th></tr></thead><tbody>
-<tr><td><code>relift_capabilities</code></td><td>none</td><td>Version, filesystems, carve-format count, safety policy, limitations</td></tr>
-<tr><td><code>relift_devices</code></td><td>optional <code>source</code>, <code>allow_raw_device</code></td><td>Metadata-only enumeration by default; exact-path raw probe only with confirmation</td></tr>
-<tr><td><code>relift_doctor</code></td><td>optional <code>raw_device</code>, <code>allow_raw_device</code></td><td>Local self-tests without physical access by default; opt-in exact-path raw read</td></tr>
-<tr><td><code>relift_formats</code></td><td>none</td><td>Every registered carve format</td></tr>
-<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>allow_raw_device</code></td><td>Read-only scan into a session</td></tr>
-<tr><td><code>relift_list</code></td><td><code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code></td><td>Filter and page candidates</td></tr>
-<tr><td><code>relift_session_info</code></td><td><code>session</code></td><td>Session header and candidate count</td></tr>
+<tr><td><code>relift_capabilities</code></td><td><code>cursor</code>, <code>page_size</code></td><td>Version, filesystems, carve-format count, safety policy, limitations</td></tr>
+<tr><td><code>relift_devices</code></td><td>optional <code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Metadata-only enumeration by default; exact-path raw probe only with confirmation</td></tr>
+<tr><td><code>relift_doctor</code></td><td>optional <code>raw_device</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Local self-tests without physical access by default; opt-in exact-path raw read</td></tr>
+<tr><td><code>relift_formats</code></td><td><code>cursor</code>, <code>page_size</code></td><td>Every registered carve format</td></tr>
+<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>carve_formats</code>, <code>jobs</code>, <code>recursive_depth</code>, <code>allow_raw_device</code></td><td>Read-only scan into a session</td></tr>
+<tr><td><code>relift_list</code></td><td><code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code>, <code>cursor</code>, <code>page_size</code></td><td>Filter and page candidates</td></tr>
+<tr><td><code>relift_session_info</code></td><td><code>session</code>, <code>cursor</code>, <code>page_size</code></td><td>Session header and candidate count</td></tr>
 <tr><td><code>relift_recover</code></td><td><code>session</code>, <code>dest</code>, <code>source</code>, <code>dry_run</code>, <code>confirm</code>, <code>verify</code>, <code>ids</code>, <code>min_confidence</code>, <code>filter</code>, <code>mapfile</code>, <code>allow_map_partial</code>, <code>allow_raw_device</code></td><td>Plan or perform recovery, optionally enforcing ddrescue map coverage</td></tr>
 <tr><td><code>relift_image</code></td><td><code>source</code>, <code>dest</code>, <code>verify</code>, <code>retries</code>, <code>retry_passes</code>, <code>mapfile</code>, <code>allow_raw_device</code>, <code>confirm</code></td><td>Create a verified image</td></tr>
-<tr><td><code>relift_partitions</code></td><td><code>source</code>, <code>allow_raw_device</code></td><td>Read MBR/GPT/APM and probe filesystems</td></tr>
-<tr><td><code>relift_strings</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_length</code>, <code>max_length</code>, <code>ascii_only</code>, <code>utf16_only</code>, <code>offsets</code>, <code>limit</code></td><td>Extract ASCII and UTF-16LE strings</td></tr>
-<tr><td><code>relift_artifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>type</code>, <code>min_length</code>, <code>limit</code>, <code>histogram</code>, <code>top</code>, <code>wordlist</code>, <code>word_min</code>, <code>word_max</code>, <code>word_limit</code>, <code>word_lowercase</code>, <code>out_dir</code></td><td>Extract indicators (emails, URLs, cards, keys, etc.)</td></tr>
-<tr><td><code>relift_exif</code></td><td><code>source</code>, <code>offset</code>, <code>length</code></td><td>Read EXIF metadata from JPEG/TIFF</td></tr>
-<tr><td><code>relift_timeline</code></td><td><code>session</code>, <code>format</code>, <code>out</code>, <code>include_undated</code></td><td>Build a forensic timeline from a session</td></tr>
-<tr><td><code>relift_hash</code></td><td><code>paths</code>, <code>algorithm</code>, <code>recursive</code>, <code>nsrl</code></td><td>Hash files and match against NSRL</td></tr>
-<tr><td><code>relift_identify</code></td><td><code>paths</code>, <code>json</code></td><td>Identify file type from contents</td></tr>
-<tr><td><code>relift_triage</code></td><td><code>dir</code>, <code>json</code></td><td>Summarize a directory of recovered files</td></tr>
-<tr><td><code>relift_fuzzy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>algorithm</code>, <code>compare</code>, <code>against</code>, <code>min_score</code>, <code>limit</code></td><td>Compute or compare ssdeep/sdhash fuzzy hashes</td></tr>
-<tr><td><code>relift_sqlite</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>live</code>, <code>schema</code>, <code>include_wal</code>, <code>include_journal</code>, <code>table</code>, <code>max_records</code>, <code>max_payload</code>, <code>limit</code></td><td>Carve deleted SQLite rows</td></tr>
-<tr><td><code>relift_salvage</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>dest</code>, <code>zip</code>, <code>allow_bad_crc</code>, <code>max_entry_bytes</code>, <code>max_entries</code></td><td>Salvage ZIP entries</td></tr>
-<tr><td><code>relift_entropy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>block_size</code>, <code>max_blocks</code>, <code>html</code>, <code>summary</code>, <code>limit</code></td><td>Map block-level Shannon entropy</td></tr>
-<tr><td><code>relift_winartifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code></td><td>Carve Windows artifacts ($Recycle.Bin, USN journal)</td></tr>
+<tr><td><code>relift_partitions</code></td><td><code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read MBR/GPT/APM and probe filesystems</td></tr>
+<tr><td><code>relift_strings</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_length</code>, <code>max_length</code>, <code>ascii_only</code>, <code>utf16_only</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract ASCII and UTF-16LE strings</td></tr>
+<tr><td><code>relift_artifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>types</code>, <code>min_length</code>, <code>limit</code>, <code>histogram</code>, <code>top</code>, <code>wordlist</code>, <code>word_min</code>, <code>word_max</code>, <code>word_limit</code>, <code>word_lowercase</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract indicators (emails, URLs, cards, keys, etc.)</td></tr>
+<tr><td><code>relift_exif</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read EXIF metadata from JPEG/TIFF</td></tr>
+<tr><td><code>relift_timeline</code></td><td><code>session</code>, <code>include_undated</code>, <code>cursor</code>, <code>page_size</code></td><td>Build a forensic timeline from a session</td></tr>
+<tr><td><code>relift_hash</code></td><td><code>paths</code>, <code>algorithm</code>, <code>recursive</code>, <code>nsrl</code>, <code>cursor</code>, <code>page_size</code></td><td>Hash files and match against NSRL</td></tr>
+<tr><td><code>relift_identify</code></td><td><code>paths</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Identify file type from contents</td></tr>
+<tr><td><code>relift_triage</code></td><td><code>dir</code>, <code>cursor</code>, <code>page_size</code></td><td>Summarize a directory of recovered files</td></tr>
+<tr><td><code>relift_fuzzy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>algorithm</code>, <code>compare</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compute or compare ssdeep/sdhash fuzzy hashes</td></tr>
+<tr><td><code>relift_sqlite</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>include_live</code>, <code>include_schema</code>, <code>include_wal</code>, <code>include_journal</code>, <code>tables</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve deleted SQLite rows</td></tr>
+<tr><td><code>relift_salvage</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>require_crc</code>, <code>max_entry_bytes</code>, <code>max_entries</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>List salvageable ZIP entries without writing them</td></tr>
+<tr><td><code>relift_entropy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>block_size</code>, <code>max_blocks</code>, <code>include_blocks</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Map block-level Shannon entropy</td></tr>
+<tr><td><code>relift_winartifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve Windows artifacts ($Recycle.Bin, USN journal)</td></tr>
 </tbody></table>
 </div>
 <p>Two resources are also available: <code>relift://capabilities</code> and
-<code>relift://formats</code>.</p>
+<code>relift://formats</code>. Every tool except <code>relift_scan</code>, <code>relift_recover</code>, and
+<code>relift_image</code> accepts optional <code>cursor</code> and <code>page_size</code> for result pagination.
+Pages default to 100 records, are capped at 1,000, and are reduced further when
+needed to keep the complete JSON-RPC response within 256 KiB. Continue with the
+opaque <code>page.next_cursor</code> returned by the previous page. A cursor is valid only
+for the same tool and unchanged non-pagination arguments; malformed, replayed,
+wrong-query, or write-operation cursors fail before dispatch.</p>
+<p>Requests are validated against these schemas before a tool runs: unknown
+arguments, missing required values, and incorrect scalar or array item types
+return JSON-RPC <code>-32602</code> without opening a source or creating output.</p>
 <h2 id="safety-gates"><a class="header" href="#safety-gates">Safety gates</a></h2>
 <p>The server enforces the same rules as the CLI, plus explicit consent gates for
 agents:</p>
 <ol>
-<li><strong>Sources are opened read-only.</strong> There is no MCP tool that writes to a
-source.</li>
-<li><strong>Raw devices are gated.</strong> <code>relift_scan</code>, <code>relift_recover</code>, <code>relift_image</code>,
+<li>
+<p><strong>Sources are opened read-only.</strong> There is no MCP tool that writes to a
+source.</p>
+</li>
+<li>
+<p><strong>Raw devices are gated.</strong> <code>relift_scan</code>, <code>relift_recover</code>, <code>relift_image</code>,
 and <code>relift_partitions</code> reject a raw-device source unless
 <code>allow_raw_device: true</code> is supplied. <code>relift_devices</code> is metadata-only
 unless an exact <code>source</code> and the flag are supplied; <code>relift_doctor</code> performs
 no raw access unless an exact <code>raw_device</code> and the flag are supplied. Set the
-flag only after the human confirms the intended evidence path and mount state.</li>
-<li><strong>Recovery is a dry run by default.</strong> <code>relift_recover</code> defaults to
+flag only after the human confirms the intended evidence path and mount state.</p>
+</li>
+<li>
+<p><strong>Recovery is a dry run by default.</strong> <code>relift_recover</code> defaults to
 <code>dry_run: true</code>. Writing requires both <code>dry_run: false</code> and
 <code>confirm: true</code>, which should only follow human approval of the destination
-and file selection.</li>
-<li><strong>Raw-device imaging needs confirmation.</strong> <code>relift_image</code> requires
-<code>confirm: true</code> for a raw-device source.</li>
-<li><strong>Destination separation is still enforced by <code>relift-core</code>.</strong> A destination
-on the source's physical volume is refused even if every MCP flag is set.</li>
-<li><strong>Recovery maps are enforced.</strong> <code>relift_recover</code> accepts a <code>mapfile</code> for the
+and file selection.</p>
+</li>
+<li>
+<p><strong>Raw-device imaging needs confirmation.</strong> <code>relift_image</code> requires
+<code>confirm: true</code> for a raw-device source.</p>
+</li>
+<li>
+<p><strong>Destination separation is still enforced by <code>relift-core</code>.</strong> A destination
+on the source's physical volume is refused even if every MCP flag is set.</p>
+</li>
+<li>
+<p><strong>Recovery maps are enforced.</strong> <code>relift_recover</code> accepts a <code>mapfile</code> for the
 exact opened source. Bad/unfinished ranges are never read. Affected files are
 skipped unless <code>allow_map_partial: true</code>; that mode writes zero-filled gaps,
 returns <code>partial</code>, and leaves <code>verified=false</code>. Raw identity samples and
 actual device size are checked before fingerprint reads. Review
-<code>source_coverage</code> and <code>map_incomplete</code> in the result.</li>
+<code>source_coverage</code> and <code>map_incomplete</code> in the result.</p>
+</li>
+<li>
+<p><strong>Work is bounded and cancellable.</strong> At most four tools run concurrently;
+excess calls receive a backpressure error. Scan, image, and writing recovery
+are mutually exclusive. <code>notifications/cancelled</code> cancels the matching request
+ID without producing a notification response. EOF requests cancellation of
+active workers and the coordinator joins them before shutdown. Only scan,
+recover, and image support cooperative mid-operation cancellation; other
+active operations finish before cancellation can be reported.</p>
+</li>
 </ol>
 <h2 id="typical-agent-flow"><a class="header" href="#typical-agent-flow">Typical agent flow</a></h2>
 <ol>
@@ -1063,17 +1145,19 @@ after human confirmation.</li>
 <h2 id="limitations"><a class="header" href="#limitations">Limitations</a></h2>
 <ul>
 <li>Only <code>stdio</code> is implemented. <code>--transport tcp</code> exits with code 2.</li>
-<li>The server does not cancel an in-flight scan on <code>notifications/cancelled</code>;
-close stdin or terminate the process to stop work.</li>
-<li>Tool results are JSON text plus <code>structuredContent</code>. Large candidate lists
-are bounded by <code>limit</code> (maximum 1000).</li>
+<li>Only scan, recover, and image support cooperative mid-operation cancellation.
+Other active core operations finish before cancellation is reported; queued
+calls can be cancelled before dispatch and EOF may wait for those operations.</li>
+<li>Tool results include JSON text plus <code>structuredContent</code>. Result pages and the
+hard 256 KiB response cap bound large collections, but applications should still
+use narrow filters for very large evidence sets.</li>
 <li>The same recovery limitations apply: SSD TRIM, overwritten sectors,
 encryption, physical damage, and fragmented files.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="desktop-gui"><a class="header" href="#desktop-gui">Desktop GUI</a></h1>
 <p>Relift's desktop interface uses Tauri 2 and Svelte 5. It calls the shared
 <code>relift-core</code> library through Tauri commands. The GUI is a subset of the CLI;
-see <a href="CLI.html"><code>CLI.md</code></a> for imaging, shell completions, and other commands.</p>
+see <a href="CLI.html"><code>CLI.md</code></a> for staged rescue, shell completions, and other commands.</p>
 <h2 id="choose-a-source"><a class="header" href="#choose-a-source">Choose a source</a></h2>
 <p>The first screen lists device metadata visible to the operating system and lets
 the user select a raw image file or enter an exact raw device path. Enumeration
@@ -1155,12 +1239,35 @@ never overwritten. <strong>Export selection</strong> writes the current global/m
 selection as a recovery list, and <strong>Import list</strong> restores it after revalidating
 the session, source, and every candidate. Imported entries become explicit
 selection IDs, so the original filter rules are not presumed to be stable.</p>
+<h2 id="create-a-disk-image"><a class="header" href="#create-a-disk-image">Create a disk image</a></h2>
+<p><strong>Create image</strong> on the start screen opens a guided standard-imaging workflow.
+The user selects an image or exact raw-device path and a destination on separate
+storage, chooses SHA-256 verification and create-new or resume mode, then reviews
+an immutable plan. Nothing opens or writes before that review. Raw access and the
+destination write require separate explicit confirmations; backend requests also
+fail closed when <code>confirm</code> or raw consent is missing.</p>
+<p>Progress events support cancellation at a durable checkpoint. Resume uses the
+original destination path and revalidates its partial image and checkpoint map.
+The result exposes image/manifest paths, SHA-256, verification state, bad-byte
+runs, retry-recovered bytes, and elapsed time. Create-new never overwrites an
+existing image, manifest, partial image, or checkpoint. This is standard imaging,
+not the CLI's staged rescue or priority-domain workflow.</p>
+<h2 id="priority-domain-rescue"><a class="header" href="#priority-domain-rescue">Priority-domain rescue</a></h2>
+<p>The imaging screen also links to <strong>Priority-domain rescue</strong>. This workflow takes
+an existing scan session and ddrescue domain map, inspects the map without
+opening the raw source, and presents a bounded range table with good/bad/unknown
+byte accounting. The operator reviews the session, domain, and both new output
+paths before writing. Raw-device and destination confirmations are independent.</p>
+<p>Native copy/trim/sweep/scrape/retry progress is shown with cancellation support.
+The result includes selected/excluded bytes, bad/unknown accounting, and the
+output map. Raw sessions are allowed only when every normal identity sample is
+inside the domain; otherwise the backend refuses rather than weakening source
+verification. This desktop workflow is create-new only and does not currently
+resume an existing rescue image.</p>
 <h2 id="current-exclusions"><a class="header" href="#current-exclusions">Current exclusions</a></h2>
 <ul>
-<li>No imaging workflow in the GUI; use <code>relift image</code> from the CLI.</li>
-<li>No graphical map-coverage view; the recovery plan and result report
-map-incomplete counts. Inspect the ddrescue mapfile directly for per-range
-details.</li>
+<li>No desktop staged-rescue resume or graphical rescue-map editor; use
+<code>relift image --rescue</code> and <code>relift rescue-domain</code> from the CLI.</li>
 <li>No folder-tree view.</li>
 <li>No live pause control for a running scan; checkpoint resume is available after
 cancellation, failure, or a crash.</li>
@@ -1171,6 +1278,62 @@ accuracy on real media.</li>
 <p>The GUI is built in the release workflow, but platform runtime behavior,
 accessibility, cold-start time, and large-result performance have not been
 measured as release gates. See <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a>.</p>
+<div style="break-before: page; page-break-before: always;"></div><h1 id="case-journals"><a class="header" href="#case-journals">Case journals</a></h1>
+<p>Relift can attach an append-only case journal to an existing recovery session.
+It records examiner notes, tags, candidate review decisions, and the session's
+creation event without modifying the source evidence or candidate history.</p>
+<h2 id="workflow"><a class="header" href="#workflow">Workflow</a></h2>
+<pre><code class="language-sh">relift case init ./session --actor &quot;Examiner&quot;
+relift case note ./session &quot;Preserved the original before analysis&quot; --actor &quot;Examiner&quot;
+relift case tag ./session photos
+relift case review ./session --id 42 --decision approved \
+  --rationale &quot;Structure and recovered bytes match the original&quot;
+relift case show ./session --limit 50
+relift case verify ./session --json
+relift case export ./session --out /mnt/case-output/case-actions.json
+</code></pre>
+<p><code>show</code> displays tags, the latest decision per candidate, and a bounded list of
+recent events. <code>export</code> writes the complete verified journal as JSON to a new
+file through the normal source/destination separation checks; existing files are
+never overwritten.</p>
+<h2 id="integrity-and-persistence"><a class="header" href="#integrity-and-persistence">Integrity and persistence</a></h2>
+<p><code>case-actions.jsonl</code> contains one event per line. Each event includes:</p>
+<ul>
+<li>schema version and zero-based sequence;</li>
+<li>timestamp, event kind, actor, summary, and structured details;</li>
+<li>previous event SHA-256; and</li>
+<li>its own SHA-256 over the canonical event fields.</li>
+</ul>
+<p>Opening or extending a journal verifies the session ID, sequence, every previous-
+hash link, and every event hash. A mismatch stops the operation. <code>case verify</code>
+exits with status 1 when the journal is corrupt or has been modified, and status
+4 only when the journal belongs to a different session than the one opened.
+Appends use a session-local exclusive lock and re-read the head under that lock,
+preventing two writers from silently forking history. Durable file sync completes
+before the CLI reports success. Review decisions must reference a candidate that exists in the
+same session and use one of: <code>approved</code>, <code>rejected</code>, <code>needs_review</code>, <code>recovered</code>,
+<code>partial</code>, or <code>false_positive</code>.</p>
+<p><strong>The chain is tamper-evident, not a digital signature or certified chain of
+custody.</strong> Anyone able to rewrite the entire file can recompute its hashes. The
+journal does not prove who an actor was, that timestamps are trustworthy, or that
+source bytes are authentic. Preserve read-only copies and use an external trusted
+signing/attestation process when those guarantees are required.</p>
+<h2 id="resource-and-safety-limits"><a class="header" href="#resource-and-safety-limits">Resource and safety limits</a></h2>
+<ul>
+<li>Journal input: 256 MiB and 100,000 events.</li>
+<li>Details: 128 KiB per event and 256 object fields.</li>
+<li>Actor: 256 characters; tag: 128; summary/rationale: 32 KiB.</li>
+<li>Empty fields and NUL bytes are rejected.</li>
+<li>Journal creation never reinitializes or replaces an existing case.</li>
+</ul>
+<p>If Relift crashes, <code>case-actions.lock</code> can remain as stale evidence of the
+interrupted writer. After confirming that no other Relift process is using the
+session, remove only that lock file and reopen/verify the journal before making
+another change. Never remove a lock while another writer may be active.</p>
+<p>The journal lives inside the already validated session directory. Exported case
+files must be on a separate volume from an image source or a separate physical
+disk from a raw source. Notes can contain sensitive investigation data, so protect
+them with the same access controls as the evidence and recovered files.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="filesystem-support-reference"><a class="header" href="#filesystem-support-reference">Filesystem support reference</a></h1>
 <p>This document summarizes what the current parsers implement. The status and test evidence are in the <a href="support-matrix.html">support matrix</a>. A parser being present does not establish recovery accuracy on a real volume.</p>
 <h2 id="fixture-tested-parsers"><a class="header" href="#fixture-tested-parsers">Fixture-tested parsers</a></h2>
@@ -1212,7 +1375,7 @@ means there is code plus at least a deterministic fixture or end-to-end test.</p
 <tr><td>FAT32</td><td>✓</td><td>Fixture-validated</td><td>End-to-end SHA-256 recovery; directory entries, LFN, cluster chains, first-character reconstruction, FAT2 fallback evidence</td></tr>
 <tr><td>FAT12/16</td><td>Partial</td><td>Implemented; variant evidence pending</td><td>Shares the FAT parser, but no separate FAT12/FAT16 end-to-end recovery fixture</td></tr>
 <tr><td>exFAT</td><td>✓</td><td>Fixture-validated</td><td>Entry sets, allocation bitmap, NoFatChain</td></tr>
-<tr><td>NTFS</td><td>✓</td><td>Fixture-validated</td><td>MFT records, resident/non-resident data, sparse runs, attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative</td></tr>
+<tr><td>NTFS</td><td>✓</td><td>Fixture-validated</td><td>MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed</td></tr>
 <tr><td>ext4</td><td>✓</td><td>Fixture-validated</td><td>Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, JBD2 recovery</td></tr>
 <tr><td>ext2/3</td><td>Partial</td><td>Implemented; variant evidence pending</td><td>Shares the ext parser, but no separate ext2/ext3 end-to-end recovery fixture</td></tr>
 <tr><td>HFS+</td><td>Disabled</td><td>Quarantined</td><td>Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media</td></tr>
@@ -1238,7 +1401,7 @@ variant lacks its own end-to-end scan → recover → SHA-256 fixture.</li>
 </ul>
 <h2 id="platform-support"><a class="header" href="#platform-support">Platform support</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Platform</th><th>Build status</th><th>Runtime status</th><th>Notes</th></tr></thead><tbody>
-<tr><td>Windows x64 (MSVC)</td><td>Built locally and in CI</td><td>Synthetic fixtures run locally and in CI</td><td>Raw devices require elevation</td></tr>
+<tr><td>Windows x64 (MSVC)</td><td>Built locally and in CI</td><td>Synthetic fixtures run locally and in CI; one 128 GB USB NTFS SSD scan/recovery lab on 2026-12-11</td><td>Raw devices require elevation; the lab observed deleted-cluster TRIM, not failing-drive behavior</td></tr>
 <tr><td>Windows ARM64</td><td>Untested</td><td>Untested</td><td>No prebuilt artifact yet</td></tr>
 <tr><td>macOS CI runner</td><td>Built and tested in CI</td><td>Synthetic fixtures run in CI; no raw-device validation</td><td>Raw-device destination safety fails closed</td></tr>
 <tr><td>Linux x86_64</td><td>Built and tested in CI</td><td>Synthetic fixtures run in CI; no physical-device validation</td><td>Raw devices may require root</td></tr>
@@ -1260,14 +1423,16 @@ variant lacks its own end-to-end scan → recover → SHA-256 fixture.</li>
 <tr><td>ddrescue-map enforcement on recovery reads</td><td>✓</td><td>Strict full-source map validation and source-adapter tests prove bad/unfinished ranges are not read; raw actual-size and identity-sample preflight runs before fingerprint content</td></tr>
 <tr><td>Candidate map coverage</td><td>✓</td><td>Good/bad/untried bytes account for logical size, overlap, sparse holes, compressed stored segments, resident/extracted data, and unused slack</td></tr>
 <tr><td>Partial map recovery</td><td>Opt-in</td><td><code>--allow-map-partial</code> zero-fills missing ranges; output is partial and <code>verified=false</code></td></tr>
-<tr><td>GUI mapfile selection</td><td>Not implemented</td><td>CLI and MCP support mapfiles; GUI selection is future work</td></tr>
-<tr><td>Physical failing-drive validation</td><td>Not performed</td><td>Tests use synthetic sources and injected bad ranges, not physical media</td></tr>
+<tr><td>GUI mapfile selection</td><td>Implemented</td><td>GUI supports mapfile selection and strict skip behavior; zero-filled partial recovery is opt-in and remains unverified</td></tr>
+<tr><td>Rescue-map coverage view</td><td>✓</td><td>Desktop domain inspection displays good/bad/unknown totals and a bounded 512-range table; all runs are included in accounting</td></tr>
+<tr><td>Physical raw destination separation</td><td>✓</td><td>One authorized 2026-12-16 Windows TESTS-volume check refused a same-disk session with exit 3 and created no output; this does not validate other OSes or device layouts</td></tr>
+<tr><td>Physical failing-drive validation</td><td>Not performed</td><td>Physical SSD labs were not failing-drive tests; damaged-range tests use synthetic sources and injected read errors</td></tr>
 </tbody></table>
 </div>
 <h2 id="image-format-support"><a class="header" href="#image-format-support">Image format support</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Format</th><th>Read</th><th>Write</th><th>Notes</th></tr></thead><tbody>
 <tr><td>Raw image (<code>.img</code>, <code>.dd</code>, <code>.001</code>, any block file)</td><td>✓</td><td>✓</td><td>Imaging writes a raw image plus SHA-256 manifest</td></tr>
-<tr><td>E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2, VDI</td><td>✓</td><td>Experimental fixture-tested</td><td>Read-only through <code>open_source</code>; real tool-produced corpus, backing-chain, and failing-container behavior remain incomplete</td></tr>
+<tr><td>E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2, VDI</td><td>✓</td><td>Experimental fixture-tested</td><td>Read-only through <code>open_source</code>; QCOW2 ancestry/cycle/missing-parent checks fail closed, while VHDX/VDI differencing layouts are rejected. Real tool-produced corpus and failing-container behavior remain incomplete</td></tr>
 <tr><td>VMDK, AFF4, DMG/UDIF, Parallels HDD/HDS</td><td>Quarantined</td><td>✗</td><td>Normal source opening rejects these formats pending real-format conformance validation; convert a copy to raw with a validated external tool</td></tr>
 <tr><td>Ex01 (EWF2), L01</td><td>✗</td><td>✗</td><td>Not implemented; convert to raw first</td></tr>
 </tbody></table>
@@ -1330,7 +1495,7 @@ encryption, and it never modifies the encrypted source.</p>
 <tr><td>Unallocated-space carving</td><td>✓</td><td>✗</td><td><code>--unallocated</code>; FAT/exFAT/NTFS/ext only</td></tr>
 <tr><td>Keep partial results after stopping a scan</td><td>✓</td><td>✓</td><td>Scan cancellation preserves candidates already written to the session</td></tr>
 <tr><td>Resume an interrupted scan from a checkpoint</td><td>✓</td><td>✓</td><td>CLI <code>--resume</code> or GUI <strong>Resume scan</strong> on cancelled/failed sessions; volume-level checkpoint. Completed volumes are skipped and the interrupted volume is rescanned from its start. Source kind, size, sampled fingerprint, and raw-device ID must match</td></tr>
-<tr><td>Resume interrupted imaging</td><td>✓</td><td>✗</td><td>CLI <code>relift image --resume</code> validates source identity and the saved prefix; checkpoints are 256 MiB by default</td></tr>
+<tr><td>Resume interrupted imaging</td><td>✓</td><td>✓</td><td>CLI <code>relift image --resume</code> or the desktop imaging page validates source identity and the saved prefix; checkpoints are 256 MiB by default</td></tr>
 <tr><td>Live file listing</td><td>✓</td><td>✓</td><td><code>--live</code></td></tr>
 <tr><td>Filter by extension/confidence</td><td>✓</td><td>✓</td><td>Filter expressions</td></tr>
 <tr><td>Advanced filters (size, entropy, state, method, dates)</td><td>✓</td><td>✗</td><td><code>size:&gt;=1M</code>, <code>entropy:7.0-8.0</code>, <code>state:carved</code>, <code>method:fat-directory</code>, <code>modified-after:2026-01-01</code></td></tr>
@@ -1338,12 +1503,14 @@ encryption, and it never modifies the encrypted source.</p>
 <tr><td>Preview (text/hex/metadata)</td><td>✓</td><td>✓</td><td>CLI previews files on disk; GUI reads bounded candidate extents directly from the source</td></tr>
 <tr><td>SHA-256 verification</td><td>✓</td><td>✓</td><td>Default on</td></tr>
 <tr><td>Destination safety</td><td>✓</td><td>✓</td><td>Raw-device same-disk session/recovery destinations are blocked; image-file session, report, image, and recovery output must use a different storage volume</td></tr>
-<tr><td>Disk imaging</td><td>✓</td><td>✗</td><td>CLI only</td></tr>
+<tr><td>Disk imaging</td><td>✓</td><td>✓</td><td>Standard imaging with reviewed create-new/resume, progress/cancel, raw consent, verification, and bad-byte status; native staged rescue resume remains CLI-only</td></tr>
 <tr><td>Lost-partition signature scan</td><td>✓</td><td>✗</td><td><code>relift partitions-scan</code>; estimated candidates for review, no table repair</td></tr>
 <tr><td>Bad-sector retries and retry passes</td><td>✓</td><td>✗</td><td><code>--retries</code> and <code>--retry-passes</code>; unreadable ranges are zero-filled</td></tr>
-<tr><td>Damaged-media rescue state machine</td><td>✓</td><td>✗</td><td><code>relift image --rescue</code>: copy → trim → sweep → scrape → retry; mapfile import/export</td></tr>
+<tr><td>Damaged-media rescue state machine</td><td>✓</td><td>✓</td><td>CLI <code>relift image --rescue</code> (including native <code>--resume</code>) and desktop create-new priority rescue: copy → trim → sweep → scrape → retry; mapfile import/export</td></tr>
 <tr><td>ddrescue mapfile import</td><td>✓</td><td>✗</td><td>`relift mapfile --summary</td></tr>
-<tr><td>Priority rescue domain</td><td>✓</td><td>✗</td><td><code>relift rescue-domain SESSION --out MAP</code> exports filtered candidate extents and optional boot regions as a ddrescue <code>--domain-mapfile</code>; source is revalidated and uncovered entries are reported. This is not a complete metadata-first rescue plan</td></tr>
+<tr><td>Native rescue resume</td><td>✓</td><td>✗</td><td><code>relift image --rescue --resume</code> validates the native source/image identity, complete map coverage, saved domain, and committed-byte digests; existing <code>+</code> ranges are never reread. Foreign or torn maps fail closed</td></tr>
+<tr><td>Priority rescue domain</td><td>✓</td><td>✓</td><td><code>relift rescue-domain SESSION --out MAP</code> exports filtered candidate extents and optional boot regions. Native CLI/desktop create-new rescue and GNU ddrescue consume it; reads are restricted to <code>+</code> runs and excluded output remains unknown</td></tr>
+<tr><td>Metadata-first rescue plan</td><td>✓</td><td>✗</td><td><code>relift rescue-plan SESSION --out-dir DIR</code> writes planning-only boot, NTFS metadata, candidate-data, and optional-remainder maps plus an overlap/accounting manifest. It performs no acquisition and is not a resume state</td></tr>
 <tr><td>TOML config defaults</td><td>✓</td><td>✗</td><td><code>--config</code> applies to scan, list, recover, and rescue-domain; explicit CLI values override config, including lower <code>jobs</code> and <code>recursive_depth</code></td></tr>
 <tr><td>JSON output</td><td>✓</td><td>✗</td><td><code>--json</code></td></tr>
 <tr><td>JSON/CSV/HTML reports</td><td>✓</td><td>✓</td><td><code>relift report</code> or the GUI report-format picker</td></tr>
@@ -1360,7 +1527,7 @@ encryption, and it never modifies the encrypted source.</p>
 <tr><td><code>relift salvage</code> (ZIP recovery)</td><td>✓</td><td>✗</td><td><code>--dest</code>, <code>--zip</code>, <code>--allow-bad-crc</code>, JSON</td></tr>
 <tr><td><code>relift entropy</code> (Shannon heatmap)</td><td>✓</td><td>✗</td><td><code>--summary</code>, <code>--html</code>, JSON</td></tr>
 <tr><td><code>relift win-artifacts</code> ($Recycle.Bin / USN)</td><td>✓</td><td>✗</td><td><code>--min-year</code>, JSON</td></tr>
-<tr><td><code>relift lvm</code> (LVM2 detect/assemble/scan)</td><td>✓</td><td>✗</td><td><code>--pv</code>, <code>--vg</code>, <code>--lv</code>, <code>--session</code>, JSON</td></tr>
+<tr><td><code>relift lvm</code> / <code>relift raid</code></td><td>Detection only</td><td>✗</td><td>Metadata detection on member images; assemble/scan/image actions fail closed while composite identity, mappings, and destination safety are quarantined</td></tr>
 <tr><td>Signature DB import (<code>--signature-db</code>)</td><td>✓</td><td>✗</td><td>Foremost-style .conf parsing, custom carver compilation</td></tr>
 <tr><td>Signature DB export (<code>--signature-db-export</code>)</td><td>✓</td><td>✗</td><td>Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks</td></tr>
 <tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS $MFTMirr with cluster geometry + update-sequence validation</td></tr>
@@ -1635,8 +1802,9 @@ benchmark crate. The CLI and GUI call the same <code>relift-core</code> APIs.</p
 <h2 id="source-and-scan-path"><a class="header" href="#source-and-scan-path">Source and scan path</a></h2>
 <p><code>ReadOnlySource</code> provides positional reads and identity information but has no
 write operation. The CLI and GUI open regular image files or platform raw
-devices through this abstraction. Raw-device access and physical-disk
-identification have platform-specific limits described in
+devices through this abstraction. Every CLI raw open first requires the global
+<code>--allow-raw-device</code>; GUI and MCP use per-operation consent. Raw-device access
+and physical-disk identification have platform-specific limits described in
 <a href="support-matrix.html"><code>support-matrix.md</code></a>.</p>
 <p>The scanner probes partitions and supported filesystems. Quick mode scans
 metadata; deep mode also runs the signature validators. Metadata and carve
@@ -1651,6 +1819,8 @@ filesystem reports, warnings, and recovery totals.</li>
 <li><code>candidates.jsonl</code> stores one candidate per line and is appended as results
 are produced.</li>
 <li><code>recovered.jsonl</code> records recovery results.</li>
+<li><code>case-actions.jsonl</code> optionally records notes, tags, review decisions, and a
+SHA-256-linked action history. Its lock file is only a writer-coordination aid.</li>
 <li><code>README.txt</code> describes the session.</li>
 </ul>
 <p>Candidate records stream to disk rather than being accumulated into one
@@ -1660,6 +1830,11 @@ volume's metadata and carving work is flushed and synced, the checkpoint records
 the volume index and the durable length of <code>candidates.jsonl</code>. <code>relift scan --resume</code> truncates back to that boundary, rebuilds the summary from the
 surviving records, and continues. The interrupted volume is rescanned from its
 start; there is no chunk-level checkpoint.</p>
+<p>The optional case journal is independent of candidate truth. It verifies every
+sequence/link/hash before use and uses durable append writes plus an exclusive
+writer lock. This makes history tampering visible, but it is not a signature or
+certified chain of custody; the original source and candidate extents remain the
+recovery evidence.</p>
 <h2 id="recovery-and-imaging-writes"><a class="header" href="#recovery-and-imaging-writes">Recovery and imaging writes</a></h2>
 <p>The recovery path opens and validates the source, compares its identity with
 the session, validates the destination, then writes only under the selected
@@ -1675,20 +1850,26 @@ each volume. Platform details and remaining limits are in
 <p>Recovered files are re-read and SHA-256 checked by default. <code>--no-verify</code>
 disables this post-write check. The <code>image</code> command copies from a read-only
 source to a new raw image destination and writes a SHA-256 manifest; it does not
-overwrite an existing destination.</p>
+overwrite an existing destination. Rescue mode can restrict raw identity samples
+and all acquisition phases to a ddrescue domain map. Non-selected output remains
+zero-filled and unknown, so a partial image cannot masquerade as a full copy.</p>
 <h2 id="interfaces"><a class="header" href="#interfaces">Interfaces</a></h2>
 <p>The CLI exposes the complete current command set and machine-readable JSON.
-The GUI covers source selection, scanning, checkpoint resume, result review,
-preview, JSON/CSV/HTML/DFXML report export, and recovery. Imaging remains
-CLI-only. The GUI can stop a scan and keep partial results; it does not pause a
-running scan. See <a href="CLI.html"><code>CLI.md</code></a> and <a href="GUI.html"><code>GUI.md</code></a> for user-facing
-behavior.</p>
+The GUI covers source selection, standard imaging/resume, scanning, checkpoint
+resume, result review, preview, JSON/CSV/HTML/DFXML report export, and recovery.
+Staged rescue and priority-domain imaging remain CLI-only. The GUI can stop a
+scan and keep partial results; it does not pause a running scan. See
+<a href="CLI.html"><code>CLI.md</code></a> and <a href="GUI.html"><code>GUI.md</code></a> for user-facing behavior.</p>
 <h2 id="verification-boundaries"><a class="header" href="#verification-boundaries">Verification boundaries</a></h2>
 <p>Tests prove behavior on deterministic synthetic fixtures, including byte-level
 recovery comparisons and destination safety cases. CI builds and tests the
-workspace on Windows, macOS, and Linux. No real physical disk or real deleted
-volume has been validated yet; no accuracy percentage or hardware performance
-target is claimed. See <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a>.</p>
+workspace on Windows, macOS, and Linux. One operator-authorized physical NTFS
+USB SSD scan/recovery was performed on Windows on 2026-12-11: deleted metadata
+was recovered, while TRIM erased deleted content during the test. This single
+device run does not establish general recovery accuracy or failing-drive
+behavior. A separate 2026-12-16 TESTS-volume run verified raw NTFS redundancy
+checks and same-disk session refusal without creating output. See
+<a href="VERIFICATION.html"><code>VERIFICATION.md</code></a>.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="benchmarks"><a class="header" href="#benchmarks">Benchmarks</a></h1>
 <p>No benchmark results have been published yet. Earlier versions of this file
 contained illustrative numbers that were never measured; they have been removed
@@ -1817,11 +1998,13 @@ embedded application version also differ (<code>v1.0.0</code> versus <code>0.1.0
 </ul>
 <h2 id="forensic-limits"><a class="header" href="#forensic-limits">Forensic limits</a></h2>
 <p>Relift is a recovery utility, not an evidence-acquisition or chain-of-custody
-system. Session fingerprints sample the source rather than hashing every byte;
-session files are not tamper-evident. No case-management mode, DFXML export, or
-source-range hashing is implemented. For forensic use, follow organizational
-procedures, use an appropriate write blocker, and independently acquire and
-hash evidence with validated tools.</p>
+system. Session fingerprints sample the source rather than hashing every byte.
+The optional case journal is SHA-256-linked and detects edits, but it is not a
+signature: anyone able to rewrite the journal can recompute the chain. DFXML
+records candidate byte runs, not a complete source hash. For forensic use, follow
+organizational procedures, use an appropriate write blocker, independently
+acquire and hash evidence with validated tools, and use a trusted external
+attestation process for case history.</p>
 <p>See <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a> for test results and release gates.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="known-limitations-1"><a class="header" href="#known-limitations-1">Known Limitations</a></h1>
 <p>This document lists current, verified limitations. It intentionally avoids
@@ -1909,6 +2092,12 @@ maturity vary by format.</li>
 <ul>
 <li>Bifragment gap carving is not implemented for most formats.</li>
 <li>Fragmented MP4/MOV (<code>moof</code>/<code>mdat</code>) chains are not reassembled.</li>
+<li>JPEG restart-marker reassembly requires a DRI interval, a contiguous
+non-EOI prefix, and a unique chain of later ranges whose restart numbers
+continue the sequence and end at a real EOI. All plausible chains are
+explored; competing complete reconstructions, broken sequences, or missing
+EOI produce no output. Reassembled files are labeled <code>likely</code>, never
+<code>verified</code>, because bytes lost inside a gap cannot be proven absent.</li>
 <li>JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
 over-extend.</li>
 </ul>
@@ -2189,8 +2378,11 @@ coverage, as does HFS+ catalog-slack recovery. Btrfs has deterministic synthetic
 tree-layout parser fixtures but no extent/chunk mapping, so non-empty deleted
 content is not recoverable. APFS and XFS have experimental parser-tested partial
 deleted-file metadata recovery. ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF also
-have experimental parser fixtures. No real volume has been validated. See the
-<a href="support-matrix.html">support matrix</a>.</p>
+have experimental parser fixtures. One user-authorized physical NTFS USB SSD
+lab on 2026-12-11 recovered 8/8 deleted metadata records and a live control;
+TRIM zeroed the deleted content within 15 seconds. This is one device, not a
+representative accuracy result. See the <a href="support-matrix.html">support matrix</a>
+and <a href="../VALIDATION/README.html">validation record</a>.</p>
 <h3 id="what-file-types-can-it-carve"><a class="header" href="#what-file-types-can-it-carve">What file types can it carve?</a></h3>
 <p>Relift emits only formats with structural validators. The current list and
 known omissions are in <a href="support-matrix.html"><code>support-matrix.md</code></a>. A recognized
@@ -2305,7 +2497,43 @@ forensic evidence acquisition; see <a href="forensic-use.html"><code>forensic-us
 <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a>.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="verification-status"><a class="header" href="#verification-status">Verification status</a></h1>
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
-<h2 id="current-full-workspace-gate-2026-12-09"><a class="header" href="#current-full-workspace-gate-2026-12-09">Current full-workspace gate (2026-12-09)</a></h2>
+<h2 id="current-full-workspace-gate-2026-12-16"><a class="header" href="#current-full-workspace-gate-2026-12-16">Current full-workspace gate (2026-12-16)</a></h2>
+<p>On Windows 11 x86_64, the hardened working tree passed
+<code>cargo test --workspace --all-targets --locked</code> with <strong>749 tests</strong>: 593 core,
+45 CLI unit, 29 CLI contract, 2 CLI case, 7 MCP stdio, 31 GUI backend, 6 testkit,
+35 benchmark library, and 1 benchmark CLI test. No test failed or was ignored.
+Fourteen configured Criterion smoke cases also completed. <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
+<code>cargo doc --workspace --no-deps --locked</code> with <code>RUSTDOCFLAGS='-D warnings'</code>
+passed. <code>cargo deny check</code> passed advisories, bans, licenses, and sources;
+transitive duplicate-version and unmatched-allowance warnings remain non-blocking.
+The GUI passed 19 frontend tests, Svelte diagnostics with zero errors or
+warnings, and a production Vite build; <code>npm audit --audit-level=low</code> reported
+zero vulnerabilities. Twenty Python recovery-lab helpers, six release-target
+checks, and eight signing/publication checks passed. Workflow pins (47 remote
+references), release metadata, documentation consistency (480 formats across 14
+files), links (70 Markdown files), encoding (258 text files), and diff whitespace
+checks passed. PowerShell structure validation (13 directories and 32 files) and
+the Git Bash structure script passed; the shell list now covers the imaging and
+rescue routes.</p>
+<p>New coverage includes enforced normal-parser quarantine, NTFS <code>$I30</code> and split
+attribute/MFT reconstruction, GPT CRC validation, ext/confidence consistency,
+adjusted-signature boundaries, bounded RST-JPEG reassembly with ambiguity
+fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
+compressed-chunk Adler checks, native domain-restricted identity and acquisition
+reads, checkpoint-matched mapfile resume, case-journal chain verification, MCP
+schema/paging/worker cancellation, HTTP/HEAD/form decoding, GUI
+imaging/recovery/rescue plans, benchmark process timeouts, and
+release-secret/publication ordering. The full engineering review is
+<a href="../research/HARDENING_2026-12-16.html"><code>../research/HARDENING_2026-12-16.md</code></a>.</p>
+<p>An independent nine-case fragment corpus over 10 expected files measured 6 exact,
+0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs. It is a small
+synthetic regression corpus, not a general recovery rate.</p>
+<p>An operator-authorized TESTS-volume run additionally verified a byte-exact native
+priority-domain image, raw NTFS primary/<code>$MFTMirr</code> checks, and same-disk session
+refusal with exit 3 and no output. Direct <code>PhysicalDrive</code> access was denied by
+Windows before reading; no elevation bypass or internal raw device was attempted.
+These are focused safety checks, not failing-drive or recovery-rate evidence.</p>
+<h2 id="earlier-full-workspace-gate-2026-12-09"><a class="header" href="#earlier-full-workspace-gate-2026-12-09">Earlier full-workspace gate (2026-12-09)</a></h2>
 <p>On Windows 11 x86_64, the combined working tree passed
 <code>cargo test --workspace --all-targets --locked</code> with <strong>561 tests</strong>: 460 core,
 28 CLI unit, 22 CLI contract, 3 MCP stdio, 22 GUI, 6 testkit, and 20 benchmark.
@@ -2317,18 +2545,12 @@ zero vulnerabilities. Release-metadata, documentation-consistency (480 carve
 formats across 14 files), Markdown-link (73 files), encoding (243 files),
 release-target, and project-structure checks passed. No physical device was
 accessed.</p>
-<p>New coverage in this run includes GUI mapfile selection and fail-closed
+<p>New coverage in this earlier run included GUI mapfile selection and fail-closed
 <code>allow_map_partial</code> validation, GUI recovery through the shared geometry-aware
 map opener, the benchmark quarantine regression, and in-memory fuzz targets that
-remove per-iteration disk writes. Every GitHub Actions reference is pinned to a
-full commit SHA and protected by <code>node scripts/check-workflow-pins.mjs</code> (44
-remote references); <code>cargo-deny</code>, <code>cargo-fuzz</code>, and <code>cargo-tarpaulin</code> installs
-are version-pinned; fuzz duration defaults to 300 seconds per target with a
-<code>fuzz_seconds</code> workflow input. The separate <code>fuzz</code> workspace passed formatting
-and <code>cargo check --manifest-path fuzz/Cargo.toml --locked</code> after stale lock
-entries were pruned. The release workflow now requests build-provenance
-attestations for downloaded assets, but that step has not run for a published
-release and does not replace code signing or notarization.</p>
+remove per-iteration disk writes. Every GitHub Actions reference was pinned to a
+full commit SHA; <code>cargo-deny</code>, <code>cargo-fuzz</code>, and <code>cargo-tarpaulin</code> installs were
+version-pinned. The release workflow had not yet published attested assets.</p>
 <p>The Nix expressions and Chocolatey package text were updated but could not be
 evaluated or installed on this host; clean-environment package evidence and a
 sustained 24-hour fuzz campaign remain open.</p>
@@ -2525,7 +2747,7 @@ unverified.</p>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>Requirement</th><th>Status</th><th>Evidence or remaining work</th></tr></thead><tbody>
 <tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>FAIL ON COMMITTED MAIN; FIX AWAITS CI</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/47729869660">Run 47729869660</a> was the last fully green run at <code>9367332</code>. Current <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47990217697">run 47990217697</a> fails non-Windows Clippy/tests on an unused <code>ensure_raw_path_confirmed</code> import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred.</td></tr>
 <tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47973692384">Current-code OS-created run 47973692384</a> completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. One physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records; TRIM erased the deleted content. No representative real-media corpus or comparative accuracy study exists.</td></tr>
-<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet.</td></tr>
+<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A nine-case independent fragment corpus (10 expected files) measured 6 exact, 0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs; contiguous and non-aligned JPEG/PNG, the RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists.</td></tr>
 <tr><td>G4</td><td>No source writes</td><td>PARTIAL</td><td>Read-only source abstraction and synthetic image hash checks, plus read-only physical scans/recoveries from a raw NTFS volume. A full-device before/after hash was not performed, so this is not proof against every firmware or platform write path.</td></tr>
 <tr><td>G5</td><td>Refuse destination on source device</td><td>PARTIAL</td><td>Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes. One physical cross-device recovery (raw <code>\\.\E:</code> source to internal <code>D:</code> destination) succeeded; physical same-device rejection was not exercised.</td></tr>
 <tr><td>G6</td><td>Throughput targets</td><td>PARTIAL</td><td>Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet.</td></tr>
@@ -2583,25 +2805,33 @@ end-to-end fixtures. HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660
 and UDF are identified but quarantined from normal metadata recovery until
 independently produced real-format images prove their layout, extent mapping,
 and live/deleted semantics. LVM2/MD RAID recovery output is also quarantined
-pending striped/parity and composite-identity validation.</p>
+pending striped/parity and composite-identity validation. CLI assemble/scan/
+image actions fail closed; only metadata detection on member images is exposed.</p>
 <p>VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
 readers. Ex01/L01 still require conversion. <code>relift rescue-domain</code> now exports
 filtered source-backed candidate extents and optional small boot regions as a
-ddrescue domain map. It does not yet provide a complete metadata-first phase
-planner or read-once cache. Core, CLI, MCP, and GUI recovery now enforce a
-supplied mapfile: non-rescued ranges are not read, incomplete candidates are
-skipped by default, and explicit zero-filled partial output is never marked
-verified.</p>
+ddrescue domain map. Native <code>relift image --rescue --domain-mapfile</code> consumes
+that map without reading excluded ranges; non-selected output remains zero-filled
+and unknown. <code>relift rescue-plan</code> writes planning-only boot, NTFS metadata,
+candidate-data, and optional-remainder phase maps with overlap accounting; no
+native phase executor or read-once cache exists yet. Native rescue
+<code>--resume</code> continues an existing image and map in place without rereading
+committed <code>+</code> ranges, after validating source/image identity, full coverage,
+domain compatibility, and committed-byte digests. Core, CLI, MCP, and GUI
+recovery now enforce a supplied mapfile: non-rescued ranges are not read,
+incomplete candidates are skipped by default, and explicit zero-filled partial
+output is never marked verified.</p>
 <p>Damaged-device identity sampling now falls back to a stable degraded raw-device
 identity so unreadable media can be imaged; raw matching still requires size and
 OS device identity. Regular/virtual images still fail on read errors. Simple-image
 resume persists bad-range transitions with durable prefix checkpoints, masks those
 known zero-filled ranges during source-prefix validation, and retries them after
 resuming the copy. Schema-1 maps upgrade through an append-only schema marker.
-GUI mapfile controls are available; a dedicated map-coverage view, read-once
-caching, and raw-device power-loss validation
-remain open. Default device enumeration and doctor no longer open raw devices;
+Native rescue resume validates an intact native map and committed output digests
+before continuing; imported/foreign/torn maps are rejected rather than guessed.
+GUI mapfile controls and a bounded domain-map coverage view are available;
+read-once caching and raw-device power-loss validation remain open. Default device enumeration and doctor no longer open raw devices;
 exact-path raw probes require explicit confirmation. Other historical entries
 below describe research code and must not be read as
 normal-support claims.</p>
@@ -2618,9 +2848,13 @@ allocated when either FAT copy marks it allocated.</li>
 </ul>
 <h3 id="ntfs-2"><a class="header" href="#ntfs-2">NTFS</a></h3>
 <ul>
-<li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are followed (bounded to 64
-references per base record); unnamed <code>$DATA</code>, named <code>$DATA</code>, and resident
-data are recovered. Named alternate data streams are recovered as
+<li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are followed with bounded list
+reads and reference/cycle checks. Nonresident DATA continuations are merged
+by type/ID/name/VCN with overlap, gap, sequence, and physical-run validation;
+split <code>$MFT</code> runlists and MFT-mapped <code>$Bitmap</code> reads are supported. Split
+nonresident attribute lists and unreachable bootstrap extensions remain
+unsupported and fail closed with warnings. Unnamed <code>$DATA</code>, named <code>$DATA</code>,
+and resident data are recovered. Named alternate data streams are emitted as
 <code>file:stream</code> candidates.</li>
 <li>Named alternate data streams: recovered via <code>$ATTRIBUTE_LIST</code> following and
 direct named <code>$DATA</code> attribute parsing. Emitted as <code>file:stream</code> with the
@@ -2838,14 +3072,19 @@ fail closed if the source or destination volume cannot be resolved. GUI
 recovery preflight uses the currently opened image identity before creating
 its destination. Reports reopen and verify the recorded image before writing.</li>
 <li>The image-file check does not determine whether different volumes share one
-physical disk, and no physical-device workflow has been validated on real
-media. Cross-platform runtime coverage for these checks remains needed.</li>
+physical disk. One Windows raw NTFS source to separate internal-disk output
+workflow was exercised on 2026-12-11. A separate authorized 2026-12-16 TESTS-
+volume check refused a same-disk session with exit 3 and created no output.
+Linux/macOS and more complex raw-device layouts still lack hardware validation.</li>
 </ul>
 <h2 id="interface-gaps"><a class="header" href="#interface-gaps">Interface gaps</a></h2>
 <ul>
-<li><code>relift tui</code> exists, but its terminal rendering has no automated visual or
-interaction tests. The CLI, Tauri desktop GUI, and the read-only local HTTP
-API (<code>relift serve</code>) remain the primary supported interfaces.</li>
+<li><code>relift tui</code> is temporarily disabled and returns an explicit unsupported
+error. The previous implementation had broken menu/progress state and lacked
+dry-run/raw-consent recovery gates; it must not be used for real recovery.
+The CLI, Tauri desktop GUI, and read-only local HTTP API (<code>relift serve</code>)
+remain the supported interfaces. Re-enabling requires terminal interaction
+tests and an end-to-end safety review.</li>
 <li>GUI candidate results use keyset pagination with a 100-row page and a
 250-candidate backend heap cap. Search, type/confidence filters, and all
 supported sort columns apply globally; bulk selections use compact query
@@ -2912,7 +3151,9 @@ EVTX event logs, <code>.lnk</code> shortcuts, <code>$Recycle.Bin $I</code>, <cod
 prefetch, Amcache, registry hive headers.</li>
 <li><strong>YARA scanning</strong> (<code>relift yara</code>): embedded DFIR rules tuned for recovery
 triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
-archives, browser cookies, Windows artifacts).</li>
+archives, browser cookies, Windows artifacts). YARA-X multi-block scanning
+carries 64 KiB overlap with global deduplicated caps; longer/unbounded patterns
+and whole-file module semantics are not guaranteed across blocks.</li>
 <li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
 thumbnails, text, PDF info, video/audio head, hex dump.</li>
 <li><strong>Browser URL triage</strong> (<code>relift browser</code>): best-effort HTTP/HTTPS string

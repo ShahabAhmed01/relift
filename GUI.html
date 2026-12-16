@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html" class="active"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html" class="active"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="case.html"><strong aria-hidden="true">7.</strong> Case Journals</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">8.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">9.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">10.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">11.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">12.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">13.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">14.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">15.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">16.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">17.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">18.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">19.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">20.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">21.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -174,7 +174,7 @@
                         <h1 id="desktop-gui"><a class="header" href="#desktop-gui">Desktop GUI</a></h1>
 <p>Relift's desktop interface uses Tauri 2 and Svelte 5. It calls the shared
 <code>relift-core</code> library through Tauri commands. The GUI is a subset of the CLI;
-see <a href="CLI.html"><code>CLI.md</code></a> for imaging, shell completions, and other commands.</p>
+see <a href="CLI.html"><code>CLI.md</code></a> for staged rescue, shell completions, and other commands.</p>
 <h2 id="choose-a-source"><a class="header" href="#choose-a-source">Choose a source</a></h2>
 <p>The first screen lists device metadata visible to the operating system and lets
 the user select a raw image file or enter an exact raw device path. Enumeration
@@ -256,12 +256,35 @@ never overwritten. <strong>Export selection</strong> writes the current global/m
 selection as a recovery list, and <strong>Import list</strong> restores it after revalidating
 the session, source, and every candidate. Imported entries become explicit
 selection IDs, so the original filter rules are not presumed to be stable.</p>
+<h2 id="create-a-disk-image"><a class="header" href="#create-a-disk-image">Create a disk image</a></h2>
+<p><strong>Create image</strong> on the start screen opens a guided standard-imaging workflow.
+The user selects an image or exact raw-device path and a destination on separate
+storage, chooses SHA-256 verification and create-new or resume mode, then reviews
+an immutable plan. Nothing opens or writes before that review. Raw access and the
+destination write require separate explicit confirmations; backend requests also
+fail closed when <code>confirm</code> or raw consent is missing.</p>
+<p>Progress events support cancellation at a durable checkpoint. Resume uses the
+original destination path and revalidates its partial image and checkpoint map.
+The result exposes image/manifest paths, SHA-256, verification state, bad-byte
+runs, retry-recovered bytes, and elapsed time. Create-new never overwrites an
+existing image, manifest, partial image, or checkpoint. This is standard imaging,
+not the CLI's staged rescue or priority-domain workflow.</p>
+<h2 id="priority-domain-rescue"><a class="header" href="#priority-domain-rescue">Priority-domain rescue</a></h2>
+<p>The imaging screen also links to <strong>Priority-domain rescue</strong>. This workflow takes
+an existing scan session and ddrescue domain map, inspects the map without
+opening the raw source, and presents a bounded range table with good/bad/unknown
+byte accounting. The operator reviews the session, domain, and both new output
+paths before writing. Raw-device and destination confirmations are independent.</p>
+<p>Native copy/trim/sweep/scrape/retry progress is shown with cancellation support.
+The result includes selected/excluded bytes, bad/unknown accounting, and the
+output map. Raw sessions are allowed only when every normal identity sample is
+inside the domain; otherwise the backend refuses rather than weakening source
+verification. This desktop workflow is create-new only and does not currently
+resume an existing rescue image.</p>
 <h2 id="current-exclusions"><a class="header" href="#current-exclusions">Current exclusions</a></h2>
 <ul>
-<li>No imaging workflow in the GUI; use <code>relift image</code> from the CLI.</li>
-<li>No graphical map-coverage view; the recovery plan and result report
-map-incomplete counts. Inspect the ddrescue mapfile directly for per-range
-details.</li>
+<li>No desktop staged-rescue resume or graphical rescue-map editor; use
+<code>relift image --rescue</code> and <code>relift rescue-domain</code> from the CLI.</li>
 <li>No folder-tree view.</li>
 <li>No live pause control for a running scan; checkpoint resume is available after
 cancellation, failure, or a crash.</li>
@@ -281,7 +304,7 @@ measured as release gates. See <a href="VERIFICATION.html"><code>VERIFICATION.md
                                 <i class="fa fa-angle-left"></i>
                             </a>
 
-                            <a rel="next prefetch" href="filesystems.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                            <a rel="next prefetch" href="case.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                                 <i class="fa fa-angle-right"></i>
                             </a>
 
@@ -295,7 +318,7 @@ measured as release gates. See <a href="VERIFICATION.html"><code>VERIFICATION.md
                         <i class="fa fa-angle-left"></i>
                     </a>
 
-                    <a rel="next prefetch" href="filesystems.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                    <a rel="next prefetch" href="case.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
                         <i class="fa fa-angle-right"></i>
                     </a>
             </nav>

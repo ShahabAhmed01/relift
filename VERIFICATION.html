@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html" class="active"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="case.html"><strong aria-hidden="true">7.</strong> Case Journals</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">8.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">9.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">10.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">11.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">12.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">13.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">14.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">15.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">16.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">17.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">18.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">19.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html" class="active"><strong aria-hidden="true">20.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">21.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -173,7 +173,43 @@
                     <main>
                         <h1 id="verification-status"><a class="header" href="#verification-status">Verification status</a></h1>
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
-<h2 id="current-full-workspace-gate-2026-12-09"><a class="header" href="#current-full-workspace-gate-2026-12-09">Current full-workspace gate (2026-12-09)</a></h2>
+<h2 id="current-full-workspace-gate-2026-12-16"><a class="header" href="#current-full-workspace-gate-2026-12-16">Current full-workspace gate (2026-12-16)</a></h2>
+<p>On Windows 11 x86_64, the hardened working tree passed
+<code>cargo test --workspace --all-targets --locked</code> with <strong>749 tests</strong>: 593 core,
+45 CLI unit, 29 CLI contract, 2 CLI case, 7 MCP stdio, 31 GUI backend, 6 testkit,
+35 benchmark library, and 1 benchmark CLI test. No test failed or was ignored.
+Fourteen configured Criterion smoke cases also completed. <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
+<code>cargo doc --workspace --no-deps --locked</code> with <code>RUSTDOCFLAGS='-D warnings'</code>
+passed. <code>cargo deny check</code> passed advisories, bans, licenses, and sources;
+transitive duplicate-version and unmatched-allowance warnings remain non-blocking.
+The GUI passed 19 frontend tests, Svelte diagnostics with zero errors or
+warnings, and a production Vite build; <code>npm audit --audit-level=low</code> reported
+zero vulnerabilities. Twenty Python recovery-lab helpers, six release-target
+checks, and eight signing/publication checks passed. Workflow pins (47 remote
+references), release metadata, documentation consistency (480 formats across 14
+files), links (70 Markdown files), encoding (258 text files), and diff whitespace
+checks passed. PowerShell structure validation (13 directories and 32 files) and
+the Git Bash structure script passed; the shell list now covers the imaging and
+rescue routes.</p>
+<p>New coverage includes enforced normal-parser quarantine, NTFS <code>$I30</code> and split
+attribute/MFT reconstruction, GPT CRC validation, ext/confidence consistency,
+adjusted-signature boundaries, bounded RST-JPEG reassembly with ambiguity
+fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
+compressed-chunk Adler checks, native domain-restricted identity and acquisition
+reads, checkpoint-matched mapfile resume, case-journal chain verification, MCP
+schema/paging/worker cancellation, HTTP/HEAD/form decoding, GUI
+imaging/recovery/rescue plans, benchmark process timeouts, and
+release-secret/publication ordering. The full engineering review is
+<a href="../research/HARDENING_2026-12-16.html"><code>../research/HARDENING_2026-12-16.md</code></a>.</p>
+<p>An independent nine-case fragment corpus over 10 expected files measured 6 exact,
+0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs. It is a small
+synthetic regression corpus, not a general recovery rate.</p>
+<p>An operator-authorized TESTS-volume run additionally verified a byte-exact native
+priority-domain image, raw NTFS primary/<code>$MFTMirr</code> checks, and same-disk session
+refusal with exit 3 and no output. Direct <code>PhysicalDrive</code> access was denied by
+Windows before reading; no elevation bypass or internal raw device was attempted.
+These are focused safety checks, not failing-drive or recovery-rate evidence.</p>
+<h2 id="earlier-full-workspace-gate-2026-12-09"><a class="header" href="#earlier-full-workspace-gate-2026-12-09">Earlier full-workspace gate (2026-12-09)</a></h2>
 <p>On Windows 11 x86_64, the combined working tree passed
 <code>cargo test --workspace --all-targets --locked</code> with <strong>561 tests</strong>: 460 core,
 28 CLI unit, 22 CLI contract, 3 MCP stdio, 22 GUI, 6 testkit, and 20 benchmark.
@@ -185,18 +221,12 @@ zero vulnerabilities. Release-metadata, documentation-consistency (480 carve
 formats across 14 files), Markdown-link (73 files), encoding (243 files),
 release-target, and project-structure checks passed. No physical device was
 accessed.</p>
-<p>New coverage in this run includes GUI mapfile selection and fail-closed
+<p>New coverage in this earlier run included GUI mapfile selection and fail-closed
 <code>allow_map_partial</code> validation, GUI recovery through the shared geometry-aware
 map opener, the benchmark quarantine regression, and in-memory fuzz targets that
-remove per-iteration disk writes. Every GitHub Actions reference is pinned to a
-full commit SHA and protected by <code>node scripts/check-workflow-pins.mjs</code> (44
-remote references); <code>cargo-deny</code>, <code>cargo-fuzz</code>, and <code>cargo-tarpaulin</code> installs
-are version-pinned; fuzz duration defaults to 300 seconds per target with a
-<code>fuzz_seconds</code> workflow input. The separate <code>fuzz</code> workspace passed formatting
-and <code>cargo check --manifest-path fuzz/Cargo.toml --locked</code> after stale lock
-entries were pruned. The release workflow now requests build-provenance
-attestations for downloaded assets, but that step has not run for a published
-release and does not replace code signing or notarization.</p>
+remove per-iteration disk writes. Every GitHub Actions reference was pinned to a
+full commit SHA; <code>cargo-deny</code>, <code>cargo-fuzz</code>, and <code>cargo-tarpaulin</code> installs were
+version-pinned. The release workflow had not yet published attested assets.</p>
 <p>The Nix expressions and Chocolatey package text were updated but could not be
 evaluated or installed on this host; clean-environment package evidence and a
 sustained 24-hour fuzz campaign remain open.</p>
@@ -393,7 +423,7 @@ unverified.</p>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>Requirement</th><th>Status</th><th>Evidence or remaining work</th></tr></thead><tbody>
 <tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>FAIL ON COMMITTED MAIN; FIX AWAITS CI</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/47729869660">Run 47729869660</a> was the last fully green run at <code>9367332</code>. Current <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47990217697">run 47990217697</a> fails non-Windows Clippy/tests on an unused <code>ensure_raw_path_confirmed</code> import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred.</td></tr>
 <tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47973692384">Current-code OS-created run 47973692384</a> completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. One physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records; TRIM erased the deleted content. No representative real-media corpus or comparative accuracy study exists.</td></tr>
-<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. No representative labeled file corpus or measured precision/recall rates yet.</td></tr>
+<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A nine-case independent fragment corpus (10 expected files) measured 6 exact, 0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs; contiguous and non-aligned JPEG/PNG, the RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists.</td></tr>
 <tr><td>G4</td><td>No source writes</td><td>PARTIAL</td><td>Read-only source abstraction and synthetic image hash checks, plus read-only physical scans/recoveries from a raw NTFS volume. A full-device before/after hash was not performed, so this is not proof against every firmware or platform write path.</td></tr>
 <tr><td>G5</td><td>Refuse destination on source device</td><td>PARTIAL</td><td>Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes. One physical cross-device recovery (raw <code>\\.\E:</code> source to internal <code>D:</code> destination) succeeded; physical same-device rejection was not exercised.</td></tr>
 <tr><td>G6</td><td>Throughput targets</td><td>PARTIAL</td><td>Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet.</td></tr>

@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html" class="active"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="case.html"><strong aria-hidden="true">7.</strong> Case Journals</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">8.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">9.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">10.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">11.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">12.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">13.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">14.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">15.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">16.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">17.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">18.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">19.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">20.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html" class="active"><strong aria-hidden="true">21.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -182,25 +182,33 @@ end-to-end fixtures. HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660
 and UDF are identified but quarantined from normal metadata recovery until
 independently produced real-format images prove their layout, extent mapping,
 and live/deleted semantics. LVM2/MD RAID recovery output is also quarantined
-pending striped/parity and composite-identity validation.</p>
+pending striped/parity and composite-identity validation. CLI assemble/scan/
+image actions fail closed; only metadata detection on member images is exposed.</p>
 <p>VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
 readers. Ex01/L01 still require conversion. <code>relift rescue-domain</code> now exports
 filtered source-backed candidate extents and optional small boot regions as a
-ddrescue domain map. It does not yet provide a complete metadata-first phase
-planner or read-once cache. Core, CLI, MCP, and GUI recovery now enforce a
-supplied mapfile: non-rescued ranges are not read, incomplete candidates are
-skipped by default, and explicit zero-filled partial output is never marked
-verified.</p>
+ddrescue domain map. Native <code>relift image --rescue --domain-mapfile</code> consumes
+that map without reading excluded ranges; non-selected output remains zero-filled
+and unknown. <code>relift rescue-plan</code> writes planning-only boot, NTFS metadata,
+candidate-data, and optional-remainder phase maps with overlap accounting; no
+native phase executor or read-once cache exists yet. Native rescue
+<code>--resume</code> continues an existing image and map in place without rereading
+committed <code>+</code> ranges, after validating source/image identity, full coverage,
+domain compatibility, and committed-byte digests. Core, CLI, MCP, and GUI
+recovery now enforce a supplied mapfile: non-rescued ranges are not read,
+incomplete candidates are skipped by default, and explicit zero-filled partial
+output is never marked verified.</p>
 <p>Damaged-device identity sampling now falls back to a stable degraded raw-device
 identity so unreadable media can be imaged; raw matching still requires size and
 OS device identity. Regular/virtual images still fail on read errors. Simple-image
 resume persists bad-range transitions with durable prefix checkpoints, masks those
 known zero-filled ranges during source-prefix validation, and retries them after
 resuming the copy. Schema-1 maps upgrade through an append-only schema marker.
-GUI mapfile controls are available; a dedicated map-coverage view, read-once
-caching, and raw-device power-loss validation
-remain open. Default device enumeration and doctor no longer open raw devices;
+Native rescue resume validates an intact native map and committed output digests
+before continuing; imported/foreign/torn maps are rejected rather than guessed.
+GUI mapfile controls and a bounded domain-map coverage view are available;
+read-once caching and raw-device power-loss validation remain open. Default device enumeration and doctor no longer open raw devices;
 exact-path raw probes require explicit confirmation. Other historical entries
 below describe research code and must not be read as
 normal-support claims.</p>
@@ -217,9 +225,13 @@ allocated when either FAT copy marks it allocated.</li>
 </ul>
 <h3 id="ntfs"><a class="header" href="#ntfs">NTFS</a></h3>
 <ul>
-<li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are followed (bounded to 64
-references per base record); unnamed <code>$DATA</code>, named <code>$DATA</code>, and resident
-data are recovered. Named alternate data streams are recovered as
+<li><code>$ATTRIBUTE_LIST</code>: multi-attribute records are followed with bounded list
+reads and reference/cycle checks. Nonresident DATA continuations are merged
+by type/ID/name/VCN with overlap, gap, sequence, and physical-run validation;
+split <code>$MFT</code> runlists and MFT-mapped <code>$Bitmap</code> reads are supported. Split
+nonresident attribute lists and unreachable bootstrap extensions remain
+unsupported and fail closed with warnings. Unnamed <code>$DATA</code>, named <code>$DATA</code>,
+and resident data are recovered. Named alternate data streams are emitted as
 <code>file:stream</code> candidates.</li>
 <li>Named alternate data streams: recovered via <code>$ATTRIBUTE_LIST</code> following and
 direct named <code>$DATA</code> attribute parsing. Emitted as <code>file:stream</code> with the
@@ -437,14 +449,19 @@ fail closed if the source or destination volume cannot be resolved. GUI
 recovery preflight uses the currently opened image identity before creating
 its destination. Reports reopen and verify the recorded image before writing.</li>
 <li>The image-file check does not determine whether different volumes share one
-physical disk, and no physical-device workflow has been validated on real
-media. Cross-platform runtime coverage for these checks remains needed.</li>
+physical disk. One Windows raw NTFS source to separate internal-disk output
+workflow was exercised on 2026-12-11. A separate authorized 2026-12-16 TESTS-
+volume check refused a same-disk session with exit 3 and created no output.
+Linux/macOS and more complex raw-device layouts still lack hardware validation.</li>
 </ul>
 <h2 id="interface-gaps"><a class="header" href="#interface-gaps">Interface gaps</a></h2>
 <ul>
-<li><code>relift tui</code> exists, but its terminal rendering has no automated visual or
-interaction tests. The CLI, Tauri desktop GUI, and the read-only local HTTP
-API (<code>relift serve</code>) remain the primary supported interfaces.</li>
+<li><code>relift tui</code> is temporarily disabled and returns an explicit unsupported
+error. The previous implementation had broken menu/progress state and lacked
+dry-run/raw-consent recovery gates; it must not be used for real recovery.
+The CLI, Tauri desktop GUI, and read-only local HTTP API (<code>relift serve</code>)
+remain the supported interfaces. Re-enabling requires terminal interaction
+tests and an end-to-end safety review.</li>
 <li>GUI candidate results use keyset pagination with a 100-row page and a
 250-candidate backend heap cap. Search, type/confidence filters, and all
 supported sort columns apply globally; bulk selections use compact query
@@ -511,7 +528,9 @@ EVTX event logs, <code>.lnk</code> shortcuts, <code>$Recycle.Bin $I</code>, <cod
 prefetch, Amcache, registry hive headers.</li>
 <li><strong>YARA scanning</strong> (<code>relift yara</code>): embedded DFIR rules tuned for recovery
 triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
-archives, browser cookies, Windows artifacts).</li>
+archives, browser cookies, Windows artifacts). YARA-X multi-block scanning
+carries 64 KiB overlap with global deduplicated caps; longer/unbounded patterns
+and whole-file module semantics are not guaranteed across blocks.</li>
 <li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
 thumbnails, text, PDF info, video/audio head, hex dump.</li>
 <li><strong>Browser URL triage</strong> (<code>relift browser</code>): best-effort HTTP/HTTPS string

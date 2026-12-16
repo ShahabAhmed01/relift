@@ -88,7 +88,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">7.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">8.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">9.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">10.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">11.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html" class="active"><strong aria-hidden="true">12.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">13.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">14.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">15.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">16.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">17.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">18.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">19.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">20.</strong> Gap Report</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="case.html"><strong aria-hidden="true">7.</strong> Case Journals</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">8.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">9.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">10.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">11.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">12.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html" class="active"><strong aria-hidden="true">13.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">14.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">15.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html"><strong aria-hidden="true">16.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">17.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">18.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">19.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">20.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">21.</strong> Gap Report</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
         </nav>
@@ -202,8 +202,9 @@ benchmark crate. The CLI and GUI call the same <code>relift-core</code> APIs.</p
 <h2 id="source-and-scan-path"><a class="header" href="#source-and-scan-path">Source and scan path</a></h2>
 <p><code>ReadOnlySource</code> provides positional reads and identity information but has no
 write operation. The CLI and GUI open regular image files or platform raw
-devices through this abstraction. Raw-device access and physical-disk
-identification have platform-specific limits described in
+devices through this abstraction. Every CLI raw open first requires the global
+<code>--allow-raw-device</code>; GUI and MCP use per-operation consent. Raw-device access
+and physical-disk identification have platform-specific limits described in
 <a href="support-matrix.html"><code>support-matrix.md</code></a>.</p>
 <p>The scanner probes partitions and supported filesystems. Quick mode scans
 metadata; deep mode also runs the signature validators. Metadata and carve
@@ -218,6 +219,8 @@ filesystem reports, warnings, and recovery totals.</li>
 <li><code>candidates.jsonl</code> stores one candidate per line and is appended as results
 are produced.</li>
 <li><code>recovered.jsonl</code> records recovery results.</li>
+<li><code>case-actions.jsonl</code> optionally records notes, tags, review decisions, and a
+SHA-256-linked action history. Its lock file is only a writer-coordination aid.</li>
 <li><code>README.txt</code> describes the session.</li>
 </ul>
 <p>Candidate records stream to disk rather than being accumulated into one
@@ -227,6 +230,11 @@ volume's metadata and carving work is flushed and synced, the checkpoint records
 the volume index and the durable length of <code>candidates.jsonl</code>. <code>relift scan --resume</code> truncates back to that boundary, rebuilds the summary from the
 surviving records, and continues. The interrupted volume is rescanned from its
 start; there is no chunk-level checkpoint.</p>
+<p>The optional case journal is independent of candidate truth. It verifies every
+sequence/link/hash before use and uses durable append writes plus an exclusive
+writer lock. This makes history tampering visible, but it is not a signature or
+certified chain of custody; the original source and candidate extents remain the
+recovery evidence.</p>
 <h2 id="recovery-and-imaging-writes"><a class="header" href="#recovery-and-imaging-writes">Recovery and imaging writes</a></h2>
 <p>The recovery path opens and validates the source, compares its identity with
 the session, validates the destination, then writes only under the selected
@@ -242,20 +250,26 @@ each volume. Platform details and remaining limits are in
 <p>Recovered files are re-read and SHA-256 checked by default. <code>--no-verify</code>
 disables this post-write check. The <code>image</code> command copies from a read-only
 source to a new raw image destination and writes a SHA-256 manifest; it does not
-overwrite an existing destination.</p>
+overwrite an existing destination. Rescue mode can restrict raw identity samples
+and all acquisition phases to a ddrescue domain map. Non-selected output remains
+zero-filled and unknown, so a partial image cannot masquerade as a full copy.</p>
 <h2 id="interfaces"><a class="header" href="#interfaces">Interfaces</a></h2>
 <p>The CLI exposes the complete current command set and machine-readable JSON.
-The GUI covers source selection, scanning, checkpoint resume, result review,
-preview, JSON/CSV/HTML/DFXML report export, and recovery. Imaging remains
-CLI-only. The GUI can stop a scan and keep partial results; it does not pause a
-running scan. See <a href="CLI.html"><code>CLI.md</code></a> and <a href="GUI.html"><code>GUI.md</code></a> for user-facing
-behavior.</p>
+The GUI covers source selection, standard imaging/resume, scanning, checkpoint
+resume, result review, preview, JSON/CSV/HTML/DFXML report export, and recovery.
+Staged rescue and priority-domain imaging remain CLI-only. The GUI can stop a
+scan and keep partial results; it does not pause a running scan. See
+<a href="CLI.html"><code>CLI.md</code></a> and <a href="GUI.html"><code>GUI.md</code></a> for user-facing behavior.</p>
 <h2 id="verification-boundaries"><a class="header" href="#verification-boundaries">Verification boundaries</a></h2>
 <p>Tests prove behavior on deterministic synthetic fixtures, including byte-level
 recovery comparisons and destination safety cases. CI builds and tests the
-workspace on Windows, macOS, and Linux. No real physical disk or real deleted
-volume has been validated yet; no accuracy percentage or hardware performance
-target is claimed. See <a href="VERIFICATION.html"><code>VERIFICATION.md</code></a>.</p>
+workspace on Windows, macOS, and Linux. One operator-authorized physical NTFS
+USB SSD scan/recovery was performed on Windows on 2026-12-11: deleted metadata
+was recovered, while TRIM erased deleted content during the test. This single
+device run does not establish general recovery accuracy or failing-drive
+behavior. A separate 2026-12-16 TESTS-volume run verified raw NTFS redundancy
+checks and same-disk session refusal without creating output. See
+<a href="VERIFICATION.html"><code>VERIFICATION.md</code></a>.</p>
 
                     </main>
 
