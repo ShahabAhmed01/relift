@@ -11,22 +11,22 @@
     "test": "node --experimental-strip-types --test tests/recovery-plan.test.ts tests/imaging-plan.test.ts tests/rescue-plan.test.ts tests/rescue-map.test.ts tests/case-journal.test.ts"
   },
   "dependencies": {
-    "@lucide/svelte": "^1.88.0",
+    "@lucide/svelte": "^1.91.0",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^4.0.0",
-    "@sveltejs/kit": "^3.5.1",
+    "@sveltejs/kit": "^3.5.3",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@tailwindcss/vite": "^4.0.0",
     "@tauri-apps/cli": "^2",
     "@tsconfig/svelte": "^5.0.0",
-    "svelte": "^5.60.2",
-    "svelte-check": "^4.7.9",
+    "svelte": "^5.61.0",
+    "svelte-check": "^4.8.0",
     "tailwindcss": "^4.0.0",
     "typescript": "^6.0.3",
-    "vite": "^8.4.1"
+    "vite": "^8.4.3"
   },
   "imports": {
     "#lib": "./src/lib/index.js",
