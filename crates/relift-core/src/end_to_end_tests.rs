@@ -12,8 +12,9 @@ use crate::recover::{run_recovery, RecoverOptions, RecoveryStatus};
 use crate::scan::{run_scan, ScanProgress, ScanRequest};
 use crate::source::{FileSource, ReadOnlySource, SyntheticVolumeSource};
 use relift_testkit::{
-    apfs_image, btrfs_image, exfat_image, ext4_image, fat32_image, hfsplus_full_image,
-    hfsplus_image, ntfs_image, sha256_hex,
+    apfs_image, btrfs_image, exfat_image, ext2_image, ext3_image, ext4_image, ext4_inline_image,
+    fat12_image, fat16_image, fat32_image, hfsplus_full_image, hfsplus_image, ntfs_image,
+    sha256_hex,
     validation::{
         all_validation_fixtures, measure, summarize, CandidateInfo,
         EntryState as ValidationEntryState,
@@ -173,6 +174,18 @@ fn recovers_fat32_fixture_bytes() {
 }
 
 #[test]
+fn recovers_fat12_fixture_bytes() {
+    let fixture = fat12_image();
+    recover_fixture("fat12", fixture.image(), &fixture.files);
+}
+
+#[test]
+fn recovers_fat16_fixture_bytes() {
+    let fixture = fat16_image();
+    recover_fixture("fat16", fixture.image(), &fixture.files);
+}
+
+#[test]
 fn recovers_exfat_fixture_bytes() {
     let fixture = exfat_image();
     recover_fixture("exfat", fixture.image(), &fixture.files);
@@ -253,6 +266,24 @@ fn recovers_ntfs_compressed_bytes() {
 fn recovers_ext4_fixture_bytes() {
     let fixture = ext4_image();
     recover_fixture("ext4", fixture.image(), &fixture.files);
+}
+
+#[test]
+fn recovers_ext2_fixture_bytes() {
+    let fixture = ext2_image();
+    recover_fixture("ext2", fixture.image(), &fixture.files);
+}
+
+#[test]
+fn recovers_ext3_fixture_bytes() {
+    let fixture = ext3_image();
+    recover_fixture("ext3", fixture.image(), &fixture.files);
+}
+
+#[test]
+fn recovers_ext4_inline_data_fixture_bytes() {
+    let fixture = ext4_inline_image();
+    recover_fixture("ext4-inline", fixture.image(), &fixture.files);
 }
 
 /// A deleted ext4 file whose live size and extent tree were zeroed on deletion

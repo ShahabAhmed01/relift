@@ -9,11 +9,11 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 | Filesystem | Metadata undelete | Status | Notes |
 |------------|-------------------|--------|-------|
 | FAT32 | ✓ | Fixture-validated | End-to-end SHA-256 recovery; directory entries, LFN, cluster chains, first-character reconstruction, FAT2 fallback evidence |
-| FAT12/16 | Partial | Implemented; variant evidence pending | Shares the FAT parser, but no separate FAT12/FAT16 end-to-end recovery fixture |
+| FAT12/16 | ✓ | Fixture-validated | Dedicated deterministic FAT12 and FAT16 end-to-end SHA-256 recovery fixtures; shares FAT directory/LFN, cluster chain, first-character reconstruction, and FAT2 fallback evidence |
 | exFAT | ✓ | Fixture-validated | Entry sets, allocation bitmap, NoFatChain |
 | NTFS | ✓ | Fixture-validated | MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed |
-| ext4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, JBD2 recovery |
-| ext2/3 | Partial | Implemented; variant evidence pending | Shares the ext parser, but no separate ext2/ext3 end-to-end recovery fixture |
+| ext4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, inline data (up to 60 bytes in `i_block`, longer data via inode-body `system.data` xattr), JBD2 recovery |
+| ext2/3 | ✓ | Fixture-validated | Dedicated deterministic ext2 and ext3 end-to-end SHA-256 recovery fixtures with 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files; ext3 declares `HAS_JOURNAL`. Real-media validation remains pending |
 | HFS+ | Disabled | Quarantined | Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media |
 | APFS | Disabled | Quarantined | Identified; normal metadata recovery is disabled pending real-format extent, record-layout, timestamp, and scan-loop validation |
 | Btrfs | Disabled | Quarantined | Identified; synthetic tree-layout tests exist, but subvolume/chunk/extent mapping and real-media recovery are not validated |
@@ -179,7 +179,7 @@ encryption, and it never modifies the encrypted source.
 | `relift verify` (SHA-256 audit of recovered files) | ✓ | ✗ | Re-reads outputs against stored hashes |
 | `relift session` (session inspection) | ✓ | ✗ | Full session header and summary |
 | `relift self-update` (update status) | ✓ | ✗ | Offline-by-default; `--check` only |
-| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 22 tools; raw-device and write gates enforced |
+| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 35 tools including verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, and engines; raw-device, confirm, destination-separation, and session-write gates enforced |
 | `relift fuzzy` (ssdeep/sdhash) | ✓ | ✗ | `--compare`, `--against`, JSON |
 | `relift sqlite` (deleted-row carver) | ✓ | ✗ | `--live`, `--limit`, JSON; `--include-wal`/`--include-journal` carve checksum-verified companion page images |
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |
@@ -188,8 +188,8 @@ encryption, and it never modifies the encrypted source.
 | `relift lvm` / `relift raid` | Detection only | ✗ | Metadata detection on member images; assemble/scan/image actions fail closed while composite identity, mappings, and destination safety are quarantined |
 | Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
 | Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks |
-| `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✓ | Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS $MFTMirr with cluster geometry + update-sequence validation |
-| Partition repair plan (`partitions --repair-plan`) | ✓ | ✗ | Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range; nothing written to source |
+| `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✓ | Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS `$MFTMirr` with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (`sparse_super`/`sparse_super2`, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies |
+| Partition repair plan (`partitions --repair-plan`) and bundle export (`--out-dir`) | ✓ | ✗ | Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range and verified patch files + manifest written create-new only into a separate destination directory; nothing written to source or applied automatically |
 | Embedded web UI (`serve` at `GET /`) | ✓ | ✗ | Single-file offline UI; no network assets; no telemetry |
 | HTTP Range requests (`candidates/:id/content`, `raw?path=`) | ✓ | ✗ | `Range: bytes=` header supported; `HEAD` on all routes |
 | Lost-partition deep scan (`partitions-scan --deep`) | ✓ | ✗ | Scans each found range into `{session}/lost-NN` sub-sessions |

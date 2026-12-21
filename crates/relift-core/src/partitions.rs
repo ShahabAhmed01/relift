@@ -4,6 +4,8 @@
 //! filesystem signature scanning for lost/deleted partition recovery.
 
 use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::fs::{probe, FsInfo, FsKind};
@@ -1004,6 +1006,10 @@ pub struct RepairAction {
     /// SHA-256 of the exact bytes this action would write, when they can be
     /// computed without ambiguity.
     pub proposed_sha256: Option<String>,
+    /// Exact proposed bytes, retained for bundle export but never serialized
+    /// into the plan itself.
+    #[serde(skip)]
+    proposed_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1170,6 +1176,7 @@ fn proposed_action(
         bytes_len: proposed.map(|bytes| bytes.len() as u64).unwrap_or(0),
         proposed_sha256: proposed
             .map(|bytes| crate::hash::hash_bytes_with(crate::hash::HashAlgorithm::Sha256, bytes)),
+        proposed_bytes: proposed.map(|bytes| bytes.to_vec()),
     }
 }
 
@@ -1388,6 +1395,182 @@ pub fn plan_partition_repair(src: &dyn ReadOnlySource) -> Result<PartitionRepair
     }
 
     Ok(plan)
+}
+
+/// Schema version of the read-only partition repair bundle manifest.
+pub const PARTITION_REPAIR_BUNDLE_SCHEMA: u32 = 1;
+
+/// One proposed repair action in an exported patch bundle.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RepairPatch {
+    /// Zero-based index of the matching action in [`PartitionRepairPlan`].
+    pub action_index: usize,
+    pub kind: RepairActionKind,
+    pub description: String,
+    pub target_offset: u64,
+    pub bytes_len: u64,
+    pub sha256: Option<String>,
+    /// File name relative to the bundle directory, when exact bytes exist.
+    pub patch_file: Option<String>,
+    /// True for advisory-only actions (for example overlap reports) that do
+    /// not propose concrete replacement bytes.
+    pub advisory_only: bool,
+}
+
+/// Manifest written as `manifest.json` inside a partition repair bundle.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PartitionRepairManifest {
+    pub schema: u32,
+    pub kind: String,
+    pub tool_version: String,
+    pub created: String,
+    pub source: crate::source::SourceIdentity,
+    pub plan: PartitionRepairPlan,
+    pub patches: Vec<RepairPatch>,
+    pub apply_instructions: String,
+}
+
+/// Result of exporting a read-only partition repair bundle.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PartitionRepairBundle {
+    pub output_directory: PathBuf,
+    pub manifest: PathBuf,
+    pub patch_files: Vec<PathBuf>,
+    pub bundle: PartitionRepairManifest,
+}
+
+/// Export the proposed partition repair bytes into a new or empty directory.
+///
+/// The source is only ever read. Every patch file is created without replacing
+/// existing entries and is verified against the SHA-256 recorded in `plan`
+/// before anything is written. The manifest records hashes, target offsets and
+/// the source identity so an operator can review the proposal before applying
+/// any patch with an external tool to a separate copy.
+pub fn export_partition_repair_bundle(
+    src: &dyn ReadOnlySource,
+    plan: &PartitionRepairPlan,
+    out_dir: &Path,
+) -> Result<PartitionRepairBundle> {
+    if !plan.read_only {
+        return Err(Error::Corrupt(
+            "partition repair bundle requires a read-only plan".into(),
+        ));
+    }
+    if plan.source_bytes != src.len() {
+        return Err(Error::SourceMismatch(format!(
+            "repair plan covers {} source bytes but the opened source has {} bytes",
+            plan.source_bytes,
+            src.len()
+        )));
+    }
+    let source_identity = src.identity();
+    let out = crate::safety::open_auxiliary_directory(&source_identity, out_dir)?;
+    let mut entries =
+        std::fs::read_dir(out.path()).map_err(|source| Error::Io { offset: 0, source })?;
+    if entries
+        .next()
+        .transpose()
+        .map_err(|source| Error::Io { offset: 0, source })?
+        .is_some()
+    {
+        return Err(Error::UnsafeDestination(format!(
+            "partition repair bundle output {} is not empty; choose a new or empty directory",
+            out.path().display()
+        )));
+    }
+
+    let mut patches = Vec::with_capacity(plan.actions.len());
+    let mut patch_files = Vec::new();
+    for (index, action) in plan.actions.iter().enumerate() {
+        let bytes = match (&action.proposed_bytes, &action.proposed_sha256) {
+            (Some(bytes), Some(expected_sha)) => {
+                if bytes.len() as u64 != action.bytes_len {
+                    return Err(Error::Corrupt(format!(
+                        "partition repair action {index} has {} proposed bytes but reports {}",
+                        bytes.len(),
+                        action.bytes_len
+                    )));
+                }
+                let actual =
+                    crate::hash::hash_bytes_with(crate::hash::HashAlgorithm::Sha256, bytes);
+                if &actual != expected_sha {
+                    return Err(Error::Corrupt(format!(
+                        "partition repair action {index} proposed bytes do not match its recorded SHA-256"
+                    )));
+                }
+                Some(bytes)
+            }
+            (None, None) => {
+                if action.bytes_len != 0 {
+                    return Err(Error::Corrupt(format!(
+                        "partition repair action {index} reports {} bytes without proposed content",
+                        action.bytes_len
+                    )));
+                }
+                None
+            }
+            _ => {
+                return Err(Error::Corrupt(format!(
+                    "partition repair action {index} has inconsistent proposed bytes/hash metadata"
+                )))
+            }
+        };
+        let patch_file = if let Some(bytes) = bytes {
+            let name = format!("patch-{:02}-{}.bin", index + 1, action.kind.as_str());
+            let mut file = out.create_new_file(Path::new(&name))?;
+            file.file
+                .write_all(bytes)
+                .map_err(|source| Error::Io { offset: 0, source })?;
+            file.file
+                .sync_all()
+                .map_err(|source| Error::Io { offset: 0, source })?;
+            patch_files.push(out.path().join(&name));
+            Some(name)
+        } else {
+            None
+        };
+        patches.push(RepairPatch {
+            action_index: index,
+            kind: action.kind,
+            description: action.description.clone(),
+            target_offset: action.target_offset,
+            bytes_len: action.bytes_len,
+            sha256: action.proposed_sha256.clone(),
+            patch_file,
+            advisory_only: bytes.is_none(),
+        });
+    }
+
+    let manifest = PartitionRepairManifest {
+        schema: PARTITION_REPAIR_BUNDLE_SCHEMA,
+        kind: "relift-partition-repair-bundle".into(),
+        tool_version: crate::VERSION.into(),
+        created: crate::session::now_iso(),
+        source: source_identity,
+        plan: plan.clone(),
+        patches,
+        apply_instructions: "Review manifest.json and every patch file first. Relift never writes proposed bytes to the source. Verify the source identity and SHA-256 values, then apply the patch files at their target_offset with a validated external tool only to a separate copy, and never in place on original evidence.".into(),
+    };
+    let mut manifest_file = out.create_new_file(Path::new("manifest.json"))?;
+    serde_json::to_writer_pretty(&mut manifest_file.file, &manifest)
+        .map_err(|error| Error::Other(format!("serialize partition repair manifest: {error}")))?;
+    manifest_file
+        .file
+        .write_all(b"\n")
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    manifest_file
+        .file
+        .sync_all()
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    let manifest_path = manifest_file.path.clone();
+    drop(manifest_file);
+
+    Ok(PartitionRepairBundle {
+        output_directory: out.path().to_path_buf(),
+        manifest: manifest_path,
+        patch_files,
+        bundle: manifest,
+    })
 }
 
 #[cfg(test)]
@@ -1766,8 +1949,7 @@ mod tests {
             .any(|volume| { is_extended_partition(volume.partition_type.unwrap_or(0)) }));
     }
 
-    #[test]
-    fn plan_partition_repair_is_read_only_and_covers_gpt_backup() {
+    fn gpt_disk_without_backup() -> Vec<u8> {
         let total_sectors = 102082 + 1000;
         let mut disk = vec![0u8; total_sectors * 512];
 
@@ -1813,6 +1995,12 @@ mod tests {
         disk[512 + 16..512 + 20].copy_from_slice(&header_crc.to_le_bytes());
 
         // NO backup GPT header at end of disk -> plan should propose restoring it
+        disk
+    }
+
+    #[test]
+    fn plan_partition_repair_is_read_only_and_covers_gpt_backup() {
+        let disk = gpt_disk_without_backup();
         let mut file = NamedTempFile::new().unwrap();
         file.write_all(&disk).unwrap();
         file.flush().unwrap();
@@ -1836,6 +2024,76 @@ mod tests {
                 .map(|h| h.len() == 64)
                 .unwrap_or(true)
         }));
+    }
+
+    #[test]
+    fn export_partition_repair_bundle_writes_verified_patches_without_touching_source() {
+        let disk = gpt_disk_without_backup();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&disk).unwrap();
+        file.flush().unwrap();
+        let src = crate::source::SyntheticVolumeSource::new(FileSource::open(file.path()).unwrap());
+        let plan = plan_partition_repair(&src).unwrap();
+        assert!(plan.actions.iter().any(|a| a.proposed_sha256.is_some()));
+
+        let out = tempfile::tempdir().unwrap();
+        let bundle = export_partition_repair_bundle(&src, &plan, out.path()).unwrap();
+        assert_eq!(bundle.bundle.schema, PARTITION_REPAIR_BUNDLE_SCHEMA);
+        assert_eq!(bundle.bundle.patches.len(), plan.actions.len());
+        assert_eq!(
+            bundle.manifest,
+            bundle.output_directory.join("manifest.json")
+        );
+        assert!(bundle.manifest.exists());
+        // Source bytes are unchanged.
+        assert_eq!(std::fs::read(file.path()).unwrap(), disk);
+
+        let mut checked_patches = 0usize;
+        for patch in &bundle.bundle.patches {
+            let action = &plan.actions[patch.action_index];
+            match (&patch.patch_file, &patch.sha256) {
+                (Some(name), Some(expected)) => {
+                    let bytes = std::fs::read(out.path().join(name)).unwrap();
+                    assert_eq!(bytes.len() as u64, patch.bytes_len);
+                    let actual =
+                        crate::hash::hash_bytes_with(crate::hash::HashAlgorithm::Sha256, &bytes);
+                    assert_eq!(&actual, expected);
+                    assert_eq!(action.proposed_sha256.as_deref(), Some(expected.as_str()));
+                    assert!(!patch.advisory_only);
+                    checked_patches += 1;
+                }
+                (None, None) => assert!(patch.advisory_only),
+                _ => panic!("inconsistent patch metadata"),
+            }
+        }
+        assert!(checked_patches >= 2);
+        let manifest: PartitionRepairManifest =
+            serde_json::from_slice(&std::fs::read(&bundle.manifest).unwrap()).unwrap();
+        assert_eq!(manifest.plan.actions.len(), plan.actions.len());
+        assert!(matches!(
+            manifest.source.kind,
+            crate::source::SourceKind::Image
+        ));
+
+        // Re-exporting into a non-empty directory is refused without touching it.
+        let before = std::fs::read_dir(out.path()).unwrap().count();
+        let err = export_partition_repair_bundle(&src, &plan, out.path()).unwrap_err();
+        assert!(matches!(err, Error::UnsafeDestination(_)), "{err:?}");
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), before);
+    }
+
+    #[test]
+    fn export_partition_repair_bundle_refuses_directory_on_source_volume() {
+        let disk = gpt_disk_without_backup();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&disk).unwrap();
+        file.flush().unwrap();
+        let src = FileSource::open(file.path()).unwrap();
+        let plan = plan_partition_repair(&src).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let err = export_partition_repair_bundle(&src, &plan, out.path()).unwrap_err();
+        assert!(matches!(err, Error::UnsafeDestination(_)), "{err:?}");
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
     }
 
     #[test]

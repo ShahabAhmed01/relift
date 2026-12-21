@@ -18,7 +18,7 @@ The parser reads MFT records, resident and non-resident data, runlists, sparse r
 
 ### ext2, ext3, ext4
 
-The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.
+The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. Inline data up to 60 bytes in `i_block` and longer inline data in the inode-body `system.data` xattr are recovered; inline data in external xattr blocks is refused. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not decrypt fscrypt data or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.
 
 ## Quarantined experimental parsers
 
@@ -41,9 +41,10 @@ Quick mode scans supported filesystem metadata. Deep mode also runs the register
 
 ## Evidence boundary
 
-Current normal-path metadata evidence is from deterministic synthetic FAT32,
-exFAT, NTFS, and ext4 fixtures. FAT12/16 and ext2/3 share those parsers but lack
-separate variant end-to-end fixtures. OS-created loopback runs provide additional
-narrow evidence, not a representative physical-media study. For details, use the
-[support matrix](support-matrix.md), [limitations](limitations.md), and [gap
-report](GAP_REPORT.md).
+Current normal-path metadata evidence is from deterministic synthetic
+FAT12/16/32, exFAT, NTFS, and ext2/3/4 fixtures, including dedicated FAT12/16
+and ext2/ext3 end-to-end fixtures and ext4 inline-data coverage. Real-media
+validation of those parsers remains pending. OS-created loopback runs provide
+additional narrow evidence, not a representative physical-media study. For
+details, use the [support matrix](support-matrix.md),
+[limitations](limitations.md), and [gap report](GAP_REPORT.md).

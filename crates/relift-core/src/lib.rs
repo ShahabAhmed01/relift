@@ -48,6 +48,7 @@ pub mod raid;
 mod read_cache;
 pub mod recover;
 pub mod recovery_list;
+pub mod repair;
 pub mod report;
 pub mod rescue;
 pub mod rescue_domain;

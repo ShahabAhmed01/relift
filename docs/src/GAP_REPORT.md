@@ -6,14 +6,16 @@ deliberate, and tracked.
 ## Current safety consolidation (2026-12-07)
 
 The [support matrix](support-matrix.md) is authoritative for normal support.
-Following a source audit, normal metadata recovery is limited to FAT32, exFAT,
-NTFS, and ext4. FAT12/16 and ext2/3 are implemented variants without separate
-end-to-end fixtures. HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660,
-and UDF are identified but quarantined from normal metadata recovery until
-independently produced real-format images prove their layout, extent mapping,
-and live/deleted semantics. LVM2/MD RAID recovery output is also quarantined
-pending striped/parity and composite-identity validation. CLI assemble/scan/
-image actions fail closed; only metadata detection on member images is exposed.
+Following a source audit, normal metadata recovery is limited to FAT12/16/32,
+exFAT, NTFS, and ext2/3/4. Dedicated deterministic end-to-end fixtures now exist
+for FAT12/16 and ext2/3, and ext4 inline data (up to 60 bytes in `i_block`,
+longer data via inode-body `system.data` xattr). HFS+, APFS, Btrfs, XFS, ReFS,
+F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified but quarantined from normal
+metadata recovery until independently produced real-format images prove their
+layout, extent mapping, and live/deleted semantics. LVM2/MD RAID recovery output
+is also quarantined pending striped/parity and composite-identity validation.
+CLI assemble/scan/image actions fail closed; only metadata detection on member
+images is exposed.
 
 VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
@@ -91,10 +93,15 @@ normal-support claims.
   above).
 
 ### ext2/3/4
-- Inline data larger than the inode body (>60 bytes): not implemented.
+- Inline data up to 60 bytes stored in `i_block`; longer inline data recovered
+  from the inode-body `system.data` xattr (validates magic `0xEA020000`,
+  `extra_isize`, xattr entries, rejects external xattr inode fail-closed).
 - Encryption: encrypted inodes reported as unverified, not decrypted.
 - bigalloc: filesystem refused as unsupported.
 - Journal replay: not performed; orphan and deleted-inode recovery only.
+- Dedicated deterministic ext2 and ext3 end-to-end fixtures now exist with
+  128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files,
+  and ext3 `HAS_JOURNAL` compat flag.
 
 ### HFS+, APFS, Btrfs, XFS
 - HFS+: catalog B-tree leaf-node parsing is implemented, including linked
@@ -165,10 +172,16 @@ normal-support claims.
 
 - `relift fs-check` inspects every documented redundant boot-sector / superblock
   copy read-only and reports which are intact: FAT32 backup boot sector (sector
-  6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), and NTFS
-  `$MFTMirr` (from the boot sector's declared LCN). No media is ever written;
-  repair planning remains out of scope (Relift recovers only to a separate
-  destination).
+  6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), NTFS
+  `$MFTMirr` (from the boot sector's declared LCN with cluster geometry and
+  update-sequence fixup), ext2/3/4 backup superblocks (`sparse_super` /
+  `sparse_super2`, UUID/geometry, metadata_csum CRC32C), Btrfs superblock
+  mirrors, the HFS+ alternate volume header, bounded XFS per-AG superblocks, and
+  APFS checkpoint NXSB copies. No media is ever written; repair planning remains
+  out of scope (Relift recovers only to a separate destination). Partition repair
+  plans are now exportable via `relift partitions --repair-plan --out-dir DIR`
+  as patch bytes plus a hashed `manifest.json` written create-new only into a
+  separate destination directory; nothing is applied automatically.
 
 ## Lost-partition deep scan (extended)
 
@@ -458,7 +471,40 @@ unit/fixture tested:
 - **Partition repair plan** (`plan_partition_repair`): read-only GPT header/entry
   restoration, protective MBR repair, overlap and out-of-bounds reports with
   SHA-256 hashes for every proposed byte range. CLI: `relift partitions
-  --repair-plan`.
+  --repair-plan`. Bundle export (`--out-dir DIR`) writes proposed patch bytes
+  plus `manifest.json` create-new only into a separate destination directory;
+  nothing is applied automatically.
+- **FAT12/16 dedicated end-to-end fixtures**: deterministic FAT12 and FAT16
+  images with directory entries, LFN, cluster chains, first-character
+  reconstruction, FAT2 fallback evidence, deleted/live/orphan and fragmented
+  files. Covered by `recovers_fat12_fixture_bytes` /
+  `recovers_fat16_fixture_bytes` SHA-256 byte-exact tests (`fat12_image`,
+  `fat16_image` in `relift-testkit`).
+- **ext2/3 dedicated end-to-end fixtures**: deterministic ext2 and ext3 images
+  with 128-byte inodes, direct + single-indirect block mapping, deleted/live/
+  orphan files, and ext3 `HAS_JOURNAL` compat flag. Covered by SHA-256 byte-exact
+  tests (`ext2_image`, `ext3_image` in `relift-testkit`).
+- **ext4 inline data >60 bytes**: inline data longer than 60 bytes recovered
+  from the inode-body `system.data` xattr (first 60 bytes in `i_block`, tail in
+  xattr value). Validates magic `0xEA020000`, `extra_isize`, xattr entries, and
+  rejects external xattr inodes fail-closed. Covered by `ext4_inline_image`
+  fixture and unit tests; wired into read/map/candidate.
+- **fs-check breadth**: redundant copies now also checked for ext2/3/4 backup
+  superblocks (`sparse_super`/`sparse_super2`, UUID/geometry, metadata_csum
+  CRC32C), Btrfs superblock mirrors, the HFS+ alternate volume header, bounded
+  XFS per-AG superblocks, and APFS checkpoint NXSB copies — alongside FAT32
+  backup boot + FSInfo, exFAT backup boot region, and NTFS `$MFTMirr`. Nothing
+  is ever written to media.
+- **MCP tool expansion**: `relift mcp` now exposes 35 tools (up from 22). New
+  read-only tools: `relift_verify`, `relift_fs_check`, `relift_mapfile`,
+  `relift_health`, `relift_evtx`, `relift_yara`, `relift_browser`,
+  `relift_engines`. New write-capable tools: `relift_partitions_scan`
+  (catalog/deep sub-sessions), `relift_partitions_repair` (confirm-gated bundle
+  export), `relift_report` (confirm-gated report file), `relift_case`
+  (confirm-gated mutations/export), and `relift_preview` (bounded 32 KiB). All
+  source-opening tools gate raw devices behind `allow_raw_device`; auxiliary
+  writes require `confirm: true`; pagination is advertised only on read-only
+  tools.
 - **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
   `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
   threading, safe content types.

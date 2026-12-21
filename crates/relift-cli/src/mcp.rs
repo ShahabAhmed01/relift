@@ -20,22 +20,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use anyhow::{bail, Context};
+use relift_core::browser;
 use relift_core::carve::{registered_format_count, registered_formats};
+use relift_core::case::CaseJournal;
 use relift_core::devices::{
     doctor, doctor_with_options, list_devices, probe_raw_device, DoctorOptions,
 };
+use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::exif;
 use relift_core::filter::CandidateFilter;
+use relift_core::fs::VolumeRef;
+use relift_core::fscheck;
 use relift_core::fuzzy::{self, FuzzyAlgorithm};
 use relift_core::hash::{hash_file_with, HashAlgorithm};
 use relift_core::hashdb::HashDb;
+use relift_core::health::{
+    hint_for_candidate, read_device_health, RecoverabilityHint, RecoveryPriority,
+};
 use relift_core::imaging::{create_image, ImageOptions};
-use relift_core::partitions::read_partition_table;
+use relift_core::mapfile;
+use relift_core::partitions::{
+    export_partition_repair_bundle, plan_partition_repair, read_partition_table,
+    scan_lost_partitions, PartitionScheme, PartitionTable,
+};
+use relift_core::preview;
 use relift_core::recover::{confidence_rank, run_recovery, RecoverOptions};
+use relift_core::repair;
+use relift_core::report::{write_report, ReportFormat};
 use relift_core::salvage::{self, SalvageOptions};
-use relift_core::scan::{run_scan, ScanRequest};
-use relift_core::session::{load_header, CandidateReader, ManualVolume};
+use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
+use relift_core::session::{
+    load_candidates, load_header, CandidateReader, ManualVolume, Session, SessionStatus,
+};
 use relift_core::source::{
     looks_like_device, open_source, BufferSource, ReadOnlySource, SourceKind, WindowReader,
 };
@@ -47,6 +64,8 @@ use relift_core::triage::{
 };
 use relift_core::util::parse_size;
 use relift_core::winart::{self, WinArtifactOptions};
+use relift_core::winartifacts;
+use relift_core::yara;
 use relift_core::{SCHEMA_VERSION, VERSION};
 use serde_json::{json, Value};
 
@@ -58,6 +77,13 @@ const LATEST_PROTOCOL: &str = "2025-06-18";
 /// full size of an arbitrary image or device. Larger inputs must be carved with
 /// a bounded source window through the dedicated carving tools instead.
 const MCP_IDENTIFY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bounds for read-only byte-window tools so one MCP request cannot
+/// allocate or scan an unbounded share of a large image/device.
+const MCP_EVTX_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MCP_YARA_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MCP_BROWSER_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MCP_BROWSER_DEFAULT_BYTES: u64 = 16 * 1024 * 1024;
+const MCP_PREVIEW_MAX_BYTES: u64 = 32 * 1024;
 
 const MCP_MAX_IN_FLIGHT: usize = 4;
 const MCP_DEFAULT_PAGE_RECORDS: usize = 100;
@@ -575,6 +601,15 @@ fn is_exclusive_operation(call: &PreparedToolCall) -> bool {
         // the worker queue or the per-tool consent/destination gates.
         "relift_scan" | "relift_image" => true,
         "relift_recover" => optional_bool(&call.arguments, "dry_run") == Some(false),
+        // Partition scan writes a catalog/sub-sessions when session or deep is
+        // requested; repair exports a bundle when out_dir is supplied.
+        "relift_partitions_scan" => optional_str(&call.arguments, "session").is_some(),
+        "relift_partitions_repair" => optional_str(&call.arguments, "out_dir").is_some(),
+        "relift_report" => true,
+        "relift_case" => matches!(
+            optional_str(&call.arguments, "action"),
+            Some("init" | "note" | "tag" | "review" | "export")
+        ),
         _ => false,
     }
 }
@@ -762,7 +797,16 @@ fn result_pagination_supported(name: &str) -> bool {
             | "relift_sqlite"
             | "relift_salvage"
             | "relift_entropy"
+            | "relift_repair"
             | "relift_winartifacts"
+            | "relift_verify"
+            | "relift_fs_check"
+            | "relift_mapfile"
+            | "relift_health"
+            | "relift_evtx"
+            | "relift_yara"
+            | "relift_browser"
+            | "relift_engines"
     )
 }
 
@@ -1045,7 +1089,21 @@ fn dispatch_tool_with_cancellation(
         "relift_sqlite" => tool_sqlite(args),
         "relift_salvage" => tool_salvage(args),
         "relift_entropy" => tool_entropy(args),
+        "relift_repair" => tool_repair(args),
         "relift_winartifacts" => tool_winartifacts(args),
+        "relift_verify" => tool_verify(args),
+        "relift_fs_check" => tool_fs_check(args),
+        "relift_partitions_scan" => tool_partitions_scan(args, cancelled),
+        "relift_partitions_repair" => tool_partitions_repair(args),
+        "relift_report" => tool_report(args),
+        "relift_preview" => tool_preview(args),
+        "relift_case" => tool_case(args),
+        "relift_mapfile" => tool_mapfile(args),
+        "relift_health" => tool_health(args),
+        "relift_evtx" => tool_evtx(args),
+        "relift_yara" => tool_yara(args),
+        "relift_browser" => tool_browser(args),
+        "relift_engines" => tool_engines(args),
         other => bail!("unknown tool {other:?}; call tools/list to discover available tools"),
     }
 }
@@ -1099,17 +1157,19 @@ fn capabilities() -> Value {
             "destination_rule": "recovery output must be on a different physical volume; enforced by relift-core",
             "recover_default": "dry_run",
             "recover_write_gate": "dry_run=false requires confirm=true",
-            "raw_device_gate": "enumeration is metadata-only; scan, recover, image and raw probes/doctor require allow_raw_device=true for an exact raw device",
-            "raw_image_gate": "imaging a raw device additionally requires confirm=true"
+            "raw_device_gate": "enumeration is metadata-only; every source-opening tool plus report/case export of a recorded raw source require allow_raw_device=true for an exact raw device",
+            "raw_image_gate": "imaging a raw device additionally requires confirm=true",
+            "auxiliary_write_gate": "report writing, partition repair bundle export, and case journal mutations/export require confirm=true",
+            "health_consent_gate": "smartctl diagnostics run only with consent=true"
         },
         "mcp": {
             "max_in_flight_tools": MCP_MAX_IN_FLIGHT,
             "max_response_bytes": MCP_MAX_RESPONSE_BYTES,
             "default_page_records": MCP_DEFAULT_PAGE_RECORDS,
             "max_page_records": MCP_MAX_PAGE_RECORDS,
-            "cooperative_cancellation": ["relift_scan", "relift_recover", "relift_image"],
+            "cooperative_cancellation": ["relift_scan", "relift_recover", "relift_image", "relift_partitions_scan"],
             "other_tools": "Cancellation is observed before and after dispatch; the active core operation is not interruptible.",
-            "exclusive_operations": "scan, image, and writing recovery do not run concurrently with another exclusive operation"
+            "exclusive_operations": "scan, image, writing recovery, session-writing partition scans, repair bundle export, report writing, and case journal mutations do not run concurrently with another exclusive operation"
         },
         "limitations": [
             "SSD TRIM normally makes deleted content unrecoverable",
@@ -1662,6 +1722,39 @@ fn tool_entropy(args: &Value) -> anyhow::Result<Value> {
     Ok(value)
 }
 
+fn tool_repair(args: &Value) -> anyhow::Result<Value> {
+    // MCP repair is read-only: dry-run report only. Writing requires the CLI
+    // --out-dir flow with destination separation validation.
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "repair")?;
+    let format = optional_str(args, "format")
+        .map(|name| {
+            repair::RepairFormat::parse(&name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown format '{name}'; use jpeg, png, gif, wav, avi, mp4, mov, pdf, zip"
+                )
+            })
+        })
+        .transpose()?;
+    let max_input = optional_str(args, "max_input")
+        .map(|value| parse_bytes(value, "max_input"))
+        .transpose()?
+        .unwrap_or(256 * 1024 * 1024);
+    let options = repair::RepairOptions {
+        max_input_bytes: max_input,
+        format,
+        out_name: None,
+    };
+    let report = repair::repair_source(&*src, None, &options)?;
+    let mut value = serde_json::to_value(&report)?;
+    value["source"] = json!(source);
+    value["note"] = json!(
+        "Read-only dry run. Use the CLI `relift repair --out-dir DIR` to write the \
+         repaired copy to a destination proven separate from the evidence source."
+    );
+    Ok(value)
+}
+
 fn tool_winartifacts(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
     let src = open_mcp_source(source, args, "winartifacts")?;
@@ -1677,6 +1770,750 @@ fn tool_winartifacts(args: &Value) -> anyhow::Result<Value> {
     let mut value = scan.to_json();
     value["source"] = json!(source);
     Ok(value)
+}
+
+/// Parse a bounded byte window from `offset`/`length` string arguments. The
+/// requested length is rejected when it exceeds `max_length`; an omitted
+/// length defaults to `default_length` clamped to the remaining source.
+fn mcp_bounded_window(
+    src: &dyn ReadOnlySource,
+    args: &Value,
+    default_length: u64,
+    max_length: u64,
+    field: &str,
+) -> anyhow::Result<(u64, u64)> {
+    let offset = optional_str(args, "offset")
+        .map(|value| parse_bytes(value, "offset"))
+        .transpose()?
+        .unwrap_or(0);
+    if offset > src.len() {
+        bail!(
+            "offset {offset} is beyond the end of the source ({} bytes)",
+            src.len()
+        );
+    }
+    let remaining = src.len() - offset;
+    let length = match optional_str(args, "length") {
+        Some(value) => parse_bytes(value, "length")?,
+        None => default_length.min(remaining),
+    };
+    if length > max_length {
+        bail!("length {length} exceeds the {max_length}-byte MCP {field} window limit");
+    }
+    Ok((offset, length.min(remaining)))
+}
+
+/// Resolve a recorded recovery output inside the recorded destination root,
+/// rejecting paths that escape it or are not regular files.
+fn confined_recovered_output(destination: &Path, output: &Path) -> anyhow::Result<PathBuf> {
+    let root = std::fs::canonicalize(destination).with_context(|| {
+        format!(
+            "could not resolve recorded recovery destination {}",
+            destination.display()
+        )
+    })?;
+    let requested = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        root.join(output)
+    };
+    let canonical = std::fs::canonicalize(&requested).with_context(|| {
+        format!(
+            "output file is missing or inaccessible: {}",
+            requested.display()
+        )
+    })?;
+    if !canonical.starts_with(&root) {
+        bail!(
+            "output path escapes the recorded recovery destination: {}",
+            requested.display()
+        );
+    }
+    if !canonical.is_file() {
+        bail!(
+            "recovery output is not a regular file: {}",
+            canonical.display()
+        );
+    }
+    Ok(canonical)
+}
+
+/// Verify recovered files recorded in a session against their stored SHA-256
+/// digests, mirroring `relift verify`.
+fn tool_verify(args: &Value) -> anyhow::Result<Value> {
+    let session = required_str(args, "session")?;
+    let all_zero_check = optional_bool(args, "all_zero_check").unwrap_or(false);
+    let header = load_header(session)?;
+    let recovered_path = Path::new(session).join(relift_core::session::RECOVERED_FILE);
+    let mut checked = 0u64;
+    let mut ok = 0u64;
+    let mut failed = 0u64;
+    let mut missing = 0u64;
+    let mut partial = 0u64;
+    let mut failures: Vec<String> = Vec::new();
+    let mut all_zero_files: Vec<String> = Vec::new();
+    if recovered_path.exists() {
+        let file = std::fs::File::open(&recovered_path)
+            .with_context(|| format!("could not open {}", recovered_path.display()))?;
+        for (line_number, line) in std::io::BufReader::new(file).lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record: Value = match serde_json::from_str(&line) {
+                Ok(value) => value,
+                Err(error) => {
+                    failed += 1;
+                    failures.push(format!(
+                        "line {}: invalid recovery record: {error}",
+                        line_number + 1
+                    ));
+                    continue;
+                }
+            };
+            let status = record.get("status").and_then(Value::as_str).unwrap_or("");
+            match status {
+                "recovered" => {}
+                "partial" => partial += 1,
+                "failed" | "skipped" | "planned" => continue,
+                _ => {
+                    failed += 1;
+                    failures.push(format!(
+                        "line {}: unknown recovery status {status:?}",
+                        line_number + 1
+                    ));
+                    continue;
+                }
+            }
+            checked += 1;
+            let output = record.get("output_path").and_then(Value::as_str);
+            let stored_hash = record.get("sha256").and_then(Value::as_str);
+            let (Some(output), Some(stored_hash)) = (output, stored_hash) else {
+                missing += 1;
+                failures.push(format!(
+                    "line {}: output path or SHA-256 is missing",
+                    line_number + 1
+                ));
+                continue;
+            };
+            let Some(destination) = header.destination.as_deref() else {
+                missing += 1;
+                failures.push(format!(
+                    "line {}: session has no recorded destination",
+                    line_number + 1
+                ));
+                continue;
+            };
+            let path = match confined_recovered_output(Path::new(destination), Path::new(output)) {
+                Ok(path) => path,
+                Err(error) => {
+                    failed += 1;
+                    failures.push(format!("line {}: {error}", line_number + 1));
+                    continue;
+                }
+            };
+            let actual = match relift_core::hash::hash_file(&path) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    failed += 1;
+                    failures.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            if relift_core::hash::digest_eq(&actual, stored_hash) {
+                ok += 1;
+                if all_zero_check {
+                    let Some(expected_size) = record.get("expected_size").and_then(Value::as_u64)
+                    else {
+                        bail!(
+                            "line {}: expected_size is required for all_zero_check",
+                            line_number + 1
+                        );
+                    };
+                    let expected = relift_core::hash::sha256_of_zeroes(expected_size);
+                    if actual == expected {
+                        all_zero_files.push(path.display().to_string());
+                    }
+                }
+            } else {
+                failed += 1;
+                failures.push(format!("{}: SHA-256 mismatch", path.display()));
+            }
+        }
+    }
+    Ok(json!({
+        "session": session,
+        "checked": checked,
+        "ok": ok,
+        "failed": failed,
+        "missing": missing,
+        "partial": partial,
+        "all_zero_check": all_zero_check,
+        "all_zero_count": all_zero_files.len(),
+        "failures": failures,
+        "all_zero_files": all_zero_files,
+        "all_verified": failed == 0 && missing == 0 && partial == 0 && checked > 0,
+    }))
+}
+
+/// Check primary and redundant boot-sector/superblock copies of a volume.
+fn tool_fs_check(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "fs_check")?;
+    let volume = if let Some(index) = optional_u64(args, "volume") {
+        if optional_str(args, "offset").is_some() || optional_str(args, "length").is_some() {
+            bail!("volume cannot be combined with offset/length");
+        }
+        let table = read_partition_table(src.as_ref())?;
+        let vol = table
+            .volumes
+            .iter()
+            .find(|vol| vol.index as u64 == index)
+            .ok_or_else(|| anyhow::anyhow!("volume {index} does not exist"))?;
+        VolumeRef::new(vol.offset, vol.length)
+    } else {
+        let (has_offset, has_length) = (
+            optional_str(args, "offset").is_some(),
+            optional_str(args, "length").is_some(),
+        );
+        if has_offset != has_length {
+            bail!("offset and length must be supplied together");
+        }
+        let offset = optional_str(args, "offset")
+            .map(|value| parse_bytes(value, "offset"))
+            .transpose()?
+            .unwrap_or(0);
+        if offset > src.len() {
+            bail!(
+                "offset {offset} is beyond the end of the source ({} bytes)",
+                src.len()
+            );
+        }
+        let length = optional_str(args, "length")
+            .map(|value| parse_bytes(value, "length"))
+            .transpose()?
+            .unwrap_or(src.len() - offset)
+            .min(src.len() - offset);
+        VolumeRef::new(offset, length)
+    };
+    let report = fscheck::check_volume(src.as_ref(), &volume)?;
+    Ok(serde_json::to_value(report)?)
+}
+
+/// Signature-scan for lost partitions; optional catalog session and deep
+/// per-range sub-session scans mirror `relift partitions-scan`.
+fn tool_partitions_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> {
+    ensure_tool_not_cancelled(&cancelled)?;
+    let source = required_str(args, "source")?;
+    let max_bytes = optional_str(args, "max_bytes")
+        .map(|value| parse_bytes(value, "max_bytes"))
+        .transpose()?;
+    let session_dir = optional_str(args, "session").map(PathBuf::from);
+    let deep = optional_bool(args, "deep").unwrap_or(false);
+    let carve = optional_bool(args, "carve").unwrap_or(false);
+    let carve_formats_arg = optional_str_array(args, "carve_formats")?;
+    if deep && session_dir.is_none() {
+        bail!("deep requires session");
+    }
+    if carve && !deep {
+        bail!("carve requires deep");
+    }
+    if !carve_formats_arg.is_empty() && !deep {
+        bail!("carve_formats requires deep");
+    }
+    let format_names = if carve_formats_arg.is_empty() {
+        None
+    } else {
+        relift_core::carve::parse_format_selection(&carve_formats_arg)
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+    };
+    let src = open_mcp_source(source, args, "partitions_scan")?;
+    let mut progress = |_done: u64, _total: u64| {};
+    let volumes = scan_lost_partitions(src.as_ref(), max_bytes, &mut progress)?;
+    ensure_tool_not_cancelled(&cancelled)?;
+
+    let catalog_session = if let Some(dir) = &session_dir {
+        let mut session = Session::create(dir, src.identity(), Default::default())?;
+        session.header_mut().partition_table = Some(PartitionTable {
+            scheme: PartitionScheme::None,
+            volumes: volumes.clone(),
+            warnings: vec![if deep {
+                "Reconstructed from signature scan; each range was deep-scanned into a lost-NN sub-session".into()
+            } else {
+                "Reconstructed from signature scan; catalog only, no file recovery scan was run"
+                    .into()
+            }],
+        });
+        session.finish(SessionStatus::Complete)?;
+        Some(dir.display().to_string())
+    } else {
+        None
+    };
+
+    let mut deep_sessions: Vec<Value> = Vec::new();
+    if deep {
+        let dir = session_dir.as_ref().expect("deep requires session");
+        for vol in &volumes {
+            ensure_tool_not_cancelled(&cancelled)?;
+            let sub_dir = dir.join(format!("lost-{:02}", vol.index));
+            let mut request = ScanRequest::new(&sub_dir);
+            request.manual_volume = Some(ManualVolume {
+                offset: vol.offset,
+                length: vol.length,
+            });
+            request.carve = carve;
+            request.carve_formats = format_names.clone();
+            request.cancelled = Arc::clone(&cancelled);
+            let mut progress = |_progress: ScanProgress| {};
+            match run_scan(src.as_ref(), &request, &mut progress) {
+                Ok(header) => deep_sessions.push(json!({
+                    "volume": vol.index,
+                    "offset": vol.offset,
+                    "length": vol.length,
+                    "filesystem": vol.filesystem.as_ref().map(|fs| fs.kind.as_str()),
+                    "session": sub_dir.display().to_string(),
+                    "candidates": header.summary.candidates,
+                    "status": format!("{:?}", header.status).to_lowercase(),
+                    "warnings": header.warnings,
+                })),
+                Err(error) => {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(relift_core::error::Error::Cancelled.into());
+                    }
+                    deep_sessions.push(json!({
+                        "volume": vol.index,
+                        "offset": vol.offset,
+                        "length": vol.length,
+                        "session": sub_dir.display().to_string(),
+                        "error": format!("{error}"),
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut value = json!({
+        "volumes": volumes,
+        "deep_sessions": deep_sessions,
+    });
+    if let Some(session) = catalog_session {
+        value["session"] = json!(session);
+    }
+    Ok(value)
+}
+
+/// Read-only partition repair plan, with confirm-gated export of proposed
+/// patch bytes and manifest into a destination separate from the source.
+fn tool_partitions_repair(args: &Value) -> anyhow::Result<Value> {
+    let out_dir = optional_str(args, "out_dir");
+    if out_dir.is_some() && !optional_bool(args, "confirm").unwrap_or(false) {
+        bail!(
+            "exporting partition repair patches writes files; pass confirm=true only after the \
+             human approves the destination directory and confirms it is separate from the evidence"
+        );
+    }
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "partitions_repair")?;
+    let plan = plan_partition_repair(src.as_ref())?;
+    if let Some(out_dir) = out_dir {
+        let bundle = export_partition_repair_bundle(src.as_ref(), &plan, Path::new(out_dir))?;
+        Ok(serde_json::to_value(bundle)?)
+    } else {
+        Ok(serde_json::to_value(plan)?)
+    }
+}
+
+/// Write a session report to a new file; requires confirm=true and core
+/// destination-separation validation.
+fn tool_report(args: &Value) -> anyhow::Result<Value> {
+    if !optional_bool(args, "confirm").unwrap_or(false) {
+        bail!(
+            "writing a report requires confirm=true only after the human approves the \
+             destination path and volume"
+        );
+    }
+    let session = required_str(args, "session")?;
+    let dest = required_str(args, "dest")?;
+    let header = load_header(session)?;
+    if looks_like_device(Path::new(&header.source.path))
+        && !optional_bool(args, "allow_raw_device").unwrap_or(false)
+    {
+        bail!(
+            "session source {} is a raw device; pass allow_raw_device=true only after human confirmation",
+            header.source.path
+        );
+    }
+    let format_name = optional_str(args, "format").unwrap_or("json");
+    let format = ReportFormat::parse(format_name).ok_or_else(|| {
+        anyhow::anyhow!("unknown report format {format_name:?}; use json, html, csv or dfxml")
+    })?;
+    let limit = optional_u64(args, "limit")
+        .unwrap_or(0)
+        .min(usize::MAX as u64) as usize;
+    let info = write_report(Path::new(session), format, Path::new(dest), limit)?;
+    Ok(serde_json::to_value(info)?)
+}
+
+/// Bounded preview of a host/recovered file, capped so the JSON response fits
+/// the MCP byte limit.
+fn tool_preview(args: &Value) -> anyhow::Result<Value> {
+    let path = required_str(args, "path")?;
+    let max_bytes = match optional_str(args, "max_bytes") {
+        Some(value) => parse_bytes(value, "max_bytes")?,
+        None => 8 * 1024,
+    };
+    if max_bytes == 0 || max_bytes > MCP_PREVIEW_MAX_BYTES {
+        bail!(
+            "max_bytes must be between 1 and {MCP_PREVIEW_MAX_BYTES} for the bounded MCP preview tool"
+        );
+    }
+    let preview = preview::preview_file(Path::new(path), max_bytes)
+        .with_context(|| format!("could not preview {path}"))?;
+    Ok(serde_json::to_value(preview)?)
+}
+
+fn require_case_confirmation(args: &Value) -> anyhow::Result<()> {
+    if !optional_bool(args, "confirm").unwrap_or(false) {
+        bail!(
+            "initializing, updating or exporting the case journal requires confirm=true only \
+             after the human approves the action and destination"
+        );
+    }
+    Ok(())
+}
+
+fn case_mutation_json(journal: &CaseJournal, event_hash: &str) -> Value {
+    json!({
+        "session_id": journal.session_id,
+        "event_count": journal.events.len(),
+        "event_hash": event_hash,
+        "head_hash": journal.head_hash(),
+    })
+}
+
+/// Read or append the session's hash-linked case journal. Read-only actions
+/// (`show`, `verify`) run without confirmation; mutations and export require
+/// `confirm=true`.
+fn tool_case(args: &Value) -> anyhow::Result<Value> {
+    let session = required_str(args, "session")?;
+    let session_dir = Path::new(session);
+    let action = required_str(args, "action")?;
+    let actor = optional_str(args, "actor").unwrap_or("operator");
+    match action {
+        "show" => {
+            let journal = CaseJournal::open(session_dir)?;
+            let limit = optional_u64(args, "limit").unwrap_or(50).clamp(1, 1000) as usize;
+            let start = journal.events.len().saturating_sub(limit);
+            let events = &journal.events[start..];
+            Ok(json!({
+                "schema": journal.schema,
+                "session_id": journal.session_id,
+                "event_count": journal.events.len(),
+                "events_shown": events.len(),
+                "head_hash": journal.head_hash(),
+                "tags": journal.tags(),
+                "notes": journal.notes().len(),
+                "decisions": journal.decisions().into_values().collect::<Vec<_>>(),
+                "events": events,
+                "integrity": "verified",
+            }))
+        }
+        "verify" => {
+            let journal = CaseJournal::open(session_dir)?;
+            Ok(json!({
+                "session_id": journal.session_id,
+                "valid": true,
+                "event_count": journal.events.len(),
+                "head_hash": journal.head_hash(),
+                "note": "SHA-256 links are tamper-evident, not a signature or certified chain of custody",
+            }))
+        }
+        "init" => {
+            require_case_confirmation(args)?;
+            let journal = CaseJournal::create(session_dir, actor)?;
+            let head = journal.head_hash().to_string();
+            Ok(case_mutation_json(&journal, &head))
+        }
+        "note" => {
+            require_case_confirmation(args)?;
+            let text = required_str(args, "text")?;
+            let mut journal = CaseJournal::open(session_dir)?;
+            let event = journal.note(session_dir, actor, text)?;
+            Ok(case_mutation_json(&journal, &event.hash))
+        }
+        "tag" => {
+            require_case_confirmation(args)?;
+            let tag = required_str(args, "tag")?;
+            let remove = optional_bool(args, "remove").unwrap_or(false);
+            let mut journal = CaseJournal::open(session_dir)?;
+            let event = if remove {
+                journal.remove_tag(session_dir, actor, tag)?
+            } else {
+                journal.add_tag(session_dir, actor, tag)?
+            };
+            Ok(case_mutation_json(&journal, &event.hash))
+        }
+        "review" => {
+            require_case_confirmation(args)?;
+            let candidate_id = optional_u64(args, "candidate_id")
+                .ok_or_else(|| anyhow::anyhow!("review requires candidate_id"))?;
+            let decision = required_str(args, "decision")?;
+            let rationale = required_str(args, "rationale")?;
+            let mut journal = CaseJournal::open(session_dir)?;
+            let event = journal.review(session_dir, actor, candidate_id, decision, rationale)?;
+            Ok(case_mutation_json(&journal, &event.hash))
+        }
+        "export" => {
+            require_case_confirmation(args)?;
+            let out = required_str(args, "out")?;
+            let journal = CaseJournal::open(session_dir)?;
+            let header = load_header(session_dir)?;
+            if looks_like_device(Path::new(&header.source.path))
+                && !optional_bool(args, "allow_raw_device").unwrap_or(false)
+            {
+                bail!(
+                    "session source {} is a raw device; pass allow_raw_device=true only after \
+                     human confirmation before exporting",
+                    header.source.path
+                );
+            }
+            let mut output =
+                relift_core::safety::create_auxiliary_file(&header.source, Path::new(out))?;
+            serde_json::to_writer_pretty(&mut output.file, &journal)?;
+            output.file.write_all(b"\n")?;
+            output.file.sync_all()?;
+            Ok(json!({
+                "out": output.path,
+                "event_count": journal.events.len(),
+                "head_hash": journal.head_hash(),
+            }))
+        }
+        other => bail!(
+            "unknown case action {other:?}; use show, verify, init, note, tag, review or export"
+        ),
+    }
+}
+
+/// Parse and summarize a ddrescue-compatible mapfile, with optional contiguous
+/// full-domain validation against a supplied rescue-domain size.
+fn tool_mapfile(args: &Value) -> anyhow::Result<Value> {
+    let path = required_str(args, "path")?;
+    let map = mapfile::load_mapfile(Path::new(path))
+        .with_context(|| format!("could not read mapfile {path}"))?;
+    let validate = optional_bool(args, "validate").unwrap_or(false);
+    let size_arg = optional_str(args, "size");
+    if size_arg.is_some() && !validate {
+        bail!("size requires validate=true");
+    }
+    let validated_size = if validate {
+        let size_text =
+            size_arg.ok_or_else(|| anyhow::anyhow!("validate requires size (for example 500G)"))?;
+        let size = parse_bytes(size_text, "size")?;
+        mapfile::validate_runs(&map.runs, size)
+            .with_context(|| format!("mapfile {path} failed validation"))?;
+        Some(size)
+    } else {
+        None
+    };
+    let total = map.total_size();
+    let percent = |bytes: u64| {
+        if total > 0 {
+            bytes as f64 / total as f64 * 100.0
+        } else {
+            0.0
+        }
+    };
+    let runs: Vec<Value> = map
+        .runs
+        .iter()
+        .map(|run| json!({ "pos": run.pos, "size": run.size, "status": run.status.as_char() }))
+        .collect();
+    Ok(json!({
+        "path": path,
+        "total_size": total,
+        "total_size_human": relift_core::util::human_bytes(total),
+        "run_count": map.run_count(),
+        "bad_run_count": map.bad_run_count(),
+        "good_bytes": map.good_bytes(),
+        "bad_bytes": map.bad_bytes(),
+        "unknown_bytes": map.unknown_bytes(),
+        "good_percent": percent(map.good_bytes()),
+        "bad_percent": percent(map.bad_bytes()),
+        "unknown_percent": percent(map.unknown_bytes()),
+        "status_line": map.status_line.as_ref().map(|line| json!({
+            "pos": line.pos,
+            "status": line.status,
+            "pass": line.pass,
+        })),
+        "validation_requested": validate,
+        "validated_size": validated_size,
+        "summary": mapfile::summarize(&map),
+        "comments": map.comments,
+        "runs": runs,
+    }))
+}
+
+/// Drive-health readout (smartctl only with consent=true) plus optional
+/// per-candidate recoverability hints for a session.
+fn tool_health(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "health")?;
+    let identity = src.identity();
+    let consent = optional_bool(args, "consent").unwrap_or(false);
+    let health = read_device_health(Path::new(&identity.path), consent);
+    let mut hints: Vec<RecoverabilityHint> = Vec::new();
+    if let Some(session) = optional_str(args, "session") {
+        let _header = load_header(session)?;
+        let candidates = load_candidates(session)?;
+        for candidate in &candidates {
+            hints.push(hint_for_candidate(
+                candidate.id,
+                candidate.confidence.likelihood,
+                candidate.confidence.assessment,
+                candidate.entropy.unwrap_or(0.0).clamp(0.0, 8.0) / 8.0,
+                &health,
+            ));
+        }
+        hints.sort_by(|a, b| {
+            let rank = |priority: RecoveryPriority| match priority {
+                RecoveryPriority::High => 3u8,
+                RecoveryPriority::Standard => 2,
+                RecoveryPriority::Low => 1,
+            };
+            rank(b.priority).cmp(&rank(a.priority))
+        });
+    }
+    Ok(json!({
+        "source": identity.path,
+        "kind": identity.kind,
+        "size": identity.size,
+        "health": health,
+        "hint_count": hints.len(),
+        "hints": hints,
+    }))
+}
+
+/// Parse EVTX records from a bounded read-only source window.
+fn tool_evtx(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "evtx")?;
+    let (offset, length) = mcp_bounded_window(
+        src.as_ref(),
+        args,
+        MCP_EVTX_MAX_BYTES,
+        MCP_EVTX_MAX_BYTES,
+        "evtx",
+    )?;
+    let buffer = src.read_vec(offset, length)?;
+    let buffer_source = BufferSource::new(buffer);
+    let scan = winartifacts::scan(&buffer_source)?;
+    let records: Vec<_> = scan
+        .artifacts
+        .into_iter()
+        .filter(|artifact| matches!(artifact.kind, winartifacts::ArtifactKind::EvtxRecord))
+        .collect();
+    let total = records.len();
+    Ok(json!({
+        "source": source,
+        "offset": offset,
+        "length": length,
+        "total": total,
+        "records": records,
+    }))
+}
+
+/// Scan a bounded source window with embedded plus optional user YARA rules.
+fn tool_yara(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "yara")?;
+    let (offset, length) = mcp_bounded_window(
+        src.as_ref(),
+        args,
+        4 * 1024 * 1024,
+        MCP_YARA_MAX_BYTES,
+        "yara",
+    )?;
+    let rule_files = optional_str_array(args, "rule_files")?;
+    let rule_paths: Vec<&Path> = rule_files.iter().map(Path::new).collect();
+    let rules = yara::compile_rules(&rule_paths)?;
+    let max_matches = optional_u64(args, "max_matches")
+        .unwrap_or(1000)
+        .clamp(1, 100_000) as usize;
+    let buffer = src.read_vec(offset, length)?;
+    let result = yara::scan_bytes(&rules, &buffer, max_matches)?;
+    let scanned_bytes = result.scanned_bytes;
+    let matches = result.matches;
+    let match_count = matches.len();
+    Ok(json!({
+        "source": source,
+        "offset": offset,
+        "length": length,
+        "rule_files": rule_files,
+        "scanned_bytes": scanned_bytes,
+        "match_count": match_count,
+        "matches": matches,
+    }))
+}
+
+/// Extract browser history URLs, cookies and downloads from SQLite-format
+/// regions inside a bounded source window.
+fn tool_browser(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "browser")?;
+    let (offset, length) = mcp_bounded_window(
+        src.as_ref(),
+        args,
+        MCP_BROWSER_DEFAULT_BYTES,
+        MCP_BROWSER_MAX_BYTES,
+        "browser",
+    )?;
+    let max_hits = optional_u64(args, "max_hits")
+        .unwrap_or(5000)
+        .clamp(1, 100_000) as usize;
+    let buffer = src.read_vec(offset, length)?;
+    let buffer_source = BufferSource::new(buffer);
+    let result = browser::scan(&buffer_source, max_hits)?;
+    let browser_kind = result.browser;
+    let total = result.total;
+    let history = result.history;
+    let cookies = result.cookies;
+    let downloads = result.downloads;
+    Ok(json!({
+        "source": source,
+        "offset": offset,
+        "length": length,
+        "max_hits": max_hits,
+        "browser": browser_kind,
+        "total": total,
+        "history": history,
+        "cookies": cookies,
+        "downloads": downloads,
+    }))
+}
+
+/// Report optional external recovery engines detected on PATH without running
+/// them.
+fn tool_engines(_args: &Value) -> anyhow::Result<Value> {
+    let available = engines::available_engines();
+    let all = [
+        engines::ExternalEngine::Photorec,
+        engines::ExternalEngine::TskRecover,
+        engines::ExternalEngine::Ddrescue,
+    ];
+    let mut rows = Vec::new();
+    for engine in all {
+        let present = available.contains(&engine);
+        rows.push(json!({
+            "engine": format!("{engine:?}").to_lowercase(),
+            "binary": engine.binary_name(),
+            "available": present,
+            "preserves_names": engine.preserves_names(),
+            "carves_signatures": engine.carves_signatures(),
+            "images_media": engine.images_media(),
+            "package": engines::engine_package(engine),
+        }));
+    }
+    Ok(json!({ "engines": rows }))
 }
 
 fn tool_identify(args: &Value) -> anyhow::Result<Value> {
@@ -2370,6 +3207,21 @@ fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
+            "relift_repair",
+            "Structurally repair a damaged image/audio/video/PDF/ZIP file (rebuilds containers, fixes CRCs, appends missing markers). Read-only: reports what would change without writing; use the CLI --out-dir flow for actual writes.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "format": { "type": "string", "description": "Force format: jpeg, png, gif, wav, avi, mp4, mov, pdf, zip (auto-detected if omitted)" },
+                    "max_input": { "type": "string", "default": "256M", "description": "Maximum input bytes to buffer for repair" },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "relift_winartifacts",
             "Carve Windows deletion artifacts: $Recycle.Bin $I records and $UsnJrnl:$J USN records. Read-only.",
             json!({
@@ -2386,6 +3238,208 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["source"],
                 "additionalProperties": false
             }),
+        ),
+        tool(
+            "relift_verify",
+            "Verify recovered files recorded in a session against their stored SHA-256 hashes; optionally flag all-zero outputs (TRIM/erased). Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "all_zero_check": { "type": "boolean", "default": false, "description": "Also report recovered files whose bytes are all zero (consistent with TRIM/overwrite)." }
+                },
+                "required": ["session"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_fs_check",
+            "Inspect primary and redundant boot-sector/superblock copies of a volume (FAT32/exFAT/NTFS/ext/Btrfs/HFS+/XFS/APFS) and report which copies are intact. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length and cannot be combined with volume." },
+                    "length": { "type": "string", "description": "Manual volume length, for example 512MiB. Requires offset." },
+                    "volume": { "type": "integer", "minimum": 0, "description": "Volume index from the partition table; omit to check the whole source or manual offset/length." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_partitions_scan",
+            "Signature-scan a disk image or device for lost partitions. Read-only unless session (catalog) and/or deep (per-range sub-session scans) writes session directories.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "max_bytes": { "type": "string", "description": "Maximum bytes to scan from the start; omit for the core default cap." },
+                    "session": { "type": "string", "description": "Optional new or empty catalog session directory; required for deep." },
+                    "deep": { "type": "boolean", "default": false, "description": "Deep-scan every found partition into {session}/lost-NN sub-sessions. Requires session." },
+                    "carve": { "type": "boolean", "default": false, "description": "Enable signature carving in deep sub-scans. Requires deep." },
+                    "carve_formats": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Restrict deep-scan carving to these registered formats. Requires deep."
+                    },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_partitions_repair",
+            "Propose a read-only partition-table repair plan with hashes of proposed bytes (GPT header/entries, protective MBR, overlap advisories). Optionally export patches and manifest to a new/empty directory with confirm=true; never writes to the source.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "out_dir": { "type": "string", "description": "New or empty output directory separate from the evidence source; requires confirm=true." },
+                    "confirm": { "type": "boolean", "default": false, "description": "Required when out_dir is set." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_report",
+            "Write a session report (json, html, csv or dfxml) to a new file on a destination separate from the evidence source. Requires confirm=true.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "dest": { "type": "string", "description": "New report file path; existing files are never replaced." },
+                    "format": { "type": "string", "enum": ["json", "html", "csv", "dfxml"], "default": "json" },
+                    "limit": { "type": "integer", "minimum": 0, "default": 0, "description": "Maximum candidates to list; 0 means all." },
+                    "confirm": { "type": "boolean", "default": false, "description": "Required to write the report file." },
+                    "allow_raw_device": { "type": "boolean", "default": false, "description": "Required when the session source is a raw device, after human confirmation." }
+                },
+                "required": ["session", "dest"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_preview",
+            "Generate a bounded read-only preview of a recovered/host file (text, hex, image thumbnail metadata, audio/video/pdf metadata).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "max_bytes": { "type": "string", "default": "8K", "description": "Preview byte cap; maximum 32768 for the MCP response limit." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_case",
+            "Read or update a session's append-only hash-linked case journal: show, verify, init, note, tag, review, export. Mutations and export require confirm=true.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "action": { "type": "string", "enum": ["show", "verify", "init", "note", "tag", "review", "export"] },
+                    "actor": { "type": "string", "default": "operator" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 50, "description": "Recent events shown by action=show." },
+                    "text": { "type": "string", "description": "Note text for action=note." },
+                    "tag": { "type": "string", "description": "Tag name for action=tag." },
+                    "remove": { "type": "boolean", "default": false, "description": "Remove the tag for action=tag." },
+                    "candidate_id": { "type": "integer", "minimum": 1, "description": "Existing candidate id for action=review." },
+                    "decision": { "type": "string", "description": "Review decision for action=review: approved, rejected, needs_review, recovered, partial or false_positive." },
+                    "rationale": { "type": "string", "description": "Review rationale for action=review." },
+                    "out": { "type": "string", "description": "New export file path for action=export." },
+                    "confirm": { "type": "boolean", "default": false, "description": "Required for init, note, tag, review and export." },
+                    "allow_raw_device": { "type": "boolean", "default": false, "description": "Required for action=export when the recorded session source is a raw device, after human confirmation." }
+                },
+                "required": ["session", "action"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_mapfile",
+            "Parse and summarize a ddrescue-compatible mapfile; optionally validate contiguous full-domain coverage against a source size. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Mapfile to parse." },
+                    "validate": { "type": "boolean", "default": false, "description": "Validate that runs are contiguous and cover size." },
+                    "size": { "type": "string", "description": "Rescue-domain size in bytes for validate, for example 500G." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_health",
+            "Read drive health metadata (runs smartctl only when consent=true) and optional per-candidate recoverability hints for a session. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "consent": { "type": "boolean", "default": false, "description": "Explicit consent to run smartctl diagnostics." },
+                    "session": { "type": "string", "description": "Optional session whose candidates receive recoverability hints." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_evtx",
+            "Parse Windows Event Log (EVTX) records from a bounded read-only source window (default and maximum 64 MiB). Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "default": "0", "description": "Start offset in bytes, for example 1MiB." },
+                    "length": { "type": "string", "default": "64M", "description": "Window length in bytes; maximum 64 MiB." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_yara",
+            "Scan a bounded source window with embedded YARA rules plus optional rule files. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "default": "0" },
+                    "length": { "type": "string", "default": "4M", "description": "Window length in bytes; maximum 64 MiB." },
+                    "rule_files": { "type": "array", "items": { "type": "string" }, "description": "Additional .yar/.yara rule files to compile with the embedded defaults." },
+                    "max_matches": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 1000 },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_browser",
+            "Extract browser history URLs, cookies and downloads from SQLite-format regions inside a bounded read-only source window. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "default": "0" },
+                    "length": { "type": "string", "default": "16M", "description": "Window length in bytes; maximum 64 MiB." },
+                    "max_hits": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 5000 },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_engines",
+            "List optional external recovery engines (PhotoRec, tsk_recover, ddrescue) detected on PATH with package hints. Read-only; never executes them.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
     ]
 }
@@ -2677,7 +3731,21 @@ mod tests {
             "relift_sqlite",
             "relift_salvage",
             "relift_entropy",
+            "relift_repair",
             "relift_winartifacts",
+            "relift_verify",
+            "relift_fs_check",
+            "relift_partitions_scan",
+            "relift_partitions_repair",
+            "relift_report",
+            "relift_preview",
+            "relift_case",
+            "relift_mapfile",
+            "relift_health",
+            "relift_evtx",
+            "relift_yara",
+            "relift_browser",
+            "relift_engines",
         ] {
             assert!(
                 names.contains(&expected.to_string()),
@@ -3294,6 +4362,453 @@ mod tests {
         assert!(bytes.len() <= MCP_MAX_RESPONSE_BYTES + 1);
         let response: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(response["error"]["code"], -32603);
+    }
+
+    #[test]
+    fn new_tools_expose_pagination_only_on_read_only_operations() {
+        let tools = tool_definitions();
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+        for name in [
+            "relift_verify",
+            "relift_fs_check",
+            "relift_mapfile",
+            "relift_health",
+            "relift_evtx",
+            "relift_yara",
+            "relift_browser",
+            "relift_engines",
+        ] {
+            let schema = &find(name)["inputSchema"]["properties"];
+            assert!(schema.get("cursor").is_some(), "{name} missing cursor");
+            assert!(
+                schema.get("page_size").is_some(),
+                "{name} missing page_size"
+            );
+        }
+        for name in [
+            "relift_partitions_scan",
+            "relift_partitions_repair",
+            "relift_report",
+            "relift_preview",
+            "relift_case",
+        ] {
+            let schema = &find(name)["inputSchema"]["properties"];
+            assert!(
+                schema.get("cursor").is_none(),
+                "{name} must not accept cursor"
+            );
+            assert!(
+                schema.get("page_size").is_none(),
+                "{name} must not accept page_size"
+            );
+        }
+    }
+
+    #[test]
+    fn new_write_tools_require_confirmation_and_gate_raw_devices() {
+        let base = unique_mcp_temp_path("gates");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let out_dir = base.join("repair-bundle");
+        let repair = tool_call_response(
+            "relift_partitions_repair",
+            json!({ "source": base.join("missing.img"), "out_dir": out_dir }),
+        );
+        assert_eq!(repair["result"]["isError"], true);
+        assert!(repair["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("confirm=true"));
+        assert!(!out_dir.exists());
+
+        let report = tool_call_response(
+            "relift_report",
+            json!({ "session": base.join("missing-session"), "dest": base.join("report.json") }),
+        );
+        assert_eq!(report["result"]["isError"], true);
+        let report_text = report["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(report_text.contains("confirm=true"), "{report_text}");
+        assert!(!base.join("report.json").exists());
+
+        for (action, extra) in [
+            ("init", json!({})),
+            ("note", json!({ "text": "note" })),
+            ("tag", json!({ "tag": "photos" })),
+            (
+                "review",
+                json!({ "candidate_id": 1, "decision": "approved", "rationale": "matches" }),
+            ),
+            ("export", json!({ "out": base.join("case.json") })),
+        ] {
+            let mut arguments =
+                json!({ "session": base.join("missing-session"), "action": action });
+            for (key, value) in extra.as_object().unwrap() {
+                arguments[key] = value.clone();
+            }
+            let response = tool_call_response("relift_case", arguments);
+            assert_eq!(response["result"]["isError"], true, "{action}: {response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("confirm=true"), "{action}: {text}");
+        }
+        assert!(!base.join("case.json").exists());
+        let show = tool_call_response(
+            "relift_case",
+            json!({ "session": base.join("missing-session"), "action": "show" }),
+        );
+        let show_text = show["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !show_text.contains("confirm=true"),
+            "read-only show must not ask for confirmation: {show_text}"
+        );
+
+        let deep_without_session = tool_call_response(
+            "relift_partitions_scan",
+            json!({ "source": base.join("missing.img"), "deep": true }),
+        );
+        assert!(deep_without_session["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("deep requires session"));
+        let carve_without_deep = tool_call_response(
+            "relift_partitions_scan",
+            json!({ "source": base.join("missing.img"), "session": base.join("sess"), "carve": true }),
+        );
+        assert!(carve_without_deep["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("carve requires deep"));
+        assert!(!base.join("sess").exists());
+
+        #[cfg(windows)]
+        let raw_path = r"\\.\PhysicalDriveDefinitelyNotPresent";
+        #[cfg(not(windows))]
+        let raw_path = "/dev/relift-definitely-not-present";
+        for (tool, mut arguments) in [
+            ("relift_fs_check", json!({ "source": raw_path })),
+            ("relift_partitions_scan", json!({ "source": raw_path })),
+            ("relift_partitions_repair", json!({ "source": raw_path })),
+            ("relift_health", json!({ "source": raw_path })),
+            ("relift_evtx", json!({ "source": raw_path })),
+            ("relift_yara", json!({ "source": raw_path })),
+            ("relift_browser", json!({ "source": raw_path })),
+        ] {
+            if let Some(object) = arguments.as_object_mut() {
+                object.insert("allow_raw_device".into(), json!(false));
+            }
+            let response = tool_call_response(tool, arguments);
+            assert_eq!(response["result"]["isError"], true, "{tool}: {response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("allow_raw_device=true"), "{tool}: {text}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_read_only_tools_work_on_bounded_inputs() {
+        let base = unique_mcp_temp_path("readonly");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let text_path = base.join("note.txt");
+        std::fs::write(&text_path, b"hello preview\n").unwrap();
+        let preview = tool_call_response(
+            "relift_preview",
+            json!({ "path": text_path, "max_bytes": "1K" }),
+        );
+        assert_eq!(preview["result"]["isError"], false, "{preview}");
+        assert!(preview["result"]["structuredContent"]
+            .to_string()
+            .contains("hello preview"));
+        let preview_too_big = tool_call_response(
+            "relift_preview",
+            json!({ "path": text_path, "max_bytes": "64K" }),
+        );
+        assert_eq!(preview_too_big["result"]["isError"], true);
+        assert!(preview_too_big["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("max_bytes"));
+
+        let map_path = base.join("rescue.map");
+        std::fs::write(
+            &map_path,
+            "0x00000000 0x00001000 +\n0x00001000 0x00001000 ?\n",
+        )
+        .unwrap();
+        let map = tool_call_response(
+            "relift_mapfile",
+            json!({ "path": map_path, "validate": true, "size": "8192" }),
+        );
+        assert_eq!(map["result"]["isError"], false, "{map}");
+        let structured = &map["result"]["structuredContent"];
+        assert_eq!(structured["total_size"], 8192);
+        assert_eq!(structured["run_count"], 2);
+        assert_eq!(structured["good_bytes"], 4096);
+        assert_eq!(structured["unknown_bytes"], 4096);
+        let bad_size = tool_call_response(
+            "relift_mapfile",
+            json!({ "path": map_path, "validate": true, "size": "4096" }),
+        );
+        assert_eq!(bad_size["result"]["isError"], true);
+
+        let zero_path = base.join("zero.img");
+        std::fs::write(&zero_path, vec![0u8; 4096]).unwrap();
+        let fs_check = tool_call_response("relift_fs_check", json!({ "source": zero_path }));
+        assert_eq!(fs_check["result"]["isError"], false, "{fs_check}");
+        let report = &fs_check["result"]["structuredContent"];
+        assert_eq!(report["kind"], "unknown");
+        assert_eq!(report["any_intact"], false);
+        assert!(report["verdict"].as_str().unwrap().contains("damaged"));
+        assert_eq!(report["copies"].as_array().unwrap().len(), 1);
+        let fs_check_bad_args = tool_call_response(
+            "relift_fs_check",
+            json!({ "source": zero_path, "offset": "0" }),
+        );
+        assert!(fs_check_bad_args["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("together"));
+
+        let engines = tool_call_response("relift_engines", json!({}));
+        assert_eq!(engines["result"]["isError"], false);
+        assert_eq!(
+            engines["result"]["structuredContent"]["engines"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let raw_key = base.join("key.bin");
+        std::fs::write(&raw_key, b"prefix -----BEGIN OPENSSH PRIVATE KEY-----\nabc").unwrap();
+        let yara = tool_call_response(
+            "relift_yara",
+            json!({ "source": raw_key, "max_matches": 25 }),
+        );
+        assert_eq!(yara["result"]["isError"], false, "{yara}");
+        assert!(
+            yara["result"]["structuredContent"]["match_count"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+        assert!(yara["result"]["structuredContent"]["matches"]
+            .to_string()
+            .contains("ssh_key"));
+
+        let mut sqlite = vec![0u8; 4096];
+        sqlite[..16].copy_from_slice(b"SQLite format 3\0");
+        let url = b"https://example.test/secret";
+        sqlite[100..100 + url.len()].copy_from_slice(url);
+        let browser_path = base.join("History");
+        std::fs::write(&browser_path, sqlite).unwrap();
+        let browser = tool_call_response(
+            "relift_browser",
+            json!({ "source": browser_path, "max_hits": 10 }),
+        );
+        assert_eq!(browser["result"]["isError"], false, "{browser}");
+        let browser_content = &browser["result"]["structuredContent"];
+        assert_eq!(browser_content["total"], 1);
+        assert_eq!(
+            browser_content["history"][0]["url"],
+            "https://example.test/secret"
+        );
+
+        let evtx = tool_call_response("relift_evtx", json!({ "source": zero_path }));
+        assert_eq!(evtx["result"]["isError"], false, "{evtx}");
+        assert_eq!(evtx["result"]["structuredContent"]["total"], 0);
+
+        let mut mbr = vec![0u8; 4096];
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        let mbr_path = base.join("mbr.img");
+        std::fs::write(&mbr_path, mbr).unwrap();
+        let repair = tool_call_response("relift_partitions_repair", json!({ "source": mbr_path }));
+        assert_eq!(repair["result"]["isError"], false, "{repair}");
+        assert_eq!(repair["result"]["structuredContent"]["read_only"], true);
+        let blocked = tool_call_response(
+            "relift_partitions_repair",
+            json!({ "source": mbr_path, "out_dir": base.join("bundle"), "confirm": true }),
+        );
+        assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+        assert!(blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("destination"));
+        assert!(!base.join("bundle").exists());
+        let scan = tool_call_response("relift_partitions_scan", json!({ "source": mbr_path }));
+        assert_eq!(scan["result"]["isError"], false, "{scan}");
+        assert!(scan["result"]["structuredContent"]["volumes"].is_array());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_and_case_journal_tools_work_with_confirmated_writes() {
+        let base = unique_mcp_temp_path("session");
+        let session_dir = base.join("session");
+        let dest_dir = base.join("recovered");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        create_mcp_test_session(&base, &session_dir);
+        let recovered = dest_dir.join("note.txt");
+        std::fs::write(&recovered, b"hello").unwrap();
+        let hash = relift_core::hash::hash_file(&recovered).unwrap();
+        std::fs::write(
+            session_dir.join(relift_core::session::RECOVERED_FILE),
+            format!(
+                "{}\n",
+                json!({
+                    "status": "recovered",
+                    "output_path": "note.txt",
+                    "sha256": hash,
+                    "expected_size": 5,
+                })
+            ),
+        )
+        .unwrap();
+        let verify = tool_call_response(
+            "relift_verify",
+            json!({ "session": session_dir, "all_zero_check": true }),
+        );
+        assert_eq!(verify["result"]["isError"], false, "{verify}");
+        let content = &verify["result"]["structuredContent"];
+        assert_eq!(content["checked"], 1);
+        assert_eq!(content["ok"], 1);
+        assert_eq!(content["failed"], 0);
+        assert_eq!(content["all_verified"], true);
+        assert_eq!(content["all_zero_count"], 0);
+
+        std::fs::write(&recovered, b"\0\0\0\0").unwrap();
+        let zero_hash = relift_core::hash::sha256_of_zeroes(4);
+        std::fs::write(
+            session_dir.join(relift_core::session::RECOVERED_FILE),
+            format!(
+                "{}\n",
+                json!({
+                    "status": "recovered",
+                    "output_path": "note.txt",
+                    "sha256": zero_hash,
+                    "expected_size": 4,
+                })
+            ),
+        )
+        .unwrap();
+        let zero_verify = tool_call_response(
+            "relift_verify",
+            json!({ "session": session_dir, "all_zero_check": true }),
+        );
+        assert_eq!(zero_verify["result"]["isError"], false, "{zero_verify}");
+        assert_eq!(
+            zero_verify["result"]["structuredContent"]["all_zero_count"],
+            1
+        );
+
+        let init = tool_call_response(
+            "relift_case",
+            json!({ "session": session_dir, "action": "init", "actor": "Examiner", "confirm": true }),
+        );
+        assert_eq!(init["result"]["isError"], false, "{init}");
+        assert_eq!(init["result"]["structuredContent"]["event_count"], 1);
+        let note = tool_call_response(
+            "relift_case",
+            json!({ "session": session_dir, "action": "note", "text": "Preserved source", "confirm": true }),
+        );
+        assert_eq!(note["result"]["isError"], false, "{note}");
+        let tag = tool_call_response(
+            "relift_case",
+            json!({ "session": session_dir, "action": "tag", "tag": "photos", "confirm": true }),
+        );
+        assert_eq!(tag["result"]["isError"], false, "{tag}");
+        let show = tool_call_response(
+            "relift_case",
+            json!({ "session": session_dir, "action": "show", "limit": 10 }),
+        );
+        assert_eq!(show["result"]["isError"], false, "{show}");
+        let journal = &show["result"]["structuredContent"];
+        assert_eq!(journal["event_count"], 3);
+        assert_eq!(journal["notes"], 1);
+        assert_eq!(journal["tags"][0], "photos");
+        let verify_journal = tool_call_response(
+            "relift_case",
+            json!({ "session": session_dir, "action": "verify" }),
+        );
+        assert_eq!(verify_journal["result"]["isError"], false);
+        assert_eq!(verify_journal["result"]["structuredContent"]["valid"], true);
+
+        let export_path = base.join("case-export.json");
+        let export = tool_call_response(
+            "relift_case",
+            json!({ "session": session_dir, "action": "export", "out": export_path, "confirm": true }),
+        );
+        assert_eq!(export["result"]["isError"], false, "{export}");
+        assert_eq!(export["result"]["structuredContent"]["event_count"], 3);
+        let exported = std::fs::read_to_string(&export_path).unwrap();
+        assert!(exported.contains("Preserved source"));
+        assert!(exported.contains("photos"));
+
+        // A recorded raw-device source must be explicitly re-authorized before
+        // exporting the journal, even with confirm=true.
+        let header_path = session_dir.join(relift_core::session::SESSION_FILE);
+        let mut header: Value =
+            serde_json::from_slice(&std::fs::read(&header_path).unwrap()).unwrap();
+        #[cfg(windows)]
+        let raw_path = r"\\.\PhysicalDriveMCPExportTest";
+        #[cfg(not(windows))]
+        let raw_path = "/dev/relift-mcp-export-test";
+        header["source"]["kind"] = json!("raw_device");
+        header["source"]["path"] = json!(raw_path);
+        std::fs::write(&header_path, serde_json::to_vec_pretty(&header).unwrap()).unwrap();
+        let raw_export = base.join("raw-case-export.json");
+        let raw_response = tool_call_response(
+            "relift_case",
+            json!({ "session": session_dir, "action": "export", "out": raw_export, "confirm": true }),
+        );
+        assert_eq!(raw_response["result"]["isError"], true, "{raw_response}");
+        assert!(raw_response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("allow_raw_device=true"));
+        assert!(!raw_export.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn unique_mcp_temp_path(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "relift-mcp-test-{}-{tag}-{nanos}-{sequence}",
+            std::process::id()
+        ))
+    }
+
+    fn create_mcp_test_session(base: &Path, session_dir: &Path) {
+        let source_path = base.join("fixture.img");
+        let identity = relift_core::source::SourceIdentity {
+            kind: SourceKind::Image,
+            path: source_path.display().to_string(),
+            device_id: None,
+            storage_id: Some("synthetic-other-volume".into()),
+            backing_storage_ids: Vec::new(),
+            size: 4096,
+            fingerprint: "a".repeat(64),
+        };
+        let dest_dir = base.join("recovered");
+        let mut session = Session::create(session_dir, identity, Default::default())
+            .expect("create test session");
+        session.header_mut().destination = Some(dest_dir.display().to_string());
+        session
+            .finish(SessionStatus::Complete)
+            .expect("finish test session");
     }
 
     #[test]

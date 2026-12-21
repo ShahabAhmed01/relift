@@ -4039,6 +4039,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "fuser",
+ "image",
  "relift-core",
  "serde",
  "serde_json",

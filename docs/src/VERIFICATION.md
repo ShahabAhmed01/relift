@@ -5,8 +5,8 @@ This record separates local checks from product-release evidence. A successful s
 ## Current full-workspace gate (2026-12-16)
 
 On Windows 11 x86_64, the hardened working tree passed
-`cargo test --workspace --all-targets --locked` with **770 tests**: 606 core,
-45 CLI unit, 30 CLI contract, 2 CLI case, 7 MCP stdio, 38 GUI backend, 6 testkit,
+`cargo test --workspace --all-targets --locked` with **785 tests**: 616 core,
+49 CLI unit, 31 CLI contract, 2 CLI case, 7 MCP stdio, 38 GUI backend, 6 testkit,
 35 benchmark library, and 1 benchmark CLI test. No test failed or was ignored.
 Fourteen configured Criterion smoke cases also completed. `cargo fmt --all --
 --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and

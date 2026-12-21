@@ -148,14 +148,23 @@ const MAX_PREVIEW_IMAGE_ALLOC: u64 = 256 * 1024 * 1024;
 
 /// Image preview: decode with resource limits and downscale to a bounded PNG.
 fn preview_image_bytes(bytes: &[u8], max_bytes: u64) -> Result<Value> {
+    let img = decode_image_bytes(bytes)?;
+    thumbnail_data(&img, max_bytes)
+}
+
+/// Decode complete image bytes with the standard preview resource limits.
+///
+/// Used by the preview engine and by structural repair to verify that a
+/// repaired image actually decodes. Malformed data or a limit violation is
+/// an error; callers treat that as "did not decode".
+pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Result<image::DynamicImage> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| Error::Io {
             offset: 0,
             source: e,
         })?;
-    let img = decode_image(reader)?;
-    thumbnail_data(&img, max_bytes)
+    decode_image(reader)
 }
 
 fn decode_image<R>(mut reader: image::ImageReader<R>) -> Result<image::DynamicImage>

@@ -33,7 +33,10 @@ tracked work list.
 ### ext2/3/4
 - Deletion commonly zeroes extent/block pointers. Recovery uses surviving
   inode fields, directory entries and contiguous-run heuristics.
-- Inline data larger than the inode body (>60 bytes) is not recovered.
+- Inline data up to 60 bytes stored in `i_block` and longer inline data stored
+  in the inode-body `system.data` xattr (with `extra_isize` and xattr-entry
+  validation) are recovered; inline data stored in external xattr inodes is
+  refused.
 - fscrypt-encrypted inodes are reported as unverified, not decrypted.
 - `bigalloc` is refused as unsupported.
 - Journal replay is not performed; the JBD2 journal is read only to recover

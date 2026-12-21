@@ -100,6 +100,15 @@ Notable changes to Relift are recorded here.
   expose the same gates. Raw recovery also validates actual device size and every
   identity-sample range before fingerprint content is read; wrong-sized or
   non-rescued samples fail closed instead of bypassing source verification.
+- **Structural file repair**: `relift repair <FILE>` rebuilds damaged
+  image/audio/video/PDF/ZIP containers without re-encoding payload bytes:
+  JPEG end-of-image and marker-boundary truncation, PNG chunk CRC-32 and IEND,
+  GIF block sub-stream and trailer, RIFF data/chunk size, ISO-BMFF trailing
+  boxes, PDF %%EOF, and ZIP central directory rebuild from CRC-verified local
+  headers. Read-only by default (dry run reports what would change); `--out-dir`
+  writes the repaired copy to a destination proven separate from the evidence
+  source. Covers the datarescue/RepairAnyFile/hexscope gap: Relift now repairs
+  the containers that salvage alone could not make readable again.
 - **Supply-chain hardening**: every GitHub Actions reference across CI, docs,
   recovery-lab, and release workflows is pinned to a full commit SHA, and CI tool
   installs pin `cargo-deny`, `cargo-fuzz`, and `cargo-tarpaulin` versions, and a
@@ -152,6 +161,41 @@ Notable changes to Relift are recorded here.
   matches the support matrix (NTFS/FAT/exFAT/ext metadata recovery; HFS+/APFS
   parsers quarantined) and the current 480-format carving registry.
 
+- **FAT12/16 end-to-end fixtures**: deterministic FAT12 and FAT16 images with
+  directory entries, LFN, cluster chains, first-character reconstruction, FAT2
+  fallback evidence, deleted/live/orphan files, and fragmented files. Covered by
+  `recovers_fat12_fixture_bytes` and `recovers_fat16_fixture_bytes` SHA-256
+  byte-exact tests (`fat12_image`, `fat16_image` in `relift-testkit`).
+- **ext2/3 end-to-end fixtures**: deterministic ext2 and ext3 images with
+  128-byte inodes, direct + single-indirect block mapping, deleted/live/orphan
+  files, and ext3 `HAS_JOURNAL` compat flag. Covered by SHA-256 byte-exact
+  tests (`ext2_image`, `ext3_image` in `relift-testkit`).
+- **ext4 inline data >60 bytes**: inline data longer than 60 bytes is recovered
+  from the inode-body `system.data` xattr (first 60 bytes in `i_block`, tail in
+  the xattr value). Validates magic `0xEA020000`, `extra_isize`, xattr entries,
+  and rejects external xattr inodes fail-closed. Wired into read/map/candidate.
+  Covered by `ext4_inline_image` fixture and unit tests.
+- **Partition repair bundle export**: `relift partitions --repair-plan
+  --out-dir DIR` exports proposed GPT header/entry patch bytes plus a SHA-256
+  hashed `manifest.json` into a new or empty directory separate from the
+  evidence source. Nothing is written to the source; bundles are never applied
+  automatically. Core function: `export_partition_repair_bundle`.
+- **fs-check breadth**: redundant boot-sector/superblock copies now also checked
+  for ext2/3/4 backup superblocks (`sparse_super`/`sparse_super2`, UUID/geometry,
+  metadata_csum CRC32C), Btrfs superblock mirrors, the HFS+ alternate volume
+  header, bounded XFS per-AG superblocks, and APFS checkpoint NXSB copies — in
+  addition to FAT32 backup boot + FSInfo, exFAT backup boot region, and NTFS
+  `$MFTMirr`. Nothing is ever written to media.
+- **MCP tool expansion**: `relift mcp` now exposes 35 tools (up from 22).
+  New read-only tools: `relift_verify`, `relift_fs_check`, `relift_mapfile`,
+  `relift_health`, `relift_evtx`, `relift_yara`, `relift_browser`,
+  `relift_engines`. New write-capable tools: `relift_partitions_scan`
+  (catalog/deep sub-sessions), `relift_partitions_repair` (confirm-gated bundle
+  export), `relift_report` (confirm-gated report file), `relift_case`
+  (confirm-gated mutations and export), and `relift_preview` (bounded 32 KiB).
+  All source-opening tools gate raw devices behind `allow_raw_device`; auxiliary
+  writes require `confirm: true`; pagination is advertised only on read-only
+  tools.
 - **Portable recovery lists**: `relift list --selection-out FILE` exports the
   full filtered selection, and `relift recover --selection-file FILE` imports
   it. Imports are size-bounded and revalidate session ID, source identity,
@@ -209,8 +253,9 @@ Notable changes to Relift are recorded here.
   Discover and assemble Linux LVM2 volume groups and logical volumes read-only
   from physical volume images/devices. `detect` scans members for PV labels and
   reports VGs/LVs; `assemble` builds a virtual LV source and reports geometry;
-  `scan` scans an assembled LV for deleted files into a session. MCP tool:
-  `relift_lvm` (added to MCP server).
+  `scan` scans an assembled LV for deleted files into a session. No `relift_lvm`
+  MCP tool exists; LVM2 output remains quarantined pending striped/parity and
+  composite-identity validation.
 
 ### Added (signature database)
 

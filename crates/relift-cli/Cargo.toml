@@ -31,6 +31,7 @@ fuser = { workspace = true, features = ["macos-no-mount"] }
 
 [dev-dependencies]
 sha2.workspace = true
+image = { workspace = true, features = ["jpeg", "png", "gif"] }
 
 [lints]
 workspace = true

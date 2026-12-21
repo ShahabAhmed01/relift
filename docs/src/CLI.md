@@ -642,14 +642,20 @@ to 250,000 so the histogram covers the whole volume rather than just the first
 ### `relift fs-check`
 
 Inspect every documented redundant boot-sector / superblock copy read-only and
-report which are intact. Nothing is ever written to media; repair planning
-remains out of scope (Relift recovers only to a separate destination).
+report which are intact. Nothing is ever written to media; `partitions
+--repair-plan --out-dir DIR` can export an unapplied patch bundle for a
+separate copy.
 
 Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
 `$MFTMirr` resolved from its declared LCN using the BPB cluster geometry and
-validated with its update-sequence fixup.
+validated with its update-sequence fixup; ext2/3/4 backup superblocks selected
+from `sparse_super` group numbers or `sparse_super2` backup block groups, with
+UUID/geometry and metadata_csum CRC32C checks; Btrfs superblock mirrors at
+64 KiB, 64 MiB, and 256 GiB; the HFS+ alternate volume header; XFS per-AG
+superblocks (bounded to the first checked allocation groups); and APFS
+checkpoint container superblocks in the checkpoint descriptor area.
 
 ```sh
 relift fs-check image.dd
@@ -758,13 +764,17 @@ zeros for parent data.
 
 Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions `2024-11-05`, `2025-03-26`, and
-`2025-06-18`, and exposes twenty-two tools: `relift_capabilities`,
+`2025-06-18`, and exposes thirty-five tools: `relift_capabilities`,
 `relift_devices`, `relift_doctor`, `relift_formats`, `relift_scan`,
 `relift_list`, `relift_session_info`, `relift_recover`, `relift_image`,
 `relift_partitions`, `relift_strings`, `relift_artifacts`, `relift_exif`,
 `relift_timeline`, `relift_hash`, `relift_identify`, `relift_triage`,
 `relift_fuzzy`, `relift_sqlite`, `relift_salvage`, `relift_entropy`,
-and `relift_winartifacts`.
+`relift_winartifacts`, `relift_verify`, `relift_fs_check`,
+`relift_partitions_scan`, `relift_partitions_repair`, `relift_report`,
+`relift_preview`, `relift_case`, `relift_mapfile`, `relift_health`,
+`relift_evtx`, `relift_yara`, `relift_browser`, and `relift_engines`.
+See the [MCP server documentation](mcp.md) for schemas and safety gates.
 
 ```json
 {
@@ -780,8 +790,10 @@ and `relift_winartifacts`.
 Safety gates are part of the protocol, not just documentation: raw-device
 operations require `allow_raw_device: true`; recovery is a dry run unless
 `dry_run: false` and `confirm: true` are both supplied; imaging a raw device
-requires `confirm: true`. `relift-core` still enforces destination separation.
-Only `stdio` is implemented; `--transport tcp` exits with code 2.
+requires `confirm: true`; report writing, partition repair bundle export, and
+case journal mutations/export require `confirm: true`; `relift_health` runs
+`smartctl` only with `consent: true`. `relift-core` still enforces destination
+separation. Only `stdio` is implemented; `--transport tcp` exits with code 2.
 
 ### `relift self-update`
 
@@ -861,6 +873,28 @@ relift salvage <SOURCE> [OPTIONS]
 | `--allow-bad-crc` | List entries even when CRC-32 does not match |
 | `--json` | Machine-readable JSON output |
 
+### `relift repair`
+
+Structurally repair a damaged image/audio/video/PDF/ZIP file. The repair
+rebuilds containers (JPEG end-of-image, PNG chunks/CRC-32, GIF trailer, RIFF
+data size, ISO-BMFF trailing boxes, PDF %%EOF, ZIP central directory) without
+re-encoding payload bytes. Read-only by default: reports what would change
+without writing. Use `--out-dir` to write the repaired copy to a destination
+proven separate from the evidence source.
+
+```
+relift repair <SOURCE> [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | Damaged file to repair |
+| `--format <FORMAT>` | Force format: jpeg, png, gif, wav, avi, mp4, mov, pdf, zip (auto-detected if omitted) |
+| `--out-dir <DIR>` | Write the repaired copy here (must be separate from source). Omit for dry run |
+| `--out-name <NAME>` | Explicit output file name inside `--out-dir` |
+| `--max-input <BYTES>` | Maximum input bytes to buffer (default: 256M) |
+| `--json` | Machine-readable JSON output |
+
 ### `relift entropy`
 
 Analyze Shannon entropy across fixed-size blocks of a file and emit an optional
@@ -924,7 +958,7 @@ Endpoints: `GET /` (embedded web UI), `GET /api` (API index), `GET /session`,
 Read or plan-repair a partition table. Nothing is ever written to the source.
 
 ```
-relift partitions <SOURCE> [--probe] [--repair-plan] [--json]
+relift partitions <SOURCE> [--probe] [--repair-plan] [--out-dir <DIR>] [--json]
 ```
 
 | Option | Description |
@@ -932,7 +966,8 @@ relift partitions <SOURCE> [--probe] [--repair-plan] [--json]
 | `<SOURCE>` | Disk image path or raw device |
 | `--probe` | Also probe filesystem on each partition |
 | `--repair-plan` | Compute a read-only repair plan (GPT headers, entries, protective MBR, overlaps) with SHA-256 hashes per proposed byte range |
-| `--json` | Emit machine-readable JSON on stdout |
+| `--out-dir <DIR>` | With `--repair-plan`, export proposed patch bytes plus `manifest.json` into a new or empty directory on a destination separate from the evidence source; requires `--repair-plan`. Nothing is written to the source, and bundles are never applied automatically |
+| `--json` | Emit machine-readable JSON on stdout (bundle JSON when `--out-dir` is set) |
 
 ### `relift session-merge`
 

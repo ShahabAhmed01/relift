@@ -355,7 +355,21 @@ Tools:
 | `relift_sqlite` | Carve deleted SQLite rows |
 | `relift_salvage` | Salvage ZIP entries |
 | `relift_entropy` | Map block-level Shannon entropy |
+| `relift_repair` | Structurally repair damaged images, audio, video, PDF, ZIP |
 | `relift_winartifacts` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
+| `relift_verify` | Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files |
+| `relift_fs_check` | Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS) |
+| `relift_partitions_scan` | Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions |
+| `relift_partitions_repair` | Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (`out_dir`) |
+| `relift_report` | Write a JSON, HTML, CSV or DFXML session report; requires `confirm: true` |
+| `relift_preview` | Bounded read-only preview of a recovered/host file (text, hex, metadata) |
+| `relift_case` | Read or append the hash-linked case journal (`show`/`verify` read-only; mutations and export require `confirm: true`) |
+| `relift_mapfile` | Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage |
+| `relift_health` | Drive health readout (smartctl only with `consent: true`) plus optional recoverability hints |
+| `relift_evtx` | Parse Windows EVTX records from a bounded window (max 64 MiB) |
+| `relift_yara` | Scan a bounded window with embedded plus user YARA rules (max 64 MiB) |
+| `relift_browser` | Extract browser history/cookie/download records from SQLite-format regions in a bounded window (max 64 MiB) |
+| `relift_engines` | List optional external engines detected on PATH and package hints (never executes them) |
 
 Safety gates enforced by the server:
 
@@ -365,12 +379,15 @@ Safety gates enforced by the server:
   `confirm: true`;
 - imaging a raw device requires `confirm: true`;
 - destination separation remains enforced by `relift-core`;
-- at most four tools run concurrently, and scan/image/writing recovery are
-  exclusive. `notifications/cancelled` targets a request ID; EOF cancels and joins
-  workers. Only those three operations are cooperatively cancellable mid-call;
+- at most four tools run concurrently, and scan/image/writing recovery,
+  session-writing partition scans, repair bundle export, report writing, and
+  case journal mutations are exclusive. `notifications/cancelled` targets a
+  request ID; EOF cancels and joins workers. Only scan, recover, image, and deep
+  partition sub-scans observe cooperative cancellation mid-call;
 - result pages default to 100 records, cap at 1,000, and never exceed 256 KiB
   serialized. Continue with `page.next_cursor` only on the same read-only tool
-  and unchanged non-pagination arguments.
+  and unchanged non-pagination arguments. Write-capable tools never accept
+  cursors.
 
 Example Claude Desktop or compatible MCP client configuration (Windows path
 shown; use the real absolute path):

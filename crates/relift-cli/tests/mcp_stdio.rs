@@ -137,7 +137,7 @@ fn mcp_stdio_is_newline_delimited_json_rpc() {
             .as_array()
             .expect("tools array")
             .len(),
-        22
+        36
     );
 
     assert_eq!(responses[2]["id"], 3);

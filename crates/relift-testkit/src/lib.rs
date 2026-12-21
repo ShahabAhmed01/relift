@@ -563,6 +563,518 @@ pub fn fat32_image() -> Fat32Fixture {
 }
 
 // ---------------------------------------------------------------------------
+// FAT12 / FAT16 fixtures
+// ---------------------------------------------------------------------------
+
+pub const FAT_LEGACY_BYTES_PER_SECTOR: u32 = 512;
+pub const FAT_LEGACY_SECTORS_PER_CLUSTER: u32 = 1;
+pub const FAT_LEGACY_RESERVED_SECTORS: u32 = 1;
+pub const FAT_LEGACY_NUM_FATS: u32 = 2;
+pub const FAT_LEGACY_CLUSTER_SIZE: u32 =
+    FAT_LEGACY_BYTES_PER_SECTOR * FAT_LEGACY_SECTORS_PER_CLUSTER;
+
+pub const FAT12_ROOT_ENTRIES: u32 = 224;
+pub const FAT12_FAT_SECTORS: u32 = 4;
+pub const FAT12_TOTAL_SECTORS: u32 = 1200;
+
+pub const FAT16_ROOT_ENTRIES: u32 = 512;
+pub const FAT16_FAT_SECTORS: u32 = 20;
+pub const FAT16_TOTAL_SECTORS: u32 = 4200;
+
+/// Deterministic FAT12 or FAT16 image plus independent file expectations.
+#[derive(Debug, Clone)]
+pub struct FatLegacyFixture {
+    pub bytes: Vec<u8>,
+    pub files: Vec<FixtureFile>,
+    pub deleted_name: String,
+    pub live_name: String,
+}
+
+impl FatLegacyFixture {
+    pub fn image(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn file(&self, path: &str) -> Option<&FixtureFile> {
+        self.files.iter().find(|f| f.path == path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyFatKind {
+    Fat12,
+    Fat16,
+}
+
+impl LegacyFatKind {
+    fn root_entries(self) -> u32 {
+        match self {
+            Self::Fat12 => FAT12_ROOT_ENTRIES,
+            Self::Fat16 => FAT16_ROOT_ENTRIES,
+        }
+    }
+
+    fn fat_sectors(self) -> u32 {
+        match self {
+            Self::Fat12 => FAT12_FAT_SECTORS,
+            Self::Fat16 => FAT16_FAT_SECTORS,
+        }
+    }
+
+    fn total_sectors(self) -> u32 {
+        match self {
+            Self::Fat12 => FAT12_TOTAL_SECTORS,
+            Self::Fat16 => FAT16_TOTAL_SECTORS,
+        }
+    }
+
+    fn type_label(self) -> &'static [u8; 8] {
+        match self {
+            Self::Fat12 => b"FAT12   ",
+            Self::Fat16 => b"FAT16   ",
+        }
+    }
+
+    fn volume_label(self) -> &'static [u8; 11] {
+        match self {
+            Self::Fat12 => b"RELIFT12   ",
+            Self::Fat16 => b"RELIFT16   ",
+        }
+    }
+
+    fn eoc(self) -> u16 {
+        match self {
+            Self::Fat12 => 0x0FFF,
+            Self::Fat16 => 0xFFFF,
+        }
+    }
+
+    fn reserved_fat0(self) -> u16 {
+        match self {
+            Self::Fat12 => 0x0FF8,
+            Self::Fat16 => 0xFFF8,
+        }
+    }
+
+    fn reserved_fat1(self) -> u16 {
+        match self {
+            Self::Fat12 => 0x0FFF,
+            Self::Fat16 => 0xFFFF,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LegacyFatEntry {
+    path: String,
+    data: Vec<u8>,
+    deleted: bool,
+    chain_retained: bool,
+    fragmentation: Option<Fragmentation>,
+}
+
+struct LegacyFatBuilder {
+    kind: LegacyFatKind,
+    bytes: Vec<u8>,
+    fat: Vec<u16>,
+    next_cluster: u32,
+    entries: Vec<LegacyFatEntry>,
+}
+
+impl LegacyFatBuilder {
+    fn new(kind: LegacyFatKind) -> Self {
+        let total = kind.total_sectors() as usize * FAT_LEGACY_BYTES_PER_SECTOR as usize;
+        let mut bytes = vec![0u8; total];
+        write_legacy_fat_boot(&mut bytes, kind);
+        let cluster_count = kind.total_sectors()
+            - FAT_LEGACY_RESERVED_SECTORS
+            - FAT_LEGACY_NUM_FATS * kind.fat_sectors()
+            - (kind.root_entries() * 32 / FAT_LEGACY_BYTES_PER_SECTOR);
+        match kind {
+            LegacyFatKind::Fat12 => {
+                assert!(
+                    cluster_count < 4085,
+                    "FAT12 fixture must stay below the 4085-cluster boundary"
+                );
+                assert!(
+                    (cluster_count as usize + 2) * 3 / 2
+                        <= kind.fat_sectors() as usize * FAT_LEGACY_BYTES_PER_SECTOR as usize
+                );
+            }
+            LegacyFatKind::Fat16 => {
+                assert!(
+                    (4085..65_525).contains(&cluster_count),
+                    "FAT16 fixture must remain inside the FAT16 cluster range"
+                );
+                assert!(
+                    (cluster_count as usize + 2) * 2
+                        <= kind.fat_sectors() as usize * FAT_LEGACY_BYTES_PER_SECTOR as usize
+                );
+            }
+        }
+        let mut fat = vec![0u16; cluster_count as usize + 2];
+        fat[0] = kind.reserved_fat0();
+        fat[1] = kind.reserved_fat1();
+        Self {
+            kind,
+            bytes,
+            fat,
+            next_cluster: 2,
+            entries: Vec::new(),
+        }
+    }
+
+    fn cluster_count(&self) -> u32 {
+        self.fat.len() as u32 - 2
+    }
+
+    fn root_dir_sectors(&self) -> u32 {
+        self.kind.root_entries() * 32 / FAT_LEGACY_BYTES_PER_SECTOR
+    }
+
+    fn fat_offset(&self) -> usize {
+        FAT_LEGACY_RESERVED_SECTORS as usize * FAT_LEGACY_BYTES_PER_SECTOR as usize
+    }
+
+    fn root_dir_offset(&self) -> usize {
+        (FAT_LEGACY_RESERVED_SECTORS + FAT_LEGACY_NUM_FATS * self.kind.fat_sectors()) as usize
+            * FAT_LEGACY_BYTES_PER_SECTOR as usize
+    }
+
+    fn data_offset(&self) -> usize {
+        self.root_dir_offset()
+            + self.root_dir_sectors() as usize * FAT_LEGACY_BYTES_PER_SECTOR as usize
+    }
+
+    fn cluster_offset(&self, cluster: u32) -> usize {
+        self.data_offset() + (cluster as usize - 2) * FAT_LEGACY_CLUSTER_SIZE as usize
+    }
+
+    fn alloc(&mut self, data_len: usize) -> Vec<u32> {
+        let needed = (data_len.max(1) as u64).div_ceil(FAT_LEGACY_CLUSTER_SIZE as u64) as u32;
+        let mut clusters = Vec::with_capacity(needed as usize);
+        for _ in 0..needed {
+            let c = self.next_cluster;
+            self.next_cluster += 1;
+            if c >= self.cluster_count() + 2 {
+                panic!("legacy FAT fixture exhausted its cluster heap");
+            }
+            clusters.push(c);
+        }
+        clusters
+    }
+
+    fn write_clusters(&mut self, path: &str, data: &[u8], clusters: &[u32]) {
+        let mut at = 0usize;
+        for c in clusters {
+            let off = self.cluster_offset(*c);
+            let n = data
+                .len()
+                .saturating_sub(at)
+                .min(FAT_LEGACY_CLUSTER_SIZE as usize);
+            self.bytes[off..off + n].copy_from_slice(&data[at..at + n]);
+            at += n;
+        }
+        if at != data.len() {
+            panic!("legacy FAT fixture file {path} did not fit its clusters");
+        }
+    }
+
+    fn add_file(&mut self, path: &str, data: Vec<u8>, deleted: bool, chain_retained: bool) {
+        self.entries.push(LegacyFatEntry {
+            path: path.to_string(),
+            data,
+            deleted,
+            chain_retained,
+            fragmentation: None,
+        });
+    }
+
+    fn add_fragmented_file(
+        &mut self,
+        path: &str,
+        data: Vec<u8>,
+        deleted: bool,
+        split_clusters: usize,
+        gap_clusters: u32,
+    ) {
+        let needed = data.len().max(1).div_ceil(FAT_LEGACY_CLUSTER_SIZE as usize);
+        assert!(
+            split_clusters > 0 && split_clusters < needed,
+            "fragment split must leave at least one cluster in each run"
+        );
+        assert!(gap_clusters > 0, "fragment gap must not be empty");
+        self.entries.push(LegacyFatEntry {
+            path: path.to_string(),
+            data,
+            deleted,
+            chain_retained: true,
+            fragmentation: Some(Fragmentation {
+                split_clusters,
+                gap_clusters,
+            }),
+        });
+    }
+
+    fn flush_fat(&mut self) {
+        let fat_bytes = self.kind.fat_sectors() as usize * FAT_LEGACY_BYTES_PER_SECTOR as usize;
+        let mut primary = vec![0u8; fat_bytes];
+        match self.kind {
+            LegacyFatKind::Fat12 => {
+                for (index, value) in self.fat.iter().enumerate() {
+                    let v = *value & 0x0FFF;
+                    let off = index + index / 2;
+                    if index % 2 == 0 {
+                        primary[off] = (v & 0xFF) as u8;
+                        primary[off + 1] = (primary[off + 1] & 0xF0) | ((v >> 8) as u8 & 0x0F);
+                    } else {
+                        primary[off] = (primary[off] & 0x0F) | (((v & 0x0F) as u8) << 4);
+                        primary[off + 1] = (v >> 4) as u8;
+                    }
+                }
+            }
+            LegacyFatKind::Fat16 => {
+                for (index, value) in self.fat.iter().enumerate() {
+                    let at = index * 2;
+                    primary[at..at + 2].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        let fat_off = self.fat_offset();
+        self.bytes[fat_off..fat_off + fat_bytes].copy_from_slice(&primary);
+        let copy_off = fat_off + fat_bytes;
+        self.bytes[copy_off..copy_off + fat_bytes].copy_from_slice(&primary);
+    }
+
+    fn write_directory_region(&mut self, offset: usize, entries: &[[u8; 32]]) {
+        for (i, e) in entries.iter().enumerate() {
+            let at = offset + i * 32;
+            assert!(at + 32 <= self.bytes.len(), "directory overflow");
+            self.bytes[at..at + 32].copy_from_slice(e);
+        }
+    }
+
+    fn finalize(mut self) -> FatLegacyFixture {
+        let mut root_entries: Vec<[u8; 32]> = Vec::new();
+        let mut docs_entries: Vec<[u8; 32]> = Vec::new();
+        let mut files = Vec::new();
+        root_entries.push(dirent(self.kind.volume_label(), 0x08, 0, 0));
+
+        // Live /docs directory.
+        let docs_cluster = self.alloc(FAT_LEGACY_CLUSTER_SIZE as usize)[0];
+        self.fat[docs_cluster as usize] = self.kind.eoc();
+        push_entry_set(
+            &mut root_entries,
+            "docs",
+            b"DOCS       ",
+            0x10,
+            docs_cluster,
+            0,
+            false,
+        );
+
+        // Live /hello.txt, allocated before the deleted heap entries so the
+        // deleted chains can be checked independently.
+        let hello = b"hello from the legacy FAT fixture\n".to_vec();
+        let hello_clusters = self.alloc(hello.len());
+        self.fat[hello_clusters[0] as usize] = self.kind.eoc();
+        self.write_clusters("/hello.txt", &hello, &hello_clusters);
+        push_entry_set(
+            &mut root_entries,
+            "hello.txt",
+            b"HELLO   TXT",
+            0x20,
+            hello_clusters[0],
+            hello.len() as u32,
+            false,
+        );
+        files.push(FixtureFile {
+            path: "/hello.txt".to_string(),
+            sha256: sha256_hex(&hello),
+            data: hello,
+            deleted: false,
+            chain_retained: true,
+            first_cluster: hello_clusters[0],
+        });
+
+        let mut deleted_name = String::new();
+        let mut live_name = "hello.txt".to_string();
+        let entries = std::mem::take(&mut self.entries);
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let LegacyFatEntry {
+                path,
+                data,
+                deleted,
+                chain_retained,
+                fragmentation,
+            } = entry;
+            let chain = if let Some(fragmentation) = fragmentation {
+                let first_len = fragmentation.split_clusters * FAT_LEGACY_CLUSTER_SIZE as usize;
+                let mut chain = self.alloc(first_len);
+                self.next_cluster = self
+                    .next_cluster
+                    .checked_add(fragmentation.gap_clusters)
+                    .expect("legacy FAT fixture cluster overflow");
+                chain.extend(self.alloc(data.len() - first_len));
+                chain
+            } else {
+                self.alloc(data.len())
+            };
+            for (i, c) in chain.iter().enumerate() {
+                self.fat[*c as usize] = if !chain_retained {
+                    0
+                } else if i + 1 == chain.len() {
+                    self.kind.eoc()
+                } else {
+                    chain[i + 1] as u16
+                };
+            }
+            self.write_clusters(&path, &data, &chain);
+            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+            let short = short_alias(&name, idx);
+            let mut set = Vec::new();
+            push_entry_set(
+                &mut set,
+                &name,
+                &short,
+                0x20,
+                chain[0],
+                data.len() as u32,
+                deleted,
+            );
+            if path.starts_with("/docs/") {
+                docs_entries.extend(set);
+            } else {
+                root_entries.extend(set);
+            }
+            if deleted && deleted_name.is_empty() {
+                deleted_name = name.clone();
+            }
+            if !deleted && live_name == "hello.txt" && path != "/hello.txt" {
+                live_name = name.clone();
+            }
+            files.push(FixtureFile {
+                path: path.clone(),
+                sha256: sha256_hex(&data),
+                data,
+                deleted,
+                chain_retained,
+                first_cluster: chain[0],
+            });
+        }
+
+        // Live /docs/report.txt as well so the directory holds both states.
+        let report = b"quarterly report from legacy FAT\n".to_vec();
+        let report_cluster = self.alloc(report.len())[0];
+        self.fat[report_cluster as usize] = self.kind.eoc();
+        self.write_clusters("/docs/report.txt", &report, &[report_cluster]);
+        let mut report_set = Vec::new();
+        push_entry_set(
+            &mut report_set,
+            "report.txt",
+            b"REPORT  TXT",
+            0x20,
+            report_cluster,
+            report.len() as u32,
+            false,
+        );
+        files.push(FixtureFile {
+            path: "/docs/report.txt".to_string(),
+            sha256: sha256_hex(&report),
+            data: report,
+            deleted: false,
+            chain_retained: true,
+            first_cluster: report_cluster,
+        });
+
+        // Root directory is a fixed region; subdirectories are cluster chains.
+        let mut root_data = root_entries;
+        root_data.push([0u8; 32]);
+        let root_offset = self.root_dir_offset();
+        assert!(
+            root_data.len() <= self.kind.root_entries() as usize,
+            "legacy FAT root directory overflow"
+        );
+        self.write_directory_region(root_offset, &root_data);
+
+        let mut docs_all = vec![
+            dirent(b".          ", 0x10, docs_cluster, 0),
+            dirent(b"..         ", 0x10, 0, 0),
+        ];
+        docs_all.extend(report_set);
+        docs_all.extend(docs_entries);
+        docs_all.push([0u8; 32]);
+        assert!(
+            docs_all.len() * 32 <= FAT_LEGACY_CLUSTER_SIZE as usize,
+            "legacy FAT subdirectory overflow"
+        );
+        let docs_offset = self.cluster_offset(docs_cluster);
+        self.write_directory_region(docs_offset, &docs_all);
+
+        self.flush_fat();
+        FatLegacyFixture {
+            bytes: self.bytes,
+            files,
+            deleted_name,
+            live_name,
+        }
+    }
+}
+
+fn write_legacy_fat_boot(bytes: &mut [u8], kind: LegacyFatKind) {
+    bytes[0] = 0xEB;
+    bytes[1] = 0x3C;
+    bytes[2] = 0x90;
+    bytes[3..11].copy_from_slice(b"MSWIN4.1");
+    bytes[11..13].copy_from_slice(&(FAT_LEGACY_BYTES_PER_SECTOR as u16).to_le_bytes());
+    bytes[13] = FAT_LEGACY_SECTORS_PER_CLUSTER as u8;
+    bytes[14..16].copy_from_slice(&(FAT_LEGACY_RESERVED_SECTORS as u16).to_le_bytes());
+    bytes[16] = FAT_LEGACY_NUM_FATS as u8;
+    bytes[17..19].copy_from_slice(&(kind.root_entries() as u16).to_le_bytes());
+    bytes[19..21].copy_from_slice(&(kind.total_sectors() as u16).to_le_bytes());
+    bytes[21] = 0xF8;
+    bytes[22..24].copy_from_slice(&(kind.fat_sectors() as u16).to_le_bytes());
+    bytes[24..26].copy_from_slice(&32u16.to_le_bytes());
+    bytes[26..28].copy_from_slice(&64u16.to_le_bytes());
+    bytes[28..32].copy_from_slice(&0u32.to_le_bytes());
+    bytes[32..36].copy_from_slice(&0u32.to_le_bytes());
+    bytes[36] = 0x80;
+    bytes[38] = 0x29;
+    bytes[39..43].copy_from_slice(&0x5245_4C49u32.to_le_bytes());
+    bytes[43..54].copy_from_slice(kind.volume_label());
+    bytes[54..62].copy_from_slice(kind.type_label());
+    bytes[510] = 0x55;
+    bytes[511] = 0xAA;
+}
+
+/// Build a deterministic FAT12 image containing live files and three deleted
+/// files: a fragmented multi-cluster file with its FAT chain retained, a
+/// two-cluster file with its chain cleared (contiguous assumption), and a
+/// deleted subdirectory file. LFN and 8.3 first-character recovery are
+/// exercised by the long-named deleted file.
+pub fn fat12_image() -> FatLegacyFixture {
+    legacy_fat_image(LegacyFatKind::Fat12)
+}
+
+/// Build the FAT16 counterpart of [`fat12_image`] with 16-bit FAT entries.
+pub fn fat16_image() -> FatLegacyFixture {
+    legacy_fat_image(LegacyFatKind::Fat16)
+}
+
+fn legacy_fat_image(kind: LegacyFatKind) -> FatLegacyFixture {
+    let mut b = LegacyFatBuilder::new(kind);
+    b.add_fragmented_file("/archive.bin", pattern(1536, 19), true, 1, 2);
+    b.add_file("/holiday photo 2024.jpg", pattern(1024, 7), true, false);
+    b.add_file(
+        "/docs/deleted_notes.txt",
+        b"these notes were deleted but the clusters still hold them\n".to_vec(),
+        true,
+        false,
+    );
+    b.finalize()
+}
+
+// ---------------------------------------------------------------------------
 // exFAT fixture
 // ---------------------------------------------------------------------------
 
@@ -2139,6 +2651,574 @@ pub fn ext4_journal_image() -> Ext4Fixture {
         files,
         deleted_name: "journal.txt".to_string(),
         live_name: String::new(),
+    }
+}
+
+/// Build a deterministic ext4 image exercising inline data both inside the
+/// 60-byte inode body and the inode-body `system.data` xattr tail. It
+/// contains:
+///
+/// - `/live.txt` — live extent-mapped file (control)
+/// - `/inline.txt` — deleted, 120 bytes: 60 in `i_block` + 60 in the xattr
+/// - `/short-inline.txt` — deleted, 29 bytes stored wholly in `i_block`
+pub fn ext4_inline_image() -> Ext4Fixture {
+    let mut b = Ext4Builder::new();
+    // Mark the filesystem INCOMPAT_INLINE_DATA (0x8000) like mkfs.ext4.
+    let incompat_at = EXT4_BLOCK_SIZE as usize + 96;
+    let existing = u32::from_le_bytes(b.bytes[incompat_at..incompat_at + 4].try_into().unwrap());
+    b.bytes[incompat_at..incompat_at + 4].copy_from_slice(&(existing | 0x8000u32).to_le_bytes());
+
+    let root_block = b.alloc_block();
+    let live_block = b.alloc_block();
+    let live = b"live extent file beside inline data\n".to_vec();
+    let inline_payload = pattern(120, 211);
+    let short_payload = b"short inline under 60 bytes\n".to_vec();
+
+    b.write_block(
+        root_block,
+        &ext4_directory(&[
+            (".", 2, 2),
+            ("..", 2, 2),
+            ("live.txt", 12, 1),
+            ("inline.txt", 11, 1),
+            ("short-inline.txt", 13, 1),
+        ]),
+    );
+    b.write_block(live_block, &live);
+
+    b.set_inode(
+        2,
+        Ext4Inode {
+            mode: 0o040755,
+            size: EXT4_BLOCK_SIZE as u64,
+            links: 2,
+            sectors: 2,
+            generation: 1,
+            flags: 0x0008_0000,
+            i_block: ext4_extent_tree(&[(0, 1, root_block as u64)]),
+            dtime: 0,
+        },
+        true,
+    );
+    b.set_inode(
+        12,
+        Ext4Inode {
+            mode: 0o100644,
+            size: live.len() as u64,
+            links: 1,
+            sectors: 2,
+            generation: 1,
+            flags: 0x0008_0000,
+            i_block: ext4_extent_tree(&[(0, 1, live_block as u64)]),
+            dtime: 0,
+        },
+        true,
+    );
+    let mut inline_iblock = [0u8; 60];
+    inline_iblock.copy_from_slice(&inline_payload[..60]);
+    b.set_inode(
+        11,
+        Ext4Inode {
+            mode: 0o100644,
+            size: inline_payload.len() as u64,
+            links: 1,
+            sectors: 0,
+            generation: 1,
+            flags: 0x1000_0000, // EXT4_INLINE_DATA_FL, no extents flag
+            i_block: inline_iblock,
+            dtime: EXT4_TIMESTAMP,
+        },
+        false,
+    );
+    let mut short_iblock = [0u8; 60];
+    short_iblock[..short_payload.len()].copy_from_slice(&short_payload);
+    b.set_inode(
+        13,
+        Ext4Inode {
+            mode: 0o100644,
+            size: short_payload.len() as u64,
+            links: 1,
+            sectors: 0,
+            generation: 1,
+            flags: 0x1000_0000,
+            i_block: short_iblock,
+            dtime: EXT4_TIMESTAMP,
+        },
+        false,
+    );
+
+    b.flush_metadata();
+
+    // Inode 11: extra_isize=32 puts the inode-body xattr header at byte 160.
+    // Header (4 bytes) at 160, system.data entry (20 bytes) at 164, and the
+    // 60-byte tail value at the very end of the 256-byte inode (abs 196).
+    let inode_off =
+        EXT4_INODE_TABLE as usize * EXT4_BLOCK_SIZE as usize + (11 - 1) * EXT4_INODE_SIZE as usize;
+    let header = inode_off + 128 + 32;
+    let entry = header + 4;
+    let tail = &inline_payload[60..];
+    let value_abs = inode_off + EXT4_INODE_SIZE as usize - tail.len();
+    let value_offs = (value_abs - entry) as u16;
+    b.bytes[header..header + 4].copy_from_slice(&0xEA02_0000u32.to_le_bytes());
+    b.bytes[entry] = 4; // e_name_len
+    b.bytes[entry + 1] = 7; // EXT4_XATTR_INDEX_SYSTEM
+    b.bytes[entry + 2..entry + 4].copy_from_slice(&value_offs.to_le_bytes());
+    b.bytes[entry + 4..entry + 8].copy_from_slice(&0u32.to_le_bytes()); // e_value_inum
+    b.bytes[entry + 8..entry + 12].copy_from_slice(&(tail.len() as u32).to_le_bytes());
+    b.bytes[entry + 12..entry + 16].copy_from_slice(&0u32.to_le_bytes()); // e_hash
+    b.bytes[entry + 16..entry + 20].copy_from_slice(b"data");
+    b.bytes[value_abs..value_abs + tail.len()].copy_from_slice(tail);
+
+    let files = vec![
+        FixtureFile {
+            path: "/live.txt".to_string(),
+            sha256: sha256_hex(&live),
+            data: live,
+            deleted: false,
+            chain_retained: true,
+            first_cluster: live_block,
+        },
+        FixtureFile {
+            path: "/inline.txt".to_string(),
+            sha256: sha256_hex(&inline_payload),
+            data: inline_payload,
+            deleted: true,
+            chain_retained: true,
+            first_cluster: 0,
+        },
+        FixtureFile {
+            path: "/short-inline.txt".to_string(),
+            sha256: sha256_hex(&short_payload),
+            data: short_payload,
+            deleted: true,
+            chain_retained: true,
+            first_cluster: 0,
+        },
+    ];
+    Ext4Fixture {
+        bytes: b.bytes,
+        files,
+        deleted_name: "inline.txt".to_string(),
+        live_name: "live.txt".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ext2 / ext3 fixtures
+// ---------------------------------------------------------------------------
+
+pub const EXT_LEGACY_BLOCK_SIZE: u32 = 1024;
+pub const EXT_LEGACY_TOTAL_BLOCKS: u32 = 256;
+pub const EXT_LEGACY_INODE_COUNT: u32 = 64;
+pub const EXT_LEGACY_INODE_SIZE: u32 = 128;
+pub const EXT_LEGACY_GROUP_FIRST_BLOCK: u32 = 1;
+pub const EXT_LEGACY_BLOCK_BITMAP: u32 = 3;
+pub const EXT_LEGACY_INODE_BITMAP: u32 = 4;
+pub const EXT_LEGACY_INODE_TABLE: u32 = 5;
+pub const EXT_LEGACY_INODE_TABLE_BLOCKS: u32 =
+    (EXT_LEGACY_INODE_COUNT * EXT_LEGACY_INODE_SIZE) / EXT_LEGACY_BLOCK_SIZE;
+pub const EXT_LEGACY_FIRST_DATA_BLOCK: u32 = EXT_LEGACY_INODE_TABLE + EXT_LEGACY_INODE_TABLE_BLOCKS;
+
+#[derive(Debug, Clone)]
+pub struct ExtLegacyFixture {
+    pub bytes: Vec<u8>,
+    pub files: Vec<FixtureFile>,
+    pub deleted_name: String,
+    pub live_name: String,
+}
+
+impl ExtLegacyFixture {
+    pub fn image(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn file(&self, path: &str) -> Option<&FixtureFile> {
+        self.files.iter().find(|f| f.path == path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyExtKind {
+    Ext2,
+    Ext3,
+}
+
+impl LegacyExtKind {
+    fn feature_compat(self) -> u32 {
+        match self {
+            Self::Ext2 => 0,
+            Self::Ext3 => 0x0004, // EXT3_FEATURE_COMPAT_HAS_JOURNAL
+        }
+    }
+
+    fn volume_name(self) -> &'static [u8] {
+        match self {
+            Self::Ext2 => b"RELIFTEXT2",
+            Self::Ext3 => b"RELIFTEXT3",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExtLegacyInode {
+    mode: u16,
+    size: u64,
+    links: u16,
+    sectors: u32,
+    generation: u32,
+    flags: u32,
+    i_block: [u8; 60],
+    dtime: u32,
+}
+
+struct ExtLegacyBuilder {
+    bytes: Vec<u8>,
+    next_block: u32,
+    block_used: Vec<bool>,
+    inode_used: Vec<bool>,
+    inodes: Vec<Option<ExtLegacyInode>>,
+}
+
+impl ExtLegacyBuilder {
+    fn new(kind: LegacyExtKind) -> Self {
+        let total = EXT_LEGACY_TOTAL_BLOCKS as usize * EXT_LEGACY_BLOCK_SIZE as usize;
+        let mut bytes = vec![0u8; total];
+        write_ext_legacy_superblock(&mut bytes, kind);
+        write_ext_legacy_group_descriptor(&mut bytes);
+        let mut builder = Self {
+            bytes,
+            next_block: EXT_LEGACY_FIRST_DATA_BLOCK,
+            block_used: vec![false; EXT_LEGACY_TOTAL_BLOCKS as usize],
+            inode_used: vec![false; EXT_LEGACY_INODE_COUNT as usize],
+            inodes: vec![None; EXT_LEGACY_INODE_COUNT as usize],
+        };
+        for block in 0..EXT_LEGACY_FIRST_DATA_BLOCK {
+            builder.block_used[block as usize] = true;
+        }
+        assert_eq!(
+            EXT_LEGACY_INODE_TABLE + EXT_LEGACY_INODE_TABLE_BLOCKS,
+            EXT_LEGACY_FIRST_DATA_BLOCK
+        );
+        builder
+    }
+
+    fn alloc_block(&mut self) -> u32 {
+        let block = self.next_block;
+        self.next_block += 1;
+        if block >= EXT_LEGACY_TOTAL_BLOCKS {
+            panic!("ext2/3 fixture exhausted its block heap");
+        }
+        self.block_used[block as usize] = true;
+        block
+    }
+
+    fn free_block(&mut self, block: u32) {
+        self.block_used[block as usize] = false;
+    }
+
+    fn write_block(&mut self, block: u32, data: &[u8]) {
+        let off = block as usize * EXT_LEGACY_BLOCK_SIZE as usize;
+        let n = data.len().min(EXT_LEGACY_BLOCK_SIZE as usize);
+        self.bytes[off..off + n].copy_from_slice(&data[..n]);
+    }
+
+    fn set_inode(&mut self, number: u32, inode: ExtLegacyInode, allocated: bool) {
+        self.inodes[(number - 1) as usize] = Some(inode);
+        if allocated {
+            self.inode_used[(number - 1) as usize] = true;
+        }
+    }
+
+    fn flush_metadata(&mut self) {
+        for (number, inode) in self.inodes.iter().enumerate() {
+            let Some(inode) = inode else { continue };
+            let off = EXT_LEGACY_INODE_TABLE as usize * EXT_LEGACY_BLOCK_SIZE as usize
+                + number * EXT_LEGACY_INODE_SIZE as usize;
+            write_ext_legacy_inode(
+                &mut self.bytes[off..off + EXT_LEGACY_INODE_SIZE as usize],
+                inode,
+            );
+        }
+        let bitmap_off = EXT_LEGACY_BLOCK_BITMAP as usize * EXT_LEGACY_BLOCK_SIZE as usize;
+        for (block, used) in self.block_used.iter().enumerate() {
+            if *used && block >= EXT_LEGACY_GROUP_FIRST_BLOCK as usize {
+                let group_block = block - EXT_LEGACY_GROUP_FIRST_BLOCK as usize;
+                self.bytes[bitmap_off + group_block / 8] |= 1 << (group_block % 8);
+            }
+        }
+        let bitmap_off = EXT_LEGACY_INODE_BITMAP as usize * EXT_LEGACY_BLOCK_SIZE as usize;
+        for (inode, used) in self.inode_used.iter().enumerate() {
+            if *used {
+                self.bytes[bitmap_off + inode / 8] |= 1 << (inode % 8);
+            }
+        }
+    }
+}
+
+fn write_ext_legacy_superblock(bytes: &mut [u8], kind: LegacyExtKind) {
+    let base = EXT_LEGACY_BLOCK_SIZE as usize;
+    let sb = &mut bytes[base..base + EXT_LEGACY_BLOCK_SIZE as usize];
+    sb[0..4].copy_from_slice(&EXT_LEGACY_INODE_COUNT.to_le_bytes());
+    sb[4..8].copy_from_slice(&EXT_LEGACY_TOTAL_BLOCKS.to_le_bytes());
+    sb[8..12].copy_from_slice(&16u32.to_le_bytes()); // free blocks
+    sb[12..16].copy_from_slice(&52u32.to_le_bytes()); // free inodes
+    sb[20..24].copy_from_slice(&EXT_LEGACY_GROUP_FIRST_BLOCK.to_le_bytes());
+    sb[24..28].copy_from_slice(&0u32.to_le_bytes()); // 1024-byte blocks
+    sb[28..32].copy_from_slice(&0u32.to_le_bytes());
+    sb[32..36].copy_from_slice(&8192u32.to_le_bytes()); // blocks per group
+    sb[36..40].copy_from_slice(&8192u32.to_le_bytes());
+    sb[40..44].copy_from_slice(&EXT_LEGACY_INODE_COUNT.to_le_bytes());
+    sb[44..48].copy_from_slice(&EXT4_TIMESTAMP.to_le_bytes());
+    sb[48..52].copy_from_slice(&EXT4_TIMESTAMP.to_le_bytes());
+    sb[52..54].copy_from_slice(&1u16.to_le_bytes());
+    sb[54..56].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
+    sb[58..60].copy_from_slice(&1u16.to_le_bytes());
+    sb[60..62].copy_from_slice(&1u16.to_le_bytes());
+    sb[76..80].copy_from_slice(&1u32.to_le_bytes()); // dynamic revision
+    sb[84..88].copy_from_slice(&11u32.to_le_bytes()); // first non-reserved inode
+    sb[88..90].copy_from_slice(&(EXT_LEGACY_INODE_SIZE as u16).to_le_bytes());
+    sb[92..96].copy_from_slice(&kind.feature_compat().to_le_bytes());
+    sb[96..100].copy_from_slice(&0x0002u32.to_le_bytes()); // INCOMPAT_FILETYPE
+    sb[100..104].copy_from_slice(&0u32.to_le_bytes());
+    sb[104..120].copy_from_slice(&[0x52; 16]);
+    sb[120..120 + kind.volume_name().len()].copy_from_slice(kind.volume_name());
+    sb[254..256].copy_from_slice(&0u16.to_le_bytes());
+}
+
+fn write_ext_legacy_group_descriptor(bytes: &mut [u8]) {
+    let base = 2 * EXT_LEGACY_BLOCK_SIZE as usize;
+    let desc = &mut bytes[base..base + 32];
+    desc[0..4].copy_from_slice(&EXT_LEGACY_BLOCK_BITMAP.to_le_bytes());
+    desc[4..8].copy_from_slice(&EXT_LEGACY_INODE_BITMAP.to_le_bytes());
+    desc[8..12].copy_from_slice(&EXT_LEGACY_INODE_TABLE.to_le_bytes());
+    desc[12..14].copy_from_slice(&16u16.to_le_bytes()); // free blocks
+    desc[14..16].copy_from_slice(&52u16.to_le_bytes()); // free inodes
+    desc[16..18].copy_from_slice(&2u16.to_le_bytes()); // used dirs
+}
+
+fn write_ext_legacy_inode(raw: &mut [u8], inode: &ExtLegacyInode) {
+    raw.fill(0);
+    raw[0..2].copy_from_slice(&inode.mode.to_le_bytes());
+    raw[4..8].copy_from_slice(&(inode.size as u32).to_le_bytes());
+    for at in [8usize, 12, 16] {
+        raw[at..at + 4].copy_from_slice(&EXT4_TIMESTAMP.to_le_bytes());
+    }
+    raw[20..24].copy_from_slice(&inode.dtime.to_le_bytes());
+    raw[26..28].copy_from_slice(&inode.links.to_le_bytes());
+    raw[28..32].copy_from_slice(&inode.sectors.to_le_bytes());
+    raw[32..36].copy_from_slice(&inode.flags.to_le_bytes());
+    raw[40..100].copy_from_slice(&inode.i_block);
+    raw[100..104].copy_from_slice(&inode.generation.to_le_bytes());
+    raw[108..112].copy_from_slice(&((inode.size >> 32) as u32).to_le_bytes());
+}
+
+/// Build a deterministic ext2 image with 128-byte inodes and 32-byte group
+/// descriptors. It contains:
+///
+/// - `/hello.txt` — live
+/// - `/docs/report.txt` — live in a subdirectory
+/// - `/deleted.txt` — deleted, direct block pointer
+/// - `/holiday photo 2024.jpg` — deleted, two direct blocks
+/// - `/docs/deleted_notes.txt` — deleted, stale directory entry
+/// - `/indirect.bin` — deleted, 12 direct blocks + a single-indirect block
+/// - `inode_18` — deleted orphan without any directory entry
+pub fn ext2_image() -> ExtLegacyFixture {
+    ext_legacy_image(LegacyExtKind::Ext2)
+}
+
+/// Build the ext3 counterpart of [`ext2_image`], adding the `HAS_JOURNAL`
+/// compat feature while keeping classic direct/indirect mapping.
+pub fn ext3_image() -> ExtLegacyFixture {
+    ext_legacy_image(LegacyExtKind::Ext3)
+}
+
+fn ext_legacy_image(kind: LegacyExtKind) -> ExtLegacyFixture {
+    let mut b = ExtLegacyBuilder::new(kind);
+    let mut files = Vec::new();
+
+    let root_block = b.alloc_block();
+    let docs_block = b.alloc_block();
+    let hello_block = b.alloc_block();
+    let report_block = b.alloc_block();
+    let deleted_block = b.alloc_block();
+    let photo_block_a = b.alloc_block();
+    let photo_block_b = b.alloc_block();
+    let mut indirect_data_blocks = Vec::new();
+    for _ in 0..12 {
+        indirect_data_blocks.push(b.alloc_block());
+    }
+    let single_indirect = b.alloc_block();
+    let indirect_tail = b.alloc_block();
+    let notes_block = b.alloc_block();
+    let orphan_block = b.alloc_block();
+
+    let hello = b"hello from the ext2/3 fixture\n".to_vec();
+    let deleted = b"deleted ext2/3 content survives in the block\n".to_vec();
+    let photo = pattern(2048, 113);
+    let report = b"ext2/3 quarterly report: 42\n".to_vec();
+    let notes = b"deleted notes inside docs on ext2/3\n".to_vec();
+    let indirect = pattern(13 * EXT_LEGACY_BLOCK_SIZE as usize, 133);
+    let orphan = pattern(300, 139);
+
+    b.write_block(hello_block, &hello);
+    b.write_block(deleted_block, &deleted);
+    b.write_block(photo_block_a, &photo[..1024]);
+    b.write_block(photo_block_b, &photo[1024..]);
+    b.write_block(report_block, &report);
+    b.write_block(notes_block, &notes);
+    for (index, block) in indirect_data_blocks.iter().enumerate() {
+        b.write_block(*block, &indirect[index * 1024..(index + 1) * 1024]);
+    }
+    let mut indirect_table = vec![0u8; EXT_LEGACY_BLOCK_SIZE as usize];
+    indirect_table[0..4].copy_from_slice(&indirect_tail.to_le_bytes());
+    b.write_block(single_indirect, &indirect_table);
+    b.write_block(indirect_tail, &indirect[12 * 1024..]);
+    b.write_block(orphan_block, &orphan);
+
+    let root_entries = [
+        (".", 2u32, 2u8),
+        ("..", 2, 2),
+        ("hello.txt", 11, 1),
+        ("docs", 12, 2),
+        ("deleted.txt", 13, 1),
+        ("holiday photo 2024.jpg", 14, 1),
+        ("indirect.bin", 17, 1),
+    ];
+    let docs_entries = [
+        (".", 12u32, 2u8),
+        ("..", 2, 2),
+        ("report.txt", 15, 1),
+        ("deleted_notes.txt", 16, 1),
+    ];
+    b.write_block(root_block, &ext4_directory(&root_entries));
+    b.write_block(docs_block, &ext4_directory(&docs_entries));
+
+    let dir = |size: u64, block: u32| ExtLegacyInode {
+        mode: 0o040755,
+        size,
+        links: 2,
+        sectors: 2,
+        generation: 1,
+        flags: 0,
+        i_block: ext4_direct_block(&[block], 0),
+        dtime: 0,
+    };
+    let file = |mode: u16, size: u64, sectors: u32, i_block: [u8; 60]| ExtLegacyInode {
+        mode,
+        size,
+        links: 1,
+        sectors,
+        generation: 1,
+        flags: 0,
+        i_block,
+        dtime: 0,
+    };
+
+    b.set_inode(2, dir(EXT_LEGACY_BLOCK_SIZE as u64, root_block), true);
+    b.set_inode(
+        11,
+        file(
+            0o100644,
+            hello.len() as u64,
+            2,
+            ext4_direct_block(&[hello_block], 0),
+        ),
+        true,
+    );
+    b.set_inode(12, dir(EXT_LEGACY_BLOCK_SIZE as u64, docs_block), true);
+    let mut deleted_inode = file(
+        0o100644,
+        deleted.len() as u64,
+        2,
+        ext4_direct_block(&[deleted_block], 0),
+    );
+    deleted_inode.dtime = EXT4_TIMESTAMP;
+    b.set_inode(13, deleted_inode, false);
+    let mut photo_inode = file(
+        0o100644,
+        photo.len() as u64,
+        4,
+        ext4_direct_block(&[photo_block_a, photo_block_b], 0),
+    );
+    photo_inode.dtime = EXT4_TIMESTAMP;
+    b.set_inode(14, photo_inode, false);
+    b.set_inode(
+        15,
+        file(
+            0o100644,
+            report.len() as u64,
+            2,
+            ext4_direct_block(&[report_block], 0),
+        ),
+        true,
+    );
+    let mut notes_inode = file(
+        0o100644,
+        notes.len() as u64,
+        2,
+        ext4_direct_block(&[notes_block], 0),
+    );
+    notes_inode.dtime = EXT4_TIMESTAMP;
+    b.set_inode(16, notes_inode, false);
+    let mut indirect_inode = file(
+        0o100644,
+        indirect.len() as u64,
+        (13 * 2) as u32,
+        ext4_direct_block(&indirect_data_blocks, single_indirect),
+    );
+    indirect_inode.dtime = EXT4_TIMESTAMP;
+    b.set_inode(17, indirect_inode, false);
+    let mut orphan_inode = file(
+        0o100644,
+        orphan.len() as u64,
+        2,
+        ext4_direct_block(&[orphan_block], 0),
+    );
+    orphan_inode.dtime = EXT4_TIMESTAMP;
+    b.set_inode(18, orphan_inode, false);
+
+    // Model real deletion: inode bits are clear and data blocks are free.
+    for block in [
+        deleted_block,
+        photo_block_a,
+        photo_block_b,
+        single_indirect,
+        indirect_tail,
+        notes_block,
+        orphan_block,
+    ] {
+        b.free_block(block);
+    }
+    for block in &indirect_data_blocks {
+        b.free_block(*block);
+    }
+
+    b.flush_metadata();
+
+    let mut push = |path: &str, data: Vec<u8>, deleted: bool, first_block: u32| {
+        files.push(FixtureFile {
+            path: path.to_string(),
+            sha256: sha256_hex(&data),
+            data,
+            deleted,
+            chain_retained: true,
+            first_cluster: first_block,
+        });
+    };
+    push("/hello.txt", hello, false, hello_block);
+    push("/docs/report.txt", report, false, report_block);
+    push("/deleted.txt", deleted, true, deleted_block);
+    push("/holiday photo 2024.jpg", photo, true, photo_block_a);
+    push("/docs/deleted_notes.txt", notes, true, notes_block);
+    push("/indirect.bin", indirect, true, indirect_data_blocks[0]);
+    push("/inode_18", orphan, true, orphan_block);
+
+    ExtLegacyFixture {
+        bytes: b.bytes,
+        files,
+        deleted_name: "deleted.txt".to_string(),
+        live_name: "report.txt".to_string(),
     }
 }
 

@@ -993,6 +993,77 @@ fn salvage_command_contract() {
 }
 
 #[test]
+fn repair_command_contract() {
+    let temp = TestDirectory::new();
+    let src = temp.path().join("photo.png");
+
+    // Build a valid 1x1 PNG, then strip the IEND chunk to simulate damage.
+    let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    // Remove the trailing IEND chunk (12 bytes) to damage the file.
+    png.truncate(png.len() - 12);
+    fs::write(&src, &png).unwrap();
+
+    // Dry run (no --out-dir): reports what would change without writing.
+    let output = run_cli(&["--json", "repair", src.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("repair JSON");
+    assert_eq!(value["format"], "png");
+    assert!(value["changed"].as_bool().unwrap_or(false));
+    assert!(value["output"].is_null());
+    assert!(value["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| { n["kind"] == "append" && n["detail"].as_str().unwrap_or("").contains("IEND") }));
+
+    // Same-volume destination is rejected (write safety).
+    let out_dir = temp.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let output = run_cli(&[
+        "repair",
+        src.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("same storage volume"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Nothing was written.
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // --format flag is validated.
+    let output = run_cli(&["repair", src.to_str().unwrap(), "--format", "nope"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unknown format"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn entropy_command_contract() {
     let temp = TestDirectory::new();
     let sample = temp.path().join("entropy.bin");
@@ -1047,6 +1118,49 @@ fn partitions_scan_deep_requires_session_and_exposes_flags() {
     fs::write(&src, vec![0u8; 4096]).unwrap();
     let output = run_cli(&["partitions-scan", src.to_str().unwrap(), "--deep"]);
     assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn partitions_repair_plan_out_dir_requires_plan_and_enforces_destination_separation() {
+    let help = run_cli(&["partitions", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("--repair-plan"), "help was:\n{text}");
+    assert!(text.contains("--out-dir"), "help was:\n{text}");
+
+    let temp = TestDirectory::new();
+    let image = temp.path().join("disk.img");
+    fs::write(&image, vec![0u8; 8192]).unwrap();
+    let out_dir = temp.path().join("bundle");
+
+    // --out-dir without --repair-plan is rejected as a usage error.
+    let output = run_cli(&[
+        "partitions",
+        image.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!out_dir.exists());
+
+    fs::create_dir(&out_dir).unwrap();
+    let output = run_cli(&[
+        "--json",
+        "partitions",
+        image.to_str().unwrap(),
+        "--repair-plan",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("same storage volume"),
+        "stderr was:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&image).unwrap(), vec![0u8; 8192]);
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
 }
 
 #[test]

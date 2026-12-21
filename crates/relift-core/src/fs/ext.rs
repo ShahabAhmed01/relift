@@ -16,8 +16,9 @@
 //! block that contains the intact extents. `ExtScan` walks the journal's
 //! descriptor/data blocks and uses those older inode copies to rebuild the
 //! extent map of deleted inodes whose live extent tree is gone — the same
-//! technique as extundelete/ext4magic. Not implemented: ext4 inline-data
-//! beyond the inode body, encrypted files, bigalloc.
+//! technique as extundelete/ext4magic. Inline data up to and beyond the
+//! 60-byte inode body is supported, including the inode-body `system.data`
+//! xattr tail. Not implemented: encrypted files, bigalloc.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -348,6 +349,115 @@ impl Inode {
 
     fn is_symlink(&self) -> bool {
         self.file_type() == 0xA000
+    }
+
+    /// Return the complete ext4 inline-data payload. Files up to 60 bytes live
+    /// entirely in `i_block`; longer inline data keeps its first 60 bytes
+    /// there and stores the tail in the inode-body `system.data` xattr.
+    ///
+    /// The tail is validated against the inode's own byte length and fails
+    /// closed when the xattr header, entry, or value is missing, truncated, or
+    /// stored in an external xattr inode.
+    fn inline_data(&self) -> Result<Vec<u8>> {
+        const XATTR_MAGIC: u32 = 0xEA02_0000;
+        const XATTR_INDEX_SYSTEM: u8 = 7;
+        const INLINE_IBLOCK_BYTES: usize = 60;
+
+        let total = usize::try_from(self.size).map_err(|_| {
+            Error::Corrupt(format!(
+                "ext inode {} inline size is too large",
+                self.number
+            ))
+        })?;
+        if total <= INLINE_IBLOCK_BYTES {
+            return Ok(self.i_block[..total].to_vec());
+        }
+        let tail_len = total - INLINE_IBLOCK_BYTES;
+        let header = 128usize
+            .checked_add(self.extra_isize as usize)
+            .ok_or_else(|| Error::Corrupt("ext inline xattr header offset overflow".into()))?;
+        if self.raw.len() < header + 4 {
+            return Err(Error::Corrupt(format!(
+                "ext inode {} inline data needs {total} bytes but its {}-byte inode has no room for the inode-body xattr header",
+                self.number,
+                self.raw.len()
+            )));
+        }
+        if u32_le(&self.raw, header) != Some(XATTR_MAGIC) {
+            return Err(Error::Corrupt(format!(
+                "ext inode {} inline data has no valid inode-body xattr header",
+                self.number
+            )));
+        }
+        let ifirst = header + 4;
+        let mut at = ifirst;
+        while at + 4 <= self.raw.len() {
+            if self.raw[at..at + 4].iter().all(|b| *b == 0) {
+                break;
+            }
+            if at + 16 > self.raw.len() {
+                return Err(Error::Corrupt(format!(
+                    "ext inode {} inline xattr entry is truncated",
+                    self.number
+                )));
+            }
+            let name_len = self.raw[at] as usize;
+            let name_index = self.raw[at + 1];
+            let value_offs = u16_le(&self.raw, at + 2).unwrap_or(0) as usize;
+            let value_inum = u32_le(&self.raw, at + 4).unwrap_or(0);
+            let value_size = u32_le(&self.raw, at + 8).unwrap_or(0) as usize;
+            if name_len == 0 {
+                return Err(Error::Corrupt(format!(
+                    "ext inode {} inline xattr entry has an empty name",
+                    self.number
+                )));
+            }
+            let entry_len = (16 + name_len + 3) & !3;
+            let name_start = at + 16;
+            let name_end = name_start + name_len;
+            let next = at + entry_len;
+            if name_end > self.raw.len() || next > self.raw.len() {
+                return Err(Error::Corrupt(format!(
+                    "ext inode {} inline xattr entry is outside the inode",
+                    self.number
+                )));
+            }
+            if name_index == XATTR_INDEX_SYSTEM && &self.raw[name_start..name_end] == b"data" {
+                if value_inum != 0 {
+                    return Err(Error::Unsupported(format!(
+                        "ext inode {} stores inline data in an external xattr inode, which is not implemented",
+                        self.number
+                    )));
+                }
+                if value_size < tail_len {
+                    return Err(Error::Corrupt(format!(
+                        "ext inode {} system.data xattr holds {value_size} bytes but {tail_len} are required for inline data",
+                        self.number
+                    )));
+                }
+                let value_start = ifirst.checked_add(value_offs).ok_or_else(|| {
+                    Error::Corrupt("ext inline xattr value offset overflow".into())
+                })?;
+                let value_end = value_start.checked_add(tail_len).ok_or_else(|| {
+                    Error::Corrupt("ext inline xattr value length overflow".into())
+                })?;
+                if value_start < ifirst || value_end > self.raw.len() {
+                    return Err(Error::Corrupt(format!(
+                        "ext inode {} system.data xattr value lies outside the inode",
+                        self.number
+                    )));
+                }
+                let mut out = Vec::with_capacity(total);
+                out.extend_from_slice(&self.i_block);
+                out.extend_from_slice(&self.raw[value_start..value_end]);
+                return Ok(out);
+            }
+            at = next;
+        }
+        Err(Error::Corrupt(format!(
+            "ext inode {} needs inline data beyond 60 bytes but has no system.data xattr",
+            self.number
+        )))
     }
 }
 
@@ -692,8 +802,18 @@ impl<'a> ExtScan<'a> {
         if inode.is_symlink() && inode.blocks == 0 && inode.size <= 60 {
             return Ok(inode.i_block[..inode.size as usize].to_vec());
         }
-        if inode.flags & EXT4_INLINE_DATA_FL != 0 && inode.size <= 60 {
-            return Ok(inode.i_block[..inode.size as usize].to_vec());
+        if inode.flags & EXT4_INLINE_DATA_FL != 0 {
+            let mut bytes = inode.inline_data()?;
+            let take = usize::try_from(size)
+                .map_err(|_| Error::Corrupt("ext inline read size overflow".into()))?;
+            if bytes.len() < take {
+                return Err(Error::Corrupt(format!(
+                    "ext inode {} inline data is shorter than the requested size",
+                    inode.number
+                )));
+            }
+            bytes.truncate(take);
+            return Ok(bytes);
         }
         let (segments, _, _) = self.map_inode(inode, size)?;
         let mut out = vec![0u8; size as usize];
@@ -857,15 +977,10 @@ impl<'a> ExtScan<'a> {
         size: u64,
     ) -> Result<(Vec<Segment>, bool, Option<String>)> {
         if inode.flags & EXT4_INLINE_DATA_FL != 0 {
-            if inode.size <= 60 {
-                return Ok((
-                    vec![Segment::data(0, 0)],
-                    true,
-                    Some("inline data is stored inside the inode body".into()),
-                ));
-            }
-            return Err(Error::unsupported(
-                "ext4 inline data larger than the inode body is not implemented",
+            return Ok((
+                vec![Segment::data(0, 0)],
+                true,
+                Some("inline data is stored inside the inode body".into()),
             ));
         }
         if inode.size == 0 {
@@ -1594,15 +1709,27 @@ impl<'a> ExtScan<'a> {
             data = DataLocation::resident(bytes);
             reasons.push("fast symlink target is stored inside the inode".into());
         } else if inode.flags & EXT4_INLINE_DATA_FL != 0 {
-            if inode.size <= 60 {
-                data = DataLocation::resident(inode.i_block[..inode.size as usize].to_vec());
-                reasons.push("inline data is stored inside the inode body".into());
-            } else {
-                data = DataLocation::None;
-                complete = false;
-                label = ConfidenceLabel::Unverified;
-                score = 30;
-                reasons.push("ext4 inline data beyond the inode body is not implemented".into());
+            match inode.inline_data() {
+                Ok(bytes) => {
+                    data = DataLocation::resident(bytes);
+                    if inode.size > 60 {
+                        reasons.push(
+                            "inline data is stored in the inode body and the system.data xattr"
+                                .into(),
+                        );
+                    } else {
+                        reasons.push("inline data is stored inside the inode body".into());
+                    }
+                }
+                Err(error) => {
+                    data = DataLocation::None;
+                    complete = false;
+                    label = ConfidenceLabel::Unverified;
+                    score = 30;
+                    reasons.push(format!(
+                        "ext4 inline data could not be read safely: {error}"
+                    ));
+                }
             }
         } else if inode.is_dir() {
             data = DataLocation::None;
@@ -1928,6 +2055,118 @@ mod tests {
             .collect_extents(&root, 2, &mut Vec::new(), 8)
             .unwrap_err();
         assert!(error.to_string().contains("cycle"), "{error}");
+    }
+
+    #[test]
+    fn inline_data_without_system_data_xattr_fails_closed() {
+        use crate::fs::{scan_metadata, VecSink};
+        use crate::source::BufferSource;
+        use relift_testkit::{EXT4_BLOCK_SIZE, EXT4_INODE_SIZE, EXT4_INODE_TABLE};
+
+        let fixture = relift_testkit::ext4_inline_image();
+        let mut bytes = fixture.image().to_vec();
+        let inode_off = EXT4_INODE_TABLE as usize * EXT4_BLOCK_SIZE as usize
+            + (11 - 1) * EXT4_INODE_SIZE as usize;
+        // Remove the inode-body xattr header magic.
+        bytes[inode_off + 160..inode_off + 164].fill(0);
+
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        scan_metadata(&src, &volume, &options, &mut sink).unwrap();
+        let candidate = sink
+            .items
+            .iter()
+            .find(|c| c.name == "inline.txt")
+            .expect("inline.txt candidate");
+        assert!(
+            candidate.data.is_none(),
+            "missing xattr must not expose stale bytes or claim content"
+        );
+        assert!(!candidate.complete);
+        assert_eq!(candidate.confidence.label, ConfidenceLabel::Unverified);
+        assert!(
+            candidate
+                .confidence
+                .reasons
+                .iter()
+                .any(|r| r.contains("inline data could not be read safely")),
+            "reasons: {:?}",
+            candidate.confidence.reasons
+        );
+    }
+
+    #[test]
+    fn inline_data_in_external_xattr_inode_is_rejected() {
+        use crate::source::BufferSource;
+        use relift_testkit::{EXT4_BLOCK_SIZE, EXT4_INODE_SIZE, EXT4_INODE_TABLE};
+
+        let fixture = relift_testkit::ext4_inline_image();
+        let mut bytes = fixture.image().to_vec();
+        let inode_off = EXT4_INODE_TABLE as usize * EXT4_BLOCK_SIZE as usize
+            + (11 - 1) * EXT4_INODE_SIZE as usize;
+        // e_value_inum sits four bytes into the first xattr entry.
+        bytes[inode_off + 164 + 4..inode_off + 164 + 8].copy_from_slice(&5u32.to_le_bytes());
+
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = crate::fs::VecSink::default();
+        let scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        let inode = scanner.read_inode(11).unwrap();
+        let error = inode.inline_data().unwrap_err();
+        assert!(
+            error.to_string().contains("external xattr inode"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn inline_data_more_than_60_bytes_reads_through_inode_body_for_directories() {
+        use crate::source::BufferSource;
+        use relift_testkit::ext4_image;
+
+        // Build an inline-directory-shaped inode: 60 bytes in i_block and a
+        // 24-byte system.data tail. read_inode_bytes is the path directory
+        // walking uses, so verify the prefix, tail, and max-length truncation.
+        let prefix = [b'P'; 60];
+        let tail = [b'T'; 24];
+        let mut raw = vec![0u8; 256];
+        raw[0..2].copy_from_slice(&0o040755u16.to_le_bytes());
+        raw[4..8].copy_from_slice(&84u32.to_le_bytes());
+        raw[32..36].copy_from_slice(&EXT4_INLINE_DATA_FL.to_le_bytes());
+        raw[40..100].copy_from_slice(&prefix);
+        raw[128..130].copy_from_slice(&32u16.to_le_bytes());
+        let header = 160usize;
+        let entry = header + 4;
+        let value_abs = 256 - tail.len();
+        let value_offs = (value_abs - entry) as u16;
+        raw[header..header + 4].copy_from_slice(&0xEA02_0000u32.to_le_bytes());
+        raw[entry] = 4;
+        raw[entry + 1] = 7;
+        raw[entry + 2..entry + 4].copy_from_slice(&value_offs.to_le_bytes());
+        raw[entry + 8..entry + 12].copy_from_slice(&(tail.len() as u32).to_le_bytes());
+        raw[entry + 16..entry + 20].copy_from_slice(b"data");
+        raw[value_abs..value_abs + tail.len()].copy_from_slice(&tail);
+        let inode = parse_inode(42, raw, 256).unwrap();
+        assert!(inode.is_dir());
+        assert_eq!(inode.size, 84);
+
+        let fixture = ext4_image();
+        let src = BufferSource::new(fixture.image().to_vec());
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = crate::fs::VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        let full = scanner.read_inode_bytes(&inode, 1024).unwrap();
+        assert_eq!(full.len(), 84);
+        assert_eq!(&full[..60], &prefix);
+        assert_eq!(&full[60..], &tail);
+        let truncated = scanner.read_inode_bytes(&inode, 70).unwrap();
+        assert_eq!(truncated.len(), 70);
+        assert_eq!(&truncated[..60], &prefix);
+        assert_eq!(&truncated[60..], &tail[..10]);
     }
 
     #[test]

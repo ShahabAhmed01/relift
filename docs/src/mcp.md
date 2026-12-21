@@ -53,11 +53,27 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_sqlite` | `source`, `offset`, `length`, `include_live`, `include_schema`, `include_wal`, `include_journal`, `tables`, `max_records`, `allow_raw_device`, `cursor`, `page_size` | Carve deleted SQLite rows |
 | `relift_salvage` | `source`, `offset`, `length`, `require_crc`, `max_entry_bytes`, `max_entries`, `allow_raw_device`, `cursor`, `page_size` | List salvageable ZIP entries without writing them |
 | `relift_entropy` | `source`, `offset`, `length`, `block_size`, `max_blocks`, `include_blocks`, `allow_raw_device`, `cursor`, `page_size` | Map block-level Shannon entropy |
+| `relift_repair` | `source`, `format`, `max_input`, `allow_raw_device`, `cursor`, `page_size` | Structurally repair a damaged image/audio/video/PDF/ZIP file; read-only dry run reports what would change |
 | `relift_winartifacts` | `source`, `offset`, `length`, `min_year`, `max_year`, `max_records`, `allow_raw_device`, `cursor`, `page_size` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
+| `relift_verify` | `session`, `all_zero_check`, `cursor`, `page_size` | Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files |
+| `relift_fs_check` | `source`, `offset`, `length`, `volume`, `allow_raw_device`, `cursor`, `page_size` | Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS) |
+| `relift_partitions_scan` | `source`, `max_bytes`, `session`, `deep`, `carve`, `carve_formats`, `allow_raw_device` | Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions (writes sessions) |
+| `relift_partitions_repair` | `source`, `out_dir`, `confirm`, `allow_raw_device` | Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (`out_dir`) |
+| `relift_report` | `session`, `dest`, `format`, `limit`, `confirm`, `allow_raw_device` | Write a JSON, HTML, CSV or DFXML session report; requires `confirm: true` |
+| `relift_preview` | `path`, `max_bytes` | Bounded read-only preview of a recovered/host file (text, hex, metadata) |
+| `relift_case` | `session`, `action`, `actor`, `limit`, `text`, `tag`, `remove`, `candidate_id`, `decision`, `rationale`, `out`, `confirm`, `allow_raw_device` | Read or append the hash-linked case journal (`show`/`verify` read-only; mutations and export require `confirm: true`) |
+| `relift_mapfile` | `path`, `validate`, `size`, `cursor`, `page_size` | Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage |
+| `relift_health` | `source`, `consent`, `session`, `allow_raw_device`, `cursor`, `page_size` | Drive health readout (smartctl only with `consent: true`) plus optional recoverability hints |
+| `relift_evtx` | `source`, `offset`, `length`, `allow_raw_device`, `cursor`, `page_size` | Parse Windows EVTX records from a bounded window (max 64 MiB) |
+| `relift_yara` | `source`, `offset`, `length`, `rule_files`, `max_matches`, `allow_raw_device`, `cursor`, `page_size` | Scan a bounded window with embedded plus user YARA rules (max 64 MiB) |
+| `relift_browser` | `source`, `offset`, `length`, `max_hits`, `allow_raw_device`, `cursor`, `page_size` | Extract browser history/cookie/download records from SQLite-format regions in a bounded window (max 64 MiB) |
+| `relift_engines` | `cursor`, `page_size` | List optional external engines detected on PATH and package hints (never executes them) |
 
 Two resources are also available: `relift://capabilities` and
-`relift://formats`. Every tool except `relift_scan`, `relift_recover`, and
-`relift_image` accepts optional `cursor` and `page_size` for result pagination.
+`relift://formats`. Every tool accepts optional `cursor` and `page_size` for
+result pagination except `relift_scan`, `relift_recover`, `relift_image`,
+`relift_partitions_scan`, `relift_partitions_repair`, `relift_report`,
+`relift_preview`, and `relift_case`; write-capable tools never accept cursors.
 Pages default to 100 records, are capped at 1,000, and are reduced further when
 needed to keep the complete JSON-RPC response within 256 KiB. Continue with the
 opaque `page.next_cursor` returned by the previous page. A cursor is valid only
@@ -75,12 +91,19 @@ agents:
 
 1. **Sources are opened read-only.** There is no MCP tool that writes to a
    source.
-2. **Raw devices are gated.** `relift_scan`, `relift_recover`, `relift_image`,
-   and `relift_partitions` reject a raw-device source unless
-   `allow_raw_device: true` is supplied. `relift_devices` is metadata-only
-   unless an exact `source` and the flag are supplied; `relift_doctor` performs
-   no raw access unless an exact `raw_device` and the flag are supplied. Set the
-   flag only after the human confirms the intended evidence path and mount state.
+2. **Raw devices are gated.** Every tool that opens a source (`relift_scan`,
+   `relift_recover`, `relift_image`, `relift_partitions`, `relift_strings`,
+   `relift_artifacts`, `relift_exif`, `relift_fuzzy`, `relift_sqlite`,
+   `relift_salvage`, `relift_entropy`, `relift_repair`, `relift_winartifacts`, `relift_fs_check`,
+   `relift_partitions_scan`, `relift_partitions_repair`, `relift_health`,
+   `relift_evtx`, `relift_yara`, `relift_browser`) rejects a raw-device source
+   unless `allow_raw_device: true` is supplied. `relift_report` and
+   `relift_case` with `action: "export"` also require `allow_raw_device: true`
+   when the recorded session source is a raw device. `relift_devices` is
+   metadata-only unless an exact `source` and the flag are supplied;
+   `relift_doctor` performs no raw access unless an exact `raw_device` and the
+   flag are supplied. Set the flag only after the human confirms the intended
+   evidence path and mount state.
 3. **Recovery is a dry run by default.** `relift_recover` defaults to
    `dry_run: true`. Writing requires both `dry_run: false` and
    `confirm: true`, which should only follow human approval of the destination
@@ -89,20 +112,34 @@ agents:
    `confirm: true` for a raw-device source.
 5. **Destination separation is still enforced by `relift-core`.** A destination
    on the source's physical volume is refused even if every MCP flag is set.
+   This applies to sessions (including `relift_partitions_scan` catalog and
+   `lost-NN` sub-sessions), report files, case-journal exports and partition
+   repair bundles.
 6. **Recovery maps are enforced.** `relift_recover` accepts a `mapfile` for the
    exact opened source. Bad/unfinished ranges are never read. Affected files are
    skipped unless `allow_map_partial: true`; that mode writes zero-filled gaps,
    returns `partial`, and leaves `verified=false`. Raw identity samples and
    actual device size are checked before fingerprint reads. Review
    `source_coverage` and `map_incomplete` in the result.
-
-7. **Work is bounded and cancellable.** At most four tools run concurrently;
-   excess calls receive a backpressure error. Scan, image, and writing recovery
-   are mutually exclusive. `notifications/cancelled` cancels the matching request
-   ID without producing a notification response. EOF requests cancellation of
-   active workers and the coordinator joins them before shutdown. Only scan,
-   recover, and image support cooperative mid-operation cancellation; other
-   active operations finish before cancellation can be reported.
+7. **Auxiliary writes are confirm-gated.** `relift_report` (report file),
+   `relift_partitions_repair` with `out_dir` (patch bundle), and `relift_case`
+   mutations (`init`, `note`, `tag`, `review`, `export`) require
+   `confirm: true` after human approval of the destination and action. Read-only
+   tools never require confirmation. `relift_partitions_scan` writes only when
+   `session` is supplied, matching the session-write behavior of `relift_scan`.
+8. **External diagnostics need consent.** `relift_health` never runs `smartctl`
+   unless `consent: true`; `relift_engines` only reports whether external
+   binaries exist on PATH and never executes them.
+9. **Work is bounded and cancellable.** At most four tools run concurrently;
+   excess calls receive a backpressure error. Scan, image, writing recovery,
+   session-writing partition scans, partition repair bundle export, report
+   writing, and case-journal mutations are mutually exclusive. EOF requests
+   cancellation of active workers and the coordinator joins them before
+   shutdown. Only scan, recover, image, and deep partition sub-scans observe
+   cooperative cancellation; other active operations finish before cancellation
+   can be reported. Per-request source windows for EVTX, YARA, browser, preview,
+   and identify are bounded, and oversized result collections are paged or
+   rejected against the 256 KiB response cap.
 
 ## Typical agent flow
 
@@ -114,6 +151,16 @@ agents:
 5. Show the dry-run summary to the human.
 6. Only after approval, call `relift_recover` again with `dry_run: false` and
    `confirm: true`.
+7. Call `relift_verify` (optionally `all_zero_check: true`) to confirm recovered
+   outputs against stored SHA-256 hashes and flag TRIM/zero-filled results.
+8. Use `relift_fs_check`, `relift_partitions_scan`, `relift_partitions_repair`,
+   `relift_mapfile`, `relift_health`, `relift_evtx`, `relift_yara`,
+   `relift_browser`, and `relift_engines` for read-only diagnostics;
+   `relift_report`, confirm-gated repair-bundle export, and `relift_case`
+   provide destination-validated reporting and chain-of-custody journaling.
+9. Ask the human before any write-capable call (`relift_report`,
+   `relift_partitions_scan` with `session`, `relift_partitions_repair` with
+   `out_dir`, or `relift_case` mutations/export).
 
 ## Limitations
 

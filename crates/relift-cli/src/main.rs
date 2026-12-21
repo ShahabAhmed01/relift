@@ -46,6 +46,7 @@ use relift_core::raid::{RaidLevel, RaidSource};
 use relift_core::recover::{
     confidence_rank, run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary,
 };
+use relift_core::repair;
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::rescue::{
     rescue_acquire_with_domain, rescue_execute_plan, rescue_resume, RescueOptions, RescuePhaseMap,
@@ -200,6 +201,10 @@ enum Command {
     Sqlite(SqliteArgs),
     /// Recover entries from a damaged ZIP archive by scanning local headers.
     Salvage(SalvageArgs),
+    /// Structurally repair a damaged image, audio, video, PDF, or ZIP file
+    /// (rebuilds containers, fixes CRCs, appends missing markers). Read-only;
+    /// output goes only to a separate destination.
+    Repair(RepairArgs),
     /// Check boot-sector / superblock redundancy across all documented
     /// copies (read-only; nothing is written to media).
     FsCheck(FsCheckArgs),
@@ -904,6 +909,32 @@ struct SalvageArgs {
 }
 
 #[derive(Debug, Args)]
+struct RepairArgs {
+    /// File to repair structurally (image, audio, video, PDF, or ZIP).
+    source: PathBuf,
+
+    /// Force a format instead of auto-detecting: jpeg, png, gif, wav/avi,
+    /// mp4/mov, pdf, zip.
+    #[arg(long, value_name = "FORMAT")]
+    format: Option<String>,
+
+    /// Write the repaired copy here. Must be separate from the source.
+    /// Without this flag the command reports what would change without
+    /// writing anything (dry run).
+    #[arg(long, value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+
+    /// Explicit output file name inside the output directory.
+    #[arg(long, value_name = "NAME")]
+    out_name: Option<String>,
+
+    /// Maximum input bytes to buffer for repair (default: 256M). Files
+    /// larger than this are rejected instead of truncated.
+    #[arg(long, default_value = "256M", value_name = "BYTES")]
+    max_input: String,
+}
+
+#[derive(Debug, Args)]
 struct EntropyArgs {
     /// Disk image or raw device to analyze.
     source: PathBuf,
@@ -1294,6 +1325,11 @@ struct PartitionsArgs {
     /// written to the source; use an external tool to apply any proposed bytes.
     #[arg(long)]
     repair_plan: bool,
+
+    /// With --repair-plan, export proposed patch bytes and a hashed manifest
+    /// into a new or empty directory separate from the evidence source.
+    #[arg(long, value_name = "DIR", requires = "repair_plan")]
+    out_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1670,6 +1706,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Fuzzy(args) => cmd_fuzzy(args, cli.json),
         Command::Sqlite(args) => cmd_sqlite(args, cli.json),
         Command::Salvage(args) => cmd_salvage(args, cli.json),
+        Command::Repair(args) => cmd_repair(args, cli.json),
         Command::Entropy(args) => cmd_entropy(args, cli.json),
         Command::Health(args) => cmd_health(args, cli.json),
         Command::FsCheck(args) => cmd_fs_check(args, cli.json),
@@ -3515,8 +3552,19 @@ fn cmd_partitions(args: PartitionsArgs, json: bool) -> anyhow::Result<u8> {
 
     if args.repair_plan {
         let plan = relift_core::partitions::plan_partition_repair(src.as_ref())?;
+        let bundle = match &args.out_dir {
+            Some(dir) => Some(relift_core::partitions::export_partition_repair_bundle(
+                src.as_ref(),
+                &plan,
+                dir,
+            )?),
+            None => None,
+        };
         if json {
-            print_json(&plan)?;
+            match &bundle {
+                Some(bundle) => print_json(bundle)?,
+                None => print_json(&plan)?,
+            }
             return Ok(EXIT_OK);
         }
         println!("source: {}", args.source.display());
@@ -3553,6 +3601,18 @@ fn cmd_partitions(args: PartitionsArgs, json: bool) -> anyhow::Result<u8> {
                 );
                 println!("      {}", a.description);
             }
+        }
+        if let Some(bundle) = &bundle {
+            println!();
+            println!(
+                "repair bundle exported: {} ({} patch files, manifest {})",
+                bundle.output_directory.display(),
+                bundle.patch_files.len(),
+                bundle.manifest.display()
+            );
+            println!(
+                "no bytes were written to the source; verify the manifest and apply patches only to a separate copy"
+            );
         }
         return Ok(EXIT_OK);
     }
@@ -6569,6 +6629,53 @@ fn cmd_salvage(args: SalvageArgs, json: bool) -> anyhow::Result<u8> {
         report.recovered_bytes(),
         report.scanned_bytes
     );
+    Ok(EXIT_OK)
+}
+
+fn cmd_repair(args: RepairArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source_cli(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let format = match &args.format {
+        Some(name) => Some(repair::RepairFormat::parse(name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown format '{name}'; use jpeg, png, gif, wav, avi, mp4, mov, pdf, or zip"
+            )
+        })?),
+        None => None,
+    };
+
+    let options = repair::RepairOptions {
+        max_input_bytes: parse_bytes(&args.max_input, "max-input")?,
+        format,
+        out_name: args.out_name.as_deref().map(|s| s.to_string()),
+    };
+
+    let report = repair::repair_source(&*src, args.out_dir.as_deref(), &options)?;
+
+    if json {
+        print_json(&report)?;
+        return Ok(EXIT_OK);
+    }
+
+    println!(
+        "repaired {}: {} -> {} bytes, changed={}",
+        report.format, report.input_size, report.output_size, report.changed
+    );
+    if let Some(output) = &report.output {
+        println!("wrote: {output}");
+    }
+    if let Some(decoded) = report.input_decodes {
+        println!("input decodes: {decoded}");
+    }
+    if let Some(decoded) = report.output_decodes {
+        println!("output decodes: {decoded}");
+    }
+    for note in &report.notes {
+        println!("note: {} — {}", note.kind, note.detail);
+    }
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
     Ok(EXIT_OK)
 }
 
