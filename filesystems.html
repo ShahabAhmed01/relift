@@ -181,7 +181,7 @@
 <h3 id="ntfs"><a class="header" href="#ntfs">NTFS</a></h3>
 <p>The parser reads MFT records, resident and non-resident data, runlists, sparse runs, ATTRIBUTE_LIST continuation records, named alternate data streams, $I30 slack, and LZNT1-compressed data. It does not decrypt EFS or replay the USN journal or LogFile. Recycle Bin and USN artifacts are available through separate triage commands.</p>
 <h3 id="ext2-ext3-ext4"><a class="header" href="#ext2-ext3-ext4">ext2, ext3, ext4</a></h3>
-<p>The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.</p>
+<p>The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. Inline data up to 60 bytes in <code>i_block</code> and longer inline data in the inode-body <code>system.data</code> xattr are recovered; inline data in external xattr blocks is refused. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not decrypt fscrypt data or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.</p>
 <h2 id="quarantined-experimental-parsers"><a class="header" href="#quarantined-experimental-parsers">Quarantined experimental parsers</a></h2>
 <p>HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF are
 identified and reported, but their experimental metadata parsers do <strong>not</strong> run
@@ -197,12 +197,13 @@ identity need independent validation.</p>
 <h2 id="scan-mode"><a class="header" href="#scan-mode">Scan mode</a></h2>
 <p>Quick mode scans supported filesystem metadata. Deep mode also runs the registered signature validators. The separate <code>partitions-scan</code> command searches for lost partition boot-sector signatures and stores its results in a catalog-only session; it does not reconstruct partition tables or recover files directly. See <a href="CLI.html">CLI</a> for exact options.</p>
 <h2 id="evidence-boundary"><a class="header" href="#evidence-boundary">Evidence boundary</a></h2>
-<p>Current normal-path metadata evidence is from deterministic synthetic FAT32,
-exFAT, NTFS, and ext4 fixtures. FAT12/16 and ext2/3 share those parsers but lack
-separate variant end-to-end fixtures. OS-created loopback runs provide additional
-narrow evidence, not a representative physical-media study. For details, use the
-<a href="support-matrix.html">support matrix</a>, <a href="limitations.html">limitations</a>, and <a href="GAP_REPORT.html">gap
-report</a>.</p>
+<p>Current normal-path metadata evidence is from deterministic synthetic
+FAT12/16/32, exFAT, NTFS, and ext2/3/4 fixtures, including dedicated FAT12/16
+and ext2/ext3 end-to-end fixtures and ext4 inline-data coverage. Real-media
+validation of those parsers remains pending. OS-created loopback runs provide
+additional narrow evidence, not a representative physical-media study. For
+details, use the <a href="support-matrix.html">support matrix</a>,
+<a href="limitations.html">limitations</a>, and <a href="GAP_REPORT.html">gap report</a>.</p>
 
                     </main>
 

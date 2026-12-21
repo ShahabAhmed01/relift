@@ -175,8 +175,8 @@
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
 <h2 id="current-full-workspace-gate-2026-12-16"><a class="header" href="#current-full-workspace-gate-2026-12-16">Current full-workspace gate (2026-12-16)</a></h2>
 <p>On Windows 11 x86_64, the hardened working tree passed
-<code>cargo test --workspace --all-targets --locked</code> with <strong>770 tests</strong>: 606 core,
-45 CLI unit, 30 CLI contract, 2 CLI case, 7 MCP stdio, 38 GUI backend, 6 testkit,
+<code>cargo test --workspace --all-targets --locked</code> with <strong>785 tests</strong>: 616 core,
+49 CLI unit, 31 CLI contract, 2 CLI case, 7 MCP stdio, 38 GUI backend, 6 testkit,
 35 benchmark library, and 1 benchmark CLI test. No test failed or was ignored.
 Fourteen configured Criterion smoke cases also completed. <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
 <code>cargo doc --workspace --no-deps --locked</code> with <code>RUSTDOCFLAGS='-D warnings'</code>

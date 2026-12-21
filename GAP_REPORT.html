@@ -176,14 +176,16 @@
 deliberate, and tracked.</p>
 <h2 id="current-safety-consolidation-2026-12-07"><a class="header" href="#current-safety-consolidation-2026-12-07">Current safety consolidation (2026-12-07)</a></h2>
 <p>The <a href="support-matrix.html">support matrix</a> is authoritative for normal support.
-Following a source audit, normal metadata recovery is limited to FAT32, exFAT,
-NTFS, and ext4. FAT12/16 and ext2/3 are implemented variants without separate
-end-to-end fixtures. HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660,
-and UDF are identified but quarantined from normal metadata recovery until
-independently produced real-format images prove their layout, extent mapping,
-and live/deleted semantics. LVM2/MD RAID recovery output is also quarantined
-pending striped/parity and composite-identity validation. CLI assemble/scan/
-image actions fail closed; only metadata detection on member images is exposed.</p>
+Following a source audit, normal metadata recovery is limited to FAT12/16/32,
+exFAT, NTFS, and ext2/3/4. Dedicated deterministic end-to-end fixtures now exist
+for FAT12/16 and ext2/3, and ext4 inline data (up to 60 bytes in <code>i_block</code>,
+longer data via inode-body <code>system.data</code> xattr). HFS+, APFS, Btrfs, XFS, ReFS,
+F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified but quarantined from normal
+metadata recovery until independently produced real-format images prove their
+layout, extent mapping, and live/deleted semantics. LVM2/MD RAID recovery output
+is also quarantined pending striped/parity and composite-identity validation.
+CLI assemble/scan/image actions fail closed; only metadata detection on member
+images is exposed.</p>
 <p>VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
 readers. Ex01/L01 still require conversion. <code>relift rescue-domain</code> now exports
@@ -259,10 +261,15 @@ above).</li>
 </ul>
 <h3 id="ext234"><a class="header" href="#ext234">ext2/3/4</a></h3>
 <ul>
-<li>Inline data larger than the inode body (&gt;60 bytes): not implemented.</li>
+<li>Inline data up to 60 bytes stored in <code>i_block</code>; longer inline data recovered
+from the inode-body <code>system.data</code> xattr (validates magic <code>0xEA020000</code>,
+<code>extra_isize</code>, xattr entries, rejects external xattr inode fail-closed).</li>
 <li>Encryption: encrypted inodes reported as unverified, not decrypted.</li>
 <li>bigalloc: filesystem refused as unsupported.</li>
 <li>Journal replay: not performed; orphan and deleted-inode recovery only.</li>
+<li>Dedicated deterministic ext2 and ext3 end-to-end fixtures now exist with
+128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files,
+and ext3 <code>HAS_JOURNAL</code> compat flag.</li>
 </ul>
 <h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
 <ul>
@@ -334,10 +341,16 @@ available via <code>relift artifacts</code>.</li>
 <ul>
 <li><code>relift fs-check</code> inspects every documented redundant boot-sector / superblock
 copy read-only and reports which are intact: FAT32 backup boot sector (sector
-6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), and NTFS
-<code>$MFTMirr</code> (from the boot sector's declared LCN). No media is ever written;
-repair planning remains out of scope (Relift recovers only to a separate
-destination).</li>
+6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), NTFS
+<code>$MFTMirr</code> (from the boot sector's declared LCN with cluster geometry and
+update-sequence fixup), ext2/3/4 backup superblocks (<code>sparse_super</code> /
+<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs superblock
+mirrors, the HFS+ alternate volume header, bounded XFS per-AG superblocks, and
+APFS checkpoint NXSB copies. No media is ever written; repair planning remains
+out of scope (Relift recovers only to a separate destination). Partition repair
+plans are now exportable via <code>relift partitions --repair-plan --out-dir DIR</code>
+as patch bytes plus a hashed <code>manifest.json</code> written create-new only into a
+separate destination directory; nothing is applied automatically.</li>
 </ul>
 <h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
 <ul>
@@ -625,7 +638,40 @@ reconstructed from LFN checksum; secondary FAT copy used as fallback chain
 evidence; allocation bitmap ORs both FAT copies.</li>
 <li><strong>Partition repair plan</strong> (<code>plan_partition_repair</code>): read-only GPT header/entry
 restoration, protective MBR repair, overlap and out-of-bounds reports with
-SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --repair-plan</code>.</li>
+SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --repair-plan</code>. Bundle export (<code>--out-dir DIR</code>) writes proposed patch bytes
+plus <code>manifest.json</code> create-new only into a separate destination directory;
+nothing is applied automatically.</li>
+<li><strong>FAT12/16 dedicated end-to-end fixtures</strong>: deterministic FAT12 and FAT16
+images with directory entries, LFN, cluster chains, first-character
+reconstruction, FAT2 fallback evidence, deleted/live/orphan and fragmented
+files. Covered by <code>recovers_fat12_fixture_bytes</code> /
+<code>recovers_fat16_fixture_bytes</code> SHA-256 byte-exact tests (<code>fat12_image</code>,
+<code>fat16_image</code> in <code>relift-testkit</code>).</li>
+<li><strong>ext2/3 dedicated end-to-end fixtures</strong>: deterministic ext2 and ext3 images
+with 128-byte inodes, direct + single-indirect block mapping, deleted/live/
+orphan files, and ext3 <code>HAS_JOURNAL</code> compat flag. Covered by SHA-256 byte-exact
+tests (<code>ext2_image</code>, <code>ext3_image</code> in <code>relift-testkit</code>).</li>
+<li><strong>ext4 inline data &gt;60 bytes</strong>: inline data longer than 60 bytes recovered
+from the inode-body <code>system.data</code> xattr (first 60 bytes in <code>i_block</code>, tail in
+xattr value). Validates magic <code>0xEA020000</code>, <code>extra_isize</code>, xattr entries, and
+rejects external xattr inodes fail-closed. Covered by <code>ext4_inline_image</code>
+fixture and unit tests; wired into read/map/candidate.</li>
+<li><strong>fs-check breadth</strong>: redundant copies now also checked for ext2/3/4 backup
+superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum
+CRC32C), Btrfs superblock mirrors, the HFS+ alternate volume header, bounded
+XFS per-AG superblocks, and APFS checkpoint NXSB copies — alongside FAT32
+backup boot + FSInfo, exFAT backup boot region, and NTFS <code>$MFTMirr</code>. Nothing
+is ever written to media.</li>
+<li><strong>MCP tool expansion</strong>: <code>relift mcp</code> now exposes 35 tools (up from 22). New
+read-only tools: <code>relift_verify</code>, <code>relift_fs_check</code>, <code>relift_mapfile</code>,
+<code>relift_health</code>, <code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>,
+<code>relift_engines</code>. New write-capable tools: <code>relift_partitions_scan</code>
+(catalog/deep sub-sessions), <code>relift_partitions_repair</code> (confirm-gated bundle
+export), <code>relift_report</code> (confirm-gated report file), <code>relift_case</code>
+(confirm-gated mutations/export), and <code>relift_preview</code> (bounded 32 KiB). All
+source-opening tools gate raw devices behind <code>allow_raw_device</code>; auxiliary
+writes require <code>confirm: true</code>; pagination is advertised only on read-only
+tools.</li>
 <li><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
 <code>GET /</code>, Range requests on content endpoints, <code>HEAD</code> support, per-connection
 threading, safe content types.</li>

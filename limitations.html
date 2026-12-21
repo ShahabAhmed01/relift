@@ -207,7 +207,10 @@ falls back to contiguous allocation and may be incomplete.</li>
 <ul>
 <li>Deletion commonly zeroes extent/block pointers. Recovery uses surviving
 inode fields, directory entries and contiguous-run heuristics.</li>
-<li>Inline data larger than the inode body (&gt;60 bytes) is not recovered.</li>
+<li>Inline data up to 60 bytes stored in <code>i_block</code> and longer inline data stored
+in the inode-body <code>system.data</code> xattr (with <code>extra_isize</code> and xattr-entry
+validation) are recovered; inline data stored in external xattr inodes is
+refused.</li>
 <li>fscrypt-encrypted inodes are reported as unverified, not decrypted.</li>
 <li><code>bigalloc</code> is refused as unsupported.</li>
 <li>Journal replay is not performed; the JBD2 journal is read only to recover

@@ -798,13 +798,18 @@ to 250,000 so the histogram covers the whole volume rather than just the first
 10,000 hits.</p>
 <h3 id="relift-fs-check"><a class="header" href="#relift-fs-check"><code>relift fs-check</code></a></h3>
 <p>Inspect every documented redundant boot-sector / superblock copy read-only and
-report which are intact. Nothing is ever written to media; repair planning
-remains out of scope (Relift recovers only to a separate destination).</p>
+report which are intact. Nothing is ever written to media; <code>partitions --repair-plan --out-dir DIR</code> can export an unapplied patch bundle for a
+separate copy.</p>
 <p>Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
 <code>$MFTMirr</code> resolved from its declared LCN using the BPB cluster geometry and
-validated with its update-sequence fixup.</p>
+validated with its update-sequence fixup; ext2/3/4 backup superblocks selected
+from <code>sparse_super</code> group numbers or <code>sparse_super2</code> backup block groups, with
+UUID/geometry and metadata_csum CRC32C checks; Btrfs superblock mirrors at
+64 KiB, 64 MiB, and 256 GiB; the HFS+ alternate volume header; XFS per-AG
+superblocks (bounded to the first checked allocation groups); and APFS
+checkpoint container superblocks in the checkpoint descriptor area.</p>
 <pre><code class="language-sh">relift fs-check image.dd
 relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
@@ -887,13 +892,17 @@ zeros for parent data.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
-<code>2025-06-18</code>, and exposes twenty-two tools: <code>relift_capabilities</code>,
+<code>2025-06-18</code>, and exposes thirty-five tools: <code>relift_capabilities</code>,
 <code>relift_devices</code>, <code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>,
 <code>relift_list</code>, <code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>,
 <code>relift_partitions</code>, <code>relift_strings</code>, <code>relift_artifacts</code>, <code>relift_exif</code>,
 <code>relift_timeline</code>, <code>relift_hash</code>, <code>relift_identify</code>, <code>relift_triage</code>,
 <code>relift_fuzzy</code>, <code>relift_sqlite</code>, <code>relift_salvage</code>, <code>relift_entropy</code>,
-and <code>relift_winartifacts</code>.</p>
+<code>relift_winartifacts</code>, <code>relift_verify</code>, <code>relift_fs_check</code>,
+<code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>, <code>relift_report</code>,
+<code>relift_preview</code>, <code>relift_case</code>, <code>relift_mapfile</code>, <code>relift_health</code>,
+<code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>, and <code>relift_engines</code>.
+See the <a href="mcp.html">MCP server documentation</a> for schemas and safety gates.</p>
 <pre><code class="language-json">{
   &quot;mcpServers&quot;: {
     &quot;relift&quot;: {
@@ -906,8 +915,10 @@ and <code>relift_winartifacts</code>.</p>
 <p>Safety gates are part of the protocol, not just documentation: raw-device
 operations require <code>allow_raw_device: true</code>; recovery is a dry run unless
 <code>dry_run: false</code> and <code>confirm: true</code> are both supplied; imaging a raw device
-requires <code>confirm: true</code>. <code>relift-core</code> still enforces destination separation.
-Only <code>stdio</code> is implemented; <code>--transport tcp</code> exits with code 2.</p>
+requires <code>confirm: true</code>; report writing, partition repair bundle export, and
+case journal mutations/export require <code>confirm: true</code>; <code>relift_health</code> runs
+<code>smartctl</code> only with <code>consent: true</code>. <code>relift-core</code> still enforces destination
+separation. Only <code>stdio</code> is implemented; <code>--transport tcp</code> exits with code 2.</p>
 <h3 id="relift-self-update"><a class="header" href="#relift-self-update"><code>relift self-update</code></a></h3>
 <p>This command is a status stub. It does not query or install releases.</p>
 <h3 id="relift-fuzzy"><a class="header" href="#relift-fuzzy"><code>relift fuzzy</code></a></h3>
@@ -971,6 +982,24 @@ validates. Repaired output writes stored entries only.</p>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
+<h3 id="relift-repair"><a class="header" href="#relift-repair"><code>relift repair</code></a></h3>
+<p>Structurally repair a damaged image/audio/video/PDF/ZIP file. The repair
+rebuilds containers (JPEG end-of-image, PNG chunks/CRC-32, GIF trailer, RIFF
+data size, ISO-BMFF trailing boxes, PDF %%EOF, ZIP central directory) without
+re-encoding payload bytes. Read-only by default: reports what would change
+without writing. Use <code>--out-dir</code> to write the repaired copy to a destination
+proven separate from the evidence source.</p>
+<pre><code>relift repair &lt;SOURCE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Damaged file to repair</td></tr>
+<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Force format: jpeg, png, gif, wav, avi, mp4, mov, pdf, zip (auto-detected if omitted)</td></tr>
+<tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>Write the repaired copy here (must be separate from source). Omit for dry run</td></tr>
+<tr><td><code>--out-name &lt;NAME&gt;</code></td><td>Explicit output file name inside <code>--out-dir</code></td></tr>
+<tr><td><code>--max-input &lt;BYTES&gt;</code></td><td>Maximum input bytes to buffer (default: 256M)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
 <h3 id="relift-entropy"><a class="header" href="#relift-entropy"><code>relift entropy</code></a></h3>
 <p>Analyze Shannon entropy across fixed-size blocks of a file and emit an optional
 HTML heatmap report.</p>
@@ -1017,13 +1046,14 @@ directory. Binds to <code>127.0.0.1</code> by default and never writes to the ev
 </div>
 <h3 id="relift-partitions"><a class="header" href="#relift-partitions"><code>relift partitions</code></a></h3>
 <p>Read or plan-repair a partition table. Nothing is ever written to the source.</p>
-<pre><code>relift partitions &lt;SOURCE&gt; [--probe] [--repair-plan] [--json]
+<pre><code>relift partitions &lt;SOURCE&gt; [--probe] [--repair-plan] [--out-dir &lt;DIR&gt;] [--json]
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
 <tr><td><code>--probe</code></td><td>Also probe filesystem on each partition</td></tr>
 <tr><td><code>--repair-plan</code></td><td>Compute a read-only repair plan (GPT headers, entries, protective MBR, overlaps) with SHA-256 hashes per proposed byte range</td></tr>
-<tr><td><code>--json</code></td><td>Emit machine-readable JSON on stdout</td></tr>
+<tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>With <code>--repair-plan</code>, export proposed patch bytes plus <code>manifest.json</code> into a new or empty directory on a destination separate from the evidence source; requires <code>--repair-plan</code>. Nothing is written to the source, and bundles are never applied automatically</td></tr>
+<tr><td><code>--json</code></td><td>Emit machine-readable JSON on stdout (bundle JSON when <code>--out-dir</code> is set)</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-session-merge"><a class="header" href="#relift-session-merge"><code>relift session-merge</code></a></h3>
@@ -1128,12 +1158,28 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_sqlite</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>include_live</code>, <code>include_schema</code>, <code>include_wal</code>, <code>include_journal</code>, <code>tables</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve deleted SQLite rows</td></tr>
 <tr><td><code>relift_salvage</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>require_crc</code>, <code>max_entry_bytes</code>, <code>max_entries</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>List salvageable ZIP entries without writing them</td></tr>
 <tr><td><code>relift_entropy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>block_size</code>, <code>max_blocks</code>, <code>include_blocks</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Map block-level Shannon entropy</td></tr>
+<tr><td><code>relift_repair</code></td><td><code>source</code>, <code>format</code>, <code>max_input</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Structurally repair a damaged image/audio/video/PDF/ZIP file; read-only dry run reports what would change</td></tr>
 <tr><td><code>relift_winartifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve Windows artifacts ($Recycle.Bin, USN journal)</td></tr>
+<tr><td><code>relift_verify</code></td><td><code>session</code>, <code>all_zero_check</code>, <code>cursor</code>, <code>page_size</code></td><td>Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files</td></tr>
+<tr><td><code>relift_fs_check</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>volume</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS)</td></tr>
+<tr><td><code>relift_partitions_scan</code></td><td><code>source</code>, <code>max_bytes</code>, <code>session</code>, <code>deep</code>, <code>carve</code>, <code>carve_formats</code>, <code>allow_raw_device</code></td><td>Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions (writes sessions)</td></tr>
+<tr><td><code>relift_partitions_repair</code></td><td><code>source</code>, <code>out_dir</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (<code>out_dir</code>)</td></tr>
+<tr><td><code>relift_report</code></td><td><code>session</code>, <code>dest</code>, <code>format</code>, <code>limit</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Write a JSON, HTML, CSV or DFXML session report; requires <code>confirm: true</code></td></tr>
+<tr><td><code>relift_preview</code></td><td><code>path</code>, <code>max_bytes</code></td><td>Bounded read-only preview of a recovered/host file (text, hex, metadata)</td></tr>
+<tr><td><code>relift_case</code></td><td><code>session</code>, <code>action</code>, <code>actor</code>, <code>limit</code>, <code>text</code>, <code>tag</code>, <code>remove</code>, <code>candidate_id</code>, <code>decision</code>, <code>rationale</code>, <code>out</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Read or append the hash-linked case journal (<code>show</code>/<code>verify</code> read-only; mutations and export require <code>confirm: true</code>)</td></tr>
+<tr><td><code>relift_mapfile</code></td><td><code>path</code>, <code>validate</code>, <code>size</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage</td></tr>
+<tr><td><code>relift_health</code></td><td><code>source</code>, <code>consent</code>, <code>session</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Drive health readout (smartctl only with <code>consent: true</code>) plus optional recoverability hints</td></tr>
+<tr><td><code>relift_evtx</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse Windows EVTX records from a bounded window (max 64 MiB)</td></tr>
+<tr><td><code>relift_yara</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>rule_files</code>, <code>max_matches</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Scan a bounded window with embedded plus user YARA rules (max 64 MiB)</td></tr>
+<tr><td><code>relift_browser</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>max_hits</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract browser history/cookie/download records from SQLite-format regions in a bounded window (max 64 MiB)</td></tr>
+<tr><td><code>relift_engines</code></td><td><code>cursor</code>, <code>page_size</code></td><td>List optional external engines detected on PATH and package hints (never executes them)</td></tr>
 </tbody></table>
 </div>
 <p>Two resources are also available: <code>relift://capabilities</code> and
-<code>relift://formats</code>. Every tool except <code>relift_scan</code>, <code>relift_recover</code>, and
-<code>relift_image</code> accepts optional <code>cursor</code> and <code>page_size</code> for result pagination.
+<code>relift://formats</code>. Every tool accepts optional <code>cursor</code> and <code>page_size</code> for
+result pagination except <code>relift_scan</code>, <code>relift_recover</code>, <code>relift_image</code>,
+<code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>, <code>relift_report</code>,
+<code>relift_preview</code>, and <code>relift_case</code>; write-capable tools never accept cursors.
 Pages default to 100 records, are capped at 1,000, and are reduced further when
 needed to keep the complete JSON-RPC response within 256 KiB. Continue with the
 opaque <code>page.next_cursor</code> returned by the previous page. A cursor is valid only
@@ -1146,49 +1192,57 @@ return JSON-RPC <code>-32602</code> without opening a source or creating output.
 <p>The server enforces the same rules as the CLI, plus explicit consent gates for
 agents:</p>
 <ol>
-<li>
-<p><strong>Sources are opened read-only.</strong> There is no MCP tool that writes to a
-source.</p>
-</li>
-<li>
-<p><strong>Raw devices are gated.</strong> <code>relift_scan</code>, <code>relift_recover</code>, <code>relift_image</code>,
-and <code>relift_partitions</code> reject a raw-device source unless
-<code>allow_raw_device: true</code> is supplied. <code>relift_devices</code> is metadata-only
-unless an exact <code>source</code> and the flag are supplied; <code>relift_doctor</code> performs
-no raw access unless an exact <code>raw_device</code> and the flag are supplied. Set the
-flag only after the human confirms the intended evidence path and mount state.</p>
-</li>
-<li>
-<p><strong>Recovery is a dry run by default.</strong> <code>relift_recover</code> defaults to
+<li><strong>Sources are opened read-only.</strong> There is no MCP tool that writes to a
+source.</li>
+<li><strong>Raw devices are gated.</strong> Every tool that opens a source (<code>relift_scan</code>,
+<code>relift_recover</code>, <code>relift_image</code>, <code>relift_partitions</code>, <code>relift_strings</code>,
+<code>relift_artifacts</code>, <code>relift_exif</code>, <code>relift_fuzzy</code>, <code>relift_sqlite</code>,
+<code>relift_salvage</code>, <code>relift_entropy</code>, <code>relift_repair</code>, <code>relift_winartifacts</code>, <code>relift_fs_check</code>,
+<code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>, <code>relift_health</code>,
+<code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>) rejects a raw-device source
+unless <code>allow_raw_device: true</code> is supplied. <code>relift_report</code> and
+<code>relift_case</code> with <code>action: &quot;export&quot;</code> also require <code>allow_raw_device: true</code>
+when the recorded session source is a raw device. <code>relift_devices</code> is
+metadata-only unless an exact <code>source</code> and the flag are supplied;
+<code>relift_doctor</code> performs no raw access unless an exact <code>raw_device</code> and the
+flag are supplied. Set the flag only after the human confirms the intended
+evidence path and mount state.</li>
+<li><strong>Recovery is a dry run by default.</strong> <code>relift_recover</code> defaults to
 <code>dry_run: true</code>. Writing requires both <code>dry_run: false</code> and
 <code>confirm: true</code>, which should only follow human approval of the destination
-and file selection.</p>
-</li>
-<li>
-<p><strong>Raw-device imaging needs confirmation.</strong> <code>relift_image</code> requires
-<code>confirm: true</code> for a raw-device source.</p>
-</li>
-<li>
-<p><strong>Destination separation is still enforced by <code>relift-core</code>.</strong> A destination
-on the source's physical volume is refused even if every MCP flag is set.</p>
-</li>
-<li>
-<p><strong>Recovery maps are enforced.</strong> <code>relift_recover</code> accepts a <code>mapfile</code> for the
+and file selection.</li>
+<li><strong>Raw-device imaging needs confirmation.</strong> <code>relift_image</code> requires
+<code>confirm: true</code> for a raw-device source.</li>
+<li><strong>Destination separation is still enforced by <code>relift-core</code>.</strong> A destination
+on the source's physical volume is refused even if every MCP flag is set.
+This applies to sessions (including <code>relift_partitions_scan</code> catalog and
+<code>lost-NN</code> sub-sessions), report files, case-journal exports and partition
+repair bundles.</li>
+<li><strong>Recovery maps are enforced.</strong> <code>relift_recover</code> accepts a <code>mapfile</code> for the
 exact opened source. Bad/unfinished ranges are never read. Affected files are
 skipped unless <code>allow_map_partial: true</code>; that mode writes zero-filled gaps,
 returns <code>partial</code>, and leaves <code>verified=false</code>. Raw identity samples and
 actual device size are checked before fingerprint reads. Review
-<code>source_coverage</code> and <code>map_incomplete</code> in the result.</p>
-</li>
-<li>
-<p><strong>Work is bounded and cancellable.</strong> At most four tools run concurrently;
-excess calls receive a backpressure error. Scan, image, and writing recovery
-are mutually exclusive. <code>notifications/cancelled</code> cancels the matching request
-ID without producing a notification response. EOF requests cancellation of
-active workers and the coordinator joins them before shutdown. Only scan,
-recover, and image support cooperative mid-operation cancellation; other
-active operations finish before cancellation can be reported.</p>
-</li>
+<code>source_coverage</code> and <code>map_incomplete</code> in the result.</li>
+<li><strong>Auxiliary writes are confirm-gated.</strong> <code>relift_report</code> (report file),
+<code>relift_partitions_repair</code> with <code>out_dir</code> (patch bundle), and <code>relift_case</code>
+mutations (<code>init</code>, <code>note</code>, <code>tag</code>, <code>review</code>, <code>export</code>) require
+<code>confirm: true</code> after human approval of the destination and action. Read-only
+tools never require confirmation. <code>relift_partitions_scan</code> writes only when
+<code>session</code> is supplied, matching the session-write behavior of <code>relift_scan</code>.</li>
+<li><strong>External diagnostics need consent.</strong> <code>relift_health</code> never runs <code>smartctl</code>
+unless <code>consent: true</code>; <code>relift_engines</code> only reports whether external
+binaries exist on PATH and never executes them.</li>
+<li><strong>Work is bounded and cancellable.</strong> At most four tools run concurrently;
+excess calls receive a backpressure error. Scan, image, writing recovery,
+session-writing partition scans, partition repair bundle export, report
+writing, and case-journal mutations are mutually exclusive. EOF requests
+cancellation of active workers and the coordinator joins them before
+shutdown. Only scan, recover, image, and deep partition sub-scans observe
+cooperative cancellation; other active operations finish before cancellation
+can be reported. Per-request source windows for EVTX, YARA, browser, preview,
+and identify are bounded, and oversized result collections are paged or
+rejected against the 256 KiB response cap.</li>
 </ol>
 <h2 id="typical-agent-flow"><a class="header" href="#typical-agent-flow">Typical agent flow</a></h2>
 <ol>
@@ -1200,6 +1254,16 @@ after human confirmation.</li>
 <li>Show the dry-run summary to the human.</li>
 <li>Only after approval, call <code>relift_recover</code> again with <code>dry_run: false</code> and
 <code>confirm: true</code>.</li>
+<li>Call <code>relift_verify</code> (optionally <code>all_zero_check: true</code>) to confirm recovered
+outputs against stored SHA-256 hashes and flag TRIM/zero-filled results.</li>
+<li>Use <code>relift_fs_check</code>, <code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>,
+<code>relift_mapfile</code>, <code>relift_health</code>, <code>relift_evtx</code>, <code>relift_yara</code>,
+<code>relift_browser</code>, and <code>relift_engines</code> for read-only diagnostics;
+<code>relift_report</code>, confirm-gated repair-bundle export, and <code>relift_case</code>
+provide destination-validated reporting and chain-of-custody journaling.</li>
+<li>Ask the human before any write-capable call (<code>relift_report</code>,
+<code>relift_partitions_scan</code> with <code>session</code>, <code>relift_partitions_repair</code> with
+<code>out_dir</code>, or <code>relift_case</code> mutations/export).</li>
 </ol>
 <h2 id="limitations"><a class="header" href="#limitations">Limitations</a></h2>
 <ul>
@@ -1416,7 +1480,7 @@ them with the same access controls as the evidence and recovered files.</p>
 <h3 id="ntfs"><a class="header" href="#ntfs">NTFS</a></h3>
 <p>The parser reads MFT records, resident and non-resident data, runlists, sparse runs, ATTRIBUTE_LIST continuation records, named alternate data streams, $I30 slack, and LZNT1-compressed data. It does not decrypt EFS or replay the USN journal or LogFile. Recycle Bin and USN artifacts are available through separate triage commands.</p>
 <h3 id="ext2-ext3-ext4"><a class="header" href="#ext2-ext3-ext4">ext2, ext3, ext4</a></h3>
-<p>The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not recover inline data larger than 60 bytes, decrypt fscrypt data, or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.</p>
+<p>The parser reads inode metadata, supported block/extent mappings, directory entries, sparse extents, and unwritten extents. Inline data up to 60 bytes in <code>i_block</code> and longer inline data in the inode-body <code>system.data</code> xattr are recovered; inline data in external xattr blocks is refused. It can recover older inode copies from usable JBD2 journal blocks but does not replay the journal. It does not decrypt fscrypt data or support bigalloc. Deletion and reuse can remove the metadata needed to locate content.</p>
 <h2 id="quarantined-experimental-parsers"><a class="header" href="#quarantined-experimental-parsers">Quarantined experimental parsers</a></h2>
 <p>HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF are
 identified and reported, but their experimental metadata parsers do <strong>not</strong> run
@@ -1432,12 +1496,13 @@ identity need independent validation.</p>
 <h2 id="scan-mode"><a class="header" href="#scan-mode">Scan mode</a></h2>
 <p>Quick mode scans supported filesystem metadata. Deep mode also runs the registered signature validators. The separate <code>partitions-scan</code> command searches for lost partition boot-sector signatures and stores its results in a catalog-only session; it does not reconstruct partition tables or recover files directly. See <a href="CLI.html">CLI</a> for exact options.</p>
 <h2 id="evidence-boundary"><a class="header" href="#evidence-boundary">Evidence boundary</a></h2>
-<p>Current normal-path metadata evidence is from deterministic synthetic FAT32,
-exFAT, NTFS, and ext4 fixtures. FAT12/16 and ext2/3 share those parsers but lack
-separate variant end-to-end fixtures. OS-created loopback runs provide additional
-narrow evidence, not a representative physical-media study. For details, use the
-<a href="support-matrix.html">support matrix</a>, <a href="limitations.html">limitations</a>, and <a href="GAP_REPORT.html">gap
-report</a>.</p>
+<p>Current normal-path metadata evidence is from deterministic synthetic
+FAT12/16/32, exFAT, NTFS, and ext2/3/4 fixtures, including dedicated FAT12/16
+and ext2/ext3 end-to-end fixtures and ext4 inline-data coverage. Real-media
+validation of those parsers remains pending. OS-created loopback runs provide
+additional narrow evidence, not a representative physical-media study. For
+details, use the <a href="support-matrix.html">support matrix</a>,
+<a href="limitations.html">limitations</a>, and <a href="GAP_REPORT.html">gap report</a>.</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="support-matrix"><a class="header" href="#support-matrix">Support Matrix</a></h1>
 <p>This matrix separates what is implemented and fixture-tested from what is only
 identified or experimental. It is intentionally conservative: a checkmark
@@ -1445,11 +1510,11 @@ means there is code plus at least a deterministic fixture or end-to-end test.</p
 <h2 id="filesystem-support"><a class="header" href="#filesystem-support">Filesystem support</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Filesystem</th><th>Metadata undelete</th><th>Status</th><th>Notes</th></tr></thead><tbody>
 <tr><td>FAT32</td><td>✓</td><td>Fixture-validated</td><td>End-to-end SHA-256 recovery; directory entries, LFN, cluster chains, first-character reconstruction, FAT2 fallback evidence</td></tr>
-<tr><td>FAT12/16</td><td>Partial</td><td>Implemented; variant evidence pending</td><td>Shares the FAT parser, but no separate FAT12/FAT16 end-to-end recovery fixture</td></tr>
+<tr><td>FAT12/16</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic FAT12 and FAT16 end-to-end SHA-256 recovery fixtures; shares FAT directory/LFN, cluster chain, first-character reconstruction, and FAT2 fallback evidence</td></tr>
 <tr><td>exFAT</td><td>✓</td><td>Fixture-validated</td><td>Entry sets, allocation bitmap, NoFatChain</td></tr>
 <tr><td>NTFS</td><td>✓</td><td>Fixture-validated</td><td>MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed</td></tr>
-<tr><td>ext4</td><td>✓</td><td>Fixture-validated</td><td>Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, JBD2 recovery</td></tr>
-<tr><td>ext2/3</td><td>Partial</td><td>Implemented; variant evidence pending</td><td>Shares the ext parser, but no separate ext2/ext3 end-to-end recovery fixture</td></tr>
+<tr><td>ext4</td><td>✓</td><td>Fixture-validated</td><td>Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, inline data (up to 60 bytes in <code>i_block</code>, longer data via inode-body <code>system.data</code> xattr), JBD2 recovery</td></tr>
+<tr><td>ext2/3</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic ext2 and ext3 end-to-end SHA-256 recovery fixtures with 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files; ext3 declares <code>HAS_JOURNAL</code>. Real-media validation remains pending</td></tr>
 <tr><td>HFS+</td><td>Disabled</td><td>Quarantined</td><td>Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media</td></tr>
 <tr><td>APFS</td><td>Disabled</td><td>Quarantined</td><td>Identified; normal metadata recovery is disabled pending real-format extent, record-layout, timestamp, and scan-loop validation</td></tr>
 <tr><td>Btrfs</td><td>Disabled</td><td>Quarantined</td><td>Identified; synthetic tree-layout tests exist, but subvolume/chunk/extent mapping and real-media recovery are not validated</td></tr>
@@ -1600,7 +1665,7 @@ encryption, and it never modifies the encrypted source.</p>
 <tr><td><code>relift verify</code> (SHA-256 audit of recovered files)</td><td>✓</td><td>✗</td><td>Re-reads outputs against stored hashes</td></tr>
 <tr><td><code>relift session</code> (session inspection)</td><td>✓</td><td>✗</td><td>Full session header and summary</td></tr>
 <tr><td><code>relift self-update</code> (update status)</td><td>✓</td><td>✗</td><td>Offline-by-default; <code>--check</code> only</td></tr>
-<tr><td><code>relift mcp</code> (MCP server, stdio)</td><td>✓</td><td>✗</td><td>22 tools; raw-device and write gates enforced</td></tr>
+<tr><td><code>relift mcp</code> (MCP server, stdio)</td><td>✓</td><td>✗</td><td>35 tools including verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, and engines; raw-device, confirm, destination-separation, and session-write gates enforced</td></tr>
 <tr><td><code>relift fuzzy</code> (ssdeep/sdhash)</td><td>✓</td><td>✗</td><td><code>--compare</code>, <code>--against</code>, JSON</td></tr>
 <tr><td><code>relift sqlite</code> (deleted-row carver)</td><td>✓</td><td>✗</td><td><code>--live</code>, <code>--limit</code>, JSON; <code>--include-wal</code>/<code>--include-journal</code> carve checksum-verified companion page images</td></tr>
 <tr><td><code>relift salvage</code> (ZIP recovery)</td><td>✓</td><td>✗</td><td><code>--dest</code>, <code>--zip</code>, <code>--allow-bad-crc</code>, JSON</td></tr>
@@ -1609,8 +1674,8 @@ encryption, and it never modifies the encrypted source.</p>
 <tr><td><code>relift lvm</code> / <code>relift raid</code></td><td>Detection only</td><td>✗</td><td>Metadata detection on member images; assemble/scan/image actions fail closed while composite identity, mappings, and destination safety are quarantined</td></tr>
 <tr><td>Signature DB import (<code>--signature-db</code>)</td><td>✓</td><td>✗</td><td>Foremost-style .conf parsing, custom carver compilation</td></tr>
 <tr><td>Signature DB export (<code>--signature-db-export</code>)</td><td>✓</td><td>✗</td><td>Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks</td></tr>
-<tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS $MFTMirr with cluster geometry + update-sequence validation</td></tr>
-<tr><td>Partition repair plan (<code>partitions --repair-plan</code>)</td><td>✓</td><td>✗</td><td>Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range; nothing written to source</td></tr>
+<tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies</td></tr>
+<tr><td>Partition repair plan (<code>partitions --repair-plan</code>) and bundle export (<code>--out-dir</code>)</td><td>✓</td><td>✗</td><td>Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range and verified patch files + manifest written create-new only into a separate destination directory; nothing written to source or applied automatically</td></tr>
 <tr><td>Embedded web UI (<code>serve</code> at <code>GET /</code>)</td><td>✓</td><td>✗</td><td>Single-file offline UI; no network assets; no telemetry</td></tr>
 <tr><td>HTTP Range requests (<code>candidates/:id/content</code>, <code>raw?path=</code>)</td><td>✓</td><td>✗</td><td><code>Range: bytes=</code> header supported; <code>HEAD</code> on all routes</td></tr>
 <tr><td>Lost-partition deep scan (<code>partitions-scan --deep</code>)</td><td>✓</td><td>✗</td><td>Scans each found range into <code>{session}/lost-NN</code> sub-sessions</td></tr>
@@ -2133,7 +2198,10 @@ falls back to contiguous allocation and may be incomplete.</li>
 <ul>
 <li>Deletion commonly zeroes extent/block pointers. Recovery uses surviving
 inode fields, directory entries and contiguous-run heuristics.</li>
-<li>Inline data larger than the inode body (&gt;60 bytes) is not recovered.</li>
+<li>Inline data up to 60 bytes stored in <code>i_block</code> and longer inline data stored
+in the inode-body <code>system.data</code> xattr (with <code>extra_isize</code> and xattr-entry
+validation) are recovered; inline data stored in external xattr inodes is
+refused.</li>
 <li>fscrypt-encrypted inodes are reported as unverified, not decrypted.</li>
 <li><code>bigalloc</code> is refused as unsupported.</li>
 <li>Journal replay is not performed; the JBD2 journal is read only to recover
@@ -2603,8 +2671,8 @@ forensic evidence acquisition; see <a href="forensic-use.html"><code>forensic-us
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
 <h2 id="current-full-workspace-gate-2026-12-16"><a class="header" href="#current-full-workspace-gate-2026-12-16">Current full-workspace gate (2026-12-16)</a></h2>
 <p>On Windows 11 x86_64, the hardened working tree passed
-<code>cargo test --workspace --all-targets --locked</code> with <strong>770 tests</strong>: 606 core,
-45 CLI unit, 30 CLI contract, 2 CLI case, 7 MCP stdio, 38 GUI backend, 6 testkit,
+<code>cargo test --workspace --all-targets --locked</code> with <strong>785 tests</strong>: 616 core,
+49 CLI unit, 31 CLI contract, 2 CLI case, 7 MCP stdio, 38 GUI backend, 6 testkit,
 35 benchmark library, and 1 benchmark CLI test. No test failed or was ignored.
 Fourteen configured Criterion smoke cases also completed. <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked -- -D warnings</code>, and
 <code>cargo doc --workspace --no-deps --locked</code> with <code>RUSTDOCFLAGS='-D warnings'</code>
@@ -2909,14 +2977,16 @@ lockfile's current dependency tree no longer reports it.</p>
 deliberate, and tracked.</p>
 <h2 id="current-safety-consolidation-2026-12-07"><a class="header" href="#current-safety-consolidation-2026-12-07">Current safety consolidation (2026-12-07)</a></h2>
 <p>The <a href="support-matrix.html">support matrix</a> is authoritative for normal support.
-Following a source audit, normal metadata recovery is limited to FAT32, exFAT,
-NTFS, and ext4. FAT12/16 and ext2/3 are implemented variants without separate
-end-to-end fixtures. HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660,
-and UDF are identified but quarantined from normal metadata recovery until
-independently produced real-format images prove their layout, extent mapping,
-and live/deleted semantics. LVM2/MD RAID recovery output is also quarantined
-pending striped/parity and composite-identity validation. CLI assemble/scan/
-image actions fail closed; only metadata detection on member images is exposed.</p>
+Following a source audit, normal metadata recovery is limited to FAT12/16/32,
+exFAT, NTFS, and ext2/3/4. Dedicated deterministic end-to-end fixtures now exist
+for FAT12/16 and ext2/3, and ext4 inline data (up to 60 bytes in <code>i_block</code>,
+longer data via inode-body <code>system.data</code> xattr). HFS+, APFS, Btrfs, XFS, ReFS,
+F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified but quarantined from normal
+metadata recovery until independently produced real-format images prove their
+layout, extent mapping, and live/deleted semantics. LVM2/MD RAID recovery output
+is also quarantined pending striped/parity and composite-identity validation.
+CLI assemble/scan/image actions fail closed; only metadata detection on member
+images is exposed.</p>
 <p>VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
 readers. Ex01/L01 still require conversion. <code>relift rescue-domain</code> now exports
@@ -2992,10 +3062,15 @@ above).</li>
 </ul>
 <h3 id="ext234-1"><a class="header" href="#ext234-1">ext2/3/4</a></h3>
 <ul>
-<li>Inline data larger than the inode body (&gt;60 bytes): not implemented.</li>
+<li>Inline data up to 60 bytes stored in <code>i_block</code>; longer inline data recovered
+from the inode-body <code>system.data</code> xattr (validates magic <code>0xEA020000</code>,
+<code>extra_isize</code>, xattr entries, rejects external xattr inode fail-closed).</li>
 <li>Encryption: encrypted inodes reported as unverified, not decrypted.</li>
 <li>bigalloc: filesystem refused as unsupported.</li>
 <li>Journal replay: not performed; orphan and deleted-inode recovery only.</li>
+<li>Dedicated deterministic ext2 and ext3 end-to-end fixtures now exist with
+128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files,
+and ext3 <code>HAS_JOURNAL</code> compat flag.</li>
 </ul>
 <h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
 <ul>
@@ -3067,10 +3142,16 @@ available via <code>relift artifacts</code>.</li>
 <ul>
 <li><code>relift fs-check</code> inspects every documented redundant boot-sector / superblock
 copy read-only and reports which are intact: FAT32 backup boot sector (sector
-6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), and NTFS
-<code>$MFTMirr</code> (from the boot sector's declared LCN). No media is ever written;
-repair planning remains out of scope (Relift recovers only to a separate
-destination).</li>
+6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), NTFS
+<code>$MFTMirr</code> (from the boot sector's declared LCN with cluster geometry and
+update-sequence fixup), ext2/3/4 backup superblocks (<code>sparse_super</code> /
+<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs superblock
+mirrors, the HFS+ alternate volume header, bounded XFS per-AG superblocks, and
+APFS checkpoint NXSB copies. No media is ever written; repair planning remains
+out of scope (Relift recovers only to a separate destination). Partition repair
+plans are now exportable via <code>relift partitions --repair-plan --out-dir DIR</code>
+as patch bytes plus a hashed <code>manifest.json</code> written create-new only into a
+separate destination directory; nothing is applied automatically.</li>
 </ul>
 <h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
 <ul>
@@ -3358,7 +3439,40 @@ reconstructed from LFN checksum; secondary FAT copy used as fallback chain
 evidence; allocation bitmap ORs both FAT copies.</li>
 <li><strong>Partition repair plan</strong> (<code>plan_partition_repair</code>): read-only GPT header/entry
 restoration, protective MBR repair, overlap and out-of-bounds reports with
-SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --repair-plan</code>.</li>
+SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --repair-plan</code>. Bundle export (<code>--out-dir DIR</code>) writes proposed patch bytes
+plus <code>manifest.json</code> create-new only into a separate destination directory;
+nothing is applied automatically.</li>
+<li><strong>FAT12/16 dedicated end-to-end fixtures</strong>: deterministic FAT12 and FAT16
+images with directory entries, LFN, cluster chains, first-character
+reconstruction, FAT2 fallback evidence, deleted/live/orphan and fragmented
+files. Covered by <code>recovers_fat12_fixture_bytes</code> /
+<code>recovers_fat16_fixture_bytes</code> SHA-256 byte-exact tests (<code>fat12_image</code>,
+<code>fat16_image</code> in <code>relift-testkit</code>).</li>
+<li><strong>ext2/3 dedicated end-to-end fixtures</strong>: deterministic ext2 and ext3 images
+with 128-byte inodes, direct + single-indirect block mapping, deleted/live/
+orphan files, and ext3 <code>HAS_JOURNAL</code> compat flag. Covered by SHA-256 byte-exact
+tests (<code>ext2_image</code>, <code>ext3_image</code> in <code>relift-testkit</code>).</li>
+<li><strong>ext4 inline data &gt;60 bytes</strong>: inline data longer than 60 bytes recovered
+from the inode-body <code>system.data</code> xattr (first 60 bytes in <code>i_block</code>, tail in
+xattr value). Validates magic <code>0xEA020000</code>, <code>extra_isize</code>, xattr entries, and
+rejects external xattr inodes fail-closed. Covered by <code>ext4_inline_image</code>
+fixture and unit tests; wired into read/map/candidate.</li>
+<li><strong>fs-check breadth</strong>: redundant copies now also checked for ext2/3/4 backup
+superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum
+CRC32C), Btrfs superblock mirrors, the HFS+ alternate volume header, bounded
+XFS per-AG superblocks, and APFS checkpoint NXSB copies — alongside FAT32
+backup boot + FSInfo, exFAT backup boot region, and NTFS <code>$MFTMirr</code>. Nothing
+is ever written to media.</li>
+<li><strong>MCP tool expansion</strong>: <code>relift mcp</code> now exposes 35 tools (up from 22). New
+read-only tools: <code>relift_verify</code>, <code>relift_fs_check</code>, <code>relift_mapfile</code>,
+<code>relift_health</code>, <code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>,
+<code>relift_engines</code>. New write-capable tools: <code>relift_partitions_scan</code>
+(catalog/deep sub-sessions), <code>relift_partitions_repair</code> (confirm-gated bundle
+export), <code>relift_report</code> (confirm-gated report file), <code>relift_case</code>
+(confirm-gated mutations/export), and <code>relift_preview</code> (bounded 32 KiB). All
+source-opening tools gate raw devices behind <code>allow_raw_device</code>; auxiliary
+writes require <code>confirm: true</code>; pagination is advertised only on read-only
+tools.</li>
 <li><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
 <code>GET /</code>, Range requests on content endpoints, <code>HEAD</code> support, per-connection
 threading, safe content types.</li>

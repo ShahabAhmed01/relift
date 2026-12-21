@@ -690,13 +690,18 @@ to 250,000 so the histogram covers the whole volume rather than just the first
 10,000 hits.</p>
 <h3 id="relift-fs-check"><a class="header" href="#relift-fs-check"><code>relift fs-check</code></a></h3>
 <p>Inspect every documented redundant boot-sector / superblock copy read-only and
-report which are intact. Nothing is ever written to media; repair planning
-remains out of scope (Relift recovers only to a separate destination).</p>
+report which are intact. Nothing is ever written to media; <code>partitions --repair-plan --out-dir DIR</code> can export an unapplied patch bundle for a
+separate copy.</p>
 <p>Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
 <code>$MFTMirr</code> resolved from its declared LCN using the BPB cluster geometry and
-validated with its update-sequence fixup.</p>
+validated with its update-sequence fixup; ext2/3/4 backup superblocks selected
+from <code>sparse_super</code> group numbers or <code>sparse_super2</code> backup block groups, with
+UUID/geometry and metadata_csum CRC32C checks; Btrfs superblock mirrors at
+64 KiB, 64 MiB, and 256 GiB; the HFS+ alternate volume header; XFS per-AG
+superblocks (bounded to the first checked allocation groups); and APFS
+checkpoint container superblocks in the checkpoint descriptor area.</p>
 <pre><code class="language-sh">relift fs-check image.dd
 relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
@@ -779,13 +784,17 @@ zeros for parent data.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
-<code>2025-06-18</code>, and exposes twenty-two tools: <code>relift_capabilities</code>,
+<code>2025-06-18</code>, and exposes thirty-five tools: <code>relift_capabilities</code>,
 <code>relift_devices</code>, <code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>,
 <code>relift_list</code>, <code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>,
 <code>relift_partitions</code>, <code>relift_strings</code>, <code>relift_artifacts</code>, <code>relift_exif</code>,
 <code>relift_timeline</code>, <code>relift_hash</code>, <code>relift_identify</code>, <code>relift_triage</code>,
 <code>relift_fuzzy</code>, <code>relift_sqlite</code>, <code>relift_salvage</code>, <code>relift_entropy</code>,
-and <code>relift_winartifacts</code>.</p>
+<code>relift_winartifacts</code>, <code>relift_verify</code>, <code>relift_fs_check</code>,
+<code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>, <code>relift_report</code>,
+<code>relift_preview</code>, <code>relift_case</code>, <code>relift_mapfile</code>, <code>relift_health</code>,
+<code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>, and <code>relift_engines</code>.
+See the <a href="mcp.html">MCP server documentation</a> for schemas and safety gates.</p>
 <pre><code class="language-json">{
   &quot;mcpServers&quot;: {
     &quot;relift&quot;: {
@@ -798,8 +807,10 @@ and <code>relift_winartifacts</code>.</p>
 <p>Safety gates are part of the protocol, not just documentation: raw-device
 operations require <code>allow_raw_device: true</code>; recovery is a dry run unless
 <code>dry_run: false</code> and <code>confirm: true</code> are both supplied; imaging a raw device
-requires <code>confirm: true</code>. <code>relift-core</code> still enforces destination separation.
-Only <code>stdio</code> is implemented; <code>--transport tcp</code> exits with code 2.</p>
+requires <code>confirm: true</code>; report writing, partition repair bundle export, and
+case journal mutations/export require <code>confirm: true</code>; <code>relift_health</code> runs
+<code>smartctl</code> only with <code>consent: true</code>. <code>relift-core</code> still enforces destination
+separation. Only <code>stdio</code> is implemented; <code>--transport tcp</code> exits with code 2.</p>
 <h3 id="relift-self-update"><a class="header" href="#relift-self-update"><code>relift self-update</code></a></h3>
 <p>This command is a status stub. It does not query or install releases.</p>
 <h3 id="relift-fuzzy"><a class="header" href="#relift-fuzzy"><code>relift fuzzy</code></a></h3>
@@ -863,6 +874,24 @@ validates. Repaired output writes stored entries only.</p>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
+<h3 id="relift-repair"><a class="header" href="#relift-repair"><code>relift repair</code></a></h3>
+<p>Structurally repair a damaged image/audio/video/PDF/ZIP file. The repair
+rebuilds containers (JPEG end-of-image, PNG chunks/CRC-32, GIF trailer, RIFF
+data size, ISO-BMFF trailing boxes, PDF %%EOF, ZIP central directory) without
+re-encoding payload bytes. Read-only by default: reports what would change
+without writing. Use <code>--out-dir</code> to write the repaired copy to a destination
+proven separate from the evidence source.</p>
+<pre><code>relift repair &lt;SOURCE&gt; [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Damaged file to repair</td></tr>
+<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Force format: jpeg, png, gif, wav, avi, mp4, mov, pdf, zip (auto-detected if omitted)</td></tr>
+<tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>Write the repaired copy here (must be separate from source). Omit for dry run</td></tr>
+<tr><td><code>--out-name &lt;NAME&gt;</code></td><td>Explicit output file name inside <code>--out-dir</code></td></tr>
+<tr><td><code>--max-input &lt;BYTES&gt;</code></td><td>Maximum input bytes to buffer (default: 256M)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
 <h3 id="relift-entropy"><a class="header" href="#relift-entropy"><code>relift entropy</code></a></h3>
 <p>Analyze Shannon entropy across fixed-size blocks of a file and emit an optional
 HTML heatmap report.</p>
@@ -909,13 +938,14 @@ directory. Binds to <code>127.0.0.1</code> by default and never writes to the ev
 </div>
 <h3 id="relift-partitions"><a class="header" href="#relift-partitions"><code>relift partitions</code></a></h3>
 <p>Read or plan-repair a partition table. Nothing is ever written to the source.</p>
-<pre><code>relift partitions &lt;SOURCE&gt; [--probe] [--repair-plan] [--json]
+<pre><code>relift partitions &lt;SOURCE&gt; [--probe] [--repair-plan] [--out-dir &lt;DIR&gt;] [--json]
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
 <tr><td><code>--probe</code></td><td>Also probe filesystem on each partition</td></tr>
 <tr><td><code>--repair-plan</code></td><td>Compute a read-only repair plan (GPT headers, entries, protective MBR, overlaps) with SHA-256 hashes per proposed byte range</td></tr>
-<tr><td><code>--json</code></td><td>Emit machine-readable JSON on stdout</td></tr>
+<tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>With <code>--repair-plan</code>, export proposed patch bytes plus <code>manifest.json</code> into a new or empty directory on a destination separate from the evidence source; requires <code>--repair-plan</code>. Nothing is written to the source, and bundles are never applied automatically</td></tr>
+<tr><td><code>--json</code></td><td>Emit machine-readable JSON on stdout (bundle JSON when <code>--out-dir</code> is set)</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-session-merge"><a class="header" href="#relift-session-merge"><code>relift session-merge</code></a></h3>
