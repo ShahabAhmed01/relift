@@ -45,6 +45,22 @@ package entries (brand probed within the first 16 MiB). EPUB, ODF, APK, IPA,
 XPI, JAR, APPX, MSIX, VSIX are all ZIP containers with a specific brand entry.
 Relift does not extract archive members.
 
+**Scoring and alias limits.** zip scores 94 and zip64 scores 95; package
+validators must score at least 96 to win a same-start competition. EPUB and ODF
+mimetype packages score 96 via exact entry-content comparison, not substring
+searches. OOXML document/template/macro variants score 96 via exact
+[Content_Types].xml main content-type validation (including deflated entries).
+Pages/Numbers/Affinity are lowercase ZIP aliases at base ZIP score 94 unless
+app-specific evidence proves app identity (Keynote Index/*Slide*.iwa,
+index.apxl). APPX/MSIX and APPXBUNDLE/MSIXBUNDLE share manifest evidence; the
+earlier marker wins the tie. CBZ/CBR/CBT require image-entry majority; CB7/CBA
+remain base aliases below canonical 7z/ACE. JAR excludes archives carrying
+other-package identity entries so WAR/EAR/OXT/APK/IPA/VSIX/XPI are not masked.
+XPS/OXPS are distinguished via extracted [Content_Types].xml fixed-document
+evidence and exact _rels/.rels relationship URIs; each rejects the opposite
+family. ASF/WMA/WMV use parsed Stream Properties Object GUIDs (size ≥72) and
+remain partial because the full Data Object extent is unknown.
+
 ## Not emitted
 
 - Formats that have a marker but no working validator in this build are not

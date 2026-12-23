@@ -16,6 +16,10 @@ use crate::session::CandidateReader;
 pub enum TimelineFormat {
     Csv,
     Jsonl,
+    /// Sleuth Kit bodyfile (`MD5|name|inode|mode|uid|gid|size|atime|mtime|ctime|crtime`).
+    Bodyfile,
+    /// Simplified mactime-style CSV (`Date,Size,Type,Mode,UID,GID,Meta,File Name`).
+    Mactime,
 }
 
 impl TimelineFormat {
@@ -23,6 +27,8 @@ impl TimelineFormat {
         match value.trim().to_ascii_lowercase().as_str() {
             "csv" => Some(Self::Csv),
             "jsonl" | "json" => Some(Self::Jsonl),
+            "bodyfile" | "body" | "tsk" => Some(Self::Bodyfile),
+            "mactime" => Some(Self::Mactime),
             _ => None,
         }
     }
@@ -31,6 +37,8 @@ impl TimelineFormat {
         match self {
             Self::Csv => "csv",
             Self::Jsonl => "jsonl",
+            Self::Bodyfile => "bodyfile",
+            Self::Mactime => "mactime",
         }
     }
 
@@ -38,6 +46,8 @@ impl TimelineFormat {
         match self {
             Self::Csv => "csv",
             Self::Jsonl => "jsonl",
+            Self::Bodyfile => "body",
+            Self::Mactime => "mactime",
         }
     }
 }
@@ -161,6 +171,109 @@ pub fn write_rows(out: &mut dyn Write, rows: &[TimelineRow], format: TimelineFor
                 out.write_all(b"\n").map_err(write_error)?;
             }
         }
+        TimelineFormat::Bodyfile => write_bodyfile(out, rows)?,
+        TimelineFormat::Mactime => write_mactime(out, rows)?,
+    }
+    Ok(())
+}
+
+/// Format a string for a pipe-delimited TSK bodyfile field. TSK bodyfile has
+/// no standard escaping, so `|`, CR, and LF are percent-encoded to keep one
+/// record per line with the expected 11 fields.
+fn bodyfile_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '|' => out.push_str("%7C"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Write a Sleuth Kit bodyfile.
+///
+/// Relift does not know MD5, inode, mode, UID, GID, or ctime for a recovered
+/// candidate, so those fields are written as `0` rather than invented. The
+/// created timestamp is written in the crtime slot (`created`), access time in
+/// atime, modification time in mtime; the deleted event has no bodyfile slot.
+/// Zone-less timestamps (FAT local time) are interpreted as UTC.
+fn write_bodyfile(out: &mut dyn Write, rows: &[TimelineRow]) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct BodyRecord {
+        path: String,
+        size: u64,
+        atime: u64,
+        mtime: u64,
+        crtime: u64,
+    }
+
+    let mut records: BTreeMap<u64, BodyRecord> = BTreeMap::new();
+    for row in rows {
+        if row.timestamp.trim().is_empty() {
+            continue;
+        }
+        let Some(epoch) = crate::util::rfc3339_to_unix(&row.timestamp) else {
+            continue;
+        };
+        let epoch = u64::try_from(epoch).unwrap_or(0);
+        let record = records.entry(row.id).or_default();
+        if record.path.is_empty() {
+            record.path = row.path.clone();
+            record.size = row.size;
+        }
+        match row.event {
+            "accessed" => record.atime = epoch,
+            "modified" => record.mtime = epoch,
+            "created" => record.crtime = epoch,
+            _ => {}
+        }
+    }
+    for record in records.values() {
+        writeln!(
+            out,
+            "0|{}|0|0|0|0|{}|{}|{}|0|{}",
+            bodyfile_field(&record.path),
+            record.size,
+            record.atime,
+            record.mtime,
+            record.crtime
+        )
+        .map_err(write_error)?;
+    }
+    Ok(())
+}
+
+/// Write a simplified mactime-style CSV. `Type` uses the TSK `macb` flag
+/// positions (`m...` modified, `.a..` accessed, `..c.` changed, `...b`
+/// created); Relift's `deleted` event uses `..d.`. Mode, UID, GID and Meta are
+/// written as `0` because the session does not record them.
+fn write_mactime(out: &mut dyn Write, rows: &[TimelineRow]) -> Result<()> {
+    writeln!(out, "Date,Size,Type,Mode,UID,GID,Meta,File Name").map_err(write_error)?;
+    for row in rows {
+        if row.timestamp.trim().is_empty() {
+            continue;
+        }
+        let event_type = match row.event {
+            "modified" => "m...",
+            "accessed" => ".a..",
+            "created" => "...b",
+            "deleted" => "..d.",
+            _ => "....",
+        };
+        writeln!(
+            out,
+            "{},{},{},0,0,0,0,{}",
+            csv_field(&row.timestamp),
+            row.size,
+            event_type,
+            csv_field(&row.path)
+        )
+        .map_err(write_error)?;
     }
     Ok(())
 }
@@ -259,6 +372,52 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert!(lines[1].starts_with("2024-01-01T00:00:00Z,created,photos/a.jpg"));
         assert!(lines[2].contains("\"b, image.jpg\""));
+    }
+
+    #[test]
+    fn bodyfile_and_mactime_export_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = std::fs::File::create(dir.path().join(CANDIDATES_FILE)).unwrap();
+        let mut item = candidate(1, "a|b.jpg", Some("2024-01-03T00:00:00Z"));
+        item.modified = Some("2024-01-02T00:00:00Z".to_string());
+        item.accessed = Some("2024-01-01T00:00:00Z".to_string());
+        serde_json::to_writer(&mut file, &item).unwrap();
+        writeln!(file).unwrap();
+        drop(file);
+
+        let mut body = Vec::new();
+        let summary = write_timeline(
+            dir.path(),
+            &mut body,
+            TimelineFormat::Bodyfile,
+            TimelineOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(summary.rows, 3);
+        let text = String::from_utf8(body).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("|photos/a%7Cb.jpg|0|0|0|0|10|"));
+        // atime, mtime, ctime, crtime
+        assert!(lines[0].ends_with("|1704067200|1704153600|0|1704240000"));
+
+        let mut mactime = Vec::new();
+        write_timeline(
+            dir.path(),
+            &mut mactime,
+            TimelineFormat::Mactime,
+            TimelineOptions::default(),
+        )
+        .unwrap();
+        let text = String::from_utf8(mactime).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "Date,Size,Type,Mode,UID,GID,Meta,File Name");
+        assert!(lines[1].contains(",accessed,") || lines[1].contains(",.a..,"));
+        assert!(lines.iter().any(|line| line.contains(",...b,")));
+        assert_eq!(TimelineFormat::parse("bodyfile"), Some(TimelineFormat::Bodyfile));
+        assert_eq!(TimelineFormat::parse("mactime"), Some(TimelineFormat::Mactime));
+        assert_eq!(TimelineFormat::Bodyfile.extension(), "body");
     }
 
     #[test]

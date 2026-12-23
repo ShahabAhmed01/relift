@@ -113,6 +113,80 @@ pub fn require_u64_le(buf: &[u8], off: usize, what: &str) -> Result<u64> {
     u64_le(buf, off).ok_or_else(|| Error::Corrupt(format!("{what}: truncated u64 at {off}")))
 }
 
+/// Parse an RFC 3339-like timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`)
+/// into Unix seconds. A timestamp without a zone suffix is interpreted as UTC;
+/// callers that handle zone-less timestamps should document that assumption.
+pub fn rfc3339_to_unix(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let (date, rest) = value.split_once(['T', 't', ' '])?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let (time, zone) = if let Some(stripped) = rest.strip_suffix(['Z', 'z']) {
+        (stripped, 0i64)
+    } else if let Some(pos) = rest.rfind(['+', '-']) {
+        let (time, offset) = rest.split_at(pos);
+        let sign = if offset.starts_with('-') { -1i64 } else { 1 };
+        let offset = &offset[1..];
+        let (hours, minutes) = offset.split_once(':')?;
+        let hours: i64 = hours.parse().ok()?;
+        let minutes: i64 = minutes.parse().ok()?;
+        if !(0..=23).contains(&hours) || !(0..=59).contains(&minutes) {
+            return None;
+        }
+        (time, sign * (hours * 3600 + minutes * 60))
+    } else {
+        (rest, 0i64)
+    };
+    let time = time.split('.').next().unwrap_or(time);
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some()
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    // Howard Hinnant's `days_from_civil`.
+    let year_adjusted = if month <= 2 { year - 1 } else { year };
+    let era = if year_adjusted >= 0 {
+        year_adjusted
+    } else {
+        year_adjusted - 399
+    } / 400;
+    let yoe = year_adjusted - era * 400;
+    let month_prime = (i64::from(month) + 9) % 12;
+    let doy = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    seconds.checked_sub(zone)
+}
+
 /// Convert Unix seconds to a civil UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 ///
 /// Implemented locally to avoid a date/time dependency in the engine. Handles

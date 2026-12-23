@@ -516,6 +516,37 @@ unit/fixture tested:
   restoring support requires independent OS-produced valid/invalid-credential
   fixtures for each advertised scheme.
 
+- **Registry parsing** (`registry.rs`, `relift_registry` MCP tool): real REGF
+  hive parser with hbin cell, NK key, VK value, subinfo list, LF/LH/LI/RI
+  index, and sequence/checksum validation. Bounded reads, cycle/depth guards,
+  and warnings instead of invented data. `winartifacts::scan` uses it to parse
+  `regf` via `registry::parse`. JSON output injects `key_count`/`value_count`.
+  Hive signing, transaction logs, and .LOG1/.LOG2 replay are not implemented.
+
+- **EXIF GPS** (`exif.rs`): `gps_coordinates()`, `gps_gpx()`, and
+  `gps_geojson()` extract lat/long/altitude from GPS IFD tags, with GPX and
+  GeoJSON serialization. Zone-less timestamps parse as UTC via
+  `util::rfc3339_to_unix`.
+
+- **Timeline export** (`timeline.rs`): Bodyfile and Mactime formats added
+  alongside CSV/JSONL. Unknown fields emit as `0`; exported through
+  `relift timeline --format bodyfile|mactime` and MCP `relift_timeline`.
+
+- **Carve scoring and alias limits:** EPUB and ODF mimetype packages score 96
+  (outranking `zip64` at 95). OOXML document/template/macro variants score 96
+  with exact `[Content_Types].xml` main content-type validation (including
+  deflated entries). ZIP/package validators must score ≥96 to beat `zip64`;
+  Pages/Numbers/Affinity are lowercase ZIP aliases at base ZIP score 94 unless
+  app-specific evidence (Keynote `Index/*Slide*.iwa`, `index.apxl`) proves it.
+  APPX/MSIX and APPXBUNDLE/MSIXBUNDLE share manifest evidence; the earlier
+  marker wins the tie. CBZ/CBR/CBT require image-entry majority; CB7/CBA remain
+  base aliases below canonical 7z/ACE. JAR excludes archives carrying
+  other-package identity entries (WAR/EAR/OXT/APK/IPA/VSIX/XPI) so they are not
+  masked. XPS/OXPS are distinguished via extracted `[Content_Types].xml`
+  fixed-document evidence and exact `_rels/.rels` relationship URIs; each
+  rejects the opposite family. ASF/WMA/WMV use parsed Stream Properties Object
+  GUIDs with size ≥72; extent stays partial (header only).
+
 ## Release gaps
 
 - The v1.0.0 release is unsigned and not notarized. Its tag says `1.0.0`, while

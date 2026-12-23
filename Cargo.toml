@@ -49,6 +49,10 @@ toml = "1.2"
 yara-x = { version = "1.25", default-features = false, features = ["string-module"] }
 # Compact base64 encoding for preview data URIs. MIT.
 base64 = "0.23"
+# Pure-Rust Compound File Binary (OLE structured storage) reader for legacy
+# Office document metadata (\005SummaryInformation streams). MIT OR Apache-2.0;
+# already present in the dependency graph transitively.
+cfb = "0.14"
 
 # FUSE read-only mount for browsing recovered candidates (Linux/macOS).
 # Declared here as a workspace dependency.

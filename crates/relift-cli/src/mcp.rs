@@ -26,6 +26,8 @@ use relift_core::case::CaseJournal;
 use relift_core::devices::{
     doctor, doctor_with_options, list_devices, probe_raw_device, DoctorOptions,
 };
+use relift_core::docmeta;
+use relift_core::email;
 use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::exif;
@@ -57,7 +59,8 @@ use relift_core::source::{
     looks_like_device, open_source, BufferSource, ReadOnlySource, SourceKind, WindowReader,
 };
 use relift_core::sqlite::{self, SqliteOptions};
-use relift_core::timeline::{build_timeline, TimelineOptions};
+use relift_core::registry::{self, RegistryOptions};
+use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
 use relift_core::triage::{
     histogram_from, scan_artifacts, scan_strings, scan_wordlist, ArtifactKind, ArtifactOptions,
     StringsOptions, WordlistOptions,
@@ -83,6 +86,12 @@ const MCP_EVTX_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MCP_YARA_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MCP_BROWSER_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MCP_BROWSER_DEFAULT_BYTES: u64 = 16 * 1024 * 1024;
+const MCP_EMAIL_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MCP_EMAIL_DEFAULT_BYTES: u64 = 16 * 1024 * 1024;
+const MCP_DOCMETA_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MCP_DOCMETA_DEFAULT_BYTES: u64 = 16 * 1024 * 1024;
+const MCP_REGISTRY_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const MCP_REGISTRY_DEFAULT_BYTES: u64 = 16 * 1024 * 1024;
 const MCP_PREVIEW_MAX_BYTES: u64 = 32 * 1024;
 
 const MCP_MAX_IN_FLIGHT: usize = 4;
@@ -806,6 +815,9 @@ fn result_pagination_supported(name: &str) -> bool {
             | "relift_evtx"
             | "relift_yara"
             | "relift_browser"
+            | "relift_email"
+            | "relift_docmeta"
+            | "relift_registry"
             | "relift_engines"
     )
 }
@@ -1103,6 +1115,9 @@ fn dispatch_tool_with_cancellation(
         "relift_evtx" => tool_evtx(args),
         "relift_yara" => tool_yara(args),
         "relift_browser" => tool_browser(args),
+        "relift_email" => tool_email(args),
+        "relift_docmeta" => tool_docmeta(args),
+        "relift_registry" => tool_registry(args),
         "relift_engines" => tool_engines(args),
         other => bail!("unknown tool {other:?}; call tools/list to discover available tools"),
     }
@@ -1470,7 +1485,37 @@ fn tool_exif(args: &Value) -> anyhow::Result<Value> {
         .map(|value| parse_bytes(value, "length"))
         .transpose()?
         .unwrap_or(4 << 20);
+    let format = optional_str(args, "format")
+        .unwrap_or("metadata")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        format.as_str(),
+        "metadata" | "json" | "text" | "gpx" | "geojson"
+    ) {
+        bail!("unsupported EXIF format {format:?}; use metadata, gpx, or geojson");
+    }
     let metadata = exif::read(&*src, offset, length)?;
+    if matches!(format.as_str(), "gpx" | "geojson") {
+        let metadata = metadata.ok_or_else(|| {
+            anyhow::anyhow!("no EXIF metadata found at offset {offset}")
+        })?;
+        let document = if format == "gpx" {
+            metadata.gps_gpx()
+        } else {
+            metadata.gps_geojson()
+        }
+        .ok_or_else(|| {
+            anyhow::anyhow!("EXIF metadata has no valid GPS latitude/longitude")
+        })?;
+        return Ok(json!({
+            "source": source,
+            "offset": offset,
+            "found": true,
+            "format": format,
+            "document": document
+        }));
+    }
     Ok(json!({
         "source": source,
         "offset": offset,
@@ -1484,8 +1529,34 @@ fn tool_timeline(args: &Value) -> anyhow::Result<Value> {
     let options = TimelineOptions {
         include_undated: optional_bool(args, "include_undated").unwrap_or(false),
     };
+    let format_name = optional_str(args, "format")
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
     let (summary, rows) = build_timeline(session, options)?;
-    Ok(json!({ "session": session, "summary": summary, "rows": rows }))
+    if format_name == "json" {
+        return Ok(json!({
+            "session": session,
+            "format": "json",
+            "summary": summary,
+            "rows": rows
+        }));
+    }
+    let format = TimelineFormat::parse(&format_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unsupported timeline format {format_name:?}; use json, jsonl, csv, bodyfile, or mactime"
+        )
+    })?;
+    let mut rendered = Vec::new();
+    write_rows(&mut rendered, &rows, format)?;
+    let text = String::from_utf8(rendered)
+        .map_err(|error| anyhow::anyhow!("timeline output is not UTF-8: {error}"))?;
+    Ok(json!({
+        "session": session,
+        "format": format.as_str(),
+        "summary": summary,
+        "rendered": text
+    }))
 }
 
 fn tool_hash(args: &Value) -> anyhow::Result<Value> {
@@ -2455,8 +2526,9 @@ fn tool_yara(args: &Value) -> anyhow::Result<Value> {
     }))
 }
 
-/// Extract browser history URLs, cookies and downloads from SQLite-format
-/// regions inside a bounded source window.
+/// Extract browser history, visits, cookies, downloads, bookmarks and form
+/// history from SQLite databases and Bookmarks JSON inside a bounded source
+/// window.
 fn tool_browser(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
     let src = open_mcp_source(source, args, "browser")?;
@@ -2470,25 +2542,179 @@ fn tool_browser(args: &Value) -> anyhow::Result<Value> {
     let max_hits = optional_u64(args, "max_hits")
         .unwrap_or(5000)
         .clamp(1, 100_000) as usize;
-    let buffer = src.read_vec(offset, length)?;
-    let buffer_source = BufferSource::new(buffer);
-    let result = browser::scan(&buffer_source, max_hits)?;
-    let browser_kind = result.browser;
-    let total = result.total;
-    let history = result.history;
-    let cookies = result.cookies;
-    let downloads = result.downloads;
+    let mode = optional_str(args, "mode").unwrap_or("auto").to_ascii_lowercase();
+    if !matches!(mode.as_str(), "auto" | "deep" | "urls") {
+        bail!("unsupported browser mode {mode:?}; expected auto, deep, or urls");
+    }
+    let deleted_only = optional_bool(args, "deleted_only").unwrap_or(false);
+    let options = browser::BrowserScanOptions {
+        max_entries_per_family: max_hits,
+        include_live: !deleted_only,
+        window: Some((offset, length)),
+        ..browser::BrowserScanOptions::default()
+    };
+    let mut result = match mode.as_str() {
+        "deep" => browser::scan_deep(&*src, &options)?,
+        "urls" => browser::scan_url_strings(&*src, Some((offset, length)), max_hits)?,
+        _ => browser::scan_auto(&*src, &options, max_hits)?,
+    };
+    result.source = source.to_string();
     Ok(json!({
         "source": source,
         "offset": offset,
         "length": length,
+        "mode": mode,
+        "deleted_only": deleted_only,
         "max_hits": max_hits,
-        "browser": browser_kind,
-        "total": total,
-        "history": history,
-        "cookies": cookies,
-        "downloads": downloads,
+        "browser": result.browser,
+        "total": result.total,
+        "truncated": result.truncated,
+        "history": result.history,
+        "visits": result.visits,
+        "cookies": result.cookies,
+        "downloads": result.downloads,
+        "bookmarks": result.bookmarks,
+        "form_history": result.form_history,
+        "databases": result.databases,
+        "warnings": result.warnings,
     }))
+}
+
+/// Parse or carve email messages from a bounded source window. Host EML/MBOX
+/// files (when the whole file fits in the bounded window) use the direct file
+/// parser; everything else runs the bounded carving scan.
+fn tool_email(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "email")?;
+    let (offset, length) = mcp_bounded_window(
+        src.as_ref(),
+        args,
+        MCP_EMAIL_DEFAULT_BYTES,
+        MCP_EMAIL_MAX_BYTES,
+        "email",
+    )?;
+    let max_messages = optional_u64(args, "max_messages")
+        .unwrap_or(10_000)
+        .clamp(1, 100_000) as usize;
+    let max_message_bytes = optional_str(args, "max_message_bytes")
+        .map(|value| parse_bytes(value, "max_message_bytes"))
+        .transpose()?
+        .unwrap_or(8 * 1024 * 1024)
+        .clamp(1, MCP_EMAIL_MAX_BYTES);
+    let max_body_preview_chars = optional_u64(args, "max_body_preview_chars")
+        .unwrap_or(2048)
+        .min(1_000_000) as usize;
+    let options = email::EmailScanOptions {
+        max_messages,
+        max_message_bytes,
+        max_body_preview_chars,
+        window: Some((offset, length)),
+    };
+    let lower_ext = Path::new(source)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    let mailbox_file = matches!(lower_ext.as_deref(), Some("eml" | "mbox" | "mbx"));
+    let mut result = if mailbox_file
+        && offset == 0
+        && length == src.len()
+        && src.len() > 0
+        && src.len() <= MCP_EMAIL_MAX_BYTES
+    {
+        let bytes = src.read_vec(0, length)?;
+        let messages = email::parse_file(&bytes, &options, source)?;
+        let total = messages.len();
+        email::EmailScanResult {
+            source: source.to_string(),
+            messages,
+            total,
+            truncated: false,
+            warnings: Vec::new(),
+        }
+    } else {
+        email::scan(&*src, &options)?
+    };
+    result.source = source.to_string();
+    Ok(json!({
+        "source": source,
+        "offset": offset,
+        "length": length,
+        "max_messages": max_messages,
+        "max_message_bytes": max_message_bytes,
+        "max_body_preview_chars": max_body_preview_chars,
+        "total": result.total,
+        "truncated": result.truncated,
+        "messages": result.messages,
+        "warnings": result.warnings,
+    }))
+}
+
+/// Inspect document metadata inside a bounded source window.
+fn tool_docmeta(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "docmeta")?;
+    let (offset, length) = mcp_bounded_window(
+        src.as_ref(),
+        args,
+        MCP_DOCMETA_DEFAULT_BYTES,
+        MCP_DOCMETA_MAX_BYTES,
+        "docmeta",
+    )?;
+    let bytes = src.read_vec(offset, length)?;
+    let inspected_bytes = bytes.len();
+    let metadata = docmeta::inspect_bytes(&bytes, source, offset);
+    Ok(json!({
+        "source": source,
+        "offset": offset,
+        "length": length,
+        "inspected_bytes": inspected_bytes,
+        "found": metadata.has_metadata(),
+        "format": metadata.format,
+        "docmeta": metadata,
+    }))
+}
+
+/// Parse a Windows Registry hive inside a bounded source window.
+fn tool_registry(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "registry")?;
+    let (offset, length) = mcp_bounded_window(
+        src.as_ref(),
+        args,
+        MCP_REGISTRY_DEFAULT_BYTES,
+        MCP_REGISTRY_MAX_BYTES,
+        "registry",
+    )?;
+    let max_keys = optional_u64(args, "max_keys")
+        .unwrap_or(10_000)
+        .clamp(1, 1_000_000) as usize;
+    let max_values = optional_u64(args, "max_values")
+        .unwrap_or(10_000)
+        .clamp(1, 100_000) as usize;
+    let max_value_bytes = optional_str(args, "max_value_bytes")
+        .map(|value| parse_bytes(value, "max_value_bytes"))
+        .transpose()?
+        .unwrap_or(64 * 1024)
+        .clamp(1, 16 * 1024 * 1024);
+    let hive = registry::parse(
+        &*src,
+        offset,
+        length,
+        RegistryOptions {
+            max_keys,
+            max_values,
+            max_value_bytes,
+        },
+    )?;
+    let mut value = serde_json::to_value(&hive)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("source".into(), json!(source));
+        object.insert("offset".into(), json!(offset));
+        object.insert("length".into(), json!(length));
+        object.insert("key_count".into(), json!(hive.keys.len()));
+        object.insert("value_count".into(), json!(hive.value_count()));
+    }
+    Ok(value)
 }
 
 /// Report optional external recovery engines detected on PATH without running
@@ -3066,13 +3292,14 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "relift_exif",
-            "Read EXIF (capture time, camera, GPS) from a JPEG/TIFF file or a byte offset inside an image. Read-only.",
+            "Read EXIF (capture time, camera, GPS) from a JPEG/TIFF file or a byte offset inside an image, optionally exporting a GPX waypoint or GeoJSON Feature. Read-only.",
             json!({
                 "type": "object",
                 "properties": {
                     "source": { "type": "string" },
                     "offset": { "type": "string", "default": "0" },
                     "length": { "type": "string", "default": "4M" },
+                    "format": { "type": "string", "enum": ["metadata", "json", "text", "gpx", "geojson"], "default": "metadata", "description": "metadata/json return parsed metadata; gpx or geojson returns a GPS document string." },
                     "allow_raw_device": { "type": "boolean", "default": false }
                 },
                 "required": ["source"],
@@ -3086,7 +3313,8 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "session": { "type": "string" },
-                    "include_undated": { "type": "boolean", "default": false }
+                    "include_undated": { "type": "boolean", "default": false },
+                    "format": { "type": "string", "enum": ["json", "jsonl", "csv", "bodyfile", "mactime"], "default": "json", "description": "json returns paged rows; jsonl, csv, bodyfile, and mactime return rendered text." }
                 },
                 "required": ["session"],
                 "additionalProperties": false
@@ -3422,14 +3650,67 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "relift_browser",
-            "Extract browser history URLs, cookies and downloads from SQLite-format regions inside a bounded read-only source window. Read-only.",
+            "Schema-aware browser forensics from SQLite-format databases (Chrome, Edge, Firefox history, visits, cookies, downloads, bookmarks, form history) and Chromium Bookmarks JSON inside a bounded read-only source window. Also supports legacy URL-string mode. Read-only.",
             json!({
                 "type": "object",
                 "properties": {
                     "source": { "type": "string" },
                     "offset": { "type": "string", "default": "0" },
                     "length": { "type": "string", "default": "16M", "description": "Window length in bytes; maximum 64 MiB." },
-                    "max_hits": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 5000 },
+                    "max_hits": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 5000, "description": "Maximum entries per family and max legacy carve hits." },
+                    "mode": { "type": "string", "enum": ["auto", "deep", "urls"], "default": "auto", "description": "auto = schema-aware deep scan with URL-string fallback; deep = SQLite rows and bookmarks only; urls = legacy URL string scan." },
+                    "deleted_only": { "type": "boolean", "default": false, "description": "When true, omit live database rows and report only deleted/freelist records." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_email",
+            "Parse email messages from EML/MBOX files or carve RFC 822 email headers/attachments from a bounded read-only source window (heuristic; treat carved messages as leads). Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "default": "0" },
+                    "length": { "type": "string", "default": "16M", "description": "Window length in bytes; maximum 64 MiB." },
+                    "max_messages": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 10000 },
+                    "max_message_bytes": { "type": "string", "default": "8M", "description": "Maximum bytes accepted per message (capped at 64 MiB)." },
+                    "max_body_preview_chars": { "type": "integer", "minimum": 0, "maximum": 1000000, "default": 2048 },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_docmeta",
+            "Inspect document metadata from OOXML (docProps), OpenDocument, and legacy OLE compound-file SummaryInformation property sets inside a bounded read-only source window. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "default": "0" },
+                    "length": { "type": "string", "default": "16M", "description": "Window length in bytes; maximum 64 MiB." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_registry",
+            "Parse a Windows Registry hive (regf base block, hbin cells, keys and values) inside a bounded read-only source window. Read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "default": "0" },
+                    "length": { "type": "string", "default": "16M", "description": "Window length in bytes; maximum 64 MiB." },
+                    "max_keys": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 10000 },
+                    "max_values": { "type": "integer", "minimum": 1, "maximum": 100000, "default": 10000 },
+                    "max_value_bytes": { "type": "string", "default": "64K" },
                     "allow_raw_device": { "type": "boolean", "default": false }
                 },
                 "required": ["source"],
@@ -3745,6 +4026,9 @@ mod tests {
             "relift_evtx",
             "relift_yara",
             "relift_browser",
+            "relift_email",
+            "relift_docmeta",
+            "relift_registry",
             "relift_engines",
         ] {
             assert!(
@@ -4381,6 +4665,9 @@ mod tests {
             "relift_evtx",
             "relift_yara",
             "relift_browser",
+            "relift_email",
+            "relift_docmeta",
+            "relift_registry",
             "relift_engines",
         ] {
             let schema = &find(name)["inputSchema"]["properties"];
@@ -4496,6 +4783,9 @@ mod tests {
             ("relift_evtx", json!({ "source": raw_path })),
             ("relift_yara", json!({ "source": raw_path })),
             ("relift_browser", json!({ "source": raw_path })),
+            ("relift_email", json!({ "source": raw_path })),
+            ("relift_docmeta", json!({ "source": raw_path })),
+            ("relift_registry", json!({ "source": raw_path })),
         ] {
             if let Some(object) = arguments.as_object_mut() {
                 object.insert("allow_raw_device".into(), json!(false));
@@ -4617,6 +4907,123 @@ mod tests {
             browser_content["history"][0]["url"],
             "https://example.test/secret"
         );
+        let browser_bad_mode = tool_call_response(
+            "relift_browser",
+            json!({ "source": browser_path, "mode": "nope" }),
+        );
+        assert_eq!(browser_bad_mode["result"]["isError"], true);
+
+        let eml_path = base.join("mail.eml");
+        std::fs::write(
+            &eml_path,
+            b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Hello\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\nMessage-ID: <abc@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nbody hi\r\n",
+        )
+        .unwrap();
+        let email = tool_call_response("relift_email", json!({ "source": eml_path }));
+        assert_eq!(email["result"]["isError"], false, "{email}");
+        let email_content = &email["result"]["structuredContent"];
+        assert_eq!(email_content["total"], 1);
+        assert_eq!(email_content["messages"][0]["subject"], "Hello");
+        assert_eq!(email_content["messages"][0]["from"], "alice@example.com");
+        let email_bad_type = tool_call_response(
+            "relift_email",
+            json!({ "source": eml_path, "max_messages": "not-a-number" }),
+        );
+        assert_eq!(
+            email_bad_type["error"]["code"], -32602,
+            "{email_bad_type}"
+        );
+
+        let doc = tool_call_response("relift_docmeta", json!({ "source": text_path }));
+        assert_eq!(doc["result"]["isError"], false, "{doc}");
+        let doc_content = &doc["result"]["structuredContent"];
+        assert_eq!(doc_content["format"], "unknown");
+        assert_eq!(doc_content["found"], false);
+        let doc_too_big = tool_call_response(
+            "relift_docmeta",
+            json!({ "source": text_path, "length": "128M" }),
+        );
+        assert_eq!(doc_too_big["result"]["isError"], true);
+
+        let regf_path = base.join("SYSTEM");
+        std::fs::write(&regf_path, minimal_regf_hive()).unwrap();
+        let registry = tool_call_response("relift_registry", json!({ "source": regf_path }));
+        assert_eq!(registry["result"]["isError"], false, "{registry}");
+        let registry_content = &registry["result"]["structuredContent"];
+        assert_eq!(registry_content["hive_name"], "TEST");
+        assert_eq!(registry_content["checksum_valid"], true);
+        assert_eq!(registry_content["key_count"], 1);
+        assert_eq!(registry_content["keys"][0]["path"], "TEST");
+        assert_eq!(registry_content["keys"][0]["flags"], 0x20);
+        let registry_too_big = tool_call_response(
+            "relift_registry",
+            json!({ "source": regf_path, "length": "128M" }),
+        );
+        assert_eq!(registry_too_big["result"]["isError"], true);
+
+        let tiff_path = base.join("photo.tif");
+        std::fs::write(&tiff_path, gps_tiff_fixture()).unwrap();
+        let exif_metadata = tool_call_response(
+            "relift_exif",
+            json!({ "source": tiff_path, "format": "metadata" }),
+        );
+        assert_eq!(exif_metadata["result"]["isError"], false, "{exif_metadata}");
+        assert_eq!(exif_metadata["result"]["structuredContent"]["found"], true);
+        let exif_gpx = tool_call_response(
+            "relift_exif",
+            json!({ "source": tiff_path, "format": "gpx" }),
+        );
+        assert_eq!(exif_gpx["result"]["isError"], false, "{exif_gpx}");
+        let gpx = exif_gpx["result"]["structuredContent"]["document"]
+            .as_str()
+            .unwrap();
+        assert!(gpx.contains("<gpx version=\"1.1\""), "{gpx}");
+        assert!(gpx.contains("lat=\"51.507222\" lon=\"-0.127500\""), "{gpx}");
+        let exif_geojson = tool_call_response(
+            "relift_exif",
+            json!({ "source": tiff_path, "format": "geojson" }),
+        );
+        assert_eq!(exif_geojson["result"]["isError"], false, "{exif_geojson}");
+        let geojson_text = exif_geojson["result"]["structuredContent"]["document"]
+            .as_str()
+            .unwrap();
+        let feature: Value = serde_json::from_str(geojson_text).unwrap();
+        assert_eq!(feature["geometry"]["type"], "Point");
+        let exif_bad_format = tool_call_response(
+            "relift_exif",
+            json!({ "source": tiff_path, "format": "not-a-format" }),
+        );
+        assert_eq!(exif_bad_format["result"]["isError"], true);
+
+        let timeline_dir = base.join("timeline-session");
+        create_mcp_test_session(&base, &timeline_dir);
+        let timeline_json = tool_call_response(
+            "relift_timeline",
+            json!({ "session": timeline_dir }),
+        );
+        assert_eq!(timeline_json["result"]["isError"], false, "{timeline_json}");
+        assert_eq!(
+            timeline_json["result"]["structuredContent"]["format"],
+            "json"
+        );
+        assert!(timeline_json["result"]["structuredContent"]["rows"].is_array());
+        for format in ["csv", "jsonl", "bodyfile", "mactime"] {
+            let rendered = tool_call_response(
+                "relift_timeline",
+                json!({ "session": timeline_dir, "format": format }),
+            );
+            assert_eq!(rendered["result"]["isError"], false, "{format}: {rendered}");
+            assert_eq!(
+                rendered["result"]["structuredContent"]["format"],
+                format
+            );
+            assert!(rendered["result"]["structuredContent"]["rendered"].is_string());
+        }
+        let timeline_bad = tool_call_response(
+            "relift_timeline",
+            json!({ "session": timeline_dir, "format": "not-a-format" }),
+        );
+        assert_eq!(timeline_bad["result"]["isError"], true);
 
         let evtx = tool_call_response("relift_evtx", json!({ "source": zero_path }));
         assert_eq!(evtx["result"]["isError"], false, "{evtx}");
@@ -4776,6 +5183,84 @@ mod tests {
         assert!(!raw_export.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn minimal_regf_hive() -> Vec<u8> {
+        let mut hive = vec![0u8; 8192];
+        {
+            let h = &mut hive[..4096];
+            h[0..4].copy_from_slice(b"regf");
+            h[4..8].copy_from_slice(&1u32.to_le_bytes());
+            h[8..12].copy_from_slice(&1u32.to_le_bytes());
+            h[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+            h[0x18..0x1C].copy_from_slice(&5u32.to_le_bytes());
+            h[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
+            h[0x24..0x28].copy_from_slice(&0x20u32.to_le_bytes());
+            h[0x28..0x2C].copy_from_slice(&4096u32.to_le_bytes());
+            h[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes());
+            for (index, unit) in "TEST".encode_utf16().enumerate() {
+                let at = 0x30 + index * 2;
+                h[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            let mut checksum = 0u32;
+            for chunk in h[..0x1FC].chunks_exact(4) {
+                checksum ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            let checksum = match checksum {
+                0 => 1,
+                0xFFFF_FFFF => 0xFFFF_FFFE,
+                other => other,
+            };
+            h[0x1FC..0x200].copy_from_slice(&checksum.to_le_bytes());
+        }
+        {
+            let bin = &mut hive[4096..];
+            bin[0..4].copy_from_slice(b"hbin");
+            bin[8..12].copy_from_slice(&4096u32.to_le_bytes());
+            let cell = &mut bin[0x20..];
+            cell[0..4].copy_from_slice(&(-0x80i32).to_le_bytes());
+            let body = &mut cell[4..];
+            body[0..2].copy_from_slice(b"nk");
+            body[0x02..0x04].copy_from_slice(&0x0020u16.to_le_bytes());
+            body[0x10..0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+            body[0x1C..0x20].copy_from_slice(&u32::MAX.to_le_bytes());
+            body[0x28..0x2C].copy_from_slice(&u32::MAX.to_le_bytes());
+            body[0x30..0x34].copy_from_slice(&u32::MAX.to_le_bytes());
+            body[0x48..0x4A].copy_from_slice(&4u16.to_le_bytes());
+            body[0x4C..0x50].copy_from_slice(b"TEST");
+        }
+        hive
+    }
+
+    fn gps_tiff_fixture() -> Vec<u8> {
+        fn entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: [u8; 4]) {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value);
+        }
+        fn triplet(out: &mut Vec<u8>, degrees: u32, minutes: u32, seconds: u32) {
+            for numerator in [degrees, minutes, seconds] {
+                out.extend_from_slice(&numerator.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+            }
+        }
+        let mut data = Vec::new();
+        data.extend_from_slice(b"II*\0");
+        data.extend_from_slice(&8u32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        let gps_ifd_at = 26u32;
+        entry(&mut data, 0x8825, 4, 1, gps_ifd_at.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        entry(&mut data, 0x0001, 2, 2, *b"N\0\0\0");
+        entry(&mut data, 0x0002, 5, 3, 80u32.to_le_bytes());
+        entry(&mut data, 0x0003, 2, 2, *b"W\0\0\0");
+        entry(&mut data, 0x0004, 5, 3, 104u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        triplet(&mut data, 51, 30, 26);
+        triplet(&mut data, 0, 7, 39);
+        data
     }
 
     fn unique_mcp_temp_path(tag: &str) -> PathBuf {

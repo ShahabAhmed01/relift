@@ -77,6 +77,102 @@ impl ExifMetadata {
             Some(format!("EXIF: {}", parts.join(", ")))
         }
     }
+
+    /// Validated WGS-84 latitude/longitude pair, when both are present.
+    pub fn gps_coordinates(&self) -> Option<(f64, f64)> {
+        let latitude = self.latitude?;
+        let longitude = self.longitude?;
+        if latitude.is_finite()
+            && longitude.is_finite()
+            && (-90.0..=90.0).contains(&latitude)
+            && (-180.0..=180.0).contains(&longitude)
+        {
+            Some((latitude, longitude))
+        } else {
+            None
+        }
+    }
+
+    /// Render the GPS fix as a GPX 1.1 waypoint document.
+    ///
+    /// Capture time is emitted as recorded by EXIF; EXIF timestamps carry no
+    /// timezone, so no zone suffix is invented. Returns `None` when no valid
+    /// latitude/longitude pair is present.
+    pub fn gps_gpx(&self) -> Option<String> {
+        let (latitude, longitude) = self.gps_coordinates()?;
+        let name = self
+            .device()
+            .unwrap_or_else(|| "Relift EXIF waypoint".to_string());
+        let mut waypoint = format!(
+            "    <wpt lat=\"{latitude:.6}\" lon=\"{longitude:.6}\">\n"
+        );
+        if let Some(altitude) = self.altitude.filter(|value| value.is_finite()) {
+            waypoint.push_str(&format!("      <ele>{altitude:.2}</ele>\n"));
+        }
+        if let Some(captured) = self.captured_at() {
+            waypoint.push_str(&format!(
+                "      <time>{}</time>\n",
+                xml_escape(captured)
+            ));
+        }
+        waypoint.push_str(&format!("      <name>{}</name>\n", xml_escape(&name)));
+        waypoint.push_str("    </wpt>\n");
+        Some(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <gpx version=\"1.1\" creator=\"Relift\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n\
+             {waypoint}\
+             </gpx>\n"
+        ))
+    }
+
+    /// Render the GPS fix as a GeoJSON Feature with a Point geometry.
+    ///
+    /// Coordinates are `[longitude, latitude]` in WGS-84. Altitude, capture
+    /// time, device and camera fields are emitted as feature properties.
+    /// Returns `None` when no valid latitude/longitude pair is present.
+    pub fn gps_geojson(&self) -> Option<String> {
+        let (latitude, longitude) = self.gps_coordinates()?;
+        let mut properties = serde_json::Map::new();
+        if let Some(altitude) = self.altitude.filter(|value| value.is_finite()) {
+            properties.insert("altitude".into(), serde_json::json!(altitude));
+        }
+        if let Some(captured) = self.captured_at() {
+            properties.insert("captured_at".into(), serde_json::json!(captured));
+        }
+        if let Some(device) = self.device() {
+            properties.insert("device".into(), serde_json::json!(device));
+        }
+        if let Some(make) = &self.make {
+            properties.insert("make".into(), serde_json::json!(make));
+        }
+        if let Some(model) = &self.model {
+            properties.insert("model".into(), serde_json::json!(model));
+        }
+        let feature = serde_json::json!({
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [longitude, latitude]
+            },
+            "properties": properties
+        });
+        serde_json::to_string_pretty(&feature).ok()
+    }
+}
+
+fn xml_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Parse an in-memory JPEG or TIFF file's EXIF metadata.
@@ -516,5 +612,54 @@ mod tests {
         let mut tiff = build_tiff();
         tiff.truncate(40);
         assert!(parse(&tiff).is_none());
+    }
+
+    #[test]
+    fn exports_gpx_and_geojson_for_gps_fix() {
+        let metadata = parse(&build_tiff()).expect("tiff exif");
+        assert!(metadata.gps_coordinates().is_some());
+        let gpx = metadata.gps_gpx().expect("gpx");
+        assert!(gpx.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(gpx.contains("xmlns=\"http://www.topografix.com/GPX/1/1\""));
+        assert!(gpx.contains("lat=\"51.507222\" lon=\"-0.127500\""), "{gpx}");
+        assert!(gpx.contains("<name>TestCam Model X</name>"), "{gpx}");
+        assert!(
+            gpx.contains("<time>2023-05-01T12:34:56</time>"),
+            "{gpx}"
+        );
+
+        let geojson = metadata.gps_geojson().expect("geojson");
+        let value: serde_json::Value = serde_json::from_str(&geojson).unwrap();
+        assert_eq!(value["type"], "Feature");
+        assert_eq!(value["geometry"]["type"], "Point");
+        let longitude = value["geometry"]["coordinates"][0].as_f64().unwrap();
+        let latitude = value["geometry"]["coordinates"][1].as_f64().unwrap();
+        assert!((longitude - -0.1275).abs() < 0.001, "{longitude}");
+        assert!((latitude - 51.507222).abs() < 0.001, "{latitude}");
+        assert_eq!(value["properties"]["captured_at"], "2023-05-01T12:34:56");
+        assert_eq!(value["properties"]["device"], "TestCam Model X");
+    }
+
+    #[test]
+    fn gps_export_escapes_xml_and_omits_missing_fix() {
+        let metadata = parse(&build_tiff()).expect("tiff exif");
+        let mut escaped = metadata.clone();
+        escaped.model = Some("A&B <Cam>".into());
+        let gpx = escaped.gps_gpx().unwrap();
+        assert!(gpx.contains("TestCam A&amp;B &lt;Cam&gt;"), "{gpx}");
+        let geojson = escaped.gps_geojson().unwrap();
+        assert!(geojson.contains("A&amp;B") || geojson.contains("A&B"));
+        let parsed: serde_json::Value = serde_json::from_str(&geojson).unwrap();
+        assert_eq!(parsed["properties"]["model"], "A&B <Cam>");
+
+        let no_gps = ExifMetadata {
+            make: Some("TestCam".into()),
+            ..ExifMetadata::default()
+        };
+        assert!(no_gps.gps_gpx().is_none());
+        assert!(no_gps.gps_geojson().is_none());
+        let mut invalid = metadata;
+        invalid.latitude = Some(91.0);
+        assert!(invalid.gps_gpx().is_none());
     }
 }

@@ -73,8 +73,8 @@ session sizes are not measured. No overall superiority claim is supported.
   output attribution, and read-only behavior are reviewed. RecovMe is useful as
   a workflow example, but its orchestration does not by itself justify adding
   more runtime engines.
-- **Rejected:** Do not turn the 320 registered identifiers into a headline
-  claim of 320 equally supported formats, or score Relift above competitors
+- **Rejected:** Do not turn the 480 registered identifiers into a headline
+  claim of 480 equally supported formats, or score Relift above competitors
   using undocumented feature counts. Current validator coverage and fixture
   evidence vary materially.
 - **Deferred until evidence exists:** Do not publish speed or accuracy

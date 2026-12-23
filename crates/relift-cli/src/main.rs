@@ -19,6 +19,8 @@ use anyhow::{bail, Context};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use relift_core::browser;
+use relift_core::docmeta;
+use relift_core::email;
 use relift_core::candidate::ConfidenceLabel;
 use relift_core::carve::{parse_format_selection, registered_format_count, registered_formats};
 use relift_core::devices::{
@@ -43,6 +45,7 @@ use relift_core::mapfile::load_mapfile;
 use relift_core::partitions::{read_partition_table, scan_lost_partitions};
 use relift_core::preview;
 use relift_core::raid::{RaidLevel, RaidSource};
+use relift_core::registry::{self, RegistryOptions};
 use relift_core::recover::{
     confidence_rank, run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary,
 };
@@ -143,6 +146,8 @@ enum Command {
     Timeline(TimelineArgs),
     /// Read EXIF metadata from a JPEG or TIFF (file or image offset).
     Exif(ExifArgs),
+    /// Parse a Windows Registry hive (`regf`) into key paths and values.
+    Registry(RegistryArgs),
     /// Hash files and optionally match them against an NSRL hash set.
     Hash(HashArgs),
     /// Render a saved session as JSON, HTML or CSV.
@@ -226,8 +231,15 @@ enum Command {
     Evtx(EvtxArgs),
     /// Scan a file or source with embedded YARA rules.
     Yara(YaraArgs),
-    /// Best-effort browser URL string triage from SQLite-looking source data.
+    /// Schema-aware browser artifact scan from Chrome/Edge/Firefox SQLite
+    /// databases (history, visits, cookies, downloads, bookmarks, form history).
     Browser(BrowserArgs),
+    /// Parse email messages from EML files, MBOX mailboxes, or carved raw data.
+    Email(EmailArgs),
+    /// Inspect document metadata (OOXML/ODF docProps and legacy Office OLE
+    /// SummaryInformation/DocumentSummaryInformation streams).
+    #[command(name = "docmeta")]
+    DocMeta(DocMetaArgs),
     /// Optional orchestration of mature external engines (PhotoRec, TSK
     /// tsk_recover, GNU ddrescue). Relift's native engine stays primary; these
     /// are fallbacks for filesystems or fragments native recovery cannot reach.
@@ -1029,14 +1041,88 @@ struct WinArtifactsArgs {
     max_records: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BrowserScanMode {
+    /// Schema-aware deep scan with legacy URL-string fallback.
+    Auto,
+    /// Schema-aware SQLite row scan only.
+    Deep,
+    /// Legacy URL-string scan inside SQLite-format regions only.
+    Urls,
+}
+
 #[derive(Debug, Args)]
 struct BrowserArgs {
-    /// Disk image, raw device, or directory to scan for browser databases.
+    /// Disk image, raw device, or browser profile database file.
     source: PathBuf,
 
-    /// Maximum history/cookie/download entries per family.
+    /// Maximum history/cookie/download/bookmark entries per family.
     #[arg(long, default_value_t = 5000, value_name = "N")]
     max_hits: usize,
+
+    /// Scan mode: auto (deep scan plus URL-string fallback), deep, or urls.
+    #[arg(long, value_enum, default_value = "auto", value_name = "MODE")]
+    mode: BrowserScanMode,
+
+    /// Report only rows recovered from free space; omit live database rows.
+    #[arg(long)]
+    deleted_only: bool,
+
+    /// Byte offset within the source.
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to scan (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct EmailArgs {
+    /// Disk image, raw device, `.eml`, or `.mbox` file to scan.
+    source: PathBuf,
+
+    /// Byte offset within the source.
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of bytes to scan (default: to end of source).
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Maximum messages to return.
+    #[arg(long, default_value_t = 10_000, value_name = "N")]
+    max_messages: usize,
+
+    /// Maximum bytes accepted per message.
+    #[arg(long, default_value = "8M", value_name = "BYTES")]
+    max_message_bytes: String,
+
+    /// Maximum decoded body-preview characters per message.
+    #[arg(long, default_value_t = 2048, value_name = "N")]
+    max_preview_chars: usize,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DocMetaArgs {
+    /// Document file or disk image containing a document.
+    source: PathBuf,
+
+    /// Byte offset of the document inside the source.
+    #[arg(long, default_value = "0", value_name = "BYTES")]
+    offset: String,
+
+    /// Maximum bytes of the document to read.
+    #[arg(long, default_value = "16M", value_name = "BYTES")]
+    length: String,
 
     /// Emit machine-readable JSON.
     #[arg(long)]
@@ -1266,7 +1352,7 @@ struct TimelineArgs {
     /// Session directory produced by `relift scan`.
     session: PathBuf,
 
-    /// Output format: csv or jsonl.
+    /// Output format: csv, jsonl, bodyfile, or mactime.
     #[arg(long, default_value = "csv", value_name = "FORMAT")]
     format: String,
 
@@ -1291,6 +1377,40 @@ struct ExifArgs {
     /// Maximum bytes to read when locating EXIF.
     #[arg(long, default_value = "4M", value_name = "BYTES")]
     length: String,
+
+    /// Output format: text, json, gpx (GPS waypoint), or geojson.
+    #[arg(long, value_name = "FORMAT")]
+    format: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct RegistryArgs {
+    /// Registry hive file or disk image containing a hive.
+    source: PathBuf,
+
+    /// Byte offset of the `regf` base block inside the source.
+    #[arg(long, default_value = "0", value_name = "BYTES")]
+    offset: String,
+
+    /// Maximum bytes to make available to the hive parser.
+    #[arg(long, default_value = "64M", value_name = "BYTES")]
+    length: String,
+
+    /// Maximum key nodes retained.
+    #[arg(long, default_value_t = 10_000, value_name = "N")]
+    max_keys: usize,
+
+    /// Maximum values decoded per key.
+    #[arg(long, default_value_t = 10_000, value_name = "N")]
+    max_values: usize,
+
+    /// Maximum bytes retained per value payload.
+    #[arg(long, default_value = "64K", value_name = "BYTES")]
+    max_value_bytes: String,
+
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1673,6 +1793,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Hex(args) => cmd_hex(args, cli.json),
         Command::Timeline(args) => cmd_timeline(args, cli.json),
         Command::Exif(args) => cmd_exif(args, cli.json),
+        Command::Registry(args) => cmd_registry(args, cli.json),
         Command::Hash(args) => cmd_hash(args, cli.json),
         Command::Report(args) => cmd_report(args, cli.json),
         Command::Completions(args) => cmd_completions(args),
@@ -1718,6 +1839,8 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Evtx(args) => cmd_evtx(args, cli.json),
         Command::Yara(args) => cmd_yara(args, cli.json),
         Command::Browser(args) => cmd_browser(args, cli.json),
+        Command::Email(args) => cmd_email(args, cli.json),
+        Command::DocMeta(args) => cmd_docmeta(args, cli.json),
         Command::Engines(args) => cmd_engines(args, cli.json),
     }
 }
@@ -3298,7 +3421,7 @@ fn cmd_hex(args: HexArgs, json: bool) -> anyhow::Result<u8> {
 fn cmd_timeline(args: TimelineArgs, json: bool) -> anyhow::Result<u8> {
     let format = TimelineFormat::parse(&args.format).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown timeline format {:?}; use csv or jsonl",
+            "unknown timeline format {:?}; use csv, jsonl, bodyfile, or mactime",
             args.format
         )
     })?;
@@ -3366,9 +3489,40 @@ fn cmd_exif(args: ExifArgs, json: bool) -> anyhow::Result<u8> {
     let length = parse_bytes(&args.length, "length")?;
     let metadata = exif::read(&*src, offset, length)?
         .ok_or_else(|| anyhow::anyhow!("no EXIF metadata found at offset {offset}"))?;
-    if json {
-        print_json(&metadata)?;
-        return Ok(EXIT_OK);
+    let format = args
+        .format
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| if json { "json" } else { "text" }.to_string());
+    match format.as_str() {
+        "json" => {
+            print_json(&metadata)?;
+            return Ok(EXIT_OK);
+        }
+        "gpx" => {
+            let document = metadata.gps_gpx().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "EXIF metadata at offset {offset} has no valid GPS latitude/longitude"
+                )
+            })?;
+            print!("{document}");
+            return Ok(EXIT_OK);
+        }
+        "geojson" => {
+            let document = metadata.gps_geojson().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "EXIF metadata at offset {offset} has no valid GPS latitude/longitude"
+                )
+            })?;
+            println!("{document}");
+            return Ok(EXIT_OK);
+        }
+        "text" => {}
+        other => bail!(
+            "unknown EXIF format {other:?}; use text, json, gpx, or geojson"
+        ),
     }
     let field = |name: &str, value: Option<String>| {
         if let Some(value) = value {
@@ -3404,6 +3558,76 @@ fn cmd_exif(args: ExifArgs, json: bool) -> anyhow::Result<u8> {
         "altitude",
         metadata.altitude.map(|value| format!("{value:.1} m")),
     );
+    Ok(EXIT_OK)
+}
+
+fn cmd_registry(args: RegistryArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source_cli(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let offset = parse_bytes(&args.offset, "offset")?;
+    if offset > src.len() {
+        bail!(
+            "offset {offset} is beyond the end of the source ({} bytes)",
+            src.len()
+        );
+    }
+    let length = parse_bytes(&args.length, "length")?.min(src.len() - offset);
+    let options = RegistryOptions {
+        max_keys: args.max_keys,
+        max_values: args.max_values,
+        max_value_bytes: parse_bytes(&args.max_value_bytes, "max_value_bytes")?,
+    };
+    let hive = registry::parse(&*src, offset, length, options)?;
+    if json {
+        let mut value = serde_json::to_value(&hive)?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("source".into(), serde_json::json!(args.source.display().to_string()));
+            object.insert("offset".into(), serde_json::json!(offset));
+            object.insert("length".into(), serde_json::json!(length));
+            object.insert("key_count".into(), serde_json::json!(hive.keys.len()));
+            object.insert("value_count".into(), serde_json::json!(hive.value_count()));
+        }
+        print_json(&value)?;
+        return Ok(EXIT_OK);
+    }
+    println!(
+        "registry hive {}  version {}.{}  keys {}  values {}  checksum {}",
+        if hive.hive_name.is_empty() {
+            "<unnamed>"
+        } else {
+            hive.hive_name.as_str()
+        },
+        hive.major_version,
+        hive.minor_version,
+        hive.keys.len(),
+        hive.value_count(),
+        if hive.checksum_valid { "ok" } else { "MISMATCH" }
+    );
+    for key in &hive.keys {
+        let timestamp = key.timestamp.as_deref().unwrap_or("<no timestamp>");
+        println!("{}\t{timestamp}  values {}", key.path, key.values.len());
+        for value in &key.values {
+            let mut rendered = serde_json::to_string(&value.data).unwrap_or_default();
+            if rendered.chars().count() > 96 {
+                rendered = rendered.chars().take(93).collect::<String>() + "...";
+            }
+            if value.truncated {
+                rendered.push_str(" [truncated]");
+            }
+            let name = if value.name.is_empty() {
+                "(default)"
+            } else {
+                value.name.as_str()
+            };
+            println!(
+                "  {}\t{} {} = {}",
+                name, value.type_name, value.data_size, rendered
+            );
+        }
+    }
+    for warning in &hive.warnings {
+        eprintln!("warning: {warning}");
+    }
     Ok(EXIT_OK)
 }
 
@@ -8345,45 +8569,252 @@ fn cmd_yara(args: YaraArgs, json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
-/// Recover browser history, cookies and downloads from Chrome/Edge/Firefox
-/// SQLite databases on a source.
+/// Resolve optional `--offset`/`--length` bounds into a clamped source window.
+/// Returns `None` when the window covers the entire source.
+fn cli_window(
+    src: &dyn ReadOnlySource,
+    offset: Option<&str>,
+    length: Option<&str>,
+) -> anyhow::Result<Option<(u64, u64)>> {
+    let offset = offset
+        .map(|value| parse_bytes(value, "offset"))
+        .transpose()?
+        .unwrap_or(0);
+    if offset > src.len() {
+        bail!(
+            "offset {offset} is beyond the end of the source ({} bytes)",
+            src.len()
+        );
+    }
+    let remaining = src.len() - offset;
+    let length = match length {
+        Some(value) => parse_bytes(value, "length")?.min(remaining),
+        None => remaining,
+    };
+    if offset == 0 && length == src.len() {
+        Ok(None)
+    } else {
+        Ok(Some((offset, length)))
+    }
+}
+
+/// Recover browser history, visits, cookies, downloads, bookmarks and form
+/// history from Chrome/Edge/Firefox SQLite databases on a source.
 fn cmd_browser(args: BrowserArgs, json: bool) -> anyhow::Result<u8> {
     let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
-    let result = browser::scan(&*src, args.max_hits).with_context(|| {
+    let window = cli_window(src.as_ref(), args.offset.as_deref(), args.length.as_deref())?;
+    let options = browser::BrowserScanOptions {
+        max_entries_per_family: args.max_hits,
+        include_live: !args.deleted_only,
+        window,
+        ..browser::BrowserScanOptions::default()
+    };
+    let mut result = match args.mode {
+        BrowserScanMode::Auto => browser::scan_auto(&*src, &options, args.max_hits),
+        BrowserScanMode::Deep => browser::scan_deep(&*src, &options),
+        BrowserScanMode::Urls => browser::scan_url_strings(&*src, window, args.max_hits),
+    }
+    .with_context(|| {
         format!(
             "could not scan browser artifacts on {}",
             args.source.display()
         )
     })?;
+    result.source = args.source.display().to_string();
     if json {
         print_json(&result)?;
     } else {
         println!(
-            "browser artifacts on {}: {} history, {} cookies, {} downloads ({} total)",
+            "browser artifacts on {}: {} history, {} visits, {} cookies, {} downloads, {} bookmarks, {} form history, {} databases ({} total, truncated={})",
             args.source.display(),
             result.history.len(),
+            result.visits.len(),
             result.cookies.len(),
             result.downloads.len(),
-            result.total
+            result.bookmarks.len(),
+            result.form_history.len(),
+            result.databases.len(),
+            result.total,
+            result.truncated
         );
+        for database in &result.databases {
+            println!(
+                "  database {:#x}  {}  {}  {} records ({} deleted)  tables=[{}]",
+                database.offset,
+                database.browser,
+                database.role,
+                database.records,
+                database.deleted_records,
+                database.tables.join(",")
+            );
+        }
         for entry in &result.history {
             println!(
-                "  history  {}  {}  {}",
-                entry.offset, entry.url, entry.source_file
+                "  history  {}  {}  {}  {}  deleted={} method={}",
+                entry.offset,
+                entry.url,
+                entry.source_file,
+                entry.last_visit_time.as_deref().unwrap_or("-"),
+                entry.deleted,
+                entry.method
+            );
+        }
+        for entry in &result.visits {
+            println!(
+                "  visit    {}  {}  {}  deleted={} method={}",
+                entry.offset, entry.url, entry.visit_time.as_deref().unwrap_or("-"), entry.deleted, entry.method
             );
         }
         for entry in &result.cookies {
             println!(
-                "  cookie   {}  {}  {}  {}",
-                entry.offset, entry.name, entry.domain, entry.source_file
+                "  cookie   {}  {}  {}  encrypted={}  deleted={}  {}",
+                entry.offset, entry.name, entry.domain, entry.encrypted, entry.deleted, entry.source_file
             );
         }
         for entry in &result.downloads {
             println!(
-                "  download {}  {}  {}",
-                entry.offset, entry.url, entry.source_file
+                "  download {}  {}  {}  deleted={}  {}",
+                entry.offset, entry.url, entry.target_path, entry.deleted, entry.source_file
             );
+        }
+        for entry in &result.bookmarks {
+            println!(
+                "  bookmark {}  {}  {}  folder={}  deleted={}",
+                entry.offset,
+                entry.name,
+                entry.url.as_deref().unwrap_or("<folder>"),
+                entry.folder,
+                entry.deleted
+            );
+        }
+        for entry in &result.form_history {
+            println!(
+                "  form     {}  {}={}  deleted={}",
+                entry.offset, entry.fieldname, entry.value, entry.deleted
+            );
+        }
+        for warning in &result.warnings {
+            println!("  warning: {warning}");
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// Parse email messages from `.eml`/`.mbox` files or carve them from a raw
+/// image/device window.
+fn cmd_email(args: EmailArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source_cli(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let window = cli_window(src.as_ref(), args.offset.as_deref(), args.length.as_deref())?;
+    let max_message_bytes = parse_bytes(&args.max_message_bytes, "max-message-bytes")?;
+    let options = email::EmailScanOptions {
+        max_messages: args.max_messages,
+        max_message_bytes,
+        max_body_preview_chars: args.max_preview_chars,
+        window,
+    };
+    let path_str = args.source.display().to_string();
+    let lower_ext = args
+        .source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    let mailbox_file = matches!(lower_ext.as_deref(), Some("eml" | "mbox" | "mbx"));
+    let mut result = if mailbox_file && window.is_some() && src.len() <= relift_core::source::MAX_BUFFERED_READ {
+        let offset = window.map(|(offset, _)| offset).unwrap_or(0);
+        let length = window.map(|(_, length)| length).unwrap_or_else(|| src.len() - offset);
+        let bytes = src.read_vec(offset, length)?;
+        let messages = email::parse_file(&bytes, &options, &path_str)?;
+        let total = messages.len();
+        email::EmailScanResult {
+            source: path_str.clone(),
+            messages,
+            total,
+            truncated: false,
+            warnings: Vec::new(),
+        }
+    } else {
+        email::scan(&*src, &options).with_context(|| {
+            format!("could not parse email from {}", args.source.display())
+        })?
+    };
+    result.source = path_str;
+    if json {
+        print_json(&result)?;
+    } else {
+        println!(
+            "email on {}: {} messages (truncated={})",
+            args.source.display(),
+            result.total,
+            result.truncated
+        );
+        for message in &result.messages {
+            println!(
+                "  message {}  offset={:#x}  from={}  subject={}  attachments={}  carved={}",
+                message.location,
+                message.offset,
+                message.from.as_deref().unwrap_or("-"),
+                message.subject.as_deref().unwrap_or("-"),
+                message.attachments.len(),
+                message.carved
+            );
+        }
+        for warning in &result.warnings {
+            println!("  warning: {warning}");
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// Inspect document metadata in OOXML, ODF, and legacy OLE compound files.
+fn cmd_docmeta(args: DocMetaArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source_cli(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let offset = parse_bytes(&args.offset, "offset")?;
+    if offset > src.len() {
+        bail!(
+            "offset {offset} is beyond the end of the source ({} bytes)",
+            src.len()
+        );
+    }
+    let length = parse_bytes(&args.length, "length")?.min(src.len() - offset);
+    let bytes = src.read_vec(offset, length)?;
+    let metadata = docmeta::inspect_bytes(&bytes, &args.source.display().to_string(), offset);
+    if json {
+        print_json(&metadata)?;
+    } else {
+        let field = |name: &str, value: Option<&str>| {
+            if let Some(value) = value {
+                println!("  {name:<20} {value}");
+            }
+        };
+        println!(
+            "document metadata on {} at offset {offset}: format={} has_metadata={}",
+            args.source.display(),
+            metadata.format,
+            metadata.has_metadata()
+        );
+        field("title", metadata.title.as_deref());
+        field("subject", metadata.subject.as_deref());
+        field("creator", metadata.creator.as_deref());
+        field("last_modified_by", metadata.last_modified_by.as_deref());
+        field("description", metadata.description.as_deref());
+        field("keywords", metadata.keywords.as_deref());
+        field("created", metadata.created.as_deref());
+        field("modified", metadata.modified.as_deref());
+        field("application", metadata.application.as_deref());
+        field("app_version", metadata.app_version.as_deref());
+        field("company", metadata.company.as_deref());
+        field("manager", metadata.manager.as_deref());
+        field("template", metadata.template.as_deref());
+        field("revision", metadata.revision.as_deref());
+        field("doc_type", metadata.doc_type.as_deref());
+        for (key, value) in &metadata.custom_properties {
+            println!("  custom {key:<13} {value}");
+        }
+        for warning in &metadata.warnings {
+            println!("  warning: {warning}");
         }
     }
     Ok(EXIT_OK)

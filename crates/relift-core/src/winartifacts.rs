@@ -10,7 +10,7 @@
 //! - Windows Event Log (`.evtx`) via the `evtx` crate
 //! - Shell Link / shortcut files (`.lnk`)
 //! - Recycle Bin `$I` files (deleted-file name/path/size/timestamp)
-//! - Registry hive header (detection only; no full hive parse)
+//! - Registry hives (`regf` base block, hbin cells, keys and values)
 //! - USN Journal `$J` change records (detected by signature)
 //! - Prefetch (`.pf`) execution traces
 //! - Amcache.hve application-execution records (detection)
@@ -116,12 +116,34 @@ pub fn scan(source: &dyn ReadOnlySource) -> Result<WinArtifactScanResult> {
 
     // Registry hive: magic `regf`.
     scan_for_magic(source, b"regf", |offset| {
-        push(
-            ArtifactKind::RegistryHive,
+        let length = source
+            .len()
+            .saturating_sub(offset)
+            .min(64 * 1024 * 1024);
+        match crate::registry::parse(
+            source,
             offset,
-            0,
-            map! {"signature" => "regf", "note" => "registry hive header detected; full hive parsing not implemented"},
-        );
+            length,
+            crate::registry::RegistryOptions {
+                max_keys: 1000,
+                max_values: 1000,
+                max_value_bytes: 4096,
+            },
+        ) {
+            Ok(hive) => {
+                let size = 4096u64.saturating_add(u64::from(hive.hbins_size));
+                let fields = crate::registry::summary_fields(&hive);
+                push(ArtifactKind::RegistryHive, offset, size, fields);
+            }
+            Err(error) => {
+                push(
+                    ArtifactKind::RegistryHive,
+                    offset,
+                    0,
+                    map! {"signature" => "regf", "error" => error.to_string()},
+                );
+            }
+        }
     })?;
 
     // USN Journal: magic `USN`.
@@ -476,5 +498,19 @@ mod tests {
     fn prefetch_magic_required() {
         let src = crate::source::BufferSource::new(b"MAM".to_vec());
         assert!(parse_prefetch(&src, 0).is_err());
+    }
+
+    #[test]
+    fn scan_parses_registry_hive_keys_and_values() {
+        let hive = crate::registry::tests_support::minimal_hive();
+        let src = crate::source::BufferSource::new(hive);
+        let scanned = scan(&src).unwrap();
+        assert_eq!(scanned.total, 1);
+        let artifact = &scanned.artifacts[0];
+        assert_eq!(artifact.kind, ArtifactKind::RegistryHive);
+        assert_eq!(artifact.offset, 0);
+        assert_eq!(artifact.size, 8192);
+        assert_eq!(artifact.fields.get("hive_name").and_then(Value::as_str), Some("TEST"));
+        assert_eq!(artifact.fields.get("key_count").and_then(Value::as_u64), Some(1));
     }
 }

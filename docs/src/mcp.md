@@ -44,8 +44,8 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_partitions` | `source`, `allow_raw_device`, `cursor`, `page_size` | Read MBR/GPT/APM and probe filesystems |
 | `relift_strings` | `source`, `offset`, `length`, `min_length`, `max_length`, `ascii_only`, `utf16_only`, `limit`, `allow_raw_device`, `cursor`, `page_size` | Extract ASCII and UTF-16LE strings |
 | `relift_artifacts` | `source`, `offset`, `length`, `types`, `min_length`, `limit`, `histogram`, `top`, `wordlist`, `word_min`, `word_max`, `word_limit`, `word_lowercase`, `allow_raw_device`, `cursor`, `page_size` | Extract indicators (emails, URLs, cards, keys, etc.) |
-| `relift_exif` | `source`, `offset`, `length`, `allow_raw_device`, `cursor`, `page_size` | Read EXIF metadata from JPEG/TIFF |
-| `relift_timeline` | `session`, `include_undated`, `cursor`, `page_size` | Build a forensic timeline from a session |
+| `relift_exif` | `source`, `offset`, `length`, `format`, `allow_raw_device`, `cursor`, `page_size` | Read EXIF metadata from JPEG/TIFF, optionally exporting GPX or GeoJSON |
+| `relift_timeline` | `session`, `include_undated`, `format`, `cursor`, `page_size` | Build a forensic timeline from a session (JSON, JSONL, CSV, bodyfile, mactime) |
 | `relift_hash` | `paths`, `algorithm`, `recursive`, `nsrl`, `cursor`, `page_size` | Hash files and match against NSRL |
 | `relift_identify` | `paths`, `allow_raw_device`, `cursor`, `page_size` | Identify file type from contents |
 | `relift_triage` | `dir`, `cursor`, `page_size` | Summarize a directory of recovered files |
@@ -66,7 +66,10 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_health` | `source`, `consent`, `session`, `allow_raw_device`, `cursor`, `page_size` | Drive health readout (smartctl only with `consent: true`) plus optional recoverability hints |
 | `relift_evtx` | `source`, `offset`, `length`, `allow_raw_device`, `cursor`, `page_size` | Parse Windows EVTX records from a bounded window (max 64 MiB) |
 | `relift_yara` | `source`, `offset`, `length`, `rule_files`, `max_matches`, `allow_raw_device`, `cursor`, `page_size` | Scan a bounded window with embedded plus user YARA rules (max 64 MiB) |
-| `relift_browser` | `source`, `offset`, `length`, `max_hits`, `allow_raw_device`, `cursor`, `page_size` | Extract browser history/cookie/download records from SQLite-format regions in a bounded window (max 64 MiB) |
+| `relift_browser` | `source`, `offset`, `length`, `max_hits`, `mode`, `deleted_only`, `allow_raw_device`, `cursor`, `page_size` | Extract browser history/visits/cookies/downloads/bookmarks/form history from SQLite or Chromium Bookmarks regions in a bounded window (max 64 MiB) |
+| `relift_email` | `source`, `offset`, `length`, `max_messages`, `max_message_bytes`, `max_body_preview_chars`, `allow_raw_device`, `cursor`, `page_size` | Parse EML/MBOX messages or carve RFC 822 headers/attachments from a bounded window (max 64 MiB) |
+| `relift_docmeta` | `source`, `offset`, `length`, `allow_raw_device`, `cursor`, `page_size` | Inspect OOXML, OpenDocument, and OLE SummaryInformation document metadata inside a bounded window (max 64 MiB) |
+| `relift_registry` | `source`, `offset`, `length`, `max_keys`, `max_values`, `max_value_bytes`, `allow_raw_device`, `cursor`, `page_size` | Parse a Windows Registry hive (regf base block, hbin cells, keys and values) inside a bounded window (max 64 MiB) |
 | `relift_engines` | `cursor`, `page_size` | List optional external engines detected on PATH and package hints (never executes them) |
 
 Two resources are also available: `relift://capabilities` and
@@ -96,7 +99,8 @@ agents:
    `relift_artifacts`, `relift_exif`, `relift_fuzzy`, `relift_sqlite`,
    `relift_salvage`, `relift_entropy`, `relift_repair`, `relift_winartifacts`, `relift_fs_check`,
    `relift_partitions_scan`, `relift_partitions_repair`, `relift_health`,
-   `relift_evtx`, `relift_yara`, `relift_browser`) rejects a raw-device source
+   `relift_evtx`, `relift_yara`, `relift_browser`, `relift_email`,
+   `relift_docmeta`, `relift_registry`) rejects a raw-device source
    unless `allow_raw_device: true` is supplied. `relift_report` and
    `relift_case` with `action: "export"` also require `allow_raw_device: true`
    when the recorded session source is a raw device. `relift_devices` is
