@@ -1468,9 +1468,9 @@ dependencies = [
 
 [[package]]
 name = "evtx"
-version = "0.16.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4a66186ca09bcaa0865aa637178d28b5d5cfa0ddb97a9144f24f8185a57284e"
+checksum = "3a3163d8de735a7fda7cffa6626467958ccbf7592a418ae66d93d1fbf1d69a66"
 dependencies = [
  "ahash",
  "bitflags",
@@ -1480,8 +1480,11 @@ dependencies = [
  "jiff 0.2.46",
  "log",
  "memchr",
+ "same-file",
+ "serde",
  "serde_json",
  "sonic-rs",
+ "tempfile",
  "thiserror 2.0.21",
  "utf16-simd",
  "zmij",
