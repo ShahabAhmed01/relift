@@ -19,14 +19,15 @@ use anyhow::{bail, Context};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{generate, Shell};
 use relift_core::browser;
-use relift_core::docmeta;
-use relift_core::email;
 use relift_core::candidate::ConfidenceLabel;
 use relift_core::carve::{parse_format_selection, registered_format_count, registered_formats};
+use relift_core::dedup;
 use relift_core::devices::{
     doctor, doctor_with_options, list_devices, probe_raw_device, CheckStatus, DeviceList,
     DoctorOptions,
 };
+use relift_core::docmeta;
+use relift_core::email;
 use relift_core::encryption::UNLOCK_UNAVAILABLE;
 use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
@@ -43,12 +44,13 @@ use relift_core::health::{
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::mapfile::load_mapfile;
 use relift_core::partitions::{read_partition_table, scan_lost_partitions};
+use relift_core::photo_forensics;
 use relift_core::preview;
 use relift_core::raid::{RaidLevel, RaidSource};
-use relift_core::registry::{self, RegistryOptions};
 use relift_core::recover::{
     confidence_rank, run_recovery, RecoverOptions, RecoveryStatus, RecoverySummary,
 };
+use relift_core::registry::{self, RegistryOptions};
 use relift_core::repair;
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::rescue::{
@@ -142,8 +144,11 @@ enum Command {
     Artifacts(ArtifactsArgs),
     /// Hex-dump a byte range of a source.
     Hex(HexArgs),
-    /// Find exact occurrences of a known file or byte sequence in a source.
+    /// Find exact occurrences of a known file, or find validated files by format.
     Find(FindArgs),
+    /// Analyze a JPEG or PNG for manipulation indicators (ELA, LSB, EXIF
+    /// thumbnail mismatch, double-compression hints, trailing data).
+    PhotoForensics(PhotoForensicsArgs),
     /// Export a session as a chronological forensic timeline.
     Timeline(TimelineArgs),
     /// Read EXIF metadata from a JPEG or TIFF (file or image offset).
@@ -174,6 +179,8 @@ enum Command {
     Identify(IdentifyArgs),
     /// Summarize a directory of recovered files.
     Triage(TriageArgs),
+    /// Find byte-identical duplicate files by SHA-256 and report or move them.
+    Dedup(DedupArgs),
     /// Manage and inspect recovery sessions.
     Session(SessionArgs),
     /// Record tamper-evident session case notes, tags, and review decisions.
@@ -1355,7 +1362,13 @@ struct FindArgs {
     source: PathBuf,
 
     /// Known file whose exact bytes should be located in the source.
-    known_file: PathBuf,
+    /// Mutually exclusive with --format.
+    known_file: Option<PathBuf>,
+
+    /// Registered format name to find with structural validation (repeatable).
+    /// Mutually exclusive with <KNOWN_FILE>.
+    #[arg(long = "format", value_name = "FORMAT")]
+    formats: Vec<String>,
 
     /// Start offset in the source. Defaults to the beginning.
     #[arg(long, value_name = "BYTES")]
@@ -1365,9 +1378,61 @@ struct FindArgs {
     #[arg(long, value_name = "BYTES")]
     length: Option<String>,
 
-    /// Maximum exact-match offsets to return (1 through 10000).
+    /// Maximum matches to return (1 through 10000).
     #[arg(long, default_value_t = 1000, value_name = "N")]
     limit: usize,
+}
+
+#[derive(Debug, Args)]
+struct PhotoForensicsArgs {
+    /// JPEG or PNG file, or a disk image containing one.
+    source: PathBuf,
+
+    /// Byte offset of the image inside the source.
+    #[arg(long, default_value = "0", value_name = "BYTES")]
+    offset: String,
+
+    /// Number of bytes to read from the offset. Defaults to the rest of the source.
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// JPEG quality used for Error Level Analysis (1 through 100).
+    #[arg(long, default_value_t = 90, value_name = "N")]
+    ela_quality: u8,
+
+    /// Write the ELA heatmap PNG here (must be separate from the source).
+    #[arg(long, value_name = "FILE")]
+    ela_out: Option<PathBuf>,
+
+    /// Maximum input bytes to buffer (default: 64M).
+    #[arg(long, default_value = "64M", value_name = "BYTES")]
+    max_input: String,
+}
+
+#[derive(Debug, Args)]
+struct DedupArgs {
+    /// Files or directories to scan. Symbolic links are not followed.
+    paths: Vec<PathBuf>,
+
+    /// Descend into subdirectories.
+    #[arg(long)]
+    recursive: bool,
+
+    /// Ignore files smaller than this size.
+    #[arg(long, default_value = "0", value_name = "BYTES")]
+    min_size: String,
+
+    /// Stop after collecting this many files.
+    #[arg(long, default_value_t = 200_000, value_name = "N")]
+    max_files: usize,
+
+    /// Move extra copies into this directory (must be outside the scanned roots).
+    #[arg(long, value_name = "DIR")]
+    move_duplicates: Option<PathBuf>,
+
+    /// Write the deduplication report JSON to this new file.
+    #[arg(long, value_name = "FILE")]
+    manifest: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1815,6 +1880,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Artifacts(args) => cmd_artifacts(args, cli.json),
         Command::Hex(args) => cmd_hex(args, cli.json),
         Command::Find(args) => cmd_find(args, cli.json),
+        Command::PhotoForensics(args) => cmd_photo_forensics(args, cli.json),
         Command::Timeline(args) => cmd_timeline(args, cli.json),
         Command::Exif(args) => cmd_exif(args, cli.json),
         Command::Registry(args) => cmd_registry(args, cli.json),
@@ -1830,6 +1896,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Verify(args) => cmd_verify(args, cli.json),
         Command::Identify(args) => cmd_identify(args),
         Command::Triage(args) => cmd_triage(args),
+        Command::Dedup(args) => cmd_dedup(args, cli.json),
         Command::Session(args) => cmd_session(args, cli.json),
         Command::Case(args) => case_cmd::run(args, cli.json),
         Command::Unlock(args) => cmd_unlock(args, cli.json),
@@ -3469,10 +3536,64 @@ fn cmd_find(args: FindArgs, json: bool) -> anyhow::Result<u8> {
             relift_core::find::MAX_FIND_MATCHES
         );
     }
-    let pattern = read_known_content(&args.known_file)?;
+    if args.known_file.is_some() && !args.formats.is_empty() {
+        bail!("use either a known reference file or --format, not both");
+    }
     let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+
+    if !args.formats.is_empty() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let result = relift_core::find::find_formats(
+            src.as_ref(),
+            &args.formats,
+            offset,
+            Some(length),
+            args.limit,
+            cancelled,
+        )?;
+        if json {
+            print_json(&serde_json::json!({
+                "source": args.source,
+                "formats": result.formats,
+                "source_size": result.source_size,
+                "offset": result.offset,
+                "length": result.length,
+                "bytes_scanned": result.bytes_scanned,
+                "match_count": result.matches.len(),
+                "matches": result.matches,
+                "truncated": result.truncated,
+                "warnings": result.warnings,
+                "method": "validated-signature",
+            }))?;
+        } else {
+            println!(
+                "format search: {} validated match(es) in {} bytes from source offset {:#x}",
+                result.matches.len(),
+                result.bytes_scanned,
+                result.offset
+            );
+            for found in &result.matches {
+                println!(
+                    "  {:#x}  {:<10} {:>10} bytes  {}",
+                    found.offset, found.format, found.size, found.confidence
+                );
+            }
+            if result.truncated {
+                println!("more matches exist; narrow the window or reduce the format list");
+            }
+            for warning in &result.warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        return Ok(EXIT_OK);
+    }
+
+    let Some(known_file) = args.known_file.as_deref() else {
+        bail!("provide a known reference file or at least one --format name");
+    };
+    let pattern = read_known_content(known_file)?;
     let cancelled = AtomicBool::new(false);
     let result = relift_core::find::find_exact(
         src.as_ref(),
@@ -3487,7 +3608,7 @@ fn cmd_find(args: FindArgs, json: bool) -> anyhow::Result<u8> {
     if json {
         print_json(&serde_json::json!({
             "source": args.source,
-            "known_file": args.known_file,
+            "known_file": known_file,
             "known_size": pattern.len(),
             "known_sha256": known_sha256,
             "source_size": result.source_size,
@@ -3517,6 +3638,195 @@ fn cmd_find(args: FindArgs, json: bool) -> anyhow::Result<u8> {
         if result.truncated {
             println!("more matches exist; increase --limit to list additional offsets");
         }
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_photo_forensics(args: PhotoForensicsArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source_cli(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let offset = parse_bytes(&args.offset, "offset")?;
+    if offset > src.len() {
+        bail!(
+            "offset {offset} is beyond the end of the source ({} bytes)",
+            src.len()
+        );
+    }
+    let length = args
+        .length
+        .as_deref()
+        .map(|value| parse_bytes(value, "length"))
+        .transpose()?;
+    let options = photo_forensics::PhotoForensicsOptions {
+        max_input_bytes: parse_bytes(&args.max_input, "max-input")?,
+        ela_quality: args.ela_quality.clamp(1, 100),
+        include_ela_map: args.ela_out.is_some(),
+    };
+    let mut report = photo_forensics::analyze_source(src.as_ref(), offset, length, &options)?;
+    let mut ela_path = None;
+    if let Some(path) = args.ela_out.as_deref() {
+        let Some(encoded) = report.ela_map_png_base64.take() else {
+            bail!("the ELA heatmap could not be generated for this image");
+        };
+        {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|error| anyhow::anyhow!("could not decode ELA heatmap: {error}"))?;
+            let out = relift_core::safety::create_auxiliary_file(&src.identity(), path)?;
+            let mut file = out.file;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            ela_path = Some(out.path.display().to_string());
+        }
+    }
+    if json {
+        print_json(&serde_json::json!({
+            "source": args.source,
+            "source_offset": offset,
+            "report": report,
+            "ela_map_path": ela_path,
+        }))?;
+        return Ok(EXIT_OK);
+    }
+    println!("format:         {}", report.format);
+    println!(
+        "size:           {} bytes (SHA-256 {})",
+        report.input_size, report.sha256
+    );
+    if let (Some(width), Some(height)) = (report.width, report.height) {
+        println!("dimensions:     {width}x{height}");
+    }
+    if let Some(jpeg) = &report.jpeg {
+        if let Some(quality) = jpeg.estimated_quality {
+            println!("jpeg quality:   ~{quality} (estimated)");
+        }
+        if jpeg.nonstandard_quantization {
+            println!("quantization:   non-standard tables");
+        }
+        if let Some(benford) = &jpeg.benford {
+            println!(
+                "benford:        divergence {:.3} over {} coefficients",
+                benford.divergence, benford.samples
+            );
+        }
+    }
+    if let Some(lsb) = &report.lsb {
+        println!(
+            "lsb chi-square: {:.2} (dof {}, p={:.4})",
+            lsb.chi_square, lsb.degrees_of_freedom, lsb.p_value
+        );
+    }
+    if let Some(thumb) = &report.exif_thumbnail {
+        if thumb.present {
+            match thumb.mean_abs_diff {
+                Some(diff) => println!(
+                    "exif thumbnail: {} bytes ({}x{}), mean diff {:.2} (suspicious: {})",
+                    thumb.bytes,
+                    thumb.width.unwrap_or(0),
+                    thumb.height.unwrap_or(0),
+                    diff,
+                    thumb.suspicious.unwrap_or(false)
+                ),
+                None => println!("exif thumbnail: {} bytes (not comparable)", thumb.bytes),
+            }
+        }
+    }
+    if let Some(ela) = &report.ela {
+        println!(
+            "ela (q={}):     mean {:.2}, p99 {}, max {}",
+            ela.quality, ela.mean_abs_diff, ela.p99_abs_diff, ela.max_abs_diff
+        );
+    }
+    if report.trailing_data.length > 0 {
+        let signature = report
+            .trailing_data
+            .recognized_signature
+            .as_deref()
+            .map(|name| format!(" (looks like {name})"))
+            .unwrap_or_default();
+        println!(
+            "trailing data:  {} bytes at input offset {:#x}{signature}",
+            report.trailing_data.length, report.trailing_data.offset
+        );
+    }
+    if let Some(path) = &ela_path {
+        println!("ela heatmap:    {path}");
+    }
+    for finding in &report.findings {
+        println!(
+            "finding [{}] {}: {}",
+            finding.severity, finding.check, finding.detail
+        );
+    }
+    for note in &report.notes {
+        eprintln!("note: {note}");
+    }
+    Ok(EXIT_OK)
+}
+
+fn cmd_dedup(args: DedupArgs, json: bool) -> anyhow::Result<u8> {
+    let options = dedup::DedupOptions {
+        recursive: args.recursive,
+        min_size: parse_bytes(&args.min_size, "min-size")?,
+        max_files: args.max_files.max(1),
+    };
+    let report = dedup::scan_dedup(&args.paths, &options)?;
+    let moved = match args.move_duplicates.as_deref() {
+        Some(dir) => Some(dedup::move_duplicates(&report, dir)?),
+        None => None,
+    };
+    if let Some(path) = args.manifest.as_deref() {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "could not create dedup manifest {} (the file must not already exist)",
+                    path.display()
+                )
+            })?;
+        let value = serde_json::json!({ "report": &report, "moved": &moved });
+        serde_json::to_writer_pretty(&mut file, &value)?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+    }
+    if json {
+        print_json(&serde_json::json!({ "report": &report, "moved": &moved }))?;
+        return Ok(EXIT_OK);
+    }
+    println!(
+        "scanned {} file(s) ({} bytes); hashed {}",
+        report.files_collected, report.bytes_collected, report.files_hashed
+    );
+    println!(
+        "duplicate groups: {} ({} extra file(s), {} reclaimable)",
+        report.duplicate_groups.len(),
+        report.duplicate_files,
+        human_bytes(report.reclaimable_bytes)
+    );
+    for group in &report.duplicate_groups {
+        let short = &group.sha256[..group.sha256.len().min(16)];
+        println!("  {short}  {} bytes x {}", group.size, group.files.len());
+        for (index, file) in group.files.iter().enumerate() {
+            println!("    {} {file}", if index == 0 { "keep" } else { "dup " });
+        }
+    }
+    if report.truncated {
+        eprintln!("warning: file collection stopped at --max-files; results are partial");
+    }
+    for note in &report.notes {
+        eprintln!("warning: {note}");
+    }
+    if let Some(moved) = &moved {
+        println!(
+            "moved {} duplicate file(s) into {}",
+            moved.moved_count, moved.duplicates_dir
+        );
+    }
+    if let Some(path) = args.manifest.as_deref() {
+        println!("manifest: {}", path.display());
     }
     Ok(EXIT_OK)
 }
@@ -3623,9 +3933,7 @@ fn cmd_exif(args: ExifArgs, json: bool) -> anyhow::Result<u8> {
             return Ok(EXIT_OK);
         }
         "text" => {}
-        other => bail!(
-            "unknown EXIF format {other:?}; use text, json, gpx, or geojson"
-        ),
+        other => bail!("unknown EXIF format {other:?}; use text, json, gpx, or geojson"),
     }
     let field = |name: &str, value: Option<String>| {
         if let Some(value) = value {
@@ -3684,7 +3992,10 @@ fn cmd_registry(args: RegistryArgs, json: bool) -> anyhow::Result<u8> {
     if json {
         let mut value = serde_json::to_value(&hive)?;
         if let Some(object) = value.as_object_mut() {
-            object.insert("source".into(), serde_json::json!(args.source.display().to_string()));
+            object.insert(
+                "source".into(),
+                serde_json::json!(args.source.display().to_string()),
+            );
             object.insert("offset".into(), serde_json::json!(offset));
             object.insert("length".into(), serde_json::json!(length));
             object.insert("key_count".into(), serde_json::json!(hive.keys.len()));
@@ -3704,7 +4015,11 @@ fn cmd_registry(args: RegistryArgs, json: bool) -> anyhow::Result<u8> {
         hive.minor_version,
         hive.keys.len(),
         hive.value_count(),
-        if hive.checksum_valid { "ok" } else { "MISMATCH" }
+        if hive.checksum_valid {
+            "ok"
+        } else {
+            "MISMATCH"
+        }
     );
     for key in &hive.keys {
         let timestamp = key.timestamp.as_deref().unwrap_or("<no timestamp>");
@@ -8766,13 +9081,22 @@ fn cmd_browser(args: BrowserArgs, json: bool) -> anyhow::Result<u8> {
         for entry in &result.visits {
             println!(
                 "  visit    {}  {}  {}  deleted={} method={}",
-                entry.offset, entry.url, entry.visit_time.as_deref().unwrap_or("-"), entry.deleted, entry.method
+                entry.offset,
+                entry.url,
+                entry.visit_time.as_deref().unwrap_or("-"),
+                entry.deleted,
+                entry.method
             );
         }
         for entry in &result.cookies {
             println!(
                 "  cookie   {}  {}  {}  encrypted={}  deleted={}  {}",
-                entry.offset, entry.name, entry.domain, entry.encrypted, entry.deleted, entry.source_file
+                entry.offset,
+                entry.name,
+                entry.domain,
+                entry.encrypted,
+                entry.deleted,
+                entry.source_file
             );
         }
         for entry in &result.downloads {
@@ -8824,9 +9148,14 @@ fn cmd_email(args: EmailArgs, json: bool) -> anyhow::Result<u8> {
         .and_then(|ext| ext.to_str())
         .map(str::to_ascii_lowercase);
     let mailbox_file = matches!(lower_ext.as_deref(), Some("eml" | "mbox" | "mbx"));
-    let mut result = if mailbox_file && window.is_some() && src.len() <= relift_core::source::MAX_BUFFERED_READ {
+    let mut result = if mailbox_file
+        && window.is_some()
+        && src.len() <= relift_core::source::MAX_BUFFERED_READ
+    {
         let offset = window.map(|(offset, _)| offset).unwrap_or(0);
-        let length = window.map(|(_, length)| length).unwrap_or_else(|| src.len() - offset);
+        let length = window
+            .map(|(_, length)| length)
+            .unwrap_or_else(|| src.len() - offset);
         let bytes = src.read_vec(offset, length)?;
         let messages = email::parse_file(&bytes, &options, &path_str)?;
         let total = messages.len();
@@ -8838,9 +9167,8 @@ fn cmd_email(args: EmailArgs, json: bool) -> anyhow::Result<u8> {
             warnings: Vec::new(),
         }
     } else {
-        email::scan(&*src, &options).with_context(|| {
-            format!("could not parse email from {}", args.source.display())
-        })?
+        email::scan(&*src, &options)
+            .with_context(|| format!("could not parse email from {}", args.source.display()))?
     };
     result.source = path_str;
     if json {

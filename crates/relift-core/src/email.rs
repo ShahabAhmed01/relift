@@ -434,7 +434,7 @@ fn decode_encoded_word(word: &[u8]) -> Option<String> {
     let charset = String::from_utf8_lossy(&inner[..first_q]).to_ascii_lowercase();
     let rest = &inner[first_q + 1..];
     let second_q = rest.iter().position(|b| *b == b'?')?;
-    let encoding = rest[..second_q].get(0)?.to_ascii_uppercase();
+    let encoding = rest[..second_q].first()?.to_ascii_uppercase();
     let encoded = &rest[second_q + 1..];
     let decoded_bytes = if encoding == b'B' {
         base64::engine::general_purpose::STANDARD
@@ -1002,7 +1002,7 @@ mod tests {
             ..EmailScanOptions::default()
         };
         let mut eml = b"Subject: Big\r\n\r\n".to_vec();
-        eml.extend(std::iter::repeat(b'A').take(1000));
+        eml.extend(std::iter::repeat_n(b'A', 1000));
         let messages = parse_message_auto(&eml, &options, "file:big", 0).unwrap();
         assert_eq!(messages.len(), 1);
         // `size_bytes` keeps the untruncated raw length (headers + body).

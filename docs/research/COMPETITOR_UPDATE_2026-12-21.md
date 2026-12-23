@@ -84,12 +84,21 @@ The matrix's "Features Relift should add" section listed file repair, image fore
 | Structural file repair (JPEG/PNG/GIF/RIFF/ISO-BMFF/PDF/ZIP) | datarescue, RepairAnyFile, hexscope | `relift repair` — `crates/relift-core/src/repair.rs` + CLI + MCP + 21 tests | `repair::tests::*` all pass; CLI contract test; MCP schema row |
 | ZIP central-directory rebuild | datarescue | Already existed via `relift salvage`; `relift repair` now wraps it | `salvage` tests |
 
+### Closed by the 2026-12-23 follow-up
+
+| Gap | Competitor | Relift implementation | Evidence |
+|---|---|---|---|
+| Photo forensics (ELA, LSB, EXIF mismatch, double-JPEG hints, trailing data) | Kokino FTK | `relift photo-forensics` + MCP `relift_photo_forensics` (`crates/relift-core/src/photo_forensics.rs`) | 8 unit tests on synthetic JPEG/PNG fixtures; heuristics only, no real-photo corpus or manipulation-accuracy claim |
+| Byte-identical dedup consolidation | xcarver, RecovMe, various | `relift dedup` + MCP `relift_dedup` (`crates/relift-core/src/dedup.rs`) | 4 unit tests covering grouping, filtering, capped scans, and collision-safe moves |
+| Format-aware known-content search | R-Studio custom types, UFS IntelliRAW | `relift find --format NAME` + MCP `relift_find` `formats` (`crates/relift-core/src/find.rs`) | Unit tests prove validator-gated matches and format isolation; reuses registered carving validators |
+
 ### Still open (P1)
 
 | Gap | Competitor | Planned Relift work |
 |---|---|---|
-| Photo forensics (ELA, LSB, EXIF mismatch, double-JPEG) | Kinoa FTK | `relift photo-forensics` — reuses `preview`, `exif`, `entropy` |
-| Byte-identical dedup consolidation | Various | `relift dedup` — hash-based duplicate detection |
+| VSS/shadow-copy browsing, indexed keyword search across a case, mobile/phone artifact parsers | Autopsy, Kokino FTK, OpenRecover, FileHound | Dedicated source-adaptor and ingest work; needs OS-produced shadow-copy and mobile fixtures |
+| RAID/LVM assembly, credentialed decryption | UFS Explorer, R-Studio, DMDE, ReclaiMe | Quarantined until mapping/composite identity and key-metadata tests exist; no cracking or bypass |
+| Real-media conformance media for quarantined filesystems | UFS Explorer, R-Studio | Independently produced OS images before re-enabling HFS+/APFS/Btrfs/XFS/ISO/UDF metadata recovery |
 
 ### Already covered (pre-existing)
 
@@ -126,12 +135,10 @@ The matrix's "Features Relift should add" section listed file repair, image fore
 
 ## Next steps
 
-1. Implement `relift photo-forensics` (ELA, multi-quality JPEG ghosts, LSB
-   chi-square, EXIF thumbnail/Software mismatch, appended-data detection).
-2. Extend known-content search with configurable format signatures, validators,
-   and large-reference support; evaluate candidate quality against ground truth.
-3. Implement `relift dedup` (byte-identical consolidation with content
-   hashing).
-4. Update `docs/research/COMPETITOR_MATRIX_2026.md` to reflect the latest
+1. Validate photo-forensics on a labeled real-photo corpus (edited vs unedited)
+   before advertising accuracy; the current checks are heuristics.
+2. Extend format-aware known-content search with user-supplied custom
+   validators and large-reference catalog matching.
+3. Update `docs/research/COMPETITOR_MATRIX_2026.md` to reflect the latest
    feature status.
-5. Run full verification (fmt, clippy `-D warnings`, workspace tests).
+4. Run full verification (fmt, clippy `-D warnings`, workspace tests).

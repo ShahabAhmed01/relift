@@ -179,8 +179,10 @@ encryption, and it never modifies the encrypted source.
 | `relift verify` (SHA-256 audit of recovered files) | ✓ | ✗ | Re-reads outputs against stored hashes |
 | `relift session` (session inspection) | ✓ | ✗ | Full session header and summary |
 | `relift self-update` (update status) | ✓ | ✗ | Offline-by-default; `--check` only |
-| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 40 tools including exact known-content search (`relift_find`), verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, email, docmeta, registry, exif, timeline, and engines; raw-device, confirm, destination-separation, and session-write gates enforced |
-| Exact known-content search | Implemented | ✗ | CLI `relift find` and MCP `relift_find`; exact bytes only, reference capped at 16 MiB, absolute match offsets; automated verification pending |
+| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 42 tools including exact and format-aware known-content search (`relift_find`), dedup (`relift_dedup`), photo forensics (`relift_photo_forensics`), verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, email, docmeta, registry, exif, timeline, and engines; raw-device, confirm, destination-separation, and session-write gates enforced |
+| Known-content search | Implemented | ✗ | CLI `relift find` and MCP `relift_find`; exact bytes for a reference file capped at 16 MiB, or validator-approved files selected with `--format`; absolute match offsets; unit-tested |
+| Photo forensics (`relift photo-forensics`, MCP `relift_photo_forensics`) | ✓ | ✗ | Heuristic ELA, LSB chi-square, EXIF thumbnail mismatch, JPEG quantization/quality estimate, Benford DCT deviation, trailing-data sniff, optional ELA heatmap PNG through destination safety; unit-tested synthetic fixtures only; not proof of manipulation |
+| Content dedup (`relift dedup`, MCP `relift_dedup`) | ✓ | ✗ | SHA-256 duplicate grouping over files/directories with size prefilter, optional collision-safe move of extra copies outside scanned roots, JSON manifest; read-only MCP report; unit-tested |
 | `relift fuzzy` (ssdeep/sdhash) | ✓ | ✗ | `--compare`, `--against`, JSON |
 | `relift sqlite` (deleted-row carver) | ✓ | ✗ | `--live`, `--limit`, JSON; `--include-wal`/`--include-journal` carve checksum-verified companion page images |
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |

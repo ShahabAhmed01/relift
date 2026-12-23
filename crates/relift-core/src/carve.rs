@@ -12210,7 +12210,7 @@ fn validate_pnm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     let bytes_per_sample = if maxval > 255 { 2 } else { 1 };
     let raster_bytes = match kind {
         // P1/P4: bitmap, 1 bit per pixel.
-        b'1' | b'4' => (width * height + 7) / 8,
+        b'1' | b'4' => (width * height).div_ceil(8),
         // P2/P5: graymap, bytes_per_sample per pixel.
         b'2' | b'5' => width.checked_mul(height)?.checked_mul(bytes_per_sample)?,
         // P3/P6: pixmap, 3 components per pixel.

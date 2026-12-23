@@ -597,8 +597,8 @@ fn inspect_zip_package(bytes: &[u8], meta: &mut DocMeta) {
         meta.last_modified_by = xml_tag(&xml, "cp:lastModifiedBy").map(xml_unescape);
         meta.revision = xml_tag(&xml, "cp:revision").map(xml_unescape);
         meta.category = xml_tag(&xml, "cp:category").map(xml_unescape);
-        meta.created = xml_tag(&xml, "dcterms:created").map(|v| normalize_w3cdtf(v));
-        meta.modified = xml_tag(&xml, "dcterms:modified").map(|v| normalize_w3cdtf(v));
+        meta.created = xml_tag(&xml, "dcterms:created").map(normalize_w3cdtf);
+        meta.modified = xml_tag(&xml, "dcterms:modified").map(normalize_w3cdtf);
     }
     if let Some(app) = props_app {
         let xml = String::from_utf8_lossy(&app);

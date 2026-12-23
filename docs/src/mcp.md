@@ -43,18 +43,20 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_image` | `source`, `dest`, `verify`, `retries`, `retry_passes`, `mapfile`, `allow_raw_device`, `confirm` | Create a verified image |
 | `relift_partitions` | `source`, `allow_raw_device`, `cursor`, `page_size` | Read MBR/GPT/APM and probe filesystems |
 | `relift_strings` | `source`, `offset`, `length`, `min_length`, `max_length`, `ascii_only`, `utf16_only`, `limit`, `allow_raw_device`, `cursor`, `page_size` | Extract ASCII and UTF-16LE strings |
-| `relift_find` | `source`, `known_file`, `offset`, `length`, `limit`, `allow_raw_device`, `cursor`, `page_size` | Find exact occurrences of a non-empty reference file (max 16 MiB; max 10,000 offsets); returns absolute byte offsets |
+| `relift_find` | `source`, `known_file`, `formats`, `offset`, `length`, `limit`, `allow_raw_device`, `cursor`, `page_size` | Find exact occurrences of a non-empty reference file (max 16 MiB) or validator-approved files of selected formats; returns absolute byte offsets |
 | `relift_artifacts` | `source`, `offset`, `length`, `types`, `min_length`, `limit`, `histogram`, `top`, `wordlist`, `word_min`, `word_max`, `word_limit`, `word_lowercase`, `allow_raw_device`, `cursor`, `page_size` | Extract indicators (emails, URLs, cards, keys, etc.) |
 | `relift_exif` | `source`, `offset`, `length`, `format`, `allow_raw_device`, `cursor`, `page_size` | Read EXIF metadata from JPEG/TIFF, optionally exporting GPX or GeoJSON |
 | `relift_timeline` | `session`, `include_undated`, `format`, `cursor`, `page_size` | Build a forensic timeline from a session (JSON, JSONL, CSV, bodyfile, mactime) |
 | `relift_hash` | `paths`, `algorithm`, `recursive`, `nsrl`, `cursor`, `page_size` | Hash files and match against NSRL |
 | `relift_identify` | `paths`, `allow_raw_device`, `cursor`, `page_size` | Identify file type from contents |
 | `relift_triage` | `dir`, `cursor`, `page_size` | Summarize a directory of recovered files |
+| `relift_dedup` | `paths`, `recursive`, `min_size`, `max_files`, `cursor`, `page_size` | Group byte-identical files by SHA-256 and report duplicate groups and reclaimable bytes (read-only) |
 | `relift_fuzzy` | `source`, `offset`, `length`, `algorithm`, `compare`, `allow_raw_device`, `cursor`, `page_size` | Compute or compare ssdeep/sdhash fuzzy hashes |
 | `relift_sqlite` | `source`, `offset`, `length`, `include_live`, `include_schema`, `include_wal`, `include_journal`, `tables`, `max_records`, `allow_raw_device`, `cursor`, `page_size` | Carve deleted SQLite rows |
 | `relift_salvage` | `source`, `offset`, `length`, `require_crc`, `max_entry_bytes`, `max_entries`, `allow_raw_device`, `cursor`, `page_size` | List salvageable ZIP entries without writing them |
 | `relift_entropy` | `source`, `offset`, `length`, `block_size`, `max_blocks`, `include_blocks`, `allow_raw_device`, `cursor`, `page_size` | Map block-level Shannon entropy |
 | `relift_repair` | `source`, `format`, `max_input`, `allow_raw_device`, `cursor`, `page_size` | Structurally repair a damaged image/audio/video/PDF/ZIP file; read-only dry run reports what would change |
+| `relift_photo_forensics` | `source`, `offset`, `length`, `ela_quality`, `max_input`, `allow_raw_device`, `cursor`, `page_size` | Analyze a JPEG/PNG for ELA, LSB chi-square, EXIF thumbnail mismatch, quantization quality, Benford DCT deviation, and trailing data (heuristics) |
 | `relift_winartifacts` | `source`, `offset`, `length`, `min_year`, `max_year`, `max_records`, `allow_raw_device`, `cursor`, `page_size` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
 | `relift_verify` | `session`, `all_zero_check`, `cursor`, `page_size` | Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files |
 | `relift_fs_check` | `source`, `offset`, `length`, `volume`, `allow_raw_device`, `cursor`, `page_size` | Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS) |
@@ -98,7 +100,7 @@ agents:
 2. **Raw devices are gated.** Every tool that opens a source (`relift_scan`,
    `relift_recover`, `relift_image`, `relift_partitions`, `relift_strings`,
    `relift_find`, `relift_artifacts`, `relift_exif`, `relift_fuzzy`, `relift_sqlite`,
-   `relift_salvage`, `relift_entropy`, `relift_repair`, `relift_winartifacts`, `relift_fs_check`,
+   `relift_salvage`, `relift_entropy`, `relift_repair`, `relift_photo_forensics`, `relift_winartifacts`, `relift_fs_check`,
    `relift_partitions_scan`, `relift_partitions_repair`, `relift_health`,
    `relift_evtx`, `relift_yara`, `relift_browser`, `relift_email`,
    `relift_docmeta`, `relift_registry`) rejects a raw-device source

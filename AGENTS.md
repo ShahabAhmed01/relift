@@ -345,7 +345,7 @@ Tools:
 | `relift_image` | Create a verified image; raw devices need `confirm:true` |
 | `relift_partitions` | MBR/GPT/APM table and filesystem probe |
 | `relift_strings` | Extract ASCII and UTF-16LE strings |
-| `relift_find` | Find exact byte-for-byte occurrences of a reference file (maximum 16 MiB) in a source image/device |
+| `relift_find` | Find exact byte-for-byte occurrences of a reference file (maximum 16 MiB), or find validator-approved files of selected formats (`formats`), in a source image/device |
 | `relift_artifacts` | Extract indicators (emails, URLs, cards, keys, etc.) |
 | `relift_exif` | Read EXIF metadata from JPEG/TIFF |
 | `relift_timeline` | Build a forensic timeline from a session |
@@ -357,6 +357,8 @@ Tools:
 | `relift_salvage` | Salvage ZIP entries |
 | `relift_entropy` | Map block-level Shannon entropy |
 | `relift_repair` | Structurally repair damaged images, audio, video, PDF, ZIP |
+| `relift_photo_forensics` | Heuristic image analysis (ELA, LSB chi-square, EXIF thumbnail mismatch, quantization/Benford, trailing data) |
+| `relift_dedup` | Group byte-identical files by SHA-256 and report duplicate groups and reclaimable bytes |
 | `relift_winartifacts` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
 | `relift_verify` | Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files |
 | `relift_fs_check` | Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS) |

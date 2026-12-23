@@ -6,6 +6,23 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Photo forensics (`relift photo-forensics`, MCP `relift_photo_forensics`)**:
+  bounded read-only JPEG/PNG analysis covering Error Level Analysis (with an
+  optional ELA heatmap PNG written only to a separate destination), LSB
+  chi-square embedding heuristic, EXIF IFD1 thumbnail comparison against the
+  downscaled main image, JPEG quantization-table quality estimate and
+  non-standard-table detection, Benford first-digit DCT deviation as a
+  double-compression hint, and trailing-data detection with entropy, printable
+  ratio, and a signature sniff. Findings are labeled heuristics; 8 unit tests.
+- **Content deduplication (`relift dedup`, MCP `relift_dedup`)**: SHA-256
+  duplicate grouping over files and directories with a size prefilter and a
+  bounded file cap, deterministic kept-copy selection, JSON manifest output,
+  and optional `--move-duplicates` that moves extra copies outside the scanned
+  roots without overwriting existing files. MCP exposes a read-only report.
+- **Format-aware known-content search**: `relift find SOURCE --format jpg
+  --format pdf` (and MCP `relift_find` with `formats`) uses the carving
+  signature registry and structural validators to locate approved files in a
+  selected source window, returning offsets, sizes, and confidence.
 - **Guided desktop imaging**: the GUI now supports standard create-new and
   checkpoint-resume imaging with immutable plan review, separate raw-device and
   destination confirmation, progress/cancel, SHA-256 verification, and explicit

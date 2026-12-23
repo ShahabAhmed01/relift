@@ -1442,3 +1442,159 @@ fn rescue_run_contract_validates_plans_sources_and_phase_loading() {
     assert!(!dest.exists());
     assert!(!map.exists());
 }
+
+fn tiny_jpeg_bytes() -> Vec<u8> {
+    let image = image::RgbImage::from_fn(32, 32, |x, y| {
+        image::Rgb([(x * 8) as u8, (y * 8) as u8, ((x + y) * 4) as u8])
+    });
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+    encoder
+        .encode_image(&image::DynamicImage::ImageRgb8(image))
+        .unwrap();
+    out
+}
+
+fn tiny_png_bytes() -> Vec<u8> {
+    let image = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
+    let mut out = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+#[test]
+fn photo_forensics_cli_reports_jpeg_heuristics_and_trailing_data() {
+    let temp = TestDirectory::new();
+    let photo = temp.path().join("photo.jpg");
+    let mut bytes = tiny_jpeg_bytes();
+    bytes.extend_from_slice(b"PK\x03\x04appended");
+    fs::write(&photo, bytes).unwrap();
+
+    let output = run_cli(&["--json", "photo-forensics", photo.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("photo JSON");
+    assert_eq!(value["report"]["format"], "jpeg");
+    assert_eq!(value["report"]["width"], 32);
+    assert_eq!(value["report"]["trailing_data"]["length"], 12);
+    assert_eq!(
+        value["report"]["trailing_data"]["recognized_signature"],
+        "zip"
+    );
+    assert!(value["report"]["findings"].as_array().unwrap().len() >= 2);
+    assert!(value["report"]["lsb"]["p_value"].as_f64().is_some());
+
+    // A non-image file is rejected with a runtime error.
+    let text = temp.path().join("note.txt");
+    fs::write(&text, b"plain text").unwrap();
+    let output = run_cli(&["photo-forensics", text.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn dedup_cli_reports_duplicates_and_can_move_extra_copies() {
+    let temp = TestDirectory::new();
+    let root = temp.path().join("recovered");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("a.bin"), b"duplicate payload").unwrap();
+    fs::write(root.join("b.bin"), b"duplicate payload").unwrap();
+    fs::write(root.join("sub").join("c.bin"), b"duplicate payload").unwrap();
+    fs::write(root.join("unique.bin"), b"unique payload").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .args(["--json", "dedup"])
+        .arg(&root)
+        .arg("--recursive")
+        .output()
+        .expect("launch dedup");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("dedup JSON");
+    assert_eq!(value["report"]["duplicate_files"], 2);
+    assert_eq!(
+        value["report"]["duplicate_groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(value["report"]["reclaimable_bytes"], 34);
+    assert!(value["moved"].is_null());
+
+    let duplicates_dir = temp.path().join("duplicates");
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .args(["--json", "dedup"])
+        .arg(&root)
+        .args(["--recursive", "--move-duplicates"])
+        .arg(&duplicates_dir)
+        .output()
+        .expect("launch dedup move");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("dedup move JSON");
+    assert_eq!(value["moved"]["moved_count"], 2);
+    assert!(root.join("a.bin").exists());
+    assert!(!root.join("b.bin").exists());
+    assert!(!root.join("sub").join("c.bin").exists());
+    assert!(root.join("unique.bin").exists());
+    assert!(duplicates_dir.join("b.bin").exists());
+}
+
+#[test]
+fn find_format_cli_returns_validator_approved_offsets() {
+    let temp = TestDirectory::new();
+    let png = tiny_png_bytes();
+    let mut container = vec![0u8; 128];
+    container.extend_from_slice(&png);
+    container.extend_from_slice(&[0xAAu8; 32]);
+    let source = temp.path().join("source.dd");
+    fs::write(&source, &container).unwrap();
+
+    let output = run_cli(&[
+        "--json",
+        "find",
+        source.to_str().unwrap(),
+        "--format",
+        "png",
+        "--limit",
+        "10",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("find format JSON");
+    assert_eq!(value["method"], "validated-signature");
+    assert_eq!(value["match_count"], 1);
+    assert_eq!(value["matches"][0]["offset"], 128);
+    assert_eq!(value["matches"][0]["format"], "png");
+    assert_eq!(value["matches"][0]["size"], png.len() as u64);
+
+    // Supplying both a reference file and --format is rejected.
+    let reference = temp.path().join("ref.bin");
+    fs::write(&reference, b"reference bytes").unwrap();
+    let output = run_cli(&[
+        "find",
+        source.to_str().unwrap(),
+        reference.to_str().unwrap(),
+        "--format",
+        "png",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+}

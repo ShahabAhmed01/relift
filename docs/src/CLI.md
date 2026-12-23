@@ -687,27 +687,31 @@ relift hex image.dd --offset 0x1000 --length 4K --json
 
 ### `relift find`
 
-Locate exact copies of a known file in an image or device. Relift streams the
-selected source window in bounded chunks, reports absolute byte offsets, and
-includes overlapping matches. The reference file is limited to 16 MiB; for a
-larger file, use a distinctive fragment as the reference. This compares exact
-bytes only and does not establish that a partial or damaged copy is recoverable.
-An unreadable source range stops the search with an error instead of being
-treated as zero-filled data.
+Locate exact copies of a known file, or validator-approved files of selected
+formats, in an image or device. Relift streams the selected source window in
+bounded chunks, reports absolute byte offsets, and includes overlapping matches.
+The reference file is limited to 16 MiB; for a larger file, use a distinctive
+fragment as the reference. `--format NAME` (repeatable) uses the same signature
+registry and structural validators as carving and returns offsets, sizes, and
+confidence for each validated match. Exact byte search does not establish that
+a partial or damaged copy is recoverable. An unreadable source range stops the
+search with an error instead of being treated as zero-filled data.
 
 ```sh
 relift find image.dd known-photo.jpg --json
 relift find image.dd distinctive-fragment.bin --offset 8G --length 2G --limit 50
+relift find image.dd --format jpg --format png --limit 20 --json
 relift find /dev/sdX1 sample.pdf --allow-raw-device --json
 ```
 
 | Option | Description |
 |--------|-------------|
 | `<SOURCE>` | Disk image path or raw device; raw devices require `--allow-raw-device` |
-| `<KNOWN_FILE>` | Non-empty reference file, at most 16 MiB |
+| `<KNOWN_FILE>` | Non-empty reference file, at most 16 MiB (mutually exclusive with `--format`) |
+| `--format <FORMAT>` | Registered format name to find with structural validation; repeatable (mutually exclusive with `<KNOWN_FILE>`) |
 | `--offset <BYTES>` | Start of the source search window (default: 0) |
 | `--length <BYTES>` | Size of the source search window (default: through end of source) |
-| `--limit <N>` | Maximum offsets to return (default: 1000, maximum: 10000) |
+| `--limit <N>` | Maximum matches to return (default: 1000, maximum: 10000) |
 
 ### `relift exif`
 
@@ -917,6 +921,56 @@ relift repair <SOURCE> [OPTIONS]
 | `--out-dir <DIR>` | Write the repaired copy here (must be separate from source). Omit for dry run |
 | `--out-name <NAME>` | Explicit output file name inside `--out-dir` |
 | `--max-input <BYTES>` | Maximum input bytes to buffer (default: 256M) |
+| `--json` | Machine-readable JSON output |
+
+### `relift photo-forensics`
+
+Analyze a JPEG or PNG for image-forensic heuristics: Error Level Analysis
+(ELA), LSB chi-square analysis, EXIF thumbnail mismatch, JPEG quantization and
+estimated quality, Benford first-digit DCT deviation (double-compression hint),
+and trailing data after the image end marker. Every finding is a heuristic
+signal, not proof of manipulation. The source is read-only; an optional ELA
+heatmap PNG is written only to a destination proven separate from the source.
+
+```sh
+relift photo-forensics recovered/photo.jpg --json
+relift photo-forensics image.dd --offset 1MiB --length 4MiB --ela-out ela.png
+relift photo-forensics /dev/sdX1 --offset 0 --len 2MiB --allow-raw-device
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | JPEG/PNG file or a disk image containing one; raw devices require `--allow-raw-device` |
+| `--offset <BYTES>` | Byte offset of the image inside the source (default: 0) |
+| `--length <BYTES>` | Bytes to read from the offset (default: rest of source) |
+| `--ela-quality <N>` | JPEG quality for ELA recompression, 1 through 100 (default: 90) |
+| `--ela-out <FILE>` | Write the ELA heatmap PNG here (must be separate from the source) |
+| `--max-input <BYTES>` | Maximum input bytes to buffer (default: 64M) |
+| `--json` | Machine-readable JSON output |
+
+### `relift dedup`
+
+Find byte-identical duplicate files by SHA-256 across one or more files or
+directories. Files are grouped by size first, so only same-size candidates are
+hashed. Symbolic links are not followed and the kept copy is always the first
+path in sorted order. Read-only by default; `--move-duplicates DIR` moves extra
+copies into a directory outside the scanned roots without overwriting existing
+files.
+
+```sh
+relift dedup ./recovered --recursive
+relift dedup ./session-a ./session-b --recursive --json --manifest dedup.json
+relift dedup ./recovered --recursive --move-duplicates ./duplicates
+```
+
+| Option | Description |
+|--------|-------------|
+| `<PATHS>...` | Files or directories to scan |
+| `--recursive` | Descend into subdirectories |
+| `--min-size <BYTES>` | Ignore files smaller than this size (default: 0) |
+| `--max-files <N>` | Stop after collecting this many files (default: 200000) |
+| `--move-duplicates <DIR>` | Move extra copies here (must be outside scanned roots) |
+| `--manifest <FILE>` | Write the report JSON to a new file |
 | `--json` | Machine-readable JSON output |
 
 ### `relift entropy`

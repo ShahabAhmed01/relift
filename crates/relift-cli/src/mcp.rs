@@ -23,6 +23,7 @@ use anyhow::{bail, Context};
 use relift_core::browser;
 use relift_core::carve::{registered_format_count, registered_formats};
 use relift_core::case::CaseJournal;
+use relift_core::dedup;
 use relift_core::devices::{
     doctor, doctor_with_options, list_devices, probe_raw_device, DoctorOptions,
 };
@@ -46,8 +47,10 @@ use relift_core::partitions::{
     export_partition_repair_bundle, plan_partition_repair, read_partition_table,
     scan_lost_partitions, PartitionScheme, PartitionTable,
 };
+use relift_core::photo_forensics;
 use relift_core::preview;
 use relift_core::recover::{confidence_rank, run_recovery, RecoverOptions};
+use relift_core::registry::{self, RegistryOptions};
 use relift_core::repair;
 use relift_core::report::{write_report, ReportFormat};
 use relift_core::salvage::{self, SalvageOptions};
@@ -59,7 +62,6 @@ use relift_core::source::{
     looks_like_device, open_source, BufferSource, ReadOnlySource, SourceKind, WindowReader,
 };
 use relift_core::sqlite::{self, SqliteOptions};
-use relift_core::registry::{self, RegistryOptions};
 use relift_core::timeline::{build_timeline, write_rows, TimelineFormat, TimelineOptions};
 use relift_core::triage::{
     histogram_from, scan_artifacts, scan_strings, scan_wordlist, ArtifactKind, ArtifactOptions,
@@ -803,6 +805,8 @@ fn result_pagination_supported(name: &str) -> bool {
             | "relift_hash"
             | "relift_identify"
             | "relift_triage"
+            | "relift_dedup"
+            | "relift_photo_forensics"
             | "relift_fuzzy"
             | "relift_sqlite"
             | "relift_salvage"
@@ -1104,6 +1108,8 @@ fn dispatch_tool_with_cancellation(
         "relift_salvage" => tool_salvage(args),
         "relift_entropy" => tool_entropy(args),
         "relift_repair" => tool_repair(args),
+        "relift_photo_forensics" => tool_photo_forensics(args),
+        "relift_dedup" => tool_dedup(args),
         "relift_winartifacts" => tool_winartifacts(args),
         "relift_verify" => tool_verify(args),
         "relift_fs_check" => tool_fs_check(args),
@@ -1422,10 +1428,14 @@ fn tool_strings(args: &Value) -> anyhow::Result<Value> {
 
 fn tool_find(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
-    let known_file = required_str(args, "known_file")?;
-    let pattern = crate::read_known_content(Path::new(known_file))?;
-    let src = open_mcp_source(source, args, "find")?;
-    let (offset, length) = mcp_window(src.as_ref(), args)?;
+    let known_file = optional_str(args, "known_file");
+    let formats = optional_str_array(args, "formats")?;
+    if known_file.is_some() && !formats.is_empty() {
+        bail!("provide either known_file or formats, not both");
+    }
+    if known_file.is_none() && formats.is_empty() {
+        bail!("provide known_file or at least one format name");
+    }
     let limit = optional_u64(args, "limit").unwrap_or(1000);
     if limit == 0 || limit > relift_core::find::MAX_FIND_MATCHES as u64 {
         bail!(
@@ -1433,6 +1443,33 @@ fn tool_find(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
             relift_core::find::MAX_FIND_MATCHES
         );
     }
+    let src = open_mcp_source(source, args, "find")?;
+    let (offset, length) = mcp_window(src.as_ref(), args)?;
+    if !formats.is_empty() {
+        let result = relift_core::find::find_formats(
+            src.as_ref(),
+            &formats,
+            offset,
+            Some(length),
+            limit as usize,
+            cancelled,
+        )?;
+        return Ok(json!({
+            "source": source,
+            "formats": result.formats,
+            "source_size": result.source_size,
+            "offset": result.offset,
+            "length": result.length,
+            "bytes_scanned": result.bytes_scanned,
+            "match_count": result.matches.len(),
+            "matches": result.matches,
+            "truncated": result.truncated,
+            "warnings": result.warnings,
+            "method": "validated-signature"
+        }));
+    }
+    let known_file = known_file.expect("checked above");
+    let pattern = crate::read_known_content(Path::new(known_file))?;
     let result = relift_core::find::find_exact(
         src.as_ref(),
         &pattern,
@@ -1457,6 +1494,62 @@ fn tool_find(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
         "truncated": result.truncated,
         "method": "exact-bytes"
     }))
+}
+
+fn tool_photo_forensics(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "photo-forensics")?;
+    let offset = optional_str(args, "offset")
+        .map(|value| parse_bytes(value, "offset"))
+        .transpose()?
+        .unwrap_or(0);
+    let length = optional_str(args, "length")
+        .map(|value| parse_bytes(value, "length"))
+        .transpose()?;
+    let options = photo_forensics::PhotoForensicsOptions {
+        max_input_bytes: optional_str(args, "max_input")
+            .map(|value| parse_bytes(value, "max_input"))
+            .transpose()?
+            .unwrap_or(photo_forensics::MAX_PHOTO_INPUT),
+        ela_quality: optional_u64(args, "ela_quality")
+            .unwrap_or(90)
+            .clamp(1, 100) as u8,
+        include_ela_map: false,
+    };
+    let report = photo_forensics::analyze_source(&*src, offset, length, &options)?;
+    let mut value = serde_json::to_value(&report)?;
+    value["source"] = json!(source);
+    value["source_offset"] = json!(offset);
+    value["note"] = json!(
+        "Read-only heuristic analysis. Use the CLI `relift photo-forensics --ela-out FILE` to save an ELA heatmap."
+    );
+    Ok(value)
+}
+
+fn tool_dedup(args: &Value) -> anyhow::Result<Value> {
+    let paths: Vec<PathBuf> = optional_str_array(args, "paths")?
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        bail!("paths must name at least one file or directory");
+    }
+    let options = dedup::DedupOptions {
+        recursive: optional_bool(args, "recursive").unwrap_or(false),
+        min_size: optional_str(args, "min_size")
+            .map(|value| parse_bytes(value, "min_size"))
+            .transpose()?
+            .unwrap_or(0),
+        max_files: optional_u64(args, "max_files")
+            .unwrap_or(dedup::DEFAULT_MAX_DEDUP_FILES as u64)
+            .clamp(1, 1_000_000) as usize,
+    };
+    let report = dedup::scan_dedup(&paths, &options)?;
+    let mut value = serde_json::to_value(&report)?;
+    value["note"] = json!(
+        "Read-only duplicate report. Use the CLI `relift dedup --move-duplicates DIR` to move extra copies."
+    );
+    Ok(value)
 }
 
 fn tool_artifacts(args: &Value) -> anyhow::Result<Value> {
@@ -1538,17 +1631,14 @@ fn tool_exif(args: &Value) -> anyhow::Result<Value> {
     }
     let metadata = exif::read(&*src, offset, length)?;
     if matches!(format.as_str(), "gpx" | "geojson") {
-        let metadata = metadata.ok_or_else(|| {
-            anyhow::anyhow!("no EXIF metadata found at offset {offset}")
-        })?;
+        let metadata =
+            metadata.ok_or_else(|| anyhow::anyhow!("no EXIF metadata found at offset {offset}"))?;
         let document = if format == "gpx" {
             metadata.gps_gpx()
         } else {
             metadata.gps_geojson()
         }
-        .ok_or_else(|| {
-            anyhow::anyhow!("EXIF metadata has no valid GPS latitude/longitude")
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("EXIF metadata has no valid GPS latitude/longitude"))?;
         return Ok(json!({
             "source": source,
             "offset": offset,
@@ -2583,7 +2673,9 @@ fn tool_browser(args: &Value) -> anyhow::Result<Value> {
     let max_hits = optional_u64(args, "max_hits")
         .unwrap_or(5000)
         .clamp(1, 100_000) as usize;
-    let mode = optional_str(args, "mode").unwrap_or("auto").to_ascii_lowercase();
+    let mode = optional_str(args, "mode")
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
     if !matches!(mode.as_str(), "auto" | "deep" | "urls") {
         bail!("unsupported browser mode {mode:?}; expected auto, deep, or urls");
     }
@@ -2659,7 +2751,7 @@ fn tool_email(args: &Value) -> anyhow::Result<Value> {
     let mut result = if mailbox_file
         && offset == 0
         && length == src.len()
-        && src.len() > 0
+        && !src.is_empty()
         && src.len() <= MCP_EMAIL_MAX_BYTES
     {
         let bytes = src.read_vec(0, length)?;
@@ -3304,18 +3396,23 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "relift_find",
-            "Find exact occurrences of a known file or byte sequence in a disk image or raw device using bounded read-only streaming. Overlapping matches are included; this does not infer partial similarity.",
+            "Find exact occurrences of a known file, or find validator-approved files of selected formats, in a disk image or raw device using bounded read-only streaming. Provide known_file or formats, not both.",
             json!({
                 "type": "object",
                 "properties": {
                     "source": { "type": "string", "description": "Disk image or raw device path." },
-                    "known_file": { "type": "string", "description": "Reference file, at most 16 MiB, whose exact bytes are searched for." },
+                    "known_file": { "type": "string", "description": "Reference file, at most 16 MiB, whose exact bytes are searched for. Mutually exclusive with formats." },
+                    "formats": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Registered format names to find with structural validation (for example [\"jpg\", \"pdf\"]). Mutually exclusive with known_file."
+                    },
                     "offset": { "type": "string", "description": "Start offset in the source; defaults to zero." },
                     "length": { "type": "string", "description": "Search-window size; defaults to the end of the source." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 },
                     "allow_raw_device": { "type": "boolean", "default": false, "description": "Required for a raw device, after human confirmation." }
                 },
-                "required": ["source", "known_file"],
+                "required": ["source"],
                 "additionalProperties": false
             }),
         ),
@@ -3415,6 +3512,38 @@ fn tool_definitions() -> Vec<Value> {
                     "dir": { "type": "string" },
                 },
                 "required": ["dir"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_dedup",
+            "Group byte-identical files under one or more paths by SHA-256 and report duplicate groups and reclaimable bytes. Read-only; files are not moved.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Files or directories to scan; symbolic links are not followed." },
+                    "recursive": { "type": "boolean", "default": false, "description": "Descend into subdirectories." },
+                    "min_size": { "type": "string", "default": "0", "description": "Ignore files smaller than this size, for example 4K." },
+                    "max_files": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 200000 }
+                },
+                "required": ["paths"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_photo_forensics",
+            "Analyze a JPEG or PNG for image-forensic heuristics: Error Level Analysis, LSB chi-square, EXIF thumbnail mismatch, quantization quality, Benford DCT deviation, and trailing data. Read-only; findings are heuristics, not proof.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "JPEG/PNG file or disk image containing one." },
+                    "offset": { "type": "string", "default": "0", "description": "Byte offset of the image inside the source." },
+                    "length": { "type": "string", "description": "Bytes to read from the offset; defaults to the rest of the source." },
+                    "ela_quality": { "type": "integer", "minimum": 1, "maximum": 100, "default": 90 },
+                    "max_input": { "type": "string", "default": "64M", "description": "Maximum input bytes to buffer." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
                 "additionalProperties": false
             }),
         ),
@@ -4066,6 +4195,8 @@ mod tests {
             "relift_hash",
             "relift_identify",
             "relift_triage",
+            "relift_dedup",
+            "relift_photo_forensics",
             "relift_fuzzy",
             "relift_sqlite",
             "relift_salvage",
@@ -4727,6 +4858,8 @@ mod tests {
             "relift_docmeta",
             "relift_registry",
             "relift_engines",
+            "relift_dedup",
+            "relift_photo_forensics",
         ] {
             let schema = &find(name)["inputSchema"]["properties"];
             assert!(schema.get("cursor").is_some(), "{name} missing cursor");
@@ -4844,6 +4977,7 @@ mod tests {
             ("relift_email", json!({ "source": raw_path })),
             ("relift_docmeta", json!({ "source": raw_path })),
             ("relift_registry", json!({ "source": raw_path })),
+            ("relift_photo_forensics", json!({ "source": raw_path })),
         ] {
             if let Some(object) = arguments.as_object_mut() {
                 object.insert("allow_raw_device".into(), json!(false));
@@ -4987,10 +5121,7 @@ mod tests {
             "relift_email",
             json!({ "source": eml_path, "max_messages": "not-a-number" }),
         );
-        assert_eq!(
-            email_bad_type["error"]["code"], -32602,
-            "{email_bad_type}"
-        );
+        assert_eq!(email_bad_type["error"]["code"], -32602, "{email_bad_type}");
 
         let doc = tool_call_response("relift_docmeta", json!({ "source": text_path }));
         assert_eq!(doc["result"]["isError"], false, "{doc}");
@@ -5055,10 +5186,8 @@ mod tests {
 
         let timeline_dir = base.join("timeline-session");
         create_mcp_test_session(&base, &timeline_dir);
-        let timeline_json = tool_call_response(
-            "relift_timeline",
-            json!({ "session": timeline_dir }),
-        );
+        let timeline_json =
+            tool_call_response("relift_timeline", json!({ "session": timeline_dir }));
         assert_eq!(timeline_json["result"]["isError"], false, "{timeline_json}");
         assert_eq!(
             timeline_json["result"]["structuredContent"]["format"],
@@ -5071,10 +5200,7 @@ mod tests {
                 json!({ "session": timeline_dir, "format": format }),
             );
             assert_eq!(rendered["result"]["isError"], false, "{format}: {rendered}");
-            assert_eq!(
-                rendered["result"]["structuredContent"]["format"],
-                format
-            );
+            assert_eq!(rendered["result"]["structuredContent"]["format"], format);
             assert!(rendered["result"]["structuredContent"]["rendered"].is_string());
         }
         let timeline_bad = tool_call_response(
@@ -5352,6 +5478,43 @@ mod tests {
         session
             .finish(SessionStatus::Complete)
             .expect("finish test session");
+    }
+
+    #[test]
+    fn photo_forensics_and_dedup_tools_work_read_only() {
+        let base = unique_mcp_temp_path("newtools");
+        std::fs::create_dir_all(&base).unwrap();
+        let image = image::RgbImage::from_fn(16, 16, |x, y| {
+            image::Rgb([(x * 12) as u8, (y * 12) as u8, 40])
+        });
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85);
+        encoder
+            .encode_image(&image::DynamicImage::ImageRgb8(image))
+            .unwrap();
+        let photo_path = base.join("photo.jpg");
+        std::fs::write(&photo_path, &jpeg).unwrap();
+
+        let response =
+            tool_call_response("relift_photo_forensics", json!({ "source": photo_path }));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["format"], "jpeg");
+        assert_eq!(structured["width"], 16);
+        assert!(structured["lsb"]["p_value"].as_f64().is_some());
+
+        std::fs::write(base.join("one.txt"), b"same bytes").unwrap();
+        std::fs::write(base.join("two.txt"), b"same bytes").unwrap();
+        let response = tool_call_response("relift_dedup", json!({ "paths": [base] }));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["duplicate_files"], 1);
+        assert_eq!(structured["duplicate_groups"].as_array().unwrap().len(), 1);
+
+        // relift_find requires either known_file or formats.
+        let response = tool_call_response("relift_find", json!({ "source": photo_path }));
+        assert_eq!(response["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

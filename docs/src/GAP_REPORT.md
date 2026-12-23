@@ -361,6 +361,18 @@ normal-support claims.
 The following capabilities were added since the last gap report and are
 unit/fixture tested:
 
+- **Photo forensics (`relift photo-forensics`, MCP `relift_photo_forensics`)**:
+  bounded read-only JPEG/PNG analysis with ELA (optional heatmap PNG via
+  destination safety), LSB chi-square, EXIF thumbnail mismatch, quantization
+  quality estimate and non-standard-table detection, Benford DCT deviation, and
+  trailing-data sniffing. Findings are explicitly heuristic, not proof.
+- **Content dedup (`relift dedup`, MCP `relift_dedup`)**: SHA-256 grouping over
+  files/directories with size prefilter, deterministic kept copy, JSON
+  manifest, and optional collision-safe `--move-duplicates` outside the scanned
+  roots. No symbolic-link following.
+- **Format-aware known-content search**: `relift find --format NAME` and MCP
+  `relift_find` `formats` reuse registered carving signatures and structural
+  validators to return approved offsets, sizes, and confidence inside a window.
 - **Mapfile-aware recovery and raw-access consent**: `recover --mapfile` strictly
   validates full-source ddrescue coverage, computes unique physical bytes needed
   by each candidate (excluding sparse holes, resident/extracted data, and unused
@@ -511,11 +523,12 @@ unit/fixture tested:
   writes require `confirm: true`; pagination is advertised only on read-only
   tools.
 
-**Current MCP inventory (2026-12-23):** the server exposes 40 tools. The new
-`relift_find` tool searches exact known-file bytes using streamed source reads,
-supports pagination and cooperative cancellation, and keeps the same raw-device
-consent gate as other source-reading tools. It does not implement the
-format-signature and structure-validation workflows used by raw file search.
+**Current MCP inventory (2026-12-23):** the server exposes 42 tools. `relift_find`
+searches exact known-file bytes or validator-approved files of selected formats
+using streamed source reads, supports pagination and cooperative cancellation,
+and keeps the same raw-device consent gate as other source-reading tools.
+`relift_photo_forensics` adds read-only image heuristics and `relift_dedup`
+adds a read-only duplicate-content report.
 - **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
   `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
   threading, safe content types.
