@@ -213,6 +213,21 @@ macro variants (DOCM/XLSM/PPTM) are checked as ZIP containers with expected
 package entries (brand probed within the first 16 MiB). EPUB, ODF, APK, IPA,
 XPI, JAR, APPX, MSIX, VSIX are all ZIP containers with a specific brand entry.
 Relift does not extract archive members.</p>
+<p><strong>Scoring and alias limits.</strong> zip scores 94 and zip64 scores 95; package
+validators must score at least 96 to win a same-start competition. EPUB and ODF
+mimetype packages score 96 via exact entry-content comparison, not substring
+searches. OOXML document/template/macro variants score 96 via exact
+[Content_Types].xml main content-type validation (including deflated entries).
+Pages/Numbers/Affinity are lowercase ZIP aliases at base ZIP score 94 unless
+app-specific evidence proves app identity (Keynote Index/<em>Slide</em>.iwa,
+index.apxl). APPX/MSIX and APPXBUNDLE/MSIXBUNDLE share manifest evidence; the
+earlier marker wins the tie. CBZ/CBR/CBT require image-entry majority; CB7/CBA
+remain base aliases below canonical 7z/ACE. JAR excludes archives carrying
+other-package identity entries so WAR/EAR/OXT/APK/IPA/VSIX/XPI are not masked.
+XPS/OXPS are distinguished via extracted [Content_Types].xml fixed-document
+evidence and exact _rels/.rels relationship URIs; each rejects the opposite
+family. ASF/WMA/WMV use parsed Stream Properties Object GUIDs (size ≥72) and
+remain partial because the full Data Object extent is unknown.</p>
 <h2 id="not-emitted"><a class="header" href="#not-emitted">Not emitted</a></h2>
 <ul>
 <li>Formats that have a marker but no working validator in this build are not
