@@ -336,6 +336,10 @@ proportional to attacker-supplied counts.</li>
 <li>Keyword/string search across whole volumes is available via <code>relift strings</code>;
 dedicated artifact scanners (email, URL, IPv4, credit card, BTC, keys) are
 available via <code>relift artifacts</code>.</li>
+<li><code>relift find SOURCE KNOWN_FILE</code> searches a source window for exact copies of
+a non-empty reference file (maximum 16 MiB), reporting absolute offsets and
+overlapping matches. It does not match damaged/partial copies or perform
+fuzzy similarity search.</li>
 </ul>
 <h2 id="boot-sector-redundancy-gaps-closed"><a class="header" href="#boot-sector-redundancy-gaps-closed">Boot-sector redundancy gaps (closed)</a></h2>
 <ul>
@@ -525,8 +529,7 @@ origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session
 <p>The following capabilities were added since the last gap report and are
 unit/fixture tested:</p>
 <ul>
-<li>
-<p><strong>Mapfile-aware recovery and raw-access consent</strong>: <code>recover --mapfile</code> strictly
+<li><strong>Mapfile-aware recovery and raw-access consent</strong>: <code>recover --mapfile</code> strictly
 validates full-source ddrescue coverage, computes unique physical bytes needed
 by each candidate (excluding sparse holes, resident/extracted data, and unused
 slack), blocks bad/unfinished reads, preflights actual-size raw identity
@@ -534,57 +537,37 @@ samples before fingerprint content, and emits per-file <code>source_coverage</co
 summary <code>map_incomplete</code>. Strict skip is the default; <code>--allow-map-partial</code>
 explicitly zero-fills gaps and always yields partial, unverified output. MCP
 exposes the same policy. Device enumeration is metadata-only, and raw doctor/
-probe operations require an exact path and <code>allow_raw_device</code>.</p>
-</li>
-<li>
-<p><strong>Specification-correct <code>fs-check</code></strong>: all FAT32 FSInfo signatures at primary
+probe operations require an exact path and <code>allow_raw_device</code>.</li>
+<li><strong>Specification-correct <code>fs-check</code></strong>: all FAT32 FSInfo signatures at primary
 and BPB-selected backup locations, exFAT main/backup boot-region checksums,
 NTFS <code>$MFTMirr</code> cluster geometry and update-sequence fixups, and strict range
 validation. GUI boot checks now use the correct request envelope and raw-device
-confirmation.</p>
-</li>
-<li>
-<p><strong>GUI checkpoint resume and reports</strong>: cancelled/failed/crashed sessions resume
+confirmation.</li>
+<li><strong>GUI checkpoint resume and reports</strong>: cancelled/failed/crashed sessions resume
 through the shared volume checkpoint; JSON/CSV/HTML/DFXML reports export through
-the streaming destination-validated engine.</p>
-</li>
-<li>
-<p><strong>Portable recovery lists</strong>: filtered <code>list --selection-out</code> export and
+the streaming destination-validated engine.</li>
+<li><strong>Portable recovery lists</strong>: filtered <code>list --selection-out</code> export and
 <code>recover --selection-file</code> import with bounded input and session/source/
 candidate revalidation. GUI <strong>Export selection</strong> preserves global rules and
 manual exceptions; <strong>Import list</strong> restores them as explicit IDs. Stale,
-duplicate, and wrong-source lists are refused.</p>
-</li>
-<li>
-<p><strong>Windows artifact parsing</strong> (<code>relift win-artifacts</code>, <code>relift evtx</code>):
+duplicate, and wrong-source lists are refused.</li>
+<li><strong>Windows artifact parsing</strong> (<code>relift win-artifacts</code>, <code>relift evtx</code>):
 EVTX event logs, <code>.lnk</code> shortcuts, <code>$Recycle.Bin $I</code>, <code>$UsnJrnl</code>,
-prefetch, Amcache, registry hive headers.</p>
-</li>
-<li>
-<p><strong>YARA scanning</strong> (<code>relift yara</code>): embedded DFIR rules tuned for recovery
+prefetch, Amcache, registry hive headers.</li>
+<li><strong>YARA scanning</strong> (<code>relift yara</code>): embedded DFIR rules tuned for recovery
 triage (ransomware notes, SSH/PGP/bitcoin keys, crypto miners, exfiltration
 archives, browser cookies, Windows artifacts). YARA-X multi-block scanning
 carries 64 KiB overlap with global deduplicated caps; longer/unbounded patterns
-and whole-file module semantics are not guaranteed across blocks.</p>
-</li>
-<li>
-<p><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
-thumbnails, text, PDF info, video/audio head, hex dump.</p>
-</li>
-<li>
-<p><strong>Browser URL triage</strong> (<code>relift browser</code>): best-effort HTTP/HTTPS string
+and whole-file module semantics are not guaranteed across blocks.</li>
+<li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
+thumbnails, text, PDF info, video/audio head, hex dump.</li>
+<li><strong>Browser URL triage</strong> (<code>relift browser</code>): best-effort HTTP/HTTPS string
 extraction from SQLite-looking data with absolute offsets. Schema-aware
-Chrome/Firefox history, cookie, and download recovery is not implemented.</p>
-</li>
-<li>
-<p><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</p>
-</li>
-<li>
-<p><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
-merge sessions deduplicating by content hash; diff by path+offset.</p>
-</li>
-<li>
-<p><strong>APFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/apfs.rs</code>):
+Chrome/Firefox history, cookie, and download recovery is not implemented.</li>
+<li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
+<li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
+merge sessions deduplicating by content hash; diff by path+offset.</li>
+<li><strong>APFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/apfs.rs</code>):
 container superblock (NXSB) parsing, volume superblock (APSB) discovery by
 magic scan, Fletcher-64-checked scan of every container block for old
 file-system tree leaf nodes, and deleted inode/directory-record recovery
@@ -593,129 +576,98 @@ root directory (inode 2) through old directory records, so deleted files are
 reported with their original paths. Extent physical addresses may have been
 reused, so recovery is partial-by-design (reported as Partial confidence).
 Encrypted volumes (FileVault) are skipped. 13 unit tests; no real-volume
-validation yet.</p>
-</li>
-<li>
-<p><strong>F2FS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/f2fs.rs</code>):
+validation yet.</li>
+<li><strong>F2FS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/f2fs.rs</code>):
 superblock parsing (magic 0xF2F52010 at offset 1024), inode scanning across
 the volume for deleted (i_links=0) and live inodes, extent block pointer
 mapping, and inline data support. Copy-on-write means physical blocks may
 have been reused, so recovery is partial-by-design (reported as Partial
 confidence for deleted files). Paths fall back to inode numbers. 7 unit
-tests; no real-volume validation yet.</p>
-</li>
-<li>
-<p><strong>ReFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/refs.rs</code>):
+tests; no real-volume validation yet.</li>
+<li><strong>ReFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/refs.rs</code>):
 boot block parsing (magic &quot;ReFS&quot; at bytes 3..7), object record scanning
 across the volume for deleted and live objects, extent block pointer
 mapping. Copy-on-write means physical blocks may have been reused, so
 recovery is partial-by-design (reported as Partial confidence for deleted
 files). Paths fall back to object numbers. 9 unit tests; no real-volume
-validation yet.</p>
-</li>
-<li>
-<p><strong>ReiserFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/reiserfs.rs</code>):
+validation yet.</li>
+<li><strong>ReiserFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/reiserfs.rs</code>):
 superblock parsing (magic &quot;ReIsErFs&quot;/&quot;ReIsEr2Fs&quot;/&quot;ReIsEr3Fs&quot; at offset 64 KiB),
 B+ tree node scanning for stat_data items (inode equivalents), extent block
 pointer mapping. Copy-on-write means physical blocks may have been reused, so
 recovery is partial-by-design (reported as Partial confidence for deleted
 files). Paths fall back to inode numbers; directory entry parsing not yet
-implemented. 9 unit tests; no real-volume validation yet.</p>
-</li>
-<li>
-<p><strong>ISO 9660 metadata recovery</strong> (<code>crates/relift-core/src/fs/iso9660.rs</code>):
+implemented. 9 unit tests; no real-volume validation yet.</li>
+<li><strong>ISO 9660 metadata recovery</strong> (<code>crates/relift-core/src/fs/iso9660.rs</code>):
 Primary Volume Descriptor parsing (magic &quot;CD001&quot; at sector 16), directory
 record scanning for files and directories, extent block pointer mapping.
 Read-only by design (no deletions), but useful for extracting files from
 unmountable optical media. Paths fall back to extent locations. 7 unit tests;
-no real-volume validation yet.</p>
-</li>
-<li>
-<p><strong>UDF metadata recovery</strong> (<code>crates/relift-core/src/fs/udf.rs</code>):
+no real-volume validation yet.</li>
+<li><strong>UDF metadata recovery</strong> (<code>crates/relift-core/src/fs/udf.rs</code>):
 Volume Recognition Sequence parsing (&quot;BEA01&quot;/&quot;NSR02&quot;/&quot;NSR03&quot;), Volume
 Descriptor Pointer and File Set Descriptor resolution, directory descriptor
 scanning for files and directories, extent block pointer mapping. Read-only
 by design (no deletions), but useful for extracting files from optical media.
 Paths fall back to extent locations. 5 unit tests; no real-volume validation
-yet.</p>
-</li>
-<li>
-<p><strong>ZFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/zfs.rs</code>):
+yet.</li>
+<li><strong>ZFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/zfs.rs</code>):
 uberblock parsing (magic 0xBABEAC00 at label offsets), dnode scanning for
 deleted/freed dnodes with remaining block pointers, and ZAP leaf directory
 entry parsing. Copy-on-write means physical blocks may have been reused, so
 recovery is partial-by-design (reported as Partial confidence). Paths fall
 back to object numbers without MOS tree traversal. 11 unit tests; no
-real-volume validation yet.</p>
-</li>
-<li>
-<p><strong>XFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/xfs.rs</code>):
+real-volume validation yet.</li>
+<li><strong>XFS deleted-file metadata recovery</strong> (<code>crates/relift-core/src/fs/xfs.rs</code>):
 superblock parsing, allocation-group inode scanning, deleted-inode
 (nlink=0) detection, freed-inode-with-extents detection (older-kernel
 xfs_undelete behavior), and extent-list extent decoding. Directory-entry
 scanning recovers original file names and paths from zombie directory
 entries (walked from root inode). Orphan inodes (no directory entry) are
 reported with Partial confidence. Candidates are reported with
-Verified/Partial confidence. 9 unit tests; no real-volume validation yet.</p>
-</li>
-<li>
-<p><strong>Optional external-engine orchestration</strong> (<code>crates/relift-core/src/engines.rs</code>,
+Verified/Partial confidence. 9 unit tests; no real-volume validation yet.</li>
+<li><strong>Optional external-engine orchestration</strong> (<code>crates/relift-core/src/engines.rs</code>,
 <code>relift engines</code> CLI command): run PhotoRec, TSK <code>tsk_recover</code>, or GNU ddrescue
 on the same read-only source after validating destination separation. Engines
 are optional (missing binaries are <code>Unsupported</code>, never silently skipped) and
 preserve Relift's read-only/destination-safety guarantees. No engine binary is
 installed on the development host, so end-to-end engine runs are not yet
-validated; unit tests cover command-line syntax and destination validation.</p>
-</li>
-<li>
-<p><strong>NTFS LZNT1 compression</strong> (<code>crates/relift-core/src/lznt1.rs</code>): variable-width
+validated; unit tests cover command-line syntax and destination validation.</li>
+<li><strong>NTFS LZNT1 compression</strong> (<code>crates/relift-core/src/lznt1.rs</code>): variable-width
 phrase offsets, bounded decompressor, compression-unit grouping from 16-cluster
 runs, decompressing recovery writer. Fixture-validated end-to-end recovery of
-an 8 KiB zero file stored in two 4096-byte LZNT1 chunks.</p>
-</li>
-<li>
-<p><strong>FAT first-character recovery + FAT2 fallback</strong>: deleted 8.3 first byte
+an 8 KiB zero file stored in two 4096-byte LZNT1 chunks.</li>
+<li><strong>FAT first-character recovery + FAT2 fallback</strong>: deleted 8.3 first byte
 reconstructed from LFN checksum; secondary FAT copy used as fallback chain
-evidence; allocation bitmap ORs both FAT copies.</p>
-</li>
-<li>
-<p><strong>Partition repair plan</strong> (<code>plan_partition_repair</code>): read-only GPT header/entry
+evidence; allocation bitmap ORs both FAT copies.</li>
+<li><strong>Partition repair plan</strong> (<code>plan_partition_repair</code>): read-only GPT header/entry
 restoration, protective MBR repair, overlap and out-of-bounds reports with
 SHA-256 hashes for every proposed byte range. CLI: <code>relift partitions --repair-plan</code>. Bundle export (<code>--out-dir DIR</code>) writes proposed patch bytes
 plus <code>manifest.json</code> create-new only into a separate destination directory;
-nothing is applied automatically.</p>
-</li>
-<li>
-<p><strong>FAT12/16 dedicated end-to-end fixtures</strong>: deterministic FAT12 and FAT16
+nothing is applied automatically.</li>
+<li><strong>FAT12/16 dedicated end-to-end fixtures</strong>: deterministic FAT12 and FAT16
 images with directory entries, LFN, cluster chains, first-character
 reconstruction, FAT2 fallback evidence, deleted/live/orphan and fragmented
 files. Covered by <code>recovers_fat12_fixture_bytes</code> /
 <code>recovers_fat16_fixture_bytes</code> SHA-256 byte-exact tests (<code>fat12_image</code>,
-<code>fat16_image</code> in <code>relift-testkit</code>).</p>
-</li>
-<li>
-<p><strong>ext2/3 dedicated end-to-end fixtures</strong>: deterministic ext2 and ext3 images
+<code>fat16_image</code> in <code>relift-testkit</code>).</li>
+<li><strong>ext2/3 dedicated end-to-end fixtures</strong>: deterministic ext2 and ext3 images
 with 128-byte inodes, direct + single-indirect block mapping, deleted/live/
 orphan files, and ext3 <code>HAS_JOURNAL</code> compat flag. Covered by SHA-256 byte-exact
-tests (<code>ext2_image</code>, <code>ext3_image</code> in <code>relift-testkit</code>).</p>
-</li>
-<li>
-<p><strong>ext4 inline data &gt;60 bytes</strong>: inline data longer than 60 bytes recovered
+tests (<code>ext2_image</code>, <code>ext3_image</code> in <code>relift-testkit</code>).</li>
+<li><strong>ext4 inline data &gt;60 bytes</strong>: inline data longer than 60 bytes recovered
 from the inode-body <code>system.data</code> xattr (first 60 bytes in <code>i_block</code>, tail in
 xattr value). Validates magic <code>0xEA020000</code>, <code>extra_isize</code>, xattr entries, and
 rejects external xattr inodes fail-closed. Covered by <code>ext4_inline_image</code>
-fixture and unit tests; wired into read/map/candidate.</p>
-</li>
-<li>
-<p><strong>fs-check breadth</strong>: redundant copies now also checked for ext2/3/4 backup
+fixture and unit tests; wired into read/map/candidate.</li>
+<li><strong>fs-check breadth</strong>: redundant copies now also checked for ext2/3/4 backup
 superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum
 CRC32C), Btrfs superblock mirrors, the HFS+ alternate volume header, bounded
 XFS per-AG superblocks, and APFS checkpoint NXSB copies — alongside FAT32
 backup boot + FSInfo, exFAT backup boot region, and NTFS <code>$MFTMirr</code>. Nothing
-is ever written to media.</p>
-</li>
-<li>
-<p><strong>MCP tool expansion</strong>: <code>relift mcp</code> now exposes 35 tools (up from 22). New
+is ever written to media.</li>
+<li><strong>MCP tool expansion (historical checkpoint):</strong> <code>relift mcp</code> exposed 35 tools
+at that checkpoint (up from 22). New
 read-only tools: <code>relift_verify</code>, <code>relift_fs_check</code>, <code>relift_mapfile</code>,
 <code>relift_health</code>, <code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>,
 <code>relift_engines</code>. New write-capable tools: <code>relift_partitions_scan</code>
@@ -724,8 +676,14 @@ export), <code>relift_report</code> (confirm-gated report file), <code>relift_ca
 (confirm-gated mutations/export), and <code>relift_preview</code> (bounded 32 KiB). All
 source-opening tools gate raw devices behind <code>allow_raw_device</code>; auxiliary
 writes require <code>confirm: true</code>; pagination is advertised only on read-only
-tools.</p>
-</li>
+tools.</li>
+</ul>
+<p><strong>Current MCP inventory (2026-12-23):</strong> the server exposes 40 tools. The new
+<code>relift_find</code> tool searches exact known-file bytes using streamed source reads,
+supports pagination and cooperative cancellation, and keeps the same raw-device
+consent gate as other source-reading tools. It does not implement the
+format-signature and structure-validation workflows used by raw file search.</p>
+<ul>
 <li>
 <p><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
 <code>GET /</code>, Range requests on content endpoints, <code>HEAD</code> support, per-connection

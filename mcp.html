@@ -205,6 +205,7 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_image</code></td><td><code>source</code>, <code>dest</code>, <code>verify</code>, <code>retries</code>, <code>retry_passes</code>, <code>mapfile</code>, <code>allow_raw_device</code>, <code>confirm</code></td><td>Create a verified image</td></tr>
 <tr><td><code>relift_partitions</code></td><td><code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read MBR/GPT/APM and probe filesystems</td></tr>
 <tr><td><code>relift_strings</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_length</code>, <code>max_length</code>, <code>ascii_only</code>, <code>utf16_only</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract ASCII and UTF-16LE strings</td></tr>
+<tr><td><code>relift_find</code></td><td><code>source</code>, <code>known_file</code>, <code>offset</code>, <code>length</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Find exact occurrences of a non-empty reference file (max 16 MiB; max 10,000 offsets); returns absolute byte offsets</td></tr>
 <tr><td><code>relift_artifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>types</code>, <code>min_length</code>, <code>limit</code>, <code>histogram</code>, <code>top</code>, <code>wordlist</code>, <code>word_min</code>, <code>word_max</code>, <code>word_limit</code>, <code>word_lowercase</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract indicators (emails, URLs, cards, keys, etc.)</td></tr>
 <tr><td><code>relift_exif</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>format</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read EXIF metadata from JPEG/TIFF, optionally exporting GPX or GeoJSON</td></tr>
 <tr><td><code>relift_timeline</code></td><td><code>session</code>, <code>include_undated</code>, <code>format</code>, <code>cursor</code>, <code>page_size</code></td><td>Build a forensic timeline from a session (JSON, JSONL, CSV, bodyfile, mactime)</td></tr>
@@ -256,7 +257,7 @@ agents:</p>
 source.</li>
 <li><strong>Raw devices are gated.</strong> Every tool that opens a source (<code>relift_scan</code>,
 <code>relift_recover</code>, <code>relift_image</code>, <code>relift_partitions</code>, <code>relift_strings</code>,
-<code>relift_artifacts</code>, <code>relift_exif</code>, <code>relift_fuzzy</code>, <code>relift_sqlite</code>,
+<code>relift_find</code>, <code>relift_artifacts</code>, <code>relift_exif</code>, <code>relift_fuzzy</code>, <code>relift_sqlite</code>,
 <code>relift_salvage</code>, <code>relift_entropy</code>, <code>relift_repair</code>, <code>relift_winartifacts</code>, <code>relift_fs_check</code>,
 <code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>, <code>relift_health</code>,
 <code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>, <code>relift_email</code>,
@@ -299,11 +300,13 @@ excess calls receive a backpressure error. Scan, image, writing recovery,
 session-writing partition scans, partition repair bundle export, report
 writing, and case-journal mutations are mutually exclusive. EOF requests
 cancellation of active workers and the coordinator joins them before
-shutdown. Only scan, recover, image, and deep partition sub-scans observe
-cooperative cancellation; other active operations finish before cancellation
-can be reported. Per-request source windows for EVTX, YARA, browser, preview,
-and identify are bounded, and oversized result collections are paged or
-rejected against the 256 KiB response cap.</li>
+shutdown. Scan, recover, image, deep partition sub-scans, and <code>relift_find</code>
+observe cooperative cancellation; other active operations finish before
+cancellation can be reported. <code>relift_find</code> checks cancellation while
+scanning; its reference is capped at 16 MiB and source reads are streamed.
+Per-request source windows for EVTX, YARA, browser, preview, and identify are
+bounded, and oversized result collections are paged or rejected against the
+256 KiB response cap.</li>
 </ol>
 <h2 id="typical-agent-flow"><a class="header" href="#typical-agent-flow">Typical agent flow</a></h2>
 <ol>
@@ -329,9 +332,10 @@ provide destination-validated reporting and chain-of-custody journaling.</li>
 <h2 id="limitations"><a class="header" href="#limitations">Limitations</a></h2>
 <ul>
 <li>Only <code>stdio</code> is implemented. <code>--transport tcp</code> exits with code 2.</li>
-<li>Only scan, recover, and image support cooperative mid-operation cancellation.
-Other active core operations finish before cancellation is reported; queued
-calls can be cancelled before dispatch and EOF may wait for those operations.</li>
+<li>Scan, recover, image, deep partition sub-scans, and <code>relift_find</code> support
+cooperative mid-operation cancellation. Other active core operations finish
+before cancellation is reported; queued calls can be cancelled before
+dispatch and EOF may wait for those operations.</li>
 <li>Tool results include JSON text plus <code>structuredContent</code>. Result pages and the
 hard 256 KiB response cap bound large collections, but applications should still
 use narrow filters for very large evidence sets.</li>
