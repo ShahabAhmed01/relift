@@ -142,6 +142,8 @@ enum Command {
     Artifacts(ArtifactsArgs),
     /// Hex-dump a byte range of a source.
     Hex(HexArgs),
+    /// Find exact occurrences of a known file or byte sequence in a source.
+    Find(FindArgs),
     /// Export a session as a chronological forensic timeline.
     Timeline(TimelineArgs),
     /// Read EXIF metadata from a JPEG or TIFF (file or image offset).
@@ -1348,6 +1350,27 @@ struct HexArgs {
 }
 
 #[derive(Debug, Args)]
+struct FindArgs {
+    /// Disk image or raw device to search.
+    source: PathBuf,
+
+    /// Known file whose exact bytes should be located in the source.
+    known_file: PathBuf,
+
+    /// Start offset in the source. Defaults to the beginning.
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Number of source bytes to search. Defaults to the end of the source.
+    #[arg(long, value_name = "BYTES")]
+    length: Option<String>,
+
+    /// Maximum exact-match offsets to return (1 through 10000).
+    #[arg(long, default_value_t = 1000, value_name = "N")]
+    limit: usize,
+}
+
+#[derive(Debug, Args)]
 struct TimelineArgs {
     /// Session directory produced by `relift scan`.
     session: PathBuf,
@@ -1791,6 +1814,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Strings(args) => cmd_strings(args, cli.json),
         Command::Artifacts(args) => cmd_artifacts(args, cli.json),
         Command::Hex(args) => cmd_hex(args, cli.json),
+        Command::Find(args) => cmd_find(args, cli.json),
         Command::Timeline(args) => cmd_timeline(args, cli.json),
         Command::Exif(args) => cmd_exif(args, cli.json),
         Command::Registry(args) => cmd_registry(args, cli.json),
@@ -3414,6 +3438,85 @@ fn cmd_hex(args: HexArgs, json: bool) -> anyhow::Result<u8> {
         }
         line.push('|');
         println!("{line}");
+    }
+    Ok(EXIT_OK)
+}
+
+fn read_known_content(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let file = File::open(path)
+        .with_context(|| format!("could not open known-content file {}", path.display()))?;
+    let mut content = Vec::new();
+    file.take(relift_core::find::MAX_FIND_PATTERN_BYTES + 1)
+        .read_to_end(&mut content)
+        .with_context(|| format!("could not read known-content file {}", path.display()))?;
+    if content.len() as u64 > relift_core::find::MAX_FIND_PATTERN_BYTES {
+        bail!(
+            "known-content file {} exceeds the {}-byte limit; select a smaller reference file or use a short distinctive fragment",
+            path.display(),
+            relift_core::find::MAX_FIND_PATTERN_BYTES
+        );
+    }
+    if content.is_empty() {
+        bail!("known-content file {} is empty", path.display());
+    }
+    Ok(content)
+}
+
+fn cmd_find(args: FindArgs, json: bool) -> anyhow::Result<u8> {
+    if args.limit == 0 || args.limit > relift_core::find::MAX_FIND_MATCHES {
+        bail!(
+            "--limit must be between 1 and {}",
+            relift_core::find::MAX_FIND_MATCHES
+        );
+    }
+    let pattern = read_known_content(&args.known_file)?;
+    let src = open_source_cli(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+    let cancelled = AtomicBool::new(false);
+    let result = relift_core::find::find_exact(
+        src.as_ref(),
+        &pattern,
+        offset,
+        Some(length),
+        args.limit,
+        &cancelled,
+    )?;
+    let known_sha256 = relift_core::hash::hash_bytes_with(HashAlgorithm::Sha256, &pattern);
+
+    if json {
+        print_json(&serde_json::json!({
+            "source": args.source,
+            "known_file": args.known_file,
+            "known_size": pattern.len(),
+            "known_sha256": known_sha256,
+            "source_size": result.source_size,
+            "offset": result.offset,
+            "length": result.length,
+            "pattern_length": result.pattern_length,
+            "bytes_scanned": result.bytes_scanned,
+            "match_count": result.matches.len(),
+            "matches": result.matches,
+            "truncated": result.truncated,
+            "method": "exact-bytes",
+        }))?;
+    } else {
+        println!(
+            "known content: {} bytes, SHA-256 {}",
+            pattern.len(),
+            known_sha256
+        );
+        println!(
+            "searched:      {} bytes from source offset {:#x}",
+            result.bytes_scanned, result.offset
+        );
+        println!("exact matches: {}", result.matches.len());
+        for at in &result.matches {
+            println!("  {at:#x}");
+        }
+        if result.truncated {
+            println!("more matches exist; increase --limit to list additional offsets");
+        }
     }
     Ok(EXIT_OK)
 }

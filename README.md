@@ -97,7 +97,7 @@ the safety of the evidence over the speed of the recovery.
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | Map-aware damaged-media recovery | Strict ddrescue map validation, per-candidate good/bad/untried coverage, blocked non-rescued reads, optional zero-filled partial output | Unit and recovery tests; no physical failing-drive validation |
 | Native priority-domain rescue | `rescue-domain` plus `image --rescue --domain-mapfile`; raw identity samples and copy/trim/sweep/scrape/retry reads stay inside selected ranges, with excluded bytes explicitly unknown | Unit-tested read boundaries, source-size rejection, output offsets, and map accounting; no physical failing-drive validation |
-| CLI | scan (--deep/--carve/--fragmented/--unallocated), recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exif, timeline, hash, fuzzy, sqlite, salvage, repair, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, health, mount, unlock, session, self-update, completions, mcp; `tui` is disabled pending safety repair | Process-level contract tests |
+| CLI | scan (--deep/--carve/--fragmented/--unallocated), recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exact known-content `find`, exif, timeline, hash, fuzzy, sqlite, salvage, repair, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, health, mount, unlock, session, self-update, completions, mcp; `tui` is disabled pending safety repair | Process-level contract tests |
 | Boot-sector redundancy (`fs-check`) | FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS `$MFTMirr`, ext2/3/4 backup superblocks, Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, APFS checkpoint NXSB; read-only, nothing written to media | Fixture-tested |
 | Lost-partition deep scan (`partitions-scan --deep`) | Signature-found ranges scanned into `{session}/lost-NN` sub-sessions; read-only | Fixture-tested end-to-end |
 | Recovery-chance scoring | FAT/exFAT/ext deleted files downgraded to Partial when clusters/blocks were reallocated | Fixture-tested |
@@ -105,7 +105,7 @@ the safety of the evidence over the speed of the recovery.
 | Fragmented carving (`scan --deep --carve --fragmented`) | Conservative JPEG/MP4 validation: emits a complete contiguous extent when one exists. Additionally reassembles JPEGs split across free-space ranges when DRI+SOF, a continuous RST0–RST7 sequence, a real EOI, and a full-stream JPEG validation prove fragment order. Reconstructions are always `likely` (gaps cannot be restored); general multi-format stitching is **not implemented** | Unit-tested (byte-exact RST reassembly, adversarial fail-closed cases, FAT32 integration test); synthetic-only multi-fragment evidence; no real-media fragmented-JPEG claim |
 | Extended artifacts (`artifacts --histogram/--wordlist/--out-dir`) | 18 indicator kinds; bulk_extractor-style histograms and wordlists | Unit-tested |
 | SQLite deleted-row carving | b-tree freeblocks, page gaps, freelist, plus checksum-verified WAL frames and rollback-journal page images (`--include-wal`/`--include-journal`) | Unit-tested |
-| MCP server | stdio JSON-RPC with 36 tools including `relift_verify`, `relift_fs_check`, `relift_partitions_scan`, `relift_partitions_repair`, `relift_report`, `relift_preview`, `relift_case`, `relift_mapfile`, `relift_health`, `relift_evtx`, `relift_yara`, `relift_browser`, `relift_engines`, and `relift_repair`; raw-device, confirm, destination-separation, and session-write gates | Process-level contract tests |
+| MCP server | stdio JSON-RPC with 40 tools including exact known-content search (`relift_find`), `relift_verify`, `relift_fs_check`, `relift_partitions_scan`, `relift_partitions_repair`, `relift_report`, `relift_preview`, `relift_case`, `relift_mapfile`, `relift_health`, `relift_evtx`, `relift_yara`, `relift_browser`, `relift_email`, `relift_docmeta`, `relift_registry`, `relift_engines`, and `relift_repair`; raw-device, confirm, destination-separation, and session-write gates | Process-level contract tests |
 | GUI | source selection, standard imaging/resume, create-new priority-domain rescue and map view, scan progress, filtering, previews, strict/partial map recovery | Tauri 2 + Svelte 5; reviewed immutable write plans and 19 frontend tests; see [GUI docs](docs/src/GUI.md) |
 | Windows artifact parsing | EVTX event logs, `.lnk` shortcuts, `$Recycle.Bin $I`, `$UsnJrnl`, prefetch, Amcache, registry hive headers | Unit-tested |
 | YARA scanning | Embedded DFIR rules (ransomware, keys, miners, exfiltration, cookies, Windows artifacts, BTC wallets) on files/sources | Unit-tested |
@@ -192,6 +192,7 @@ relift doctor       # run local self-tests
 relift strings image.dd --offsets --min-length 8
 relift artifacts image.dd --type email,url,credit_card
 relift hex image.dd --offset 0 --length 256
+relift find image.dd known-photo.jpg --limit 100
 relift exif recovered.jpg
 relift timeline ./session --format csv --out timeline.csv
 relift hash recovered/ --algorithm md5,sha1,sha256 --recursive

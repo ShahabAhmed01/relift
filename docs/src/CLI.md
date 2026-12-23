@@ -685,6 +685,30 @@ relift hex image.dd --offset 0x1000 --length 4K --json
 | `--offset <BYTES>` | Start offset (supports K/M/G and 0x hex suffixes; default: 0) |
 | `--length <BYTES>` | Bytes to dump (supports K/M/G; default: 256, capped at 16 MiB) |
 
+### `relift find`
+
+Locate exact copies of a known file in an image or device. Relift streams the
+selected source window in bounded chunks, reports absolute byte offsets, and
+includes overlapping matches. The reference file is limited to 16 MiB; for a
+larger file, use a distinctive fragment as the reference. This compares exact
+bytes only and does not establish that a partial or damaged copy is recoverable.
+An unreadable source range stops the search with an error instead of being
+treated as zero-filled data.
+
+```sh
+relift find image.dd known-photo.jpg --json
+relift find image.dd distinctive-fragment.bin --offset 8G --length 2G --limit 50
+relift find /dev/sdX1 sample.pdf --allow-raw-device --json
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | Disk image path or raw device; raw devices require `--allow-raw-device` |
+| `<KNOWN_FILE>` | Non-empty reference file, at most 16 MiB |
+| `--offset <BYTES>` | Start of the source search window (default: 0) |
+| `--length <BYTES>` | Size of the source search window (default: through end of source) |
+| `--limit <N>` | Maximum offsets to return (default: 1000, maximum: 10000) |
+
 ### `relift exif`
 
 Read EXIF metadata (camera make/model, capture date/time, GPS coordinates,

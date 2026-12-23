@@ -6,6 +6,8 @@
 
 > **Later evidence update (2026-12-15):** After this matrix's 2026-12-08 baseline, one operator-authorized physical NTFS USB SSD lab was completed on 2026-12-11. It recovered 8/8 deleted metadata records and a live control byte-exactly; TRIM zeroed deleted content within 15 seconds. This single-device result does not change the matrix's comparative grades or establish a general recovery rate. See [`PROJECT_REVIEW_2026-12-15.md`](PROJECT_REVIEW_2026-12-15.md) and [`validation evidence`](../VALIDATION/README.md).
 
+> **Feature follow-up (2026-12-23):** The baseline below predates `relift find`. The current worktree adds exact byte-sequence lookup for reference files up to 16 MiB in CLI and MCP. This is partial overlap with R-Studio/UFS Explorer known-content workflows; catalog-driven matching and damaged-copy search remain open. Automated verification is pending. See [`COMPETITOR_UPDATE_2026-12-21.md`](COMPETITOR_UPDATE_2026-12-21.md).
+
 ## Method, evidence grades, and limits
 
 This is primarily a documentation and source review, not a hands-on cross-tool bake-off. Relift alone was run on one public corpus image; no competing product was installed or run here. Vendor and project claims are reported as claims. Feature-page silence is **not** proof of absence; those cells say **not established**.

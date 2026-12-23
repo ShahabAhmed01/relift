@@ -43,6 +43,7 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_image` | `source`, `dest`, `verify`, `retries`, `retry_passes`, `mapfile`, `allow_raw_device`, `confirm` | Create a verified image |
 | `relift_partitions` | `source`, `allow_raw_device`, `cursor`, `page_size` | Read MBR/GPT/APM and probe filesystems |
 | `relift_strings` | `source`, `offset`, `length`, `min_length`, `max_length`, `ascii_only`, `utf16_only`, `limit`, `allow_raw_device`, `cursor`, `page_size` | Extract ASCII and UTF-16LE strings |
+| `relift_find` | `source`, `known_file`, `offset`, `length`, `limit`, `allow_raw_device`, `cursor`, `page_size` | Find exact occurrences of a non-empty reference file (max 16 MiB; max 10,000 offsets); returns absolute byte offsets |
 | `relift_artifacts` | `source`, `offset`, `length`, `types`, `min_length`, `limit`, `histogram`, `top`, `wordlist`, `word_min`, `word_max`, `word_limit`, `word_lowercase`, `allow_raw_device`, `cursor`, `page_size` | Extract indicators (emails, URLs, cards, keys, etc.) |
 | `relift_exif` | `source`, `offset`, `length`, `format`, `allow_raw_device`, `cursor`, `page_size` | Read EXIF metadata from JPEG/TIFF, optionally exporting GPX or GeoJSON |
 | `relift_timeline` | `session`, `include_undated`, `format`, `cursor`, `page_size` | Build a forensic timeline from a session (JSON, JSONL, CSV, bodyfile, mactime) |
@@ -96,7 +97,7 @@ agents:
    source.
 2. **Raw devices are gated.** Every tool that opens a source (`relift_scan`,
    `relift_recover`, `relift_image`, `relift_partitions`, `relift_strings`,
-   `relift_artifacts`, `relift_exif`, `relift_fuzzy`, `relift_sqlite`,
+   `relift_find`, `relift_artifacts`, `relift_exif`, `relift_fuzzy`, `relift_sqlite`,
    `relift_salvage`, `relift_entropy`, `relift_repair`, `relift_winartifacts`, `relift_fs_check`,
    `relift_partitions_scan`, `relift_partitions_repair`, `relift_health`,
    `relift_evtx`, `relift_yara`, `relift_browser`, `relift_email`,
@@ -139,11 +140,13 @@ agents:
    session-writing partition scans, partition repair bundle export, report
    writing, and case-journal mutations are mutually exclusive. EOF requests
    cancellation of active workers and the coordinator joins them before
-   shutdown. Only scan, recover, image, and deep partition sub-scans observe
-   cooperative cancellation; other active operations finish before cancellation
-   can be reported. Per-request source windows for EVTX, YARA, browser, preview,
-   and identify are bounded, and oversized result collections are paged or
-   rejected against the 256 KiB response cap.
+   shutdown. Scan, recover, image, deep partition sub-scans, and `relift_find`
+   observe cooperative cancellation; other active operations finish before
+   cancellation can be reported. `relift_find` checks cancellation while
+   scanning; its reference is capped at 16 MiB and source reads are streamed.
+   Per-request source windows for EVTX, YARA, browser, preview, and identify are
+   bounded, and oversized result collections are paged or rejected against the
+   256 KiB response cap.
 
 ## Typical agent flow
 
@@ -169,9 +172,10 @@ agents:
 ## Limitations
 
 - Only `stdio` is implemented. `--transport tcp` exits with code 2.
-- Only scan, recover, and image support cooperative mid-operation cancellation.
-  Other active core operations finish before cancellation is reported; queued
-  calls can be cancelled before dispatch and EOF may wait for those operations.
+- Scan, recover, image, deep partition sub-scans, and `relift_find` support
+  cooperative mid-operation cancellation. Other active core operations finish
+  before cancellation is reported; queued calls can be cancelled before
+  dispatch and EOF may wait for those operations.
 - Tool results include JSON text plus `structuredContent`. Result pages and the
   hard 256 KiB response cap bound large collections, but applications should still
   use narrow filters for very large evidence sets.

@@ -167,6 +167,10 @@ normal-support claims.
 - Keyword/string search across whole volumes is available via `relift strings`;
   dedicated artifact scanners (email, URL, IPv4, credit card, BTC, keys) are
   available via `relift artifacts`.
+- `relift find SOURCE KNOWN_FILE` searches a source window for exact copies of
+  a non-empty reference file (maximum 16 MiB), reporting absolute offsets and
+  overlapping matches. It does not match damaged/partial copies or perform
+  fuzzy similarity search.
 
 ## Boot-sector redundancy gaps (closed)
 
@@ -495,7 +499,8 @@ unit/fixture tested:
   XFS per-AG superblocks, and APFS checkpoint NXSB copies — alongside FAT32
   backup boot + FSInfo, exFAT backup boot region, and NTFS `$MFTMirr`. Nothing
   is ever written to media.
-- **MCP tool expansion**: `relift mcp` now exposes 35 tools (up from 22). New
+- **MCP tool expansion (historical checkpoint):** `relift mcp` exposed 35 tools
+  at that checkpoint (up from 22). New
   read-only tools: `relift_verify`, `relift_fs_check`, `relift_mapfile`,
   `relift_health`, `relift_evtx`, `relift_yara`, `relift_browser`,
   `relift_engines`. New write-capable tools: `relift_partitions_scan`
@@ -505,6 +510,12 @@ unit/fixture tested:
   source-opening tools gate raw devices behind `allow_raw_device`; auxiliary
   writes require `confirm: true`; pagination is advertised only on read-only
   tools.
+
+**Current MCP inventory (2026-12-23):** the server exposes 40 tools. The new
+`relift_find` tool searches exact known-file bytes using streamed source reads,
+supports pagination and cooperative cancellation, and keeps the same raw-device
+consent gate as other source-reading tools. It does not implement the
+format-signature and structure-validation workflows used by raw file search.
 - **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
   `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
   threading, safe content types.

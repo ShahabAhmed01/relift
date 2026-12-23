@@ -345,6 +345,7 @@ Tools:
 | `relift_image` | Create a verified image; raw devices need `confirm:true` |
 | `relift_partitions` | MBR/GPT/APM table and filesystem probe |
 | `relift_strings` | Extract ASCII and UTF-16LE strings |
+| `relift_find` | Find exact byte-for-byte occurrences of a reference file (maximum 16 MiB) in a source image/device |
 | `relift_artifacts` | Extract indicators (emails, URLs, cards, keys, etc.) |
 | `relift_exif` | Read EXIF metadata from JPEG/TIFF |
 | `relift_timeline` | Build a forensic timeline from a session |
@@ -382,8 +383,9 @@ Safety gates enforced by the server:
 - at most four tools run concurrently, and scan/image/writing recovery,
   session-writing partition scans, repair bundle export, report writing, and
   case journal mutations are exclusive. `notifications/cancelled` targets a
-  request ID; EOF cancels and joins workers. Only scan, recover, image, and deep
-  partition sub-scans observe cooperative cancellation mid-call;
+  request ID; EOF cancels and joins workers. Scan, recover, image, deep
+  partition sub-scans, and `relift_find` observe cooperative cancellation
+  mid-call;
 - result pages default to 100 records, cap at 1,000, and never exceed 256 KiB
   serialized. Continue with `page.next_cursor` only on the same read-only tool
   and unchanged non-pagination arguments. Write-capable tools never accept

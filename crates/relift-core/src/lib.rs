@@ -25,6 +25,7 @@ pub mod entropy;
 pub mod error;
 pub mod ewf;
 pub mod exif;
+pub mod find;
 pub mod filter;
 pub mod fragmented_carve;
 pub mod fs;

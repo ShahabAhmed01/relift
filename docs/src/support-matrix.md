@@ -179,7 +179,8 @@ encryption, and it never modifies the encrypted source.
 | `relift verify` (SHA-256 audit of recovered files) | ✓ | ✗ | Re-reads outputs against stored hashes |
 | `relift session` (session inspection) | ✓ | ✗ | Full session header and summary |
 | `relift self-update` (update status) | ✓ | ✗ | Offline-by-default; `--check` only |
-| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 39 tools including verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, email, docmeta, registry, exif, timeline, and engines; raw-device, confirm, destination-separation, and session-write gates enforced |
+| `relift mcp` (MCP server, stdio) | ✓ | ✗ | 40 tools including exact known-content search (`relift_find`), verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, email, docmeta, registry, exif, timeline, and engines; raw-device, confirm, destination-separation, and session-write gates enforced |
+| Exact known-content search | Implemented | ✗ | CLI `relift find` and MCP `relift_find`; exact bytes only, reference capped at 16 MiB, absolute match offsets; automated verification pending |
 | `relift fuzzy` (ssdeep/sdhash) | ✓ | ✗ | `--compare`, `--against`, JSON |
 | `relift sqlite` (deleted-row carver) | ✓ | ✗ | `--live`, `--limit`, JSON; `--include-wal`/`--include-journal` carve checksum-verified companion page images |
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |

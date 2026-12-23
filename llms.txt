@@ -17,4 +17,4 @@ Relift is a Rust CLI and Tauri desktop application for recovering deleted files 
 - [Verification record](https://github.com/ShahabAhmed01/relift/blob/main/docs/src/VERIFICATION.md)
 - [Threat model](https://github.com/ShahabAhmed01/relift/blob/main/docs/src/threat-model.md)
 
-Validation evidence currently comes from deterministic synthetic fixtures. The v1.0.0 release is marked stable but unsigned. Do not claim real-media accuracy, signed artifacts, notarization, or package-manager availability.
+The CLI also provides `relift find SOURCE KNOWN_FILE` for exact byte-sequence search in a source image or device; the reference is limited to 16 MiB, and automated verification of this addition is pending. Broader recovery evidence remains narrow: deterministic fixtures plus limited published loopback and physical-device runs, not representative accuracy rates. The v1.0.0 release is marked stable but unsigned. Do not claim signed artifacts, notarization, or package-manager availability.

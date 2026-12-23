@@ -4,10 +4,20 @@ This doc captures new competitors/capabilities found since
 `docs/research/COMPETITOR_MATRIX_2026.md` was last updated, cross-referenced
 with it, and maps each gap to Relift work already done or still pending.
 
+### Follow-up — 2026-12-23
+
+Relift now has `relift find SOURCE KNOWN_FILE` and MCP `relift_find`. It searches
+for exact byte-for-byte copies in a selected source window, with a 16 MiB
+reference-file cap and streamed source reads. This is a first step toward
+known-content workflows: it does not use configurable format signatures and
+structural validators to find candidate files, or locate damaged/partial copies.
+Automated verification for this new implementation remains pending.
+
 All claims here are honest and evidence-bounded: no unsupported superiority
-claims are made. Where Relift implements a feature, its behavior is covered by
-tests. Where a competitor is cited, the citation reflects public documentation
-or source, not hands-on evaluation.
+claims are made. Earlier Relift feature claims refer to code and tests reviewed
+at the time; the 2026-12-23 `find` follow-up is implemented but automated
+verification is pending. Where a competitor is cited, the citation reflects
+public documentation or source, not hands-on evaluation.
 
 ---
 
@@ -21,9 +31,36 @@ or source, not hands-on evaluation.
 | **datarescue** | File repair (JPEG close, PNG CRC, ZIP CD rebuild) | **Closed by `relift repair`** |
 | **RepairAnyFile** | File repair (various formats) | **Closed by `relift repair`** |
 | **hexscope** | File repair | **Closed by `relift repair`** |
-| **UFS Explorer** | "Recovery by known content" — locate known files inside images | Planned `relift find` |
-| **R-Studio** | Known-content search | Planned `relift find` |
+| **UFS Explorer** | "Recovery by known content" — locate known files inside images | Exact byte search is implemented; format-aware signature rules and validators remain open |
+| **R-Studio** | Known file types, raw signature search, and custom file-type definitions | Exact byte search is implemented; configurable type signatures and structure-aware candidate recovery remain open |
 | **arXiv 2612.13225** | Carving evaluation methodology (exact-match rules, precision/recall/written-volume) | Research only; informs test design |
+
+### Current comparison anchors
+
+- [PhotoRec's current documentation](https://github.com/cgsecurity/testdisk_documentation/blob/master/photorec.rst)
+  describes more than 480 extensions, selectable file types, resumable recovery,
+  and signature carving without original names or paths. Its format count is
+  comparable to Relift's registry size, but neither count alone measures exact
+  recovery quality.
+- [Autopsy's feature list](https://www.sleuthkit.org/autopsy/features.php)
+  combines indexed keyword search, hash-set filtering, timeline, web and
+  registry artifacts, tagging, media review, and extensible ingest modules.
+  Relift has several individual analyzers and reports, but does not yet provide
+  Autopsy's integrated case-ingest and multi-user workflow.
+- [bulk_extractor's guide](https://github.com/simsong/bulk_extractor/blob/main/doc/latex_manuals/BECurrentGuide.tex)
+  describes recursive decoding and examination of recognized compressed or
+  encoded data. Relift extracts a fixed set of indicators and recursively scans
+  selected container formats; broader recursive decoding remains a gap.
+- [FileHound's repository](https://github.com/Aldiharley/filehound) describes a
+  Windows 11 NTFS workflow spanning MFT indexing, USN deletion history, Recycle
+  Bin, VSS previous versions, and free-space carving. This is an especially
+  useful usability and source-provenance reference; its project claims were
+  reviewed, not independently run.
+- [R-Studio custom known file types](https://www.r-studio.com/creating-custom-file-type-r-studio.html)
+  and [UFS Explorer IntelliRAW rules](https://www.ufsexplorer.com/manual/standard/creating-custom-intelliraw-rules/)
+  use format signatures and rules to identify candidate files in damaged or
+  metadata-poor data. Relift's new `find` command only locates exact byte
+  sequences from one reference file.
 
 ---
 
@@ -32,7 +69,7 @@ or source, not hands-on evaluation.
 Existing matrix sections:
 
 - **P0 (implemented):** metadata recovery, validating carving, destination safety, case journal, mapfile recovery, entropy map, ZIP salvage, fs-check, lost-partition scan, exFAT/FAT12/16, ext2/3/4 inline data, partition repair bundle.
-- **P1 (planned):** `relift repair`, `relift photo-forensics`, `relift find`, `relift dedup`; newer 2026 competitor docs; Windows artifacts expansion; entropy heatmap; TUI; localization.
+- **P1 (planned):** `relift photo-forensics`, `relift dedup`, wider catalog-driven known-content search; newer 2026 competitor docs; Windows artifacts expansion; entropy heatmap; TUI; localization.
 
 The matrix's "Features Relift should add" section listed file repair, image forensics, known-content search, and dedup. `relift repair` is now implemented.
 
@@ -52,7 +89,6 @@ The matrix's "Features Relift should add" section listed file repair, image fore
 | Gap | Competitor | Planned Relift work |
 |---|---|---|
 | Photo forensics (ELA, LSB, EXIF mismatch, double-JPEG) | Kinoa FTK | `relift photo-forensics` — reuses `preview`, `exif`, `entropy` |
-| Known-content / "recovery by known content" search | UFS Explorer, R-Studio | `relift find` — header + hash verification against known file set |
 | Byte-identical dedup consolidation | Various | `relift dedup` — hash-based duplicate detection |
 
 ### Already covered (pre-existing)
@@ -92,9 +128,10 @@ The matrix's "Features Relift should add" section listed file repair, image fore
 
 1. Implement `relift photo-forensics` (ELA, multi-quality JPEG ghosts, LSB
    chi-square, EXIF thumbnail/Software mismatch, appended-data detection).
-2. Implement `relift find` (known-content search by header+hash verification).
+2. Extend known-content search with configurable format signatures, validators,
+   and large-reference support; evaluate candidate quality against ground truth.
 3. Implement `relift dedup` (byte-identical consolidation with content
    hashing).
-4. Update `docs/research/COMPETITOR_MATRIX_2026.md` to reflect `repair` as
-   implemented and the three P1 items as planned.
+4. Update `docs/research/COMPETITOR_MATRIX_2026.md` to reflect the latest
+   feature status.
 5. Run full verification (fmt, clippy `-D warnings`, workspace tests).

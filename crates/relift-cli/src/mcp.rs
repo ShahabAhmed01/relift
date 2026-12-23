@@ -796,6 +796,7 @@ fn result_pagination_supported(name: &str) -> bool {
             | "relift_session_info"
             | "relift_partitions"
             | "relift_strings"
+            | "relift_find"
             | "relift_artifacts"
             | "relift_exif"
             | "relift_timeline"
@@ -1091,6 +1092,7 @@ fn dispatch_tool_with_cancellation(
         "relift_image" => tool_image(args, cancelled),
         "relift_partitions" => tool_partitions(args),
         "relift_strings" => tool_strings(args),
+        "relift_find" => tool_find(args, cancelled),
         "relift_artifacts" => tool_artifacts(args),
         "relift_exif" => tool_exif(args),
         "relift_timeline" => tool_timeline(args),
@@ -1182,7 +1184,7 @@ fn capabilities() -> Value {
             "max_response_bytes": MCP_MAX_RESPONSE_BYTES,
             "default_page_records": MCP_DEFAULT_PAGE_RECORDS,
             "max_page_records": MCP_MAX_PAGE_RECORDS,
-            "cooperative_cancellation": ["relift_scan", "relift_recover", "relift_image", "relift_partitions_scan"],
+            "cooperative_cancellation": ["relift_scan", "relift_recover", "relift_image", "relift_partitions_scan", "relift_find"],
             "other_tools": "Cancellation is observed before and after dispatch; the active core operation is not interruptible.",
             "exclusive_operations": "scan, image, writing recovery, session-writing partition scans, repair bundle export, report writing, and case journal mutations do not run concurrently with another exclusive operation"
         },
@@ -1415,6 +1417,45 @@ fn tool_strings(args: &Value) -> anyhow::Result<Value> {
         "shown": hits.len(),
         "truncated": summary.hits > hits.len() as u64,
         "strings": hits
+    }))
+}
+
+fn tool_find(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let known_file = required_str(args, "known_file")?;
+    let pattern = crate::read_known_content(Path::new(known_file))?;
+    let src = open_mcp_source(source, args, "find")?;
+    let (offset, length) = mcp_window(src.as_ref(), args)?;
+    let limit = optional_u64(args, "limit").unwrap_or(1000);
+    if limit == 0 || limit > relift_core::find::MAX_FIND_MATCHES as u64 {
+        bail!(
+            "limit must be between 1 and {}",
+            relift_core::find::MAX_FIND_MATCHES
+        );
+    }
+    let result = relift_core::find::find_exact(
+        src.as_ref(),
+        &pattern,
+        offset,
+        Some(length),
+        limit as usize,
+        &cancelled,
+    )?;
+    let known_sha256 = relift_core::hash::hash_bytes_with(HashAlgorithm::Sha256, &pattern);
+    Ok(json!({
+        "source": source,
+        "known_file": known_file,
+        "known_size": pattern.len(),
+        "known_sha256": known_sha256,
+        "source_size": result.source_size,
+        "offset": result.offset,
+        "length": result.length,
+        "pattern_length": result.pattern_length,
+        "bytes_scanned": result.bytes_scanned,
+        "match_count": result.matches.len(),
+        "matches": result.matches,
+        "truncated": result.truncated,
+        "method": "exact-bytes"
     }))
 }
 
@@ -3258,6 +3299,23 @@ fn tool_definitions() -> Vec<Value> {
                     "allow_raw_device": { "type": "boolean", "default": false }
                 },
                 "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "relift_find",
+            "Find exact occurrences of a known file or byte sequence in a disk image or raw device using bounded read-only streaming. Overlapping matches are included; this does not infer partial similarity.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "description": "Disk image or raw device path." },
+                    "known_file": { "type": "string", "description": "Reference file, at most 16 MiB, whose exact bytes are searched for." },
+                    "offset": { "type": "string", "description": "Start offset in the source; defaults to zero." },
+                    "length": { "type": "string", "description": "Search-window size; defaults to the end of the source." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000 },
+                    "allow_raw_device": { "type": "boolean", "default": false, "description": "Required for a raw device, after human confirmation." }
+                },
+                "required": ["source", "known_file"],
                 "additionalProperties": false
             }),
         ),
