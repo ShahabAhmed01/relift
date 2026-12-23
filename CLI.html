@@ -725,23 +725,27 @@ relift hex image.dd --offset 0x1000 --length 4K --json
 </tbody></table>
 </div>
 <h3 id="relift-find"><a class="header" href="#relift-find"><code>relift find</code></a></h3>
-<p>Locate exact copies of a known file in an image or device. Relift streams the
-selected source window in bounded chunks, reports absolute byte offsets, and
-includes overlapping matches. The reference file is limited to 16 MiB; for a
-larger file, use a distinctive fragment as the reference. This compares exact
-bytes only and does not establish that a partial or damaged copy is recoverable.
-An unreadable source range stops the search with an error instead of being
-treated as zero-filled data.</p>
+<p>Locate exact copies of a known file, or validator-approved files of selected
+formats, in an image or device. Relift streams the selected source window in
+bounded chunks, reports absolute byte offsets, and includes overlapping matches.
+The reference file is limited to 16 MiB; for a larger file, use a distinctive
+fragment as the reference. <code>--format NAME</code> (repeatable) uses the same signature
+registry and structural validators as carving and returns offsets, sizes, and
+confidence for each validated match. Exact byte search does not establish that
+a partial or damaged copy is recoverable. An unreadable source range stops the
+search with an error instead of being treated as zero-filled data.</p>
 <pre><code class="language-sh">relift find image.dd known-photo.jpg --json
 relift find image.dd distinctive-fragment.bin --offset 8G --length 2G --limit 50
+relift find image.dd --format jpg --format png --limit 20 --json
 relift find /dev/sdX1 sample.pdf --allow-raw-device --json
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device; raw devices require <code>--allow-raw-device</code></td></tr>
-<tr><td><code>&lt;KNOWN_FILE&gt;</code></td><td>Non-empty reference file, at most 16 MiB</td></tr>
+<tr><td><code>&lt;KNOWN_FILE&gt;</code></td><td>Non-empty reference file, at most 16 MiB (mutually exclusive with <code>--format</code>)</td></tr>
+<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Registered format name to find with structural validation; repeatable (mutually exclusive with <code>&lt;KNOWN_FILE&gt;</code>)</td></tr>
 <tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start of the source search window (default: 0)</td></tr>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Size of the source search window (default: through end of source)</td></tr>
-<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum offsets to return (default: 1000, maximum: 10000)</td></tr>
+<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum matches to return (default: 1000, maximum: 10000)</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-exif"><a class="header" href="#relift-exif"><code>relift exif</code></a></h3>
@@ -909,6 +913,48 @@ proven separate from the evidence source.</p>
 <tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>Write the repaired copy here (must be separate from source). Omit for dry run</td></tr>
 <tr><td><code>--out-name &lt;NAME&gt;</code></td><td>Explicit output file name inside <code>--out-dir</code></td></tr>
 <tr><td><code>--max-input &lt;BYTES&gt;</code></td><td>Maximum input bytes to buffer (default: 256M)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-photo-forensics"><a class="header" href="#relift-photo-forensics"><code>relift photo-forensics</code></a></h3>
+<p>Analyze a JPEG or PNG for image-forensic heuristics: Error Level Analysis
+(ELA), LSB chi-square analysis, EXIF thumbnail mismatch, JPEG quantization and
+estimated quality, Benford first-digit DCT deviation (double-compression hint),
+and trailing data after the image end marker. Every finding is a heuristic
+signal, not proof of manipulation. The source is read-only; an optional ELA
+heatmap PNG is written only to a destination proven separate from the source.</p>
+<pre><code class="language-sh">relift photo-forensics recovered/photo.jpg --json
+relift photo-forensics image.dd --offset 1MiB --length 4MiB --ela-out ela.png
+relift photo-forensics /dev/sdX1 --offset 0 --len 2MiB --allow-raw-device
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>JPEG/PNG file or a disk image containing one; raw devices require <code>--allow-raw-device</code></td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Byte offset of the image inside the source (default: 0)</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Bytes to read from the offset (default: rest of source)</td></tr>
+<tr><td><code>--ela-quality &lt;N&gt;</code></td><td>JPEG quality for ELA recompression, 1 through 100 (default: 90)</td></tr>
+<tr><td><code>--ela-out &lt;FILE&gt;</code></td><td>Write the ELA heatmap PNG here (must be separate from the source)</td></tr>
+<tr><td><code>--max-input &lt;BYTES&gt;</code></td><td>Maximum input bytes to buffer (default: 64M)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-dedup"><a class="header" href="#relift-dedup"><code>relift dedup</code></a></h3>
+<p>Find byte-identical duplicate files by SHA-256 across one or more files or
+directories. Files are grouped by size first, so only same-size candidates are
+hashed. Symbolic links are not followed and the kept copy is always the first
+path in sorted order. Read-only by default; <code>--move-duplicates DIR</code> moves extra
+copies into a directory outside the scanned roots without overwriting existing
+files.</p>
+<pre><code class="language-sh">relift dedup ./recovered --recursive
+relift dedup ./session-a ./session-b --recursive --json --manifest dedup.json
+relift dedup ./recovered --recursive --move-duplicates ./duplicates
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;PATHS&gt;...</code></td><td>Files or directories to scan</td></tr>
+<tr><td><code>--recursive</code></td><td>Descend into subdirectories</td></tr>
+<tr><td><code>--min-size &lt;BYTES&gt;</code></td><td>Ignore files smaller than this size (default: 0)</td></tr>
+<tr><td><code>--max-files &lt;N&gt;</code></td><td>Stop after collecting this many files (default: 200000)</td></tr>
+<tr><td><code>--move-duplicates &lt;DIR&gt;</code></td><td>Move extra copies here (must be outside scanned roots)</td></tr>
+<tr><td><code>--manifest &lt;FILE&gt;</code></td><td>Write the report JSON to a new file</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>

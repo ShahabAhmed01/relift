@@ -833,23 +833,27 @@ relift hex image.dd --offset 0x1000 --length 4K --json
 </tbody></table>
 </div>
 <h3 id="relift-find"><a class="header" href="#relift-find"><code>relift find</code></a></h3>
-<p>Locate exact copies of a known file in an image or device. Relift streams the
-selected source window in bounded chunks, reports absolute byte offsets, and
-includes overlapping matches. The reference file is limited to 16 MiB; for a
-larger file, use a distinctive fragment as the reference. This compares exact
-bytes only and does not establish that a partial or damaged copy is recoverable.
-An unreadable source range stops the search with an error instead of being
-treated as zero-filled data.</p>
+<p>Locate exact copies of a known file, or validator-approved files of selected
+formats, in an image or device. Relift streams the selected source window in
+bounded chunks, reports absolute byte offsets, and includes overlapping matches.
+The reference file is limited to 16 MiB; for a larger file, use a distinctive
+fragment as the reference. <code>--format NAME</code> (repeatable) uses the same signature
+registry and structural validators as carving and returns offsets, sizes, and
+confidence for each validated match. Exact byte search does not establish that
+a partial or damaged copy is recoverable. An unreadable source range stops the
+search with an error instead of being treated as zero-filled data.</p>
 <pre><code class="language-sh">relift find image.dd known-photo.jpg --json
 relift find image.dd distinctive-fragment.bin --offset 8G --length 2G --limit 50
+relift find image.dd --format jpg --format png --limit 20 --json
 relift find /dev/sdX1 sample.pdf --allow-raw-device --json
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device; raw devices require <code>--allow-raw-device</code></td></tr>
-<tr><td><code>&lt;KNOWN_FILE&gt;</code></td><td>Non-empty reference file, at most 16 MiB</td></tr>
+<tr><td><code>&lt;KNOWN_FILE&gt;</code></td><td>Non-empty reference file, at most 16 MiB (mutually exclusive with <code>--format</code>)</td></tr>
+<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Registered format name to find with structural validation; repeatable (mutually exclusive with <code>&lt;KNOWN_FILE&gt;</code>)</td></tr>
 <tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start of the source search window (default: 0)</td></tr>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Size of the source search window (default: through end of source)</td></tr>
-<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum offsets to return (default: 1000, maximum: 10000)</td></tr>
+<tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum matches to return (default: 1000, maximum: 10000)</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-exif"><a class="header" href="#relift-exif"><code>relift exif</code></a></h3>
@@ -1020,6 +1024,48 @@ proven separate from the evidence source.</p>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
+<h3 id="relift-photo-forensics"><a class="header" href="#relift-photo-forensics"><code>relift photo-forensics</code></a></h3>
+<p>Analyze a JPEG or PNG for image-forensic heuristics: Error Level Analysis
+(ELA), LSB chi-square analysis, EXIF thumbnail mismatch, JPEG quantization and
+estimated quality, Benford first-digit DCT deviation (double-compression hint),
+and trailing data after the image end marker. Every finding is a heuristic
+signal, not proof of manipulation. The source is read-only; an optional ELA
+heatmap PNG is written only to a destination proven separate from the source.</p>
+<pre><code class="language-sh">relift photo-forensics recovered/photo.jpg --json
+relift photo-forensics image.dd --offset 1MiB --length 4MiB --ela-out ela.png
+relift photo-forensics /dev/sdX1 --offset 0 --len 2MiB --allow-raw-device
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>JPEG/PNG file or a disk image containing one; raw devices require <code>--allow-raw-device</code></td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Byte offset of the image inside the source (default: 0)</td></tr>
+<tr><td><code>--length &lt;BYTES&gt;</code></td><td>Bytes to read from the offset (default: rest of source)</td></tr>
+<tr><td><code>--ela-quality &lt;N&gt;</code></td><td>JPEG quality for ELA recompression, 1 through 100 (default: 90)</td></tr>
+<tr><td><code>--ela-out &lt;FILE&gt;</code></td><td>Write the ELA heatmap PNG here (must be separate from the source)</td></tr>
+<tr><td><code>--max-input &lt;BYTES&gt;</code></td><td>Maximum input bytes to buffer (default: 64M)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-dedup"><a class="header" href="#relift-dedup"><code>relift dedup</code></a></h3>
+<p>Find byte-identical duplicate files by SHA-256 across one or more files or
+directories. Files are grouped by size first, so only same-size candidates are
+hashed. Symbolic links are not followed and the kept copy is always the first
+path in sorted order. Read-only by default; <code>--move-duplicates DIR</code> moves extra
+copies into a directory outside the scanned roots without overwriting existing
+files.</p>
+<pre><code class="language-sh">relift dedup ./recovered --recursive
+relift dedup ./session-a ./session-b --recursive --json --manifest dedup.json
+relift dedup ./recovered --recursive --move-duplicates ./duplicates
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;PATHS&gt;...</code></td><td>Files or directories to scan</td></tr>
+<tr><td><code>--recursive</code></td><td>Descend into subdirectories</td></tr>
+<tr><td><code>--min-size &lt;BYTES&gt;</code></td><td>Ignore files smaller than this size (default: 0)</td></tr>
+<tr><td><code>--max-files &lt;N&gt;</code></td><td>Stop after collecting this many files (default: 200000)</td></tr>
+<tr><td><code>--move-duplicates &lt;DIR&gt;</code></td><td>Move extra copies here (must be outside scanned roots)</td></tr>
+<tr><td><code>--manifest &lt;FILE&gt;</code></td><td>Write the report JSON to a new file</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
+</tbody></table>
+</div>
 <h3 id="relift-entropy"><a class="header" href="#relift-entropy"><code>relift entropy</code></a></h3>
 <p>Analyze Shannon entropy across fixed-size blocks of a file and emit an optional
 HTML heatmap report.</p>
@@ -1168,18 +1214,20 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_image</code></td><td><code>source</code>, <code>dest</code>, <code>verify</code>, <code>retries</code>, <code>retry_passes</code>, <code>mapfile</code>, <code>allow_raw_device</code>, <code>confirm</code></td><td>Create a verified image</td></tr>
 <tr><td><code>relift_partitions</code></td><td><code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read MBR/GPT/APM and probe filesystems</td></tr>
 <tr><td><code>relift_strings</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_length</code>, <code>max_length</code>, <code>ascii_only</code>, <code>utf16_only</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract ASCII and UTF-16LE strings</td></tr>
-<tr><td><code>relift_find</code></td><td><code>source</code>, <code>known_file</code>, <code>offset</code>, <code>length</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Find exact occurrences of a non-empty reference file (max 16 MiB; max 10,000 offsets); returns absolute byte offsets</td></tr>
+<tr><td><code>relift_find</code></td><td><code>source</code>, <code>known_file</code>, <code>formats</code>, <code>offset</code>, <code>length</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Find exact occurrences of a non-empty reference file (max 16 MiB) or validator-approved files of selected formats; returns absolute byte offsets</td></tr>
 <tr><td><code>relift_artifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>types</code>, <code>min_length</code>, <code>limit</code>, <code>histogram</code>, <code>top</code>, <code>wordlist</code>, <code>word_min</code>, <code>word_max</code>, <code>word_limit</code>, <code>word_lowercase</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract indicators (emails, URLs, cards, keys, etc.)</td></tr>
 <tr><td><code>relift_exif</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>format</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read EXIF metadata from JPEG/TIFF, optionally exporting GPX or GeoJSON</td></tr>
 <tr><td><code>relift_timeline</code></td><td><code>session</code>, <code>include_undated</code>, <code>format</code>, <code>cursor</code>, <code>page_size</code></td><td>Build a forensic timeline from a session (JSON, JSONL, CSV, bodyfile, mactime)</td></tr>
 <tr><td><code>relift_hash</code></td><td><code>paths</code>, <code>algorithm</code>, <code>recursive</code>, <code>nsrl</code>, <code>cursor</code>, <code>page_size</code></td><td>Hash files and match against NSRL</td></tr>
 <tr><td><code>relift_identify</code></td><td><code>paths</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Identify file type from contents</td></tr>
 <tr><td><code>relift_triage</code></td><td><code>dir</code>, <code>cursor</code>, <code>page_size</code></td><td>Summarize a directory of recovered files</td></tr>
+<tr><td><code>relift_dedup</code></td><td><code>paths</code>, <code>recursive</code>, <code>min_size</code>, <code>max_files</code>, <code>cursor</code>, <code>page_size</code></td><td>Group byte-identical files by SHA-256 and report duplicate groups and reclaimable bytes (read-only)</td></tr>
 <tr><td><code>relift_fuzzy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>algorithm</code>, <code>compare</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compute or compare ssdeep/sdhash fuzzy hashes</td></tr>
 <tr><td><code>relift_sqlite</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>include_live</code>, <code>include_schema</code>, <code>include_wal</code>, <code>include_journal</code>, <code>tables</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve deleted SQLite rows</td></tr>
 <tr><td><code>relift_salvage</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>require_crc</code>, <code>max_entry_bytes</code>, <code>max_entries</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>List salvageable ZIP entries without writing them</td></tr>
 <tr><td><code>relift_entropy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>block_size</code>, <code>max_blocks</code>, <code>include_blocks</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Map block-level Shannon entropy</td></tr>
 <tr><td><code>relift_repair</code></td><td><code>source</code>, <code>format</code>, <code>max_input</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Structurally repair a damaged image/audio/video/PDF/ZIP file; read-only dry run reports what would change</td></tr>
+<tr><td><code>relift_photo_forensics</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>ela_quality</code>, <code>max_input</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Analyze a JPEG/PNG for ELA, LSB chi-square, EXIF thumbnail mismatch, quantization quality, Benford DCT deviation, and trailing data (heuristics)</td></tr>
 <tr><td><code>relift_winartifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve Windows artifacts ($Recycle.Bin, USN journal)</td></tr>
 <tr><td><code>relift_verify</code></td><td><code>session</code>, <code>all_zero_check</code>, <code>cursor</code>, <code>page_size</code></td><td>Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files</td></tr>
 <tr><td><code>relift_fs_check</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>volume</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS)</td></tr>
@@ -1221,7 +1269,7 @@ source.</li>
 <li><strong>Raw devices are gated.</strong> Every tool that opens a source (<code>relift_scan</code>,
 <code>relift_recover</code>, <code>relift_image</code>, <code>relift_partitions</code>, <code>relift_strings</code>,
 <code>relift_find</code>, <code>relift_artifacts</code>, <code>relift_exif</code>, <code>relift_fuzzy</code>, <code>relift_sqlite</code>,
-<code>relift_salvage</code>, <code>relift_entropy</code>, <code>relift_repair</code>, <code>relift_winartifacts</code>, <code>relift_fs_check</code>,
+<code>relift_salvage</code>, <code>relift_entropy</code>, <code>relift_repair</code>, <code>relift_photo_forensics</code>, <code>relift_winartifacts</code>, <code>relift_fs_check</code>,
 <code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>, <code>relift_health</code>,
 <code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>, <code>relift_email</code>,
 <code>relift_docmeta</code>, <code>relift_registry</code>) rejects a raw-device source
@@ -1693,8 +1741,10 @@ encryption, and it never modifies the encrypted source.</p>
 <tr><td><code>relift verify</code> (SHA-256 audit of recovered files)</td><td>✓</td><td>✗</td><td>Re-reads outputs against stored hashes</td></tr>
 <tr><td><code>relift session</code> (session inspection)</td><td>✓</td><td>✗</td><td>Full session header and summary</td></tr>
 <tr><td><code>relift self-update</code> (update status)</td><td>✓</td><td>✗</td><td>Offline-by-default; <code>--check</code> only</td></tr>
-<tr><td><code>relift mcp</code> (MCP server, stdio)</td><td>✓</td><td>✗</td><td>40 tools including exact known-content search (<code>relift_find</code>), verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, email, docmeta, registry, exif, timeline, and engines; raw-device, confirm, destination-separation, and session-write gates enforced</td></tr>
-<tr><td>Exact known-content search</td><td>Implemented</td><td>✗</td><td>CLI <code>relift find</code> and MCP <code>relift_find</code>; exact bytes only, reference capped at 16 MiB, absolute match offsets; automated verification pending</td></tr>
+<tr><td><code>relift mcp</code> (MCP server, stdio)</td><td>✓</td><td>✗</td><td>42 tools including exact and format-aware known-content search (<code>relift_find</code>), dedup (<code>relift_dedup</code>), photo forensics (<code>relift_photo_forensics</code>), verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, email, docmeta, registry, exif, timeline, and engines; raw-device, confirm, destination-separation, and session-write gates enforced</td></tr>
+<tr><td>Known-content search</td><td>Implemented</td><td>✗</td><td>CLI <code>relift find</code> and MCP <code>relift_find</code>; exact bytes for a reference file capped at 16 MiB, or validator-approved files selected with <code>--format</code>; absolute match offsets; unit-tested</td></tr>
+<tr><td>Photo forensics (<code>relift photo-forensics</code>, MCP <code>relift_photo_forensics</code>)</td><td>✓</td><td>✗</td><td>Heuristic ELA, LSB chi-square, EXIF thumbnail mismatch, JPEG quantization/quality estimate, Benford DCT deviation, trailing-data sniff, optional ELA heatmap PNG through destination safety; unit-tested synthetic fixtures only; not proof of manipulation</td></tr>
+<tr><td>Content dedup (<code>relift dedup</code>, MCP <code>relift_dedup</code>)</td><td>✓</td><td>✗</td><td>SHA-256 duplicate grouping over files/directories with size prefilter, optional collision-safe move of extra copies outside scanned roots, JSON manifest; read-only MCP report; unit-tested</td></tr>
 <tr><td><code>relift fuzzy</code> (ssdeep/sdhash)</td><td>✓</td><td>✗</td><td><code>--compare</code>, <code>--against</code>, JSON</td></tr>
 <tr><td><code>relift sqlite</code> (deleted-row carver)</td><td>✓</td><td>✗</td><td><code>--live</code>, <code>--limit</code>, JSON; <code>--include-wal</code>/<code>--include-journal</code> carve checksum-verified companion page images</td></tr>
 <tr><td><code>relift salvage</code> (ZIP recovery)</td><td>✓</td><td>✗</td><td><code>--dest</code>, <code>--zip</code>, <code>--allow-bad-crc</code>, JSON</td></tr>
@@ -3374,6 +3424,18 @@ origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session
 <p>The following capabilities were added since the last gap report and are
 unit/fixture tested:</p>
 <ul>
+<li><strong>Photo forensics (<code>relift photo-forensics</code>, MCP <code>relift_photo_forensics</code>)</strong>:
+bounded read-only JPEG/PNG analysis with ELA (optional heatmap PNG via
+destination safety), LSB chi-square, EXIF thumbnail mismatch, quantization
+quality estimate and non-standard-table detection, Benford DCT deviation, and
+trailing-data sniffing. Findings are explicitly heuristic, not proof.</li>
+<li><strong>Content dedup (<code>relift dedup</code>, MCP <code>relift_dedup</code>)</strong>: SHA-256 grouping over
+files/directories with size prefilter, deterministic kept copy, JSON
+manifest, and optional collision-safe <code>--move-duplicates</code> outside the scanned
+roots. No symbolic-link following.</li>
+<li><strong>Format-aware known-content search</strong>: <code>relift find --format NAME</code> and MCP
+<code>relift_find</code> <code>formats</code> reuse registered carving signatures and structural
+validators to return approved offsets, sizes, and confidence inside a window.</li>
 <li><strong>Mapfile-aware recovery and raw-access consent</strong>: <code>recover --mapfile</code> strictly
 validates full-source ddrescue coverage, computes unique physical bytes needed
 by each candidate (excluding sparse holes, resident/extracted data, and unused
@@ -3523,11 +3585,12 @@ source-opening tools gate raw devices behind <code>allow_raw_device</code>; auxi
 writes require <code>confirm: true</code>; pagination is advertised only on read-only
 tools.</li>
 </ul>
-<p><strong>Current MCP inventory (2026-12-23):</strong> the server exposes 40 tools. The new
-<code>relift_find</code> tool searches exact known-file bytes using streamed source reads,
-supports pagination and cooperative cancellation, and keeps the same raw-device
-consent gate as other source-reading tools. It does not implement the
-format-signature and structure-validation workflows used by raw file search.</p>
+<p><strong>Current MCP inventory (2026-12-23):</strong> the server exposes 42 tools. <code>relift_find</code>
+searches exact known-file bytes or validator-approved files of selected formats
+using streamed source reads, supports pagination and cooperative cancellation,
+and keeps the same raw-device consent gate as other source-reading tools.
+<code>relift_photo_forensics</code> adds read-only image heuristics and <code>relift_dedup</code>
+adds a read-only duplicate-content report.</p>
 <ul>
 <li>
 <p><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at

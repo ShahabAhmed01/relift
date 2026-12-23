@@ -529,6 +529,18 @@ origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session
 <p>The following capabilities were added since the last gap report and are
 unit/fixture tested:</p>
 <ul>
+<li><strong>Photo forensics (<code>relift photo-forensics</code>, MCP <code>relift_photo_forensics</code>)</strong>:
+bounded read-only JPEG/PNG analysis with ELA (optional heatmap PNG via
+destination safety), LSB chi-square, EXIF thumbnail mismatch, quantization
+quality estimate and non-standard-table detection, Benford DCT deviation, and
+trailing-data sniffing. Findings are explicitly heuristic, not proof.</li>
+<li><strong>Content dedup (<code>relift dedup</code>, MCP <code>relift_dedup</code>)</strong>: SHA-256 grouping over
+files/directories with size prefilter, deterministic kept copy, JSON
+manifest, and optional collision-safe <code>--move-duplicates</code> outside the scanned
+roots. No symbolic-link following.</li>
+<li><strong>Format-aware known-content search</strong>: <code>relift find --format NAME</code> and MCP
+<code>relift_find</code> <code>formats</code> reuse registered carving signatures and structural
+validators to return approved offsets, sizes, and confidence inside a window.</li>
 <li><strong>Mapfile-aware recovery and raw-access consent</strong>: <code>recover --mapfile</code> strictly
 validates full-source ddrescue coverage, computes unique physical bytes needed
 by each candidate (excluding sparse holes, resident/extracted data, and unused
@@ -678,11 +690,12 @@ source-opening tools gate raw devices behind <code>allow_raw_device</code>; auxi
 writes require <code>confirm: true</code>; pagination is advertised only on read-only
 tools.</li>
 </ul>
-<p><strong>Current MCP inventory (2026-12-23):</strong> the server exposes 40 tools. The new
-<code>relift_find</code> tool searches exact known-file bytes using streamed source reads,
-supports pagination and cooperative cancellation, and keeps the same raw-device
-consent gate as other source-reading tools. It does not implement the
-format-signature and structure-validation workflows used by raw file search.</p>
+<p><strong>Current MCP inventory (2026-12-23):</strong> the server exposes 42 tools. <code>relift_find</code>
+searches exact known-file bytes or validator-approved files of selected formats
+using streamed source reads, supports pagination and cooperative cancellation,
+and keeps the same raw-device consent gate as other source-reading tools.
+<code>relift_photo_forensics</code> adds read-only image heuristics and <code>relift_dedup</code>
+adds a read-only duplicate-content report.</p>
 <ul>
 <li>
 <p><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
