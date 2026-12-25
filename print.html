@@ -1160,6 +1160,32 @@ absolute offsets. This is heuristic triage, not schema-aware Chrome/Firefox
 history, cookie, or download recovery.</p>
 <pre><code>relift browser &lt;SOURCE&gt; [--max-hits &lt;N&gt;] [--json]
 </code></pre>
+<h3 id="relift-unlock"><a class="header" href="#relift-unlock"><code>relift unlock</code></a></h3>
+<p>Verify a LUKS1/LUKS2 passphrase or keyfile against the on-disk key digest and
+optionally write the decrypted payload to a new plaintext image on a separate
+storage volume. Nothing is written to the encrypted source.</p>
+<pre><code>relift unlock &lt;SOURCE&gt; --unlock luks1|luks2 (--unlock-cred &lt;PASSPHRASE&gt; | --unlock-cred-file &lt;FILE&gt;) [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>LUKS image file or raw device (raw devices require global <code>--allow-raw-device</code>)</td></tr>
+<tr><td><code>--unlock &lt;KIND&gt;</code></td><td><code>luks1</code> or <code>luks2</code> are implemented. <code>bitlocker</code>, <code>apfs-fv</code>, and <code>veracrypt</code> fail closed as unsupported</td></tr>
+<tr><td><code>--unlock-cred &lt;PASSPHRASE&gt;</code></td><td>LUKS passphrase (mutually exclusive with <code>--unlock-cred-file</code>)</td></tr>
+<tr><td><code>--unlock-cred-file &lt;FILE&gt;</code></td><td>Read the credential from a file. By default read as UTF-8 with trailing CR/LF stripped; with <code>--unlock-cred-type keyfile</code>, use the raw file bytes</td></tr>
+<tr><td><code>--unlock-cred-type &lt;TYPE&gt;</code></td><td><code>password</code> (default) or <code>keyfile</code> for LUKS. <code>recovery-key</code>/<code>bek</code> are rejected for LUKS</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Byte offset of the LUKS volume inside the source (default <code>0</code>)</td></tr>
+<tr><td><code>--out &lt;FILE&gt;</code></td><td>Write the decrypted payload to a create-new file on a separate storage volume. Existing files are never overwritten; same-volume destinations are refused with exit code 3</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable output with version, cipher, key slot, KDF, data geometry, and output SHA-256 when <code>--out</code> is used</td></tr>
+</tbody></table>
+</div>
+<p>Supported LUKS parameters: AES-XTS (<code>xts-plain64</code>) with 256- or 512-bit keys,
+512/1024/2048/4096-byte segment sectors, PBKDF2-HMAC-SHA1/SHA256/SHA512, and
+Argon2i/Argon2id key slots. Multiple active key slots are tried; the recovered
+volume key is always verified against the on-disk digest (LUKS1 <code>mkDigest</code> or a
+LUKS2 digest assigned to the slot) before plaintext is exposed. Wrong
+credentials return exit code 1. Unsupported ciphers, KDFs, authenticated
+segments, and excessive KDF parameters fail closed. On-the-fly encrypted
+scanning (<code>relift scan --unlock</code>) is not implemented: write a decrypted image
+with <code>relift unlock --out</code>, then scan that image.</p>
 <h2 id="exit-codes-1"><a class="header" href="#exit-codes-1">Exit codes</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Code</th><th>Constant</th><th>Meaning</th></tr></thead><tbody>
 <tr><td>0</td><td><code>EXIT_OK</code></td><td>Success</td></tr>
@@ -1174,6 +1200,7 @@ history, cookie, or download recovery.</p>
 <p>The following options and services are not part of the current CLI:</p>
 <ul>
 <li><code>--mode formatted</code>, <code>--mode lost-partition</code></li>
+<li>On-the-fly encrypted scanning with <code>scan --unlock</code> (use <code>relift unlock --out</code> to write a plaintext image, then scan it)</li>
 <li><code>--quiet</code>, <code>--dry-run</code> on <code>scan</code></li>
 <li><code>--preserve-paths</code>, <code>--preserve-times</code>, <code>--on-conflict</code> on <code>recover</code></li>
 <li><code>--map</code> and <code>--rate-limit</code> on <code>image</code></li>
@@ -1207,7 +1234,7 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_devices</code></td><td>optional <code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Metadata-only enumeration by default; exact-path raw probe only with confirmation</td></tr>
 <tr><td><code>relift_doctor</code></td><td>optional <code>raw_device</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Local self-tests without physical access by default; opt-in exact-path raw read</td></tr>
 <tr><td><code>relift_formats</code></td><td><code>cursor</code>, <code>page_size</code></td><td>Every registered carve format</td></tr>
-<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>carve_formats</code>, <code>jobs</code>, <code>recursive_depth</code>, <code>allow_raw_device</code></td><td>Read-only scan into a session</td></tr>
+<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>carve_formats</code>, <code>jobs</code>, <code>recursive_depth</code>, <code>allow_raw_device</code>, <code>unlock</code>, <code>unlock_cred</code>, <code>unlock_cred_file</code>, <code>unlock_cred_type</code></td><td>Read-only scan into a session; optional credential unlock before scanning</td></tr>
 <tr><td><code>relift_list</code></td><td><code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code>, <code>cursor</code>, <code>page_size</code></td><td>Filter and page candidates</td></tr>
 <tr><td><code>relift_session_info</code></td><td><code>session</code>, <code>cursor</code>, <code>page_size</code></td><td>Session header and candidate count</td></tr>
 <tr><td><code>relift_recover</code></td><td><code>session</code>, <code>dest</code>, <code>source</code>, <code>dry_run</code>, <code>confirm</code>, <code>verify</code>, <code>ids</code>, <code>min_confidence</code>, <code>filter</code>, <code>mapfile</code>, <code>allow_map_partial</code>, <code>allow_raw_device</code></td><td>Plan or perform recovery, optionally enforcing ddrescue map coverage</td></tr>
@@ -1693,19 +1720,54 @@ never proof.</p>
 <p>The <code>registered_format_count_is_stable</code> unit test fails when the marker set
 changes, so this table cannot drift silently.</p>
 <h2 id="encrypted-media"><a class="header" href="#encrypted-media">Encrypted media</a></h2>
-<p>Relift detects BitLocker and LUKS1/LUKS2 signatures. Credential-based unlock and
-decryption are <strong>not implemented</strong> for BitLocker, LUKS, or APFS FileVault. The
-previous experimental derivation did not validate the formats' key metadata and
-has been disabled rather than allowed to accept arbitrary credentials.</p>
+<p>Relift detects BitLocker and LUKS1/LUKS2 signatures.</p>
+<p><strong>LUKS1/LUKS2 unlock is implemented</strong> (<code>relift unlock</code>):</p>
+<ul>
+<li>Passphrase or keyfile credentials (multiple active key slots are tried).</li>
+<li>Key derivation: PBKDF2-HMAC-SHA1/SHA256/SHA512 and Argon2i/Argon2id (LUKS2).</li>
+<li>Cipher: AES-XTS (<code>xts-plain64</code>), 256- or 512-bit keys, 512/1024/2048/4096-byte
+sector sizes, with <code>--offset</code> for a LUKS volume inside a larger image.</li>
+<li>The recovered volume key is verified against the on-disk digest (LUKS1
+<code>mkDigest</code>, or the LUKS2 digest assigned to the key slot) before plaintext is
+exposed. Wrong credentials fail closed with an explicit error.</li>
+<li><code>--out</code> writes the decrypted payload to a create-new file on a <strong>separate
+storage volume</strong> (same-volume and existing destinations are refused). Without
+<code>--out</code>, only credential verification and volume metadata are returned.</li>
+<li>Unsupported ciphers, KDFs, authenticated/integrity segments, multiple or
+missing data segments, and excessive KDF parameters fail closed.</li>
+<li>Validation: IEEE P1619 AES-XTS vectors and RFC PBKDF2/HMAC vectors in unit
+tests, plus independent Python-generated LUKS1/LUKS2 fixtures verified
+through the CLI with byte-exact decrypted output. cryptsetup/OS-produced media
+is not yet part of the validation corpus.</li>
+</ul>
+<p><strong>BitLocker unlock is implemented</strong> (<code>relift unlock</code>, <code>relift scan --unlock</code>):</p>
+<ul>
+<li>Clear key (raw 32-byte VMK), startup key / .BEK file (32 bytes), user password
+(SHA-256(SHA-256(UTF-16LE)) + stretch KDF), and recovery password (48-digit,
+dash-separated; each group divisible by 11; quotients as u16 LE) protectors.</li>
+<li>AES-CCM key wrapping (VMK and FVEK entries) with full tag verification.</li>
+<li>Cipher: AES-128-CBC (0x8002), AES-256-CBC (0x8003), AES-128-XTS (0x8004),
+AES-256-XTS (0x8005).</li>
+<li>Wrong credentials and tampered AES-CCM tag/ciphertext fail closed with no
+plaintext emitted.</li>
+<li><code>--out</code> writes the decrypted payload to a create-new file on a <strong>separate
+storage volume</strong>. Without <code>--out</code>, only credential verification and volume
+metadata are returned.</li>
+<li>Validation: independent Python-generated BitLocker fixtures verified through
+the CLI with byte-exact decrypted output for all four protector types.</li>
+</ul>
+<p><strong>Not implemented (fail closed):</strong> APFS FileVault, and VeraCrypt credential
+unlock, and on-the-fly encrypted scanning for those schemes (<code>relift scan --unlock</code>). For LUKS and BitLocker, unlock to a separate plaintext image with
+<code>relift unlock --out</code>, then scan that image. For other schemes, unlock or
+convert a <strong>separate copy</strong> with a validated external tool, then scan the
+resulting plaintext image.</p>
 <p>Before filesystem probing on each volume, Relift checks for a BitLocker or
 LUKS signature at the volume start. A detected wrapper is reported in the
 volume's filesystem report with guidance and a warning, and metadata recovery,
 signature carving, and fragmented carving are skipped for that volume. Other
-unencrypted volumes in the same image still scan normally. Unlock attempts fail
-closed and accept no key material.</p>
-<p>Unlock or convert a <strong>separate copy</strong> with a validated external tool, then scan
-the resulting plaintext image. Relift does not crack passwords or bypass
-encryption, and it never modifies the encrypted source.</p>
+unencrypted volumes in the same image still scan normally.</p>
+<p>Relift does not crack passwords or bypass encryption, and it never modifies
+the encrypted source.</p>
 <h2 id="feature-matrix"><a class="header" href="#feature-matrix">Feature matrix</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Feature</th><th>CLI</th><th>GUI</th><th>Notes</th></tr></thead><tbody>
 <tr><td>Device enumeration</td><td>✓</td><td>✓</td><td><code>relift devices</code></td></tr>
@@ -1915,8 +1977,10 @@ raw with a validated external tool.</li>
 <li>Normal metadata recovery has deterministic FAT32/exFAT/NTFS/ext4 fixture
 evidence and narrow OS-created loopback runs, not representative physical-
 media validation. Secondary parsers are quarantined.</li>
-<li>Relift does not decrypt BitLocker, LUKS, or FileVault, and RAID/LVM recovery
-is quarantined. Partition repair is planning-only; nothing is written to media.</li>
+<li>Relift can verify and decrypt LUKS1/LUKS2 volumes with a known passphrase or
+keyfile (<code>relift unlock --out</code> to a separate plaintext image). It does not
+decrypt BitLocker, FileVault, or VeraCrypt, and RAID/LVM recovery is
+quarantined. Partition repair is planning-only; nothing is written to media.</li>
 <li>There is no <code>--forensic</code>, <code>--case-id</code>, or <code>--investigator</code> mode. SHA-256
 recovery verification is on by default and can be disabled with <code>--no-verify</code>;
 JSON/CSV/HTML/DFXML reports are available.</li>
@@ -2318,9 +2382,14 @@ recoverable. APFS recovers deleted records from old check-summed nodes and
 XFS recovers deleted/freed inodes with extent lists; neither is validated on
 real volumes, and XFS B+tree-mapped content remains metadata-only.</li>
 <li>APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.</li>
-<li>APFS clone extents are not decoded. BitLocker, LUKS, and FileVault credential
-unlock/decryption is not implemented; use a validated external tool on a
-separate copy before scanning.</li>
+<li>APFS clone extents are not decoded. LUKS1/LUKS2 passphrase/keyfile unlock
+and decryption are implemented for AES-XTS (<code>relift unlock</code>), validated with
+independent Python-generated fixtures (no OS/cryptsetup-produced media yet).
+BitLocker clear-key, startup key (.BEK), user password, and recovery password
+unlock are implemented via <code>relift unlock</code> and <code>relift scan --unlock</code>, validated
+with independent Python-generated fixtures (AES-CCM tag verification enforced;
+wrong credentials fail closed). APFS FileVault and VeraCrypt unlock are not
+implemented; use a validated external tool on a separate copy before scanning.</li>
 <li>Btrfs compressed extents (zstd/lzo) are not decompressed.</li>
 <li>XFS inode numbers from B+tree leaves are approximate.</li>
 </ul>
@@ -2491,9 +2560,9 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>R10</td><td>NTFS LZNT1-compressed deleted files are decompressed to original bytes</td><td>End-to-end test: <code>recovers_ntfs_compressed_bytes</code> recovers an 8 KiB zero file stored in two LZNT1 chunks</td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code>, <code>crates/relift-core/src/lznt1.rs</code></td><td>Yes</td></tr>
 <tr><td>R11</td><td>FAT deleted 8.3 first character is reconstructed from LFN checksum</td><td>Unit test: <code>first_short_byte_is_reconstructed_from_checksum</code>, <code>deleted_lfn_and_first_character_are_recovered_together</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/fat.rs</code></td><td>Yes</td></tr>
 <tr><td>R12</td><td>FAT chain reconstruction falls back to FAT2 when FAT1 clusters are zeroed</td><td>Unit test: <code>deleted_chain_is_recovered_from_the_secondary_fat</code></td><td>unit-tested</td><td><code>crates/relift-core/src/fs/fat.rs</code></td><td>Yes</td></tr>
-<tr><td>R13</td><td>BitLocker signature detection uses <code>-FVE-FS-</code> at offset 3</td><td>Detection unit test; credential unlock is not implemented</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
-<tr><td>R14</td><td>LUKS1/LUKS2 signature detection reads a big-endian version</td><td>Detection unit test; keyslot/master-key unlock is not implemented</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
-<tr><td>R15</td><td>Encrypted-volume public unlock fails closed as unsupported</td><td><code>public_unlock_fails_closed</code>; no OS-produced encrypted-media interoperability has been validated</td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
+<tr><td>R13</td><td>BitLocker signature detection uses <code>-FVE-FS-</code> at offset 3; credential unlock is implemented for clear-key, startup key (.BEK), user password, and recovery password protectors</td><td><code>detects_bitlocker_signature</code>; <code>ccm_encrypt_decrypt_roundtrip</code>, <code>ccm_tampered_tag_fails</code>, <code>ccm_tampered_ciphertext_fails</code>, <code>ccm_matches_manual_ccm_vectors</code>, <code>recovery_password_hash_validates_groups</code>, <code>stretch_key_is_deterministic</code>; independent Python-generated BitLocker fixtures verified through the CLI</td><td>unit-tested, fixture-validated</td><td><code>crates/relift-core/src/bitlocker.rs</code>, <code>crates/relift-core/src/encryption.rs</code>, <code>crates/relift-cli/src/main.rs</code></td><td>Yes</td></tr>
+<tr><td>R14</td><td>LUKS1/LUKS2 signature detection reads a big-endian version</td><td><code>luks_detection_uses_big_endian_version</code></td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
+<tr><td>R15</td><td>LUKS1/LUKS2 credential unlock verifies the volume key against the on-disk digest and fails closed on wrong credentials or unsupported parameters; <code>--out</code> writes a byte-exact plaintext image only to a separate volume</td><td>IEEE P1619 AES-XTS and RFC PBKDF2/HMAC vectors; <code>luks1_roundtrip_unaligned_reads_and_fail_closed</code>, <code>luks2_argon2id_roundtrip_and_wrong_credential</code>, <code>luks2_pbkdf2_roundtrip_and_header_checksum_check</code>; independent Python-generated LUKS1/LUKS2 fixtures verified through the CLI with byte-exact <code>--out</code> plaintext on a separate volume. No cryptsetup/OS-produced media yet</td><td>fixture-validated (independent generator)</td><td><code>crates/relift-core/src/luks.rs</code>, <code>crates/relift-core/src/encryption.rs</code>, <code>crates/relift-cli/src/main.rs</code></td><td>Yes</td></tr>
 <tr><td>R16</td><td>Deleted NTFS metadata on a physical SSD is identified with original names, sizes, and parent paths</td><td>User-authorized 2026-12-11 USB SSD lab: 8/8 deleted records after an <code>fsync</code>ed 8-file delete. Deleted content was zeroed by TRIM between +3 s and +15 s, so no deleted-content recovery is claimed</td><td>physical-media-tested</td><td><code>docs/VALIDATION/README.md</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
@@ -2558,7 +2627,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>G2</td><td>ddrescue mapfile import and full trim/scrape passes</td><td>Implemented: <code>relift image --rescue</code> and <code>--rescue-mapfile</code>; retries, retry passes, and mapfile export also implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G3</td><td>TUI (ratatui)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G4</td><td>RAID/LVM recovery</td><td>Quarantined: detection and research assembly exist, but striped/parity mapping and composite-source destination identity are not validated for safe recovery output</td><td><code>crates/relift-core/src/raid.rs</code>, <code>lvm2.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
-<tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault)</td><td>Not implemented; public unlock fails closed as unsupported. Detection-only signatures are tested; OS-produced known-answer media is required before enabling unlock</td><td><code>crates/relift-core/src/encryption.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
+<tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault)</td><td>LUKS1/LUKS2 passphrase/keyfile verification and decryption implemented via <code>relift unlock</code> (fixture-validated with an independent Python generator; no cryptsetup/OS-produced media yet). BitLocker clear-key, startup key (.BEK), user password, and recovery password unlock implemented via <code>relift unlock</code> and <code>relift scan --unlock</code> (fixture-validated with independent Python generator; AES-CCM tag verification enforced; wrong credentials fail closed). APFS FileVault and VeraCrypt unlock remain unimplemented and fail closed</td><td><code>crates/relift-core/src/luks.rs</code>, <code>crates/relift-core/src/bitlocker.rs</code>, <code>crates/relift-core/src/encryption.rs</code>, <code>crates/relift-cli/src/main.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
 <tr><td>G6</td><td>Signed releases / notarization</td><td>Not implemented; releases are unsigned</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G7</td><td>Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap)</td><td>None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted</td><td><code>../RELEASE_READINESS.md</code>, <code>../../SUBMISSION_GUIDE.md</code></td></tr>
 <tr><td>G8</td><td>Real-media validation</td><td>One user-authorized physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records and byte-exact live content, but TRIM zeroed deleted clusters between +3 s and +15 s. No representative multi-device corpus exists</td><td><code>docs/VALIDATION/README.md</code></td></tr>
@@ -2667,12 +2736,17 @@ determine that data is recoverable just because metadata remains.</p>
 recovered by software. A quick format may leave some metadata or content; a
 full overwrite generally does not.</p>
 <h3 id="does-relift-support-encryption-or-raid-reconstruction"><a class="header" href="#does-relift-support-encryption-or-raid-reconstruction">Does Relift support encryption or RAID reconstruction?</a></h3>
-<p>Relift does not crack, bypass, or currently unlock encryption (BitLocker, LUKS,
-VeraCrypt, FileVault). Unlock or convert a separate copy with a validated
-external tool first. LVM2/Linux MD RAID detection and research assembly exist,
-but recovery output is quarantined until striped/parity mapping and composite-
-source destination identity are validated. Unsupported or encrypted members must
-be decrypted or assembled with authorized tools first.</p>
+<p>Relift does not crack or bypass encryption. It can verify and decrypt
+LUKS1/LUKS2 volumes with a known passphrase or keyfile (<code>relift unlock</code>, writing
+the plaintext to a separate volume with <code>--out</code>), after which you can scan that
+plaintext image. BitLocker clear-key, startup key (.BEK), user password, and
+recovery password unlock are implemented via <code>relift unlock</code> and <code>relift scan --unlock</code> (AES-CCM tag verification enforced; wrong credentials fail closed).
+APFS FileVault and VeraCrypt unlock are not implemented; unlock or convert a
+separate copy of those with a validated external tool first.
+LVM2/Linux MD RAID detection and research assembly exist, but recovery output is
+quarantined until striped/parity mapping and composite-source destination
+identity are validated. Unsupported or encrypted members must be decrypted or
+assembled with authorized tools first.</p>
 <h3 id="can-it-read-e01-vhd-vmdk-qcow2-or-dmg-images"><a class="header" href="#can-it-read-e01-vhd-vmdk-qcow2-or-dmg-images">Can it read E01, VHD, VMDK, QCOW2, or DMG images?</a></h3>
 <p>E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested
 readers. VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 are quarantined or
@@ -3602,11 +3676,15 @@ threading, safe content types.</p>
 foremost-style signature DB import/export, and recursive container carving.</p>
 </li>
 <li>
-<p><strong>Encrypted-media detection:</strong> BitLocker and LUKS1/LUKS2 signatures are
-detected. Credential unlock/decryption is not implemented. The former
-experimental derivation was disabled because it did not validate key metadata;
-restoring support requires independent OS-produced valid/invalid-credential
-fixtures for each advertised scheme.</p>
+<p><strong>Encrypted-media detection and LUKS unlock:</strong> BitLocker and LUKS1/LUKS2
+signatures are detected. LUKS1/LUKS2 passphrase/keyfile verification and
+read-only decryption are implemented (<code>relift unlock --out</code>, <code>DecryptedSource</code>)
+with digest-verified keys, multi-key-slot support, PBKDF2/Argon2, and AES-XTS.
+Validation uses IEEE P1619/RFC vectors plus independent Python-generated
+LUKS1/LUKS2 fixtures with byte-exact decrypted output. BitLocker, APFS
+FileVault, and VeraCrypt unlock, and on-the-fly <code>scan --unlock</code>, remain
+unimplemented and fail closed. cryptsetup/OS-produced media and known-answer
+fixtures are still required before advertising those schemes.</p>
 </li>
 <li>
 <p><strong>Registry parsing</strong> (<code>registry.rs</code>, <code>relift_registry</code> MCP tool): real REGF

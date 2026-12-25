@@ -211,12 +211,17 @@ determine that data is recoverable just because metadata remains.</p>
 recovered by software. A quick format may leave some metadata or content; a
 full overwrite generally does not.</p>
 <h3 id="does-relift-support-encryption-or-raid-reconstruction"><a class="header" href="#does-relift-support-encryption-or-raid-reconstruction">Does Relift support encryption or RAID reconstruction?</a></h3>
-<p>Relift does not crack, bypass, or currently unlock encryption (BitLocker, LUKS,
-VeraCrypt, FileVault). Unlock or convert a separate copy with a validated
-external tool first. LVM2/Linux MD RAID detection and research assembly exist,
-but recovery output is quarantined until striped/parity mapping and composite-
-source destination identity are validated. Unsupported or encrypted members must
-be decrypted or assembled with authorized tools first.</p>
+<p>Relift does not crack or bypass encryption. It can verify and decrypt
+LUKS1/LUKS2 volumes with a known passphrase or keyfile (<code>relift unlock</code>, writing
+the plaintext to a separate volume with <code>--out</code>), after which you can scan that
+plaintext image. BitLocker clear-key, startup key (.BEK), user password, and
+recovery password unlock are implemented via <code>relift unlock</code> and <code>relift scan --unlock</code> (AES-CCM tag verification enforced; wrong credentials fail closed).
+APFS FileVault and VeraCrypt unlock are not implemented; unlock or convert a
+separate copy of those with a validated external tool first.
+LVM2/Linux MD RAID detection and research assembly exist, but recovery output is
+quarantined until striped/parity mapping and composite-source destination
+identity are validated. Unsupported or encrypted members must be decrypted or
+assembled with authorized tools first.</p>
 <h3 id="can-it-read-e01-vhd-vmdk-qcow2-or-dmg-images"><a class="header" href="#can-it-read-e01-vhd-vmdk-qcow2-or-dmg-images">Can it read E01, VHD, VMDK, QCOW2, or DMG images?</a></h3>
 <p>E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested
 readers. VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 are quarantined or

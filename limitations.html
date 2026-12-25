@@ -233,9 +233,14 @@ recoverable. APFS recovers deleted records from old check-summed nodes and
 XFS recovers deleted/freed inodes with extent lists; neither is validated on
 real volumes, and XFS B+tree-mapped content remains metadata-only.</li>
 <li>APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.</li>
-<li>APFS clone extents are not decoded. BitLocker, LUKS, and FileVault credential
-unlock/decryption is not implemented; use a validated external tool on a
-separate copy before scanning.</li>
+<li>APFS clone extents are not decoded. LUKS1/LUKS2 passphrase/keyfile unlock
+and decryption are implemented for AES-XTS (<code>relift unlock</code>), validated with
+independent Python-generated fixtures (no OS/cryptsetup-produced media yet).
+BitLocker clear-key, startup key (.BEK), user password, and recovery password
+unlock are implemented via <code>relift unlock</code> and <code>relift scan --unlock</code>, validated
+with independent Python-generated fixtures (AES-CCM tag verification enforced;
+wrong credentials fail closed). APFS FileVault and VeraCrypt unlock are not
+implemented; use a validated external tool on a separate copy before scanning.</li>
 <li>Btrfs compressed extents (zstd/lzo) are not decompressed.</li>
 <li>XFS inode numbers from B+tree leaves are approximate.</li>
 </ul>

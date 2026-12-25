@@ -285,19 +285,54 @@ never proof.</p>
 <p>The <code>registered_format_count_is_stable</code> unit test fails when the marker set
 changes, so this table cannot drift silently.</p>
 <h2 id="encrypted-media"><a class="header" href="#encrypted-media">Encrypted media</a></h2>
-<p>Relift detects BitLocker and LUKS1/LUKS2 signatures. Credential-based unlock and
-decryption are <strong>not implemented</strong> for BitLocker, LUKS, or APFS FileVault. The
-previous experimental derivation did not validate the formats' key metadata and
-has been disabled rather than allowed to accept arbitrary credentials.</p>
+<p>Relift detects BitLocker and LUKS1/LUKS2 signatures.</p>
+<p><strong>LUKS1/LUKS2 unlock is implemented</strong> (<code>relift unlock</code>):</p>
+<ul>
+<li>Passphrase or keyfile credentials (multiple active key slots are tried).</li>
+<li>Key derivation: PBKDF2-HMAC-SHA1/SHA256/SHA512 and Argon2i/Argon2id (LUKS2).</li>
+<li>Cipher: AES-XTS (<code>xts-plain64</code>), 256- or 512-bit keys, 512/1024/2048/4096-byte
+sector sizes, with <code>--offset</code> for a LUKS volume inside a larger image.</li>
+<li>The recovered volume key is verified against the on-disk digest (LUKS1
+<code>mkDigest</code>, or the LUKS2 digest assigned to the key slot) before plaintext is
+exposed. Wrong credentials fail closed with an explicit error.</li>
+<li><code>--out</code> writes the decrypted payload to a create-new file on a <strong>separate
+storage volume</strong> (same-volume and existing destinations are refused). Without
+<code>--out</code>, only credential verification and volume metadata are returned.</li>
+<li>Unsupported ciphers, KDFs, authenticated/integrity segments, multiple or
+missing data segments, and excessive KDF parameters fail closed.</li>
+<li>Validation: IEEE P1619 AES-XTS vectors and RFC PBKDF2/HMAC vectors in unit
+tests, plus independent Python-generated LUKS1/LUKS2 fixtures verified
+through the CLI with byte-exact decrypted output. cryptsetup/OS-produced media
+is not yet part of the validation corpus.</li>
+</ul>
+<p><strong>BitLocker unlock is implemented</strong> (<code>relift unlock</code>, <code>relift scan --unlock</code>):</p>
+<ul>
+<li>Clear key (raw 32-byte VMK), startup key / .BEK file (32 bytes), user password
+(SHA-256(SHA-256(UTF-16LE)) + stretch KDF), and recovery password (48-digit,
+dash-separated; each group divisible by 11; quotients as u16 LE) protectors.</li>
+<li>AES-CCM key wrapping (VMK and FVEK entries) with full tag verification.</li>
+<li>Cipher: AES-128-CBC (0x8002), AES-256-CBC (0x8003), AES-128-XTS (0x8004),
+AES-256-XTS (0x8005).</li>
+<li>Wrong credentials and tampered AES-CCM tag/ciphertext fail closed with no
+plaintext emitted.</li>
+<li><code>--out</code> writes the decrypted payload to a create-new file on a <strong>separate
+storage volume</strong>. Without <code>--out</code>, only credential verification and volume
+metadata are returned.</li>
+<li>Validation: independent Python-generated BitLocker fixtures verified through
+the CLI with byte-exact decrypted output for all four protector types.</li>
+</ul>
+<p><strong>Not implemented (fail closed):</strong> APFS FileVault, and VeraCrypt credential
+unlock, and on-the-fly encrypted scanning for those schemes (<code>relift scan --unlock</code>). For LUKS and BitLocker, unlock to a separate plaintext image with
+<code>relift unlock --out</code>, then scan that image. For other schemes, unlock or
+convert a <strong>separate copy</strong> with a validated external tool, then scan the
+resulting plaintext image.</p>
 <p>Before filesystem probing on each volume, Relift checks for a BitLocker or
 LUKS signature at the volume start. A detected wrapper is reported in the
 volume's filesystem report with guidance and a warning, and metadata recovery,
 signature carving, and fragmented carving are skipped for that volume. Other
-unencrypted volumes in the same image still scan normally. Unlock attempts fail
-closed and accept no key material.</p>
-<p>Unlock or convert a <strong>separate copy</strong> with a validated external tool, then scan
-the resulting plaintext image. Relift does not crack passwords or bypass
-encryption, and it never modifies the encrypted source.</p>
+unencrypted volumes in the same image still scan normally.</p>
+<p>Relift does not crack passwords or bypass encryption, and it never modifies
+the encrypted source.</p>
 <h2 id="feature-matrix"><a class="header" href="#feature-matrix">Feature matrix</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Feature</th><th>CLI</th><th>GUI</th><th>Notes</th></tr></thead><tbody>
 <tr><td>Device enumeration</td><td>✓</td><td>✓</td><td><code>relift devices</code></td></tr>

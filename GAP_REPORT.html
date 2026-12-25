@@ -707,11 +707,15 @@ threading, safe content types.</p>
 foremost-style signature DB import/export, and recursive container carving.</p>
 </li>
 <li>
-<p><strong>Encrypted-media detection:</strong> BitLocker and LUKS1/LUKS2 signatures are
-detected. Credential unlock/decryption is not implemented. The former
-experimental derivation was disabled because it did not validate key metadata;
-restoring support requires independent OS-produced valid/invalid-credential
-fixtures for each advertised scheme.</p>
+<p><strong>Encrypted-media detection and LUKS unlock:</strong> BitLocker and LUKS1/LUKS2
+signatures are detected. LUKS1/LUKS2 passphrase/keyfile verification and
+read-only decryption are implemented (<code>relift unlock --out</code>, <code>DecryptedSource</code>)
+with digest-verified keys, multi-key-slot support, PBKDF2/Argon2, and AES-XTS.
+Validation uses IEEE P1619/RFC vectors plus independent Python-generated
+LUKS1/LUKS2 fixtures with byte-exact decrypted output. BitLocker, APFS
+FileVault, and VeraCrypt unlock, and on-the-fly <code>scan --unlock</code>, remain
+unimplemented and fail closed. cryptsetup/OS-produced media and known-answer
+fixtures are still required before advertising those schemes.</p>
 </li>
 <li>
 <p><strong>Registry parsing</strong> (<code>registry.rs</code>, <code>relift_registry</code> MCP tool): real REGF

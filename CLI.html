@@ -1052,6 +1052,32 @@ absolute offsets. This is heuristic triage, not schema-aware Chrome/Firefox
 history, cookie, or download recovery.</p>
 <pre><code>relift browser &lt;SOURCE&gt; [--max-hits &lt;N&gt;] [--json]
 </code></pre>
+<h3 id="relift-unlock"><a class="header" href="#relift-unlock"><code>relift unlock</code></a></h3>
+<p>Verify a LUKS1/LUKS2 passphrase or keyfile against the on-disk key digest and
+optionally write the decrypted payload to a new plaintext image on a separate
+storage volume. Nothing is written to the encrypted source.</p>
+<pre><code>relift unlock &lt;SOURCE&gt; --unlock luks1|luks2 (--unlock-cred &lt;PASSPHRASE&gt; | --unlock-cred-file &lt;FILE&gt;) [OPTIONS]
+</code></pre>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>LUKS image file or raw device (raw devices require global <code>--allow-raw-device</code>)</td></tr>
+<tr><td><code>--unlock &lt;KIND&gt;</code></td><td><code>luks1</code> or <code>luks2</code> are implemented. <code>bitlocker</code>, <code>apfs-fv</code>, and <code>veracrypt</code> fail closed as unsupported</td></tr>
+<tr><td><code>--unlock-cred &lt;PASSPHRASE&gt;</code></td><td>LUKS passphrase (mutually exclusive with <code>--unlock-cred-file</code>)</td></tr>
+<tr><td><code>--unlock-cred-file &lt;FILE&gt;</code></td><td>Read the credential from a file. By default read as UTF-8 with trailing CR/LF stripped; with <code>--unlock-cred-type keyfile</code>, use the raw file bytes</td></tr>
+<tr><td><code>--unlock-cred-type &lt;TYPE&gt;</code></td><td><code>password</code> (default) or <code>keyfile</code> for LUKS. <code>recovery-key</code>/<code>bek</code> are rejected for LUKS</td></tr>
+<tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Byte offset of the LUKS volume inside the source (default <code>0</code>)</td></tr>
+<tr><td><code>--out &lt;FILE&gt;</code></td><td>Write the decrypted payload to a create-new file on a separate storage volume. Existing files are never overwritten; same-volume destinations are refused with exit code 3</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable output with version, cipher, key slot, KDF, data geometry, and output SHA-256 when <code>--out</code> is used</td></tr>
+</tbody></table>
+</div>
+<p>Supported LUKS parameters: AES-XTS (<code>xts-plain64</code>) with 256- or 512-bit keys,
+512/1024/2048/4096-byte segment sectors, PBKDF2-HMAC-SHA1/SHA256/SHA512, and
+Argon2i/Argon2id key slots. Multiple active key slots are tried; the recovered
+volume key is always verified against the on-disk digest (LUKS1 <code>mkDigest</code> or a
+LUKS2 digest assigned to the slot) before plaintext is exposed. Wrong
+credentials return exit code 1. Unsupported ciphers, KDFs, authenticated
+segments, and excessive KDF parameters fail closed. On-the-fly encrypted
+scanning (<code>relift scan --unlock</code>) is not implemented: write a decrypted image
+with <code>relift unlock --out</code>, then scan that image.</p>
 <h2 id="exit-codes"><a class="header" href="#exit-codes">Exit codes</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Code</th><th>Constant</th><th>Meaning</th></tr></thead><tbody>
 <tr><td>0</td><td><code>EXIT_OK</code></td><td>Success</td></tr>
@@ -1066,6 +1092,7 @@ history, cookie, or download recovery.</p>
 <p>The following options and services are not part of the current CLI:</p>
 <ul>
 <li><code>--mode formatted</code>, <code>--mode lost-partition</code></li>
+<li>On-the-fly encrypted scanning with <code>scan --unlock</code> (use <code>relift unlock --out</code> to write a plaintext image, then scan it)</li>
 <li><code>--quiet</code>, <code>--dry-run</code> on <code>scan</code></li>
 <li><code>--preserve-paths</code>, <code>--preserve-times</code>, <code>--on-conflict</code> on <code>recover</code></li>
 <li><code>--map</code> and <code>--rate-limit</code> on <code>image</code></li>
