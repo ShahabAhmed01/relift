@@ -534,11 +534,15 @@ adds a read-only duplicate-content report.
   threading, safe content types.
 - **Expanded carving**: 480 validator-gated formats plus custom carvers,
   foremost-style signature DB import/export, and recursive container carving.
-- **Encrypted-media detection:** BitLocker and LUKS1/LUKS2 signatures are
-  detected. Credential unlock/decryption is not implemented. The former
-  experimental derivation was disabled because it did not validate key metadata;
-  restoring support requires independent OS-produced valid/invalid-credential
-  fixtures for each advertised scheme.
+- **Encrypted-media detection and LUKS unlock:** BitLocker and LUKS1/LUKS2
+  signatures are detected. LUKS1/LUKS2 passphrase/keyfile verification and
+  read-only decryption are implemented (`relift unlock --out`, `DecryptedSource`)
+  with digest-verified keys, multi-key-slot support, PBKDF2/Argon2, and AES-XTS.
+  Validation uses IEEE P1619/RFC vectors plus independent Python-generated
+  LUKS1/LUKS2 fixtures with byte-exact decrypted output. BitLocker, APFS
+  FileVault, and VeraCrypt unlock, and on-the-fly `scan --unlock`, remain
+  unimplemented and fail closed. cryptsetup/OS-produced media and known-answer
+  fixtures are still required before advertising those schemes.
 
 - **Registry parsing** (`registry.rs`, `relift_registry` MCP tool): real REGF
   hive parser with hbin cell, NK key, VK value, subinfo list, LF/LH/LI/RI

@@ -304,7 +304,9 @@ impl BrowserScanResult {
 /// Convert a Chromium/WebKit timestamp (microseconds since 1601-01-01) to
 /// RFC 3339. Returns `None` for values outside the plausible range.
 pub fn chromium_time_to_rfc3339(micros: i64) -> Option<String> {
-    if micros < CHROMIUM_EPOCH_OFFSET_MICROS || micros > CHROMIUM_EPOCH_OFFSET_MICROS + MAX_TIMESTAMP_MICROS {
+    if micros < CHROMIUM_EPOCH_OFFSET_MICROS
+        || micros > CHROMIUM_EPOCH_OFFSET_MICROS + MAX_TIMESTAMP_MICROS
+    {
         return None;
     }
     unix_micros_to_rfc3339(micros - CHROMIUM_EPOCH_OFFSET_MICROS)
@@ -349,7 +351,10 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 }
 
 /// Scan `source` deeply for browser artifacts using the SQLite schema.
-pub fn scan_deep(source: &dyn ReadOnlySource, options: &BrowserScanOptions) -> Result<BrowserScanResult> {
+pub fn scan_deep(
+    source: &dyn ReadOnlySource,
+    options: &BrowserScanOptions,
+) -> Result<BrowserScanResult> {
     let source_len = source.len();
     let (base, end) = match options.window {
         Some((offset, length)) => {
@@ -403,12 +408,24 @@ pub fn scan_deep(source: &dyn ReadOnlySource, options: &BrowserScanOptions) -> R
         match table {
             "urls" => {
                 if let (Some(id), Some(url)) = (row_id(record, "id"), col_text(record, "url")) {
-                    chromium_urls.insert(id, (url.to_string(), col_text(record, "title").map(str::to_string)));
+                    chromium_urls.insert(
+                        id,
+                        (
+                            url.to_string(),
+                            col_text(record, "title").map(str::to_string),
+                        ),
+                    );
                 }
             }
             "moz_places" => {
                 if let (Some(id), Some(url)) = (row_id(record, "id"), col_text(record, "url")) {
-                    firefox_places.insert(id, (url.to_string(), col_text(record, "title").map(str::to_string)));
+                    firefox_places.insert(
+                        id,
+                        (
+                            url.to_string(),
+                            col_text(record, "title").map(str::to_string),
+                        ),
+                    );
                 }
             }
             _ => {}
@@ -416,7 +433,11 @@ pub fn scan_deep(source: &dyn ReadOnlySource, options: &BrowserScanOptions) -> R
     }
 
     for database in &scan.databases {
-        let table_names: Vec<String> = database.tables.iter().map(|t| t.name.to_lowercase()).collect();
+        let table_names: Vec<String> = database
+            .tables
+            .iter()
+            .map(|t| t.name.to_lowercase())
+            .collect();
         let (browser, role) = classify_database(&table_names);
         let mut records = 0usize;
         let mut deleted_records = 0usize;
@@ -441,10 +462,21 @@ pub fn scan_deep(source: &dyn ReadOnlySource, options: &BrowserScanOptions) -> R
                 "downloads" => push_download(&mut result, record, browser, role, options),
                 "cookies" => push_cookie_chromium(&mut result, record, browser, role, options),
                 "moz_places" => push_history(&mut result, record, browser, role, options),
-                "moz_historyvisits" => push_visit(&mut result, record, browser, role, options, &firefox_places),
-                "moz_bookmarks" => push_bookmark_firefox(&mut result, record, browser, role, options, &firefox_places),
+                "moz_historyvisits" => {
+                    push_visit(&mut result, record, browser, role, options, &firefox_places)
+                }
+                "moz_bookmarks" => push_bookmark_firefox(
+                    &mut result,
+                    record,
+                    browser,
+                    role,
+                    options,
+                    &firefox_places,
+                ),
                 "moz_cookies" => push_cookie_firefox(&mut result, record, browser, role, options),
-                "moz_formhistories" => push_form_history(&mut result, record, browser, role, options),
+                "moz_formhistories" => {
+                    push_form_history(&mut result, record, browser, role, options)
+                }
                 _ => {}
             }
         }
@@ -556,7 +588,8 @@ impl ReadOnlySource for SubwindowSource<'_> {
             return Ok(0);
         }
         let available = (self.len - offset).min(buf.len() as u64) as usize;
-        self.inner.read_at(self.offset + offset, &mut buf[..available])
+        self.inner
+            .read_at(self.offset + offset, &mut buf[..available])
     }
 
     fn identity(&self) -> SourceIdentity {
@@ -693,15 +726,15 @@ fn push_visit(
     // historyvisits store place_id. Some carved rows may already carry the
     // URL text (schema drift), so accept either.
     let (url, title) = match col_text(record, "url") {
-        Some(text) => (text.to_string(), col_text(record, "title").map(str::to_string)),
+        Some(text) => (
+            text.to_string(),
+            col_text(record, "title").map(str::to_string),
+        ),
         None => {
             let fk = col_i64(record, "url").or_else(|| col_i64(record, "place_id"));
             match fk.and_then(|id| places.get(&id)) {
                 Some((url, title)) => (url.clone(), title.clone()),
-                None => (
-                    format!("<unresolved-id:{}>", fk.unwrap_or_default()),
-                    None,
-                ),
+                None => (format!("<unresolved-id:{}>", fk.unwrap_or_default()), None),
             }
         }
     };
@@ -906,7 +939,9 @@ fn push_bookmark_firefox(
         return;
     }
     let place_id = col_i64(record, "place_id");
-    let url = place_id.and_then(|id| places.get(&id)).map(|(url, _)| url.clone());
+    let url = place_id
+        .and_then(|id| places.get(&id))
+        .map(|(url, _)| url.clone());
     if url.is_none() && node_type != 1 {
         return;
     }
@@ -937,7 +972,9 @@ fn push_form_history(
     role: &str,
     options: &BrowserScanOptions,
 ) {
-    let fieldname = col_text(record, "fieldname").unwrap_or_default().to_string();
+    let fieldname = col_text(record, "fieldname")
+        .unwrap_or_default()
+        .to_string();
     let value = col_text(record, "value").unwrap_or_default().to_string();
     // Column naming drifts across Firefox versions; accept the known variants.
     let last_used = ["last_submitted", "lastsubmitted", "time_last_submitted"]
@@ -1061,15 +1098,13 @@ fn parse_bookmarks_at(
         for (root_key, root_node) in roots_object {
             // Empty volume roots ("Other bookmarks" with no entries) are
             // structural, not evidence; skip them to avoid root-name noise.
-            let empty_root_folder = root_node
-                .as_object()
-                .is_some_and(|object| {
-                    object.get("type").and_then(|v| v.as_str()) == Some("folder")
-                        && object
-                            .get("children")
-                            .and_then(|v| v.as_array())
-                            .is_none_or(Vec::is_empty)
-                });
+            let empty_root_folder = root_node.as_object().is_some_and(|object| {
+                object.get("type").and_then(|v| v.as_str()) == Some("folder")
+                    && object
+                        .get("children")
+                        .and_then(|v| v.as_array())
+                        .is_none_or(Vec::is_empty)
+            });
             if empty_root_folder {
                 continue;
             }
@@ -1112,13 +1147,19 @@ fn walk_bookmark_node(
     let Some(object) = node.as_object() else {
         return;
     };
-    let node_type = object.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+    let node_type = object
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     let name = object
         .get("name")
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let url = object.get("url").and_then(|v| v.as_str()).map(str::to_string);
+    let url = object
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let date_added = object
         .get("date_added")
         .and_then(|v| v.as_i64())
@@ -1145,7 +1186,14 @@ fn walk_bookmark_node(
     if let Some(children) = object.get("children").and_then(|v| v.as_array()) {
         let child_folder = if name.is_empty() { folder } else { name };
         for child in children {
-            walk_bookmark_node(child, child_folder.clone(), json_start, depth + 1, max_depth, out);
+            walk_bookmark_node(
+                child,
+                child_folder.clone(),
+                json_start,
+                depth + 1,
+                max_depth,
+                out,
+            );
         }
     }
 }
@@ -1357,13 +1405,25 @@ mod tests {
     #[test]
     fn classify_database_uses_schema_tables() {
         let chromium = ["urls", "visits", "downloads", "cookies", "meta"];
-        assert_eq!(classify_database(&chromium.iter().map(|s| s.to_string()).collect::<Vec<_>>()), ("chromium", "history"));
+        assert_eq!(
+            classify_database(&chromium.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+            ("chromium", "history")
+        );
         let firefox = ["moz_places", "moz_historyvisits", "moz_bookmarks"];
-        assert_eq!(classify_database(&firefox.iter().map(|s| s.to_string()).collect::<Vec<_>>()), ("firefox", "places"));
+        assert_eq!(
+            classify_database(&firefox.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+            ("firefox", "places")
+        );
         let cookies = ["moz_cookies"];
-        assert_eq!(classify_database(&cookies.iter().map(|s| s.to_string()).collect::<Vec<_>>()), ("firefox", "cookies"));
+        assert_eq!(
+            classify_database(&cookies.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+            ("firefox", "cookies")
+        );
         let unknown = ["some_table"];
-        assert_eq!(classify_database(&unknown.iter().map(|s| s.to_string()).collect::<Vec<_>>()), ("unknown", "unknown"));
+        assert_eq!(
+            classify_database(&unknown.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+            ("unknown", "unknown")
+        );
     }
 
     #[test]
@@ -1376,10 +1436,17 @@ mod tests {
             method: SqliteMethod::Live,
             source: SqliteSource::Database,
             table: Some("cookies".to_string()),
-            columns: vec!["name".to_string(), "value".to_string(), "host_key".to_string()],
+            columns: vec![
+                "name".to_string(),
+                "value".to_string(),
+                "host_key".to_string(),
+            ],
             values: vec![
                 SqliteValue::Text("session".to_string()),
-                SqliteValue::Blob { bytes: vec![0xde, 0xad, 0xbe, 0xef], full_len: 4 },
+                SqliteValue::Blob {
+                    bytes: vec![0xde, 0xad, 0xbe, 0xef],
+                    full_len: 4,
+                },
                 SqliteValue::Text("example.com".to_string()),
             ],
         };
@@ -1387,7 +1454,8 @@ mod tests {
         assert!(encrypted);
         assert!(value.contains("deadbeef"));
         assert!(value.contains("4 bytes"));
-        let (plain, plain_encrypted) = cookie_value_text(Some(&SqliteValue::Text("abc".to_string())));
+        let (plain, plain_encrypted) =
+            cookie_value_text(Some(&SqliteValue::Text("abc".to_string())));
         assert!(!plain_encrypted);
         assert_eq!(plain, "abc");
     }
@@ -1408,16 +1476,10 @@ mod tests {
         let docs = entries.iter().find(|e| e.name == "Docs").unwrap();
         assert_eq!(docs.url.as_deref(), Some("https://docs.example.com/app"));
         assert_eq!(docs.folder, "Dev");
-        assert_eq!(
-            docs.date_added.as_deref(),
-            Some("2024-01-15T10:30:00Z")
-        );
+        assert_eq!(docs.date_added.as_deref(), Some("2024-01-15T10:30:00Z"));
         assert_eq!(docs.browser, "chromium");
         assert_eq!(docs.method, "json");
-        let bar = entries
-            .iter()
-            .find(|e| e.name == "Bookmarks bar")
-            .unwrap();
+        let bar = entries.iter().find(|e| e.name == "Bookmarks bar").unwrap();
         assert_eq!(bar.folder, "bookmark_bar");
         assert!(bar.url.is_none());
     }
@@ -1545,7 +1607,11 @@ mod tests {
 
     /// Build a complete multi-page SQLite database: page 1 holds the schema
     /// (`sqlite_master`), following pages are the supplied table leaves.
-    fn build_database(page_size: usize, schema: &[(&str, u32, &str)], leaves: &[Vec<u8>]) -> Vec<u8> {
+    fn build_database(
+        page_size: usize,
+        schema: &[(&str, u32, &str)],
+        leaves: &[Vec<u8>],
+    ) -> Vec<u8> {
         let mut page1 = vec![0u8; page_size];
         page1[0..16].copy_from_slice(b"SQLite format 3\0");
         page1[16..18].copy_from_slice(&be16(page_size as u16));
@@ -1714,10 +1780,7 @@ mod tests {
             .iter()
             .find(|v| v.url == "https://secret.example/path?token=abc")
             .expect("resolved visit");
-        assert_eq!(
-            visit.visit_time.as_deref(),
-            Some("2024-01-16T10:30:00Z")
-        );
+        assert_eq!(visit.visit_time.as_deref(), Some("2024-01-16T10:30:00Z"));
         assert_eq!(visit.title.as_deref(), Some("Secret"));
         assert_eq!(visit.visit_type, Some(1));
 
@@ -1788,9 +1851,16 @@ mod tests {
     fn deep_scan_on_non_browser_sqlite_reports_unknown_database() {
         let database = build_database(
             512,
-            &[("notes", 2, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")],
+            &[(
+                "notes",
+                2,
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+            )],
             &[table_leaf_page(
-                &[(1i64, record(&[Column::Null, Column::Text("hello".to_string())]))],
+                &[(
+                    1i64,
+                    record(&[Column::Null, Column::Text("hello".to_string())]),
+                )],
                 512,
             )],
         );

@@ -237,7 +237,9 @@ pub fn parse(
             }
             push_warning(
                 &mut warnings,
-                format!("invalid hbin signature at relative offset {position:#x}; later bins skipped"),
+                format!(
+                    "invalid hbin signature at relative offset {position:#x}; later bins skipped"
+                ),
             );
             break;
         }
@@ -332,9 +334,7 @@ pub fn parse(
                 &mut seen_lists,
                 &mut warnings,
             )?;
-            if children.len() < subkey_count as usize
-                && children.len() < remaining_slots
-            {
+            if children.len() < subkey_count as usize && children.len() < remaining_slots {
                 push_warning(
                     &mut warnings,
                     format!(
@@ -469,12 +469,7 @@ impl<'a> HiveReader<'a> {
         let Some(size_bytes) = self.read_opt(abs, 4)? else {
             return Ok(None);
         };
-        let raw = i32::from_le_bytes([
-            size_bytes[0],
-            size_bytes[1],
-            size_bytes[2],
-            size_bytes[3],
-        ]);
+        let raw = i32::from_le_bytes([size_bytes[0], size_bytes[1], size_bytes[2], size_bytes[3]]);
         if raw >= 0 {
             // Positive cell sizes are free/unallocated cells.
             return Ok(None);
@@ -589,10 +584,7 @@ impl<'a> HiveReader<'a> {
                     );
                 }
                 let Some(offsets) = self.read_opt(list_cell.payload_abs, capped * 4)? else {
-                    push_warning(
-                        warnings,
-                        format!("key {:?} value list is truncated", path),
-                    );
+                    push_warning(warnings, format!("key {:?} value list is truncated", path));
                     return Ok(Some(ParsedKey {
                         key: RegistryKey {
                             path,
@@ -609,8 +601,7 @@ impl<'a> HiveReader<'a> {
                     }));
                 };
                 for (index, chunk) in offsets.chunks_exact(4).enumerate() {
-                    let value_offset =
-                        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let value_offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     match self.parse_value(value_offset, &path, index, warnings)? {
                         Some(value) => values.push(value),
                         None => {}
@@ -737,9 +728,7 @@ impl<'a> HiveReader<'a> {
         let name = if name_len == 0 {
             String::new()
         } else {
-            let Some(name_bytes) =
-                self.read_opt(cell.payload_abs + 0x14, name_len as u64)?
-            else {
+            let Some(name_bytes) = self.read_opt(cell.payload_abs + 0x14, name_len as u64)? else {
                 push_warning(
                     warnings,
                     format!("value {index} of key {key_path:?} name extends past the parse window"),
@@ -763,9 +752,7 @@ impl<'a> HiveReader<'a> {
                 truncated = true;
                 push_warning(
                     warnings,
-                    format!(
-                        "value {index} of key {key_path:?} has invalid inline size {declared}"
-                    ),
+                    format!("value {index} of key {key_path:?} has invalid inline size {declared}"),
                 );
             }
             if take < declared {
@@ -867,9 +854,7 @@ impl<'a> HiveReader<'a> {
         if &db_header[0..2] != b"db" {
             push_warning(
                 warnings,
-                format!(
-                    "value {index} of key {key_path:?} large-data cell is not a db record"
-                ),
+                format!("value {index} of key {key_path:?} large-data cell is not a db record"),
             );
             return Ok((Vec::new(), true));
         }
@@ -900,8 +885,7 @@ impl<'a> HiveReader<'a> {
             if output.len() as u64 >= target {
                 break;
             }
-            let segment_offset =
-                u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let segment_offset = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let Some(segment_cell) = self.cell(segment_offset)? else {
                 truncated = true;
                 break;
@@ -1011,15 +995,7 @@ impl<'a> HiveReader<'a> {
                     break;
                 }
                 let nested = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                self.collect_subkeys(
-                    nested,
-                    0,
-                    out,
-                    max_entries,
-                    depth + 1,
-                    seen_lists,
-                    warnings,
-                )?;
+                self.collect_subkeys(nested, 0, out, max_entries, depth + 1, seen_lists, warnings)?;
             }
         } else {
             for chunk in entries.chunks_exact(entry_size as usize) {
@@ -1113,12 +1089,12 @@ fn decode_value(value_type: u32, bytes: &[u8]) -> Value {
         }
         0x0001 | 0x0002 | 0x0006 => Value::String(decode_utf16le_nul(bytes)),
         0x0003 | 0x0008 | 0x0009 | 0x000A => Value::String(hex_encode(bytes)),
-        0x0004 if bytes.len() >= 4 => Value::from(u32::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ])),
-        0x0005 if bytes.len() >= 4 => Value::from(u32::from_be_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ])),
+        0x0004 if bytes.len() >= 4 => {
+            Value::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        0x0005 if bytes.len() >= 4 => {
+            Value::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
         0x0007 => Value::Array(
             decode_multi_sz(bytes)
                 .into_iter()
@@ -1165,7 +1141,10 @@ pub fn summary_fields(hive: &RegistryHive) -> serde_json::Map<String, Value> {
     fields.insert("key_count".into(), json!(hive.keys.len()));
     fields.insert("value_count".into(), json!(hive.value_count()));
     fields.insert("last_written".into(), json!(hive.last_written));
-    fields.insert("keys".into(), serde_json::to_value(&hive.keys).unwrap_or(Value::Null));
+    fields.insert(
+        "keys".into(),
+        serde_json::to_value(&hive.keys).unwrap_or(Value::Null),
+    );
     fields.insert(
         "warnings".into(),
         serde_json::to_value(&hive.warnings).unwrap_or(Value::Null),
@@ -1244,7 +1223,8 @@ mod tests {
             let raw = -(total as i32);
             self.cells.extend_from_slice(&raw.to_le_bytes());
             self.cells.extend_from_slice(body);
-            self.cells.resize(self.cells.len() + (total - 4 - body.len()), 0);
+            self.cells
+                .resize(self.cells.len() + (total - 4 - body.len()), 0);
             offset
         }
 
@@ -1321,7 +1301,13 @@ mod tests {
         body
     }
 
-    fn vk_body(name: &str, ascii: bool, data_size: u32, data_offset: u32, value_type: u32) -> Vec<u8> {
+    fn vk_body(
+        name: &str,
+        ascii: bool,
+        data_size: u32,
+        data_offset: u32,
+        value_type: u32,
+    ) -> Vec<u8> {
         let (name_bytes, flags) = if ascii {
             (name.as_bytes().to_vec(), 0x0001u16)
         } else {
@@ -1379,13 +1365,8 @@ mod tests {
         let count_vk = builder.add_cell(&vk_body("Count", true, 0x8000_0004, 42, 0x0004));
         // Inline bytes: data offset field stores little-endian inline bytes.
         let inline_field = u32::from_le_bytes([0xDE, 0xAD, 0, 0]);
-        let inline_vk = builder.add_cell(&vk_body(
-            "Inline",
-            true,
-            0x8000_0002,
-            inline_field,
-            0x0003,
-        ));
+        let inline_vk =
+            builder.add_cell(&vk_body("Inline", true, 0x8000_0002, inline_field, 0x0003));
         let multi_bytes = utf16_bytes("one\0two\0\0");
         let multi_data = builder.add_cell(&multi_bytes);
         let multi_vk = builder.add_cell(&vk_body(
@@ -1396,12 +1377,10 @@ mod tests {
             0x0007,
         ));
         let test_values = builder.add_cell(
-            &[
-                greeting_vk, count_vk, inline_vk, multi_vk,
-            ]
-            .iter()
-            .flat_map(|offset| offset.to_le_bytes())
-            .collect::<Vec<_>>(),
+            &[greeting_vk, count_vk, inline_vk, multi_vk]
+                .iter()
+                .flat_map(|offset| offset.to_le_bytes())
+                .collect::<Vec<_>>(),
         );
         let mut test_body = nk_body("Test", true, 133_485_408_200_000_000, 0, 1, 0, &[]);
         // Patch value count/list and subkey list after reserving the list cell.
@@ -1528,7 +1507,10 @@ mod tests {
         let hive = parse(&src, 0, src.len(), RegistryOptions::default()).unwrap();
         assert!(!hive.checksum_valid);
         assert_eq!(hive.keys.len(), 4);
-        assert!(hive.warnings.iter().any(|warning| warning.contains("checksum")));
+        assert!(hive
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("checksum")));
     }
 
     #[test]
@@ -1571,7 +1553,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hive.keys.len(), 2);
-        assert!(hive.warnings.iter().any(|warning| warning.contains("key limit")));
+        assert!(hive
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("key limit")));
     }
 
     #[test]
@@ -1598,7 +1583,10 @@ mod tests {
         let src = BufferSource::new(bytes);
         let hive = parse(&src, 0, src.len(), RegistryOptions::default()).unwrap();
         assert_eq!(hive.keys.len(), 1);
-        assert!(hive.warnings.iter().any(|warning| warning.contains("cycle")));
+        assert!(hive
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("cycle")));
     }
 
     #[test]

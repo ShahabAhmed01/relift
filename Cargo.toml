@@ -54,6 +54,15 @@ base64 = "0.23"
 # already present in the dependency graph transitively.
 cfb = "0.14"
 
+# Credentialed LUKS1/LUKS2 unlock. Pure Rust, no unsafe, no key material logged.
+# AES-XTS comes from `aes` (cipher 0.4), Argon2 from `argon2`; PBKDF2/HMAC are
+# implemented locally against the workspace sha1/sha2 crates.
+aes = "=0.8.4"
+argon2 = "0.4"
+
+# Constant-time secret zeroization for credential handling.
+zeroize = "1"
+
 # FUSE read-only mount for browsing recovered candidates (Linux/macOS).
 # Declared here as a workspace dependency.
 fuser = { version = "0.19" }

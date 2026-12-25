@@ -132,7 +132,8 @@ pub fn inspect_bytes(bytes: &[u8], location: &str, offset: u64) -> DocMeta {
         inspect_zip_package(bytes, &mut meta);
     } else {
         meta.format = "unknown".to_string();
-        meta.warnings.push("not an OLE compound file or ZIP package".into());
+        meta.warnings
+            .push("not an OLE compound file or ZIP package".into());
     }
     meta
 }
@@ -146,7 +147,8 @@ fn inspect_ole(bytes: &[u8], meta: &mut DocMeta) {
     let mut file = match cfb::CompoundFile::open(cursor) {
         Ok(file) => file,
         Err(error) => {
-            meta.warnings.push(format!("OLE container unreadable: {error}"));
+            meta.warnings
+                .push(format!("OLE container unreadable: {error}"));
             return;
         }
     };
@@ -254,14 +256,17 @@ impl<'a> PropertySection<'a> {
             0x001E => {
                 // VT_LPSTR: byte length including the null terminator.
                 let len = read_u32(self.data, value)? as usize;
-                let bytes = self.data.get(value + 4..value.checked_add(4)?.checked_add(len)?)?;
+                let bytes = self
+                    .data
+                    .get(value + 4..value.checked_add(4)?.checked_add(len)?)?;
                 decode_codepage(bytes, self.codepage)
             }
             0x001F => {
                 // VT_LPWSTR: character count; bytes are UTF-16LE.
                 let chars = read_u32(self.data, value)? as usize;
-                let bytes =
-                    self.data.get(value + 4..value.checked_add(4)?.checked_add(chars.checked_mul(2)?)?)?;
+                let bytes = self
+                    .data
+                    .get(value + 4..value.checked_add(4)?.checked_add(chars.checked_mul(2)?)?)?;
                 decode_utf16(bytes)
             }
             0x0040 => {
@@ -363,8 +368,7 @@ fn read_doc_summary_information(stream: &[u8], meta: &mut DocMeta) {
                                     .insert("content_status".to_string(), value);
                             }
                             _ => {
-                                meta.custom_properties
-                                    .insert("version".to_string(), value);
+                                meta.custom_properties.insert("version".to_string(), value);
                             }
                         }
                     }
@@ -657,7 +661,8 @@ fn parse_central_entry(bytes: &[u8], pos: usize) -> Option<ZipEntry<'_>> {
 fn read_zip_member(bytes: &[u8], entry: &ZipEntry<'_>, meta: &mut DocMeta) -> Option<Vec<u8>> {
     let local = entry.local_offset as usize;
     if read_u32(bytes, local)? != 0x04034b50 {
-        meta.warnings.push("ZIP local header signature missing".into());
+        meta.warnings
+            .push("ZIP local header signature missing".into());
         return None;
     }
     let name_len = read_u16(bytes, local + 26)? as usize;
@@ -669,7 +674,11 @@ fn read_zip_member(bytes: &[u8], entry: &ZipEntry<'_>, meta: &mut DocMeta) -> Op
         8 => {
             let mut decoder = flate2::read::DeflateDecoder::new(compressed);
             let mut out = Vec::new();
-            match decoder.by_ref().take(MAX_PROPS_MEMBER_BYTES).read_to_end(&mut out) {
+            match decoder
+                .by_ref()
+                .take(MAX_PROPS_MEMBER_BYTES)
+                .read_to_end(&mut out)
+            {
                 Ok(_) => Some(out),
                 Err(error) => {
                     meta.warnings
@@ -724,7 +733,9 @@ fn xml_unescape(value: String) -> String {
                 "quot" => out.push('"'),
                 "apos" => out.push('\''),
                 _ => {
-                    if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X"))
+                    if let Some(hex) = entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
                     {
                         if let Ok(code) = u32::from_str_radix(hex, 16) {
                             if let Some(c) = char::from_u32(code) {
@@ -813,15 +824,22 @@ mod tests {
     #[test]
     fn xml_tag_extraction_and_unescaping() {
         let xml = r#"<cp:coreProperties xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>A &amp; B &#65;&#x42;</dc:creator><dc:title/></cp:coreProperties>"#;
-        assert_eq!(xml_tag(xml, "dc:creator").as_deref(), Some("A &amp; B &#65;&#x42;"));
-        assert_eq!(xml_unescape("A &amp; B &#65;&#x42;".to_string()), "A & B AB");
+        assert_eq!(
+            xml_tag(xml, "dc:creator").as_deref(),
+            Some("A &amp; B &#65;&#x42;")
+        );
+        assert_eq!(
+            xml_unescape("A &amp; B &#65;&#x42;".to_string()),
+            "A & B AB"
+        );
         assert_eq!(xml_tag(xml, "dc:title"), None);
         assert_eq!(xml_tag(xml, "dc:missing"), None);
     }
 
     #[test]
     fn xml_tag_with_attributes() {
-        let xml = r#"<dcterms:created xsi:type="dcterms:W3CDTF">2024-01-15T10:30:00Z</dcterms:created>"#;
+        let xml =
+            r#"<dcterms:created xsi:type="dcterms:W3CDTF">2024-01-15T10:30:00Z</dcterms:created>"#;
         assert_eq!(
             xml_tag(xml, "dcterms:created").as_deref(),
             Some("2024-01-15T10:30:00Z")

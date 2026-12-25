@@ -3900,7 +3900,6 @@ const fn max_negative_adjust() -> usize {
 
 const LOOKBEHIND: u64 = max_negative_adjust() as u64;
 
-
 struct Validated {
     length: u64,
     score: u8,
@@ -5829,10 +5828,34 @@ fn validate(
         "iff" => validate_iff(src, start, limit),
         "sgi" => validate_sgi(src, start, limit),
         "epub" => validate_epub(src, start, limit),
-        "odt" => validate_odf(src, start, limit, b"application/vnd.oasis.opendocument.text", "ODT"),
-        "ods" => validate_odf(src, start, limit, b"application/vnd.oasis.opendocument.spreadsheet", "ODS"),
-        "odp" => validate_odf(src, start, limit, b"application/vnd.oasis.opendocument.presentation", "ODP"),
-        "odg" => validate_odf(src, start, limit, b"application/vnd.oasis.opendocument.graphics", "ODG"),
+        "odt" => validate_odf(
+            src,
+            start,
+            limit,
+            b"application/vnd.oasis.opendocument.text",
+            "ODT",
+        ),
+        "ods" => validate_odf(
+            src,
+            start,
+            limit,
+            b"application/vnd.oasis.opendocument.spreadsheet",
+            "ODS",
+        ),
+        "odp" => validate_odf(
+            src,
+            start,
+            limit,
+            b"application/vnd.oasis.opendocument.presentation",
+            "ODP",
+        ),
+        "odg" => validate_odf(
+            src,
+            start,
+            limit,
+            b"application/vnd.oasis.opendocument.graphics",
+            "ODG",
+        ),
         "docm" => validate_docm(src, start, limit),
         "xlsm" => validate_xlsm(src, start, limit),
         "pptm" => validate_pptm(src, start, limit),
@@ -5845,24 +5868,48 @@ fn validate(
         "pot" => validate_ole_ppt(src, start, limit),
         "lzma" => validate_lzma(src, start, limit),
         "lzip" => validate_lzip(src, start, limit),
-        "apk" => validate_zip_entry(src, start, limit, MAX_PKG, 96, "APK: Android package", |names| {
-            names.iter().any(|n| n == b"AndroidManifest.xml")
-        }),
-        "ipa" => validate_zip_entry(src, start, limit, MAX_PKG, 96, "IPA: iOS application archive", |names| {
-            names.iter().any(|n| {
-                n.starts_with(b"Payload/") && n.windows(5).any(|w| w == b".app/")
-            })
-        }),
+        "apk" => validate_zip_entry(
+            src,
+            start,
+            limit,
+            MAX_PKG,
+            96,
+            "APK: Android package",
+            |names| names.iter().any(|n| n == b"AndroidManifest.xml"),
+        ),
+        "ipa" => validate_zip_entry(
+            src,
+            start,
+            limit,
+            MAX_PKG,
+            96,
+            "IPA: iOS application archive",
+            |names| {
+                names
+                    .iter()
+                    .any(|n| n.starts_with(b"Payload/") && n.windows(5).any(|w| w == b".app/"))
+            },
+        ),
         "xpi" => validate_xpi(src, start, limit),
         "jar" => validate_jar(src, start, limit),
-        "appx" | "msix" => {
-            validate_zip_entry(src, start, limit, MAX_PKG, 96, "APPX/MSIX: Windows app package", |names| {
-                names.iter().any(|n| n == b"AppxManifest.xml")
-            })
-        }
-        "vsix" => validate_zip_entry(src, start, limit, MAX_PKG, 96, "VSIX: Visual Studio extension", |names| {
-            names.iter().any(|n| n == b"extension.vsixmanifest")
-        }),
+        "appx" | "msix" => validate_zip_entry(
+            src,
+            start,
+            limit,
+            MAX_PKG,
+            96,
+            "APPX/MSIX: Windows app package",
+            |names| names.iter().any(|n| n == b"AppxManifest.xml"),
+        ),
+        "vsix" => validate_zip_entry(
+            src,
+            start,
+            limit,
+            MAX_PKG,
+            96,
+            "VSIX: Visual Studio extension",
+            |names| names.iter().any(|n| n == b"extension.vsixmanifest"),
+        ),
         "msi" => validate_msi(src, start, limit),
         "crx" => validate_crx(src, start, limit),
         "qcow2" => validate_qcow2(src, start, limit),
@@ -7671,8 +7718,7 @@ fn validate_lnk(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         return None;
     }
     let h = read_bounded(src, start, 76, limit)?;
-    if &h[0..20]
-        != b"L\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xC0\x00\x00\x00\x00\x00\x00\x46"
+    if &h[0..20] != b"L\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xC0\x00\x00\x00\x00\x00\x00\x46"
     {
         return None;
     }
@@ -8485,7 +8531,9 @@ fn validate_dex(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     Some(
         Validated::new(file_size, 90)
-            .note(format!("DEX header, file_size {file_size} and endian tag validated"))
+            .note(format!(
+                "DEX header, file_size {file_size} and endian tag validated"
+            ))
             .complete_extent(),
     )
 }
@@ -8967,9 +9015,15 @@ fn validate_psd(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 
 fn validate_kra(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     // KRA is a ZIP whose stored mimetype entry is application/x-krita.
-    if let Some(validated) =
-        validate_zip_mimetype(src, start, limit, b"application/x-krita", MAX_KRA, 96, "KRA")
-    {
+    if let Some(validated) = validate_zip_mimetype(
+        src,
+        start,
+        limit,
+        b"application/x-krita",
+        MAX_KRA,
+        96,
+        "KRA",
+    ) {
         return Some(validated);
     }
     // Some KRA writers omit the mimetype entry; maindoc.xml + mergedimage.png
@@ -9240,7 +9294,9 @@ fn validate_swf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     Some(
         Validated::new(file_len, 88)
-            .note(format!("SWF header (version {version}) and declared length validated"))
+            .note(format!(
+                "SWF header (version {version}) and declared length validated"
+            ))
             .complete_extent(),
     )
 }
@@ -9279,8 +9335,7 @@ fn validate_hdr(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     Some(Validated::new(11, 86).note("RGBE Radiance header validated"))
 }
 
-const ASF_HEADER_GUID: &[u8] =
-    b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C";
+const ASF_HEADER_GUID: &[u8] = b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6\xD9\x00\xAA\x00\x62\xCE\x6C";
 const ASF_STREAM_PROPERTIES_GUID: &[u8] =
     b"\x91\x07\xDC\xB7\xB7\xA9\xCF\x11\x8E\xE6\x00\xC0\x0C\x20\x53\x65";
 const ASF_AUDIO_MEDIA_GUID: &[u8] =
@@ -11255,11 +11310,7 @@ const ZIP_NAME_SCAN_CAP: u64 = 200_000;
 /// proved well-formed) and return the entry names, bounded by `ZIP_NAME_SCAN_CAP`.
 /// Returns `None` only if a local header is structurally unreadable; reaching the
 /// central directory simply ends the scan.
-fn zip_local_entry_names(
-    src: &dyn ReadOnlySource,
-    start: u64,
-    limit: u64,
-) -> Option<Vec<Vec<u8>>> {
+fn zip_local_entry_names(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vec<Vec<u8>>> {
     let mut names = Vec::new();
     let mut pos = start;
     loop {
@@ -11521,13 +11572,8 @@ fn validate_ooxml_main(
     if validated.length > cap {
         return None;
     }
-    let content_types = zip_entry_content(
-        src,
-        start,
-        limit,
-        b"[Content_Types].xml",
-        CONTENT_TYPES_CAP,
-    )?;
+    let content_types =
+        zip_entry_content(src, start, limit, b"[Content_Types].xml", CONTENT_TYPES_CAP)?;
     if !slice_contains(&content_types, main_content_type) {
         return None;
     }
@@ -11552,11 +11598,7 @@ fn zip_entry_name_has_image_ext(name: &[u8]) -> bool {
 
 /// Walk RAR4 block headers (already structurally validated by `validate_rar4`)
 /// and collect stored file-header names.
-fn rar4_member_names(
-    src: &dyn ReadOnlySource,
-    start: u64,
-    limit: u64,
-) -> Option<Vec<Vec<u8>>> {
+fn rar4_member_names(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vec<Vec<u8>>> {
     let mut names = Vec::new();
     let mut pos = start.checked_add(7)?;
     let mut blocks = 0u32;
@@ -11629,10 +11671,7 @@ fn tar_member_names(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<
         if size > 8 * 1024 * 1024 * 1024 {
             return None;
         }
-        let trimmed = h[0..100]
-            .split(|&b| b == 0)
-            .next()
-            .unwrap_or(&[]);
+        let trimmed = h[0..100].split(|&b| b == 0).next().unwrap_or(&[]);
         if !trimmed.is_empty() {
             names.push(trimmed.to_vec());
         }
@@ -11706,16 +11745,24 @@ fn validate_m2t(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 fn validate_ogm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     let base = validate_ogg(src, start, limit)?;
     // OGM files typically advertise a video codec fourcc early in the stream.
-    let probe = read_bounded(src, start, base.length.min(64 * 1024).min(limit - start), limit)?;
-    let ogm = probe.windows(4).any(|w| {
-        w == b"XVID" || w == b"DIVX" || w == b"WMV3" || w == b"WMVA" || w == b"OGM "
-    });
+    let probe = read_bounded(
+        src,
+        start,
+        base.length.min(64 * 1024).min(limit - start),
+        limit,
+    )?;
+    let ogm = probe
+        .windows(4)
+        .any(|w| w == b"XVID" || w == b"DIVX" || w == b"WMV3" || w == b"WMVA" || w == b"OGM ");
     if !ogm {
         return None;
     }
     Some(
         Validated::new(base.length, 95)
-            .note(format!("OGM: {} Ogg pages with video stream evidence", base.length / 27))
+            .note(format!(
+                "OGM: {} Ogg pages with video stream evidence",
+                base.length / 27
+            ))
             .complete_extent(),
     )
 }
@@ -11809,7 +11856,10 @@ fn validate_qt(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Valid
     }
     Some(
         Validated::new(len, 88)
-            .note(format!("QuickTime {} ftyp box validated", std::str::from_utf8(&brand).unwrap_or("?")))
+            .note(format!(
+                "QuickTime {} ftyp box validated",
+                std::str::from_utf8(&brand).unwrap_or("?")
+            ))
             .complete_extent(),
     )
 }
@@ -11902,13 +11952,18 @@ fn validate_ra(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Valid
     let _size = u32_be(&h, 8)?;
     let _object_id = u32_be(&h, 12)?;
     Some(
-        Validated::new(18, 84).note("RealMedia RMF header validated").partial(),
+        Validated::new(18, 84)
+            .note("RealMedia RMF header validated")
+            .partial(),
     )
 }
 
 fn validate_ram(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    validate_ra(src, start, limit)
-        .map(|v| Validated::new(v.length, 84).note("RAM: RealMedia metafile header").partial())
+    validate_ra(src, start, limit).map(|v| {
+        Validated::new(v.length, 84)
+            .note("RAM: RealMedia metafile header")
+            .partial()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -12035,7 +12090,9 @@ fn validate_eot(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     Some(
         Validated::new(eot_size, 90)
-            .note(format!("EOT: header (version {version:#x}), MagicNumber 0x504C, extent = EOTSize"))
+            .note(format!(
+                "EOT: header (version {version:#x}), MagicNumber 0x504C, extent = EOTSize"
+            ))
             .complete_extent(),
     )
 }
@@ -12051,9 +12108,7 @@ fn validate_sfd(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     if head.len() < 12 || !head.starts_with(b"SplineFontDB") {
         return None;
     }
-    let hay_len = (head.len() as u64)
-        .min(1_000_000u64)
-        .min(limit - start);
+    let hay_len = (head.len() as u64).min(1_000_000u64).min(limit - start);
     let hay = read_bounded(src, start, hay_len, limit)?;
     if !hay.windows(13).any(|w| w == b"EndSplineFont") {
         return None;
@@ -12185,7 +12240,9 @@ fn validate_pnm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         let mut v = 0u64;
         let mut started = false;
         while *at < hay.len() && hay[*at].is_ascii_digit() {
-            v = v.checked_mul(10)?.checked_add(hay[*at] as u64 - b'0' as u64)?;
+            v = v
+                .checked_mul(10)?
+                .checked_add(hay[*at] as u64 - b'0' as u64)?;
             started = true;
             *at += 1;
         }
@@ -12228,7 +12285,9 @@ fn validate_pnm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     Some(
         Validated::new(end - start, 88)
-            .note(format!("Netpbm P{kind} {width}x{height} maxval={maxval} extent validated"))
+            .note(format!(
+                "Netpbm P{kind} {width}x{height} maxval={maxval} extent validated"
+            ))
             .complete_extent(),
     )
 }
@@ -12241,8 +12300,8 @@ fn validate_xbm(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     let has_width = hay.windows(6).any(|w| w == b"_width");
     let has_height = hay.windows(7).any(|w| w == b"_height");
-    let has_static_uchar = hay.windows(6).any(|w| w == b"static")
-        && hay.windows(13).any(|w| w == b"unsigned char");
+    let has_static_uchar =
+        hay.windows(6).any(|w| w == b"static") && hay.windows(13).any(|w| w == b"unsigned char");
     if !(has_width && has_height && has_static_uchar) {
         return None;
     }
@@ -12489,7 +12548,9 @@ fn validate_bsp(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     if ok {
         return Some(
             Validated::new(end - start, 90)
-                .note(format!("BSP: VBSP version {version}, 15 lumps (GoldSrc) in bounds"))
+                .note(format!(
+                    "BSP: VBSP version {version}, 15 lumps (GoldSrc) in bounds"
+                ))
                 .complete_extent(),
         );
     }
@@ -12508,7 +12569,9 @@ fn validate_mdl(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     }
     Some(
         Validated::new(64, 84)
-            .note(format!("MDL: IDST studio model version {version} header validated"))
+            .note(format!(
+                "MDL: IDST studio model version {version} header validated"
+            ))
             .partial(),
     )
 }
@@ -12531,7 +12594,12 @@ fn validate_nif(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     )
 }
 
-fn validate_tes(src: &dyn ReadOnlySource, start: u64, limit: u64, game: &[u8]) -> Option<Validated> {
+fn validate_tes(
+    src: &dyn ReadOnlySource,
+    start: u64,
+    limit: u64,
+    game: &[u8],
+) -> Option<Validated> {
     // Bethesda plugin: "TES3" (Morrowind) / "TES4" (Oblivion/Skyrim) record
     // header + header record size/flags/version.
     let h = read_bounded(src, start, 8, limit)?;
@@ -12571,7 +12639,10 @@ fn validate_json(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     const JSON_PROBE: u64 = 256 * 1024;
     let probe_len = JSON_PROBE.min(limit - start);
     let hay = read_bounded(src, start, probe_len, limit)?;
-    let trimmed: &[u8] = hay.iter().position(|b| !b.is_ascii_whitespace()).map_or(&[] as &[u8], |i| &hay[i..]);
+    let trimmed: &[u8] = hay
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[] as &[u8], |i| &hay[i..]);
     if trimmed.is_empty() || (trimmed[0] != b'{' && trimmed[0] != b'[') {
         return None;
     }
@@ -12896,10 +12967,7 @@ fn validate_pjpeg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Va
         return None;
     }
     // Confirm a progressive SOF2 marker (0xFFC2) exists in the scanned range.
-    let probe_len = base
-        .length
-        .min(1_000_000u64)
-        .min(limit - start);
+    let probe_len = base.length.min(1_000_000u64).min(limit - start);
     let probe = read_bounded(src, start, probe_len, limit)?;
     let has_sof2 = probe.windows(2).any(|w| w == [0xFF, 0xC2]);
     if !has_sof2 {
@@ -12966,7 +13034,9 @@ fn validate_nsv(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     let h = read_bounded(src, start, 4, limit)?;
     if &h[0..4] == b"NSVs" {
         return Some(
-            Validated::new(4096, 86).note("NSV: NSVs data chunk signature validated").partial(),
+            Validated::new(4096, 86)
+                .note("NSV: NSVs data chunk signature validated")
+                .partial(),
         );
     }
     if &h[0..4] != b"NSVf" {
@@ -13152,8 +13222,7 @@ fn validate_xps_family(
     if validated.length > MAX_XPS {
         return None;
     }
-    let content_types =
-        zip_entry_content(src, start, limit, b"[Content_Types].xml", OPC_PART_CAP)?;
+    let content_types = zip_entry_content(src, start, limit, b"[Content_Types].xml", OPC_PART_CAP)?;
     if !slice_contains_ascii_ignore_case(&content_types, b"fixeddocument") {
         return None;
     }
@@ -13574,9 +13643,7 @@ fn validate_jar(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
         "JAR: Java archive (META-INF/MANIFEST.MF entry validated)",
         |names| {
             names.iter().any(|n| n == b"META-INF/MANIFEST.MF")
-                && !names
-                    .iter()
-                    .any(|n| zip_entry_is_other_package_identity(n))
+                && !names.iter().any(|n| zip_entry_is_other_package_identity(n))
         },
     )
 }
@@ -15271,8 +15338,13 @@ mod tests {
             .iter()
             .find(|m| m.format == "docx")
             .expect("DOCX marker");
-        let v = validate(&crate::source::BufferSource::new(docx.clone()), 0, docx.len() as u64, marker)
-            .expect("DOCX validation");
+        let v = validate(
+            &crate::source::BufferSource::new(docx.clone()),
+            0,
+            docx.len() as u64,
+            marker,
+        )
+        .expect("DOCX validation");
         assert_eq!(v.score, 96);
         assert!(v.complete);
         assert!(capture_note(&docx, "docx").contains(std::str::from_utf8(DOCX_MAIN).unwrap()));
@@ -16042,7 +16114,10 @@ mod tests {
             "Layer II walk succeeds"
         );
         // Same bytes are not Layer I (layer bits differ).
-        assert!(validate_mp1(&src, 0, src.len()).is_none(), "Layer I rejects L2");
+        assert!(
+            validate_mp1(&src, 0, src.len()).is_none(),
+            "Layer I rejects L2"
+        );
 
         // MPEG1 Layer I frame: 0xFF 0xFF (ver=3, layer=1), bitrate_idx=14,
         // sample_idx=0 -> frame_len = (12*448000/44100)*4 = 484.
@@ -16053,8 +16128,14 @@ mod tests {
             mp1.extend_from_slice(&[0u8; 480]); // pad to 484-byte frame
         }
         let src = crate::source::BufferSource::new(mp1);
-        assert!(validate_mp1(&src, 0, src.len()).is_some(), "Layer I walk succeeds");
-        assert!(validate_mp2(&src, 0, src.len()).is_none(), "Layer II rejects L1");
+        assert!(
+            validate_mp1(&src, 0, src.len()).is_some(),
+            "Layer I walk succeeds"
+        );
+        assert!(
+            validate_mp2(&src, 0, src.len()).is_none(),
+            "Layer II rejects L1"
+        );
     }
 
     #[test]
@@ -16205,13 +16286,19 @@ mod tests {
         pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // nsections = 1
         pe[0x94..0x96].copy_from_slice(&96u16.to_le_bytes()); // size of optional header
         pe[0x98..0x9a].copy_from_slice(&0x010Bu16.to_le_bytes()); // opt magic PE32
-        // Section table at 0x80+24+96 = 0xF8. One section: raw_ptr=0x200, raw_size=0x100.
+                                                                  // Section table at 0x80+24+96 = 0xF8. One section: raw_ptr=0x200, raw_size=0x100.
         pe[0xF8..0xF8 + 40].fill(0);
         pe[0xF8 + 16..0xF8 + 20].copy_from_slice(&0x200u32.to_le_bytes()); // raw_ptr
         pe[0xF8 + 20..0xF8 + 24].copy_from_slice(&0x100u32.to_le_bytes()); // raw_size
         let src = crate::source::BufferSource::new(pe.clone());
-        for f in [validate_drv, validate_ocx, validate_cpl, validate_scr, validate_pif] {
-        let v = f(&src, 0, src.len()).expect("PE alias validates");
+        for f in [
+            validate_drv,
+            validate_ocx,
+            validate_cpl,
+            validate_scr,
+            validate_pif,
+        ] {
+            let v = f(&src, 0, src.len()).expect("PE alias validates");
             assert!(!v.complete);
         }
         // ELF aliases.
@@ -16253,7 +16340,10 @@ mod tests {
 
         let ear = build_zip_entries(&[("META-INF/application.xml", b"<application/>")]);
         assert!(check(&ear, validate_ear));
-        assert!(!check(&build_zip(&["META-INF/application.xml/"]), validate_ear));
+        assert!(!check(
+            &build_zip(&["META-INF/application.xml/"]),
+            validate_ear
+        ));
 
         let oxt = build_zip_entries(&[
             ("description.xml", b"<description/>"),
@@ -16261,23 +16351,14 @@ mod tests {
         ]);
         assert!(check(&oxt, validate_oxt));
         // description.xml alone is not enough; ODF documents carry manifests too.
-        assert!(!check(
-            &build_zip(&["description.xml"]),
-            validate_oxt
-        ));
-        assert!(!check(
-            &build_zip(&["META-INF/manifest.xml"]),
-            validate_oxt
-        ));
+        assert!(!check(&build_zip(&["description.xml"]), validate_oxt));
+        assert!(!check(&build_zip(&["META-INF/manifest.xml"]), validate_oxt));
 
         let bundle = build_zip_entries(&[("AppxBundleManifest.xml", b"<Bundle/>")]);
         assert!(check(&bundle, validate_appxbundle));
         assert!(check(&bundle, validate_msixbundle));
 
-        let odb = build_zip_entries(&[(
-            "mimetype",
-            b"application/vnd.oasis.opendocument.base",
-        )]);
+        let odb = build_zip_entries(&[("mimetype", b"application/vnd.oasis.opendocument.base")]);
         assert!(check(&odb, validate_odb));
         // A mimetype string used as an entry name is not mimetype evidence.
         assert!(!check(
@@ -16339,8 +16420,8 @@ mod tests {
         // Build a minimal progressive JPEG: SOI, SOF2 (0xC2), SOS, scan, EOI.
         let mut jpg = Vec::new();
         jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
-        // SOF2 segment: FF C2, length 11 (9-byte payload), precision 8,
-        // height 1, width 1, one component + 3-byte component spec.
+                                              // SOF2 segment: FF C2, length 11 (9-byte payload), precision 8,
+                                              // height 1, width 1, one component + 3-byte component spec.
         jpg.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B]);
         jpg.extend_from_slice(&[8, 0x00, 0x01, 0x00, 0x01, 1, 1, 0x11, 0]);
         // SOS: FF DA, length 8 (6-byte payload: ns=1, comp=1, tables=0,
@@ -16359,7 +16440,10 @@ mod tests {
         base.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x08, 8, 0x00, 1, 0x00, 1, 1]); // SOF0 baseline
         base.extend_from_slice(&[0xFF, 0xD9]); // EOI
         let src = crate::source::BufferSource::new(base);
-        assert!(validate_pjpeg(&src, 0, src.len()).is_none(), "baseline is not progressive");
+        assert!(
+            validate_pjpeg(&src, 0, src.len()).is_none(),
+            "baseline is not progressive"
+        );
     }
 
     #[test]
@@ -16441,12 +16525,19 @@ mod tests {
         }
         let src = crate::source::BufferSource::new(ac3);
         assert!(validate_ac3(&src, 0, src.len()).is_some());
-        assert!(validate_ac3(&crate::source::BufferSource::new(b"\x00\x00".to_vec()), 0, 2).is_none());
+        assert!(validate_ac3(
+            &crate::source::BufferSource::new(b"\x00\x00".to_vec()),
+            0,
+            2
+        )
+        .is_none());
 
         // AMR-WB header.
         let src = crate::source::BufferSource::new(b"#!AMR-WB\nmore".to_vec());
         assert!(validate_amr_wb(&src, 0, src.len()).is_some());
-        assert!(validate_amr_wb(&crate::source::BufferSource::new(b"#!AMR\n".to_vec()), 0, 6).is_none());
+        assert!(
+            validate_amr_wb(&crate::source::BufferSource::new(b"#!AMR\n".to_vec()), 0, 6).is_none()
+        );
 
         // CAF with data chunk.
         let mut caf = Vec::new();
@@ -16560,7 +16651,10 @@ mod tests {
         let crc = ogg_crc(&page);
         page[22..26].copy_from_slice(&crc.to_le_bytes());
         let src = crate::source::BufferSource::new(page.clone());
-        assert!(validate_ogm(&src, 0, src.len()).is_some(), "Ogg+XVID is OGM");
+        assert!(
+            validate_ogm(&src, 0, src.len()).is_some(),
+            "Ogg+XVID is OGM"
+        );
 
         // Same page but body lacks XVID -> not OGM.
         let mut plain = page.clone();
@@ -16570,7 +16664,10 @@ mod tests {
         let crc2 = ogg_crc(&plain);
         plain[22..26].copy_from_slice(&crc2.to_le_bytes());
         let src = crate::source::BufferSource::new(plain);
-        assert!(validate_ogm(&src, 0, src.len()).is_none(), "plain Ogg is not OGM");
+        assert!(
+            validate_ogm(&src, 0, src.len()).is_none(),
+            "plain Ogg is not OGM"
+        );
     }
 
     fn min16_options() -> CarveOptions {
@@ -16593,12 +16690,14 @@ mod tests {
 
     fn scan_format_at(data: &[u8], options: &CarveOptions, offset: u64) -> Option<String> {
         let (_summary, sink) = scan_bytes(data, options);
-        sink.items.iter().find_map(|candidate| match &candidate.data {
-            crate::candidate::DataLocation::Raw { offset: at, .. } if *at == offset => {
-                Some(candidate.format.clone())
-            }
-            _ => None,
-        })
+        sink.items
+            .iter()
+            .find_map(|candidate| match &candidate.data {
+                crate::candidate::DataLocation::Raw { offset: at, .. } if *at == offset => {
+                    Some(candidate.format.clone())
+                }
+                _ => None,
+            })
     }
 
     #[test]
@@ -16697,7 +16796,10 @@ mod tests {
             b"<Types><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>",
         );
         assert!(validate_format(&generic, "docx").is_none());
-        assert_eq!(scan_format_at(&generic, &options, 0).as_deref(), Some("zip"));
+        assert_eq!(
+            scan_format_at(&generic, &options, 0).as_deref(),
+            Some("zip")
+        );
     }
 
     #[test]
@@ -16743,23 +16845,30 @@ mod tests {
         // Trailing ASCII padding/NUL is tolerated because some writers pad
         // the stored mimetype entry.
         let padded_epub = build_zip_entries(&[("mimetype", b"application/epub+zip\n\x00")]);
-        assert_eq!(validate_format(&padded_epub, "epub").map(|v| v.score), Some(96));
+        assert_eq!(
+            validate_format(&padded_epub, "epub").map(|v| v.score),
+            Some(96)
+        );
 
         // A mimetype string used as an entry name, not entry content, is no evidence.
         let wrong_shape = build_zip(&["application/vnd.oasis.opendocument.text"]);
         assert!(validate_format(&wrong_shape, "odt").is_none());
-        assert_eq!(scan_format_at(&wrong_shape, &options, 0).as_deref(), Some("zip"));
+        assert_eq!(
+            scan_format_at(&wrong_shape, &options, 0).as_deref(),
+            Some("zip")
+        );
 
         // Krita without a mimetype entry is accepted only with both Krita parts.
-        let kra_parts = build_zip_entries(&[
-            ("maindoc.xml", b"<maindoc/>"),
-            ("mergedimage.png", b"PNG"),
-        ]);
+        let kra_parts =
+            build_zip_entries(&[("maindoc.xml", b"<maindoc/>"), ("mergedimage.png", b"PNG")]);
         assert_eq!(
             validate_format(&kra_parts, "kra").map(|v| (v.score, v.complete)),
             Some((96, true))
         );
-        assert_eq!(scan_format_at(&kra_parts, &options, 0).as_deref(), Some("kra"));
+        assert_eq!(
+            scan_format_at(&kra_parts, &options, 0).as_deref(),
+            Some("kra")
+        );
         let only_maindoc = build_zip_entries(&[("maindoc.xml", b"<maindoc/>")]);
         assert!(validate_format(&only_maindoc, "kra").is_none());
         assert_eq!(
@@ -16845,13 +16954,15 @@ mod tests {
     }
 
     #[test]
-    fn package_archive_identity_exclusions_keep_war_ear_apk_ipa_appx_msix_vsix_jar_and_xpi_distinct() {
+    fn package_archive_identity_exclusions_keep_war_ear_apk_ipa_appx_msix_vsix_jar_and_xpi_distinct(
+    ) {
         let options = min16_options();
         let manifest = b"Manifest-Version: 1.0\n";
         let expect_scan = |data: &[u8], expected: &str| {
             let (summary, sink) = scan_bytes(data, &options);
             assert_eq!(
-                summary.emitted, 1,
+                summary.emitted,
+                1,
                 "{expected}: exactly one candidate expected: {summary:?} (formats: {:?})",
                 sink.items.iter().map(|c| &c.format).collect::<Vec<_>>()
             );
@@ -16972,8 +17083,14 @@ mod tests {
         let v = validate_format(&cbz_info, "cbz").expect("CBZ with ComicInfo");
         assert_eq!(v.score, 97);
         assert!(v.complete);
-        assert!(v.notes.iter().any(|n| n.contains("ComicInfo") || n.contains("2/3")));
-        assert_eq!(scan_format_at(&cbz_info, &options, 0).as_deref(), Some("cbz"));
+        assert!(v
+            .notes
+            .iter()
+            .any(|n| n.contains("ComicInfo") || n.contains("2/3")));
+        assert_eq!(
+            scan_format_at(&cbz_info, &options, 0).as_deref(),
+            Some("cbz")
+        );
 
         // Less than half the entries are images -> not CBZ, generic ZIP wins.
         let mostly_text = build_zip_entries(&[
@@ -17036,7 +17153,10 @@ mod tests {
         let v = validate_format(&cbt_one, "cbt").expect("CBT with one image");
         assert_eq!(v.score, 95);
         assert!(!v.complete);
-        assert_eq!(scan_format_at(&cbt_one, &options, 0).as_deref(), Some("cbt"));
+        assert_eq!(
+            scan_format_at(&cbt_one, &options, 0).as_deref(),
+            Some("cbt")
+        );
         let cbt_info = build_tar_with_names(&[b"001.jpg", b"002.png", b"ComicInfo.xml"]);
         let v = validate_format(&cbt_info, "cbt").expect("CBT with ComicInfo");
         assert_eq!(v.score, 96);
@@ -17091,7 +17211,10 @@ mod tests {
                 validate_format(&package, "key").map(|v| (v.score, v.complete)),
                 Some((96, true))
             );
-            assert_eq!(scan_format_at(&package, &options, 0).as_deref(), Some("key"));
+            assert_eq!(
+                scan_format_at(&package, &options, 0).as_deref(),
+                Some("key")
+            );
         }
 
         // Shared modern iWork layout and shared legacy index.xml do not prove
@@ -17108,7 +17231,10 @@ mod tests {
             assert_eq!(numbers.score, 94);
             assert!(!pages.complete);
             assert!(!numbers.complete);
-            assert_eq!(scan_format_at(&package, &options, 0).as_deref(), Some("zip"));
+            assert_eq!(
+                scan_format_at(&package, &options, 0).as_deref(),
+                Some("zip")
+            );
         }
 
         // Affinity documents are a ZIP alias without app-specific validation.

@@ -9,11 +9,14 @@ authors.workspace = true
 description = "Recovery engine for Relift: read-only sources, filesystem metadata recovery, validating carving"
 
 [dependencies]
+aes.workspace = true
+cipher = "0.4"
 aho-corasick.workspace = true
+argon2.workspace = true
 base64.workspace = true
 cap-fs-ext.workspace = true
-cfb.workspace = true
 cap-std.workspace = true
+cfb.workspace = true
 crc32fast.workspace = true
 evtx.workspace = true
 flate2.workspace = true
@@ -28,6 +31,7 @@ sha2.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 yara-x.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -36,7 +36,7 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_devices` | optional `source`, `allow_raw_device`, `cursor`, `page_size` | Metadata-only enumeration by default; exact-path raw probe only with confirmation |
 | `relift_doctor` | optional `raw_device`, `allow_raw_device`, `cursor`, `page_size` | Local self-tests without physical access by default; opt-in exact-path raw read |
 | `relift_formats` | `cursor`, `page_size` | Every registered carve format |
-| `relift_scan` | `source`, `session`, `mode`, `carve`, `include_live`, `max_candidates`, `offset`, `length`, `resume`, `carve_formats`, `jobs`, `recursive_depth`, `allow_raw_device` | Read-only scan into a session |
+| `relift_scan` | `source`, `session`, `mode`, `carve`, `include_live`, `max_candidates`, `offset`, `length`, `resume`, `carve_formats`, `jobs`, `recursive_depth`, `allow_raw_device`, `unlock`, `unlock_cred`, `unlock_cred_file`, `unlock_cred_type` | Read-only scan into a session; optional credential unlock before scanning |
 | `relift_list` | `session`, `limit`, `offset`, `min_confidence`, `filter`, `cursor`, `page_size` | Filter and page candidates |
 | `relift_session_info` | `session`, `cursor`, `page_size` | Session header and candidate count |
 | `relift_recover` | `session`, `dest`, `source`, `dry_run`, `confirm`, `verify`, `ids`, `min_confidence`, `filter`, `mapfile`, `allow_map_partial`, `allow_raw_device` | Plan or perform recovery, optionally enforcing ddrescue map coverage |

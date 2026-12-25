@@ -10,6 +10,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod aff4;
+pub mod bitlocker;
 pub mod browser;
 pub mod candidate;
 pub mod carve;
@@ -31,6 +32,7 @@ pub mod find;
 pub mod fragmented_carve;
 pub mod fs;
 pub mod fscheck;
+pub mod luks;
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub mod fuse_mount;

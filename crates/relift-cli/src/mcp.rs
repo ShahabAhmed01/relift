@@ -29,6 +29,7 @@ use relift_core::devices::{
 };
 use relift_core::docmeta;
 use relift_core::email;
+use relift_core::encryption::{unlock_at, Credentials, DecryptedSource, EncryptionKind};
 use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::exif;
@@ -75,6 +76,7 @@ use relift_core::{SCHEMA_VERSION, VERSION};
 use serde_json::{json, Value};
 
 use crate::parse_confidence;
+use crate::{load_unlock_credential_fields, UnlockCredType, UnlockInput, UnlockKind};
 
 const SUPPORTED_PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const LATEST_PROTOCOL: &str = "2025-06-18";
@@ -1197,7 +1199,7 @@ fn capabilities() -> Value {
         "limitations": [
             "SSD TRIM normally makes deleted content unrecoverable",
             "full-format or overwritten sectors cannot be recovered",
-            "BitLocker/LUKS headers are detected only; credential-based unlock/decryption is unimplemented and Relift does not crack or bypass encryption",
+            "BitLocker credential unlock is implemented for clear-key, startup key (.BEK), user password, and recovery password protectors; LUKS1/LUKS2 credential unlock is also implemented. APFS FileVault and VeraCrypt credential unlock is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy. Relift does not crack or bypass encryption",
             "fragmented files may be partial; confidence reflects the evidence",
             "validation evidence includes deterministic fixtures, a 12-case OS-created loopback run, and one user-authorized physical USB SSD run; these are not statistical recovery rates"
         ]
@@ -1232,13 +1234,75 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
     request.recursive_depth = optional_u64(args, "recursive_depth")
         .map(|v| v.clamp(0, 10) as u32)
         .unwrap_or(0);
-    request.manual_volume = match (optional_str(args, "offset"), optional_str(args, "length")) {
-        (Some(offset), Some(length)) => Some(ManualVolume {
-            offset: parse_bytes(offset, "offset")?,
-            length: parse_bytes(length, "length")?,
-        }),
-        (None, None) => None,
-        _ => bail!("offset and length must be supplied together"),
+
+    // On-the-fly encrypted scanning: unlock the source, then scan the
+    // decrypted view.
+    let src: Box<dyn ReadOnlySource> = if let Some(unlock_kind_str) = optional_str(args, "unlock") {
+        let unlock_kind: UnlockKind = match unlock_kind_str {
+            "bitlocker" => UnlockKind::BitLocker,
+            "luks1" => UnlockKind::Luks1,
+            "luks2" => UnlockKind::Luks2,
+            "apfs-fv" => UnlockKind::ApfsFv,
+            "veracrypt" => UnlockKind::Veracrypt,
+            other => bail!("unsupported unlock scheme {other}"),
+        };
+        let encryption_kind: EncryptionKind = unlock_kind.into();
+        let offset = match optional_str(args, "offset") {
+            Some(value) => parse_bytes(value, "offset")?,
+            None => 0,
+        };
+        let unlock_cred = optional_str(args, "unlock_cred");
+        let unlock_cred_file = optional_str(args, "unlock_cred_file").map(PathBuf::from);
+        let unlock_cred_type: Option<UnlockCredType> = match optional_str(args, "unlock_cred_type")
+        {
+            Some(s) => Some(match s {
+                "recovery-key" => UnlockCredType::RecoveryKey,
+                "password" => UnlockCredType::Password,
+                "bek" => UnlockCredType::Bek,
+                "keyfile" => UnlockCredType::Keyfile,
+                other => bail!("invalid unlock-cred-type {other}"),
+            }),
+            None => None,
+        };
+        let credential = load_unlock_credential_fields(
+            Some(unlock_kind),
+            unlock_cred,
+            unlock_cred_file.as_ref(),
+            unlock_cred_type,
+        )?;
+        let credentials = match &credential {
+            UnlockInput::Passphrase(passphrase) => {
+                Credentials::BitLockerPassword(passphrase.clone())
+            }
+            UnlockInput::Keyfile(bytes) => Credentials::LuksKeyfile(bytes.clone()),
+            UnlockInput::RecoveryKey(recovery_key) => {
+                Credentials::BitLockerRecoveryKey(recovery_key.clone())
+            }
+            UnlockInput::Bek(bytes) => Credentials::BitLockerBek(bytes.clone()),
+        };
+        let unlocked = unlock_at(encryption_kind, src.as_ref(), offset, &credentials)
+            .map_err(|error| anyhow::anyhow!("failed to unlock {source}: {error}"))?;
+        let decrypted = DecryptedSource::new(src, &unlocked).map_err(|error| {
+            anyhow::anyhow!("failed to create decrypted view of {source}: {error}")
+        })?;
+        Box::new(decrypted)
+    } else {
+        src
+    };
+
+    // --offset/--length define a manual volume only when not unlocking.
+    request.manual_volume = if optional_str(args, "unlock").is_none() {
+        match (optional_str(args, "offset"), optional_str(args, "length")) {
+            (Some(offset), Some(length)) => Some(ManualVolume {
+                offset: parse_bytes(offset, "offset")?,
+                length: parse_bytes(length, "length")?,
+            }),
+            (None, None) => None,
+            (Some(_), None) => bail!("offset requires length when not unlocking"),
+            (None, Some(_)) => bail!("length requires offset when not unlocking"),
+        }
+    } else {
+        None
     };
 
     let mut progress = |_progress: relift_core::scan::ScanProgress| {};
@@ -3263,7 +3327,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "relift_scan",
-            "Scan a disk image or raw device read-only and persist deleted-file candidates in a session directory.",
+            "Scan a disk image or raw device read-only and persist deleted-file candidates in a session directory. When unlock is supplied, the source is credential-unlocked first and the decrypted view is scanned.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3278,12 +3342,16 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "include_live": { "type": "boolean", "default": false, "description": "Include files that are not marked deleted." },
                     "max_candidates": { "type": "integer", "minimum": 1, "default": 1000000 },
-                    "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length." },
-                    "length": { "type": "string", "description": "Manual volume length, for example 512MiB. Requires offset." },
+                    "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length when not unlocking; encryption volume offset when unlocking." },
+                    "length": { "type": "string", "description": "Manual volume length, for example 512MiB. Requires offset when not unlocking." },
                     "resume": { "type": "boolean", "default": false },
                     "jobs": { "type": "integer", "minimum": 1, "maximum": 64, "default": 1, "description": "Worker threads for the signature scan." },
                     "recursive_depth": { "type": "integer", "minimum": 0, "maximum": 10, "default": 0, "description": "Container nesting levels descended during carving." },
-                    "allow_raw_device": { "type": "boolean", "default": false, "description": "Required for a raw device, after human confirmation." }
+                    "allow_raw_device": { "type": "boolean", "default": false, "description": "Required for a raw device, after human confirmation." },
+                    "unlock": { "type": "string", "enum": ["bitlocker", "luks1", "luks2", "apfs-fv", "veracrypt"], "description": "Encryption scheme to unlock before scanning." },
+                    "unlock_cred": { "type": "string", "description": "Credential string (recovery key, password, or passphrase depending on the scheme)." },
+                    "unlock_cred_file": { "type": "string", "description": "Path to a credential file (passphrase text or raw 32-byte .BEK key for BitLocker)." },
+                    "unlock_cred_type": { "type": "string", "enum": ["recovery-key", "password", "bek", "keyfile"], "description": "Credential type hint." }
                 },
                 "required": ["source", "session"],
                 "additionalProperties": false
@@ -4338,7 +4406,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            limitations.contains("decryption is unimplemented"),
+            limitations.contains("BitLocker credential unlock is implemented"),
             "{limitations}"
         );
         assert!(limitations.contains("OS-created"), "{limitations}");

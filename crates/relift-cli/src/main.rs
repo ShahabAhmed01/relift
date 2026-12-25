@@ -28,7 +28,6 @@ use relift_core::devices::{
 };
 use relift_core::docmeta;
 use relift_core::email;
-use relift_core::encryption::UNLOCK_UNAVAILABLE;
 use relift_core::engines;
 use relift_core::entropy::{self, EntropyOptions};
 use relift_core::error::Error;
@@ -185,9 +184,8 @@ enum Command {
     Session(SessionArgs),
     /// Record tamper-evident session case notes, tags, and review decisions.
     Case(case_cmd::CaseArgs),
-    /// Reserved encrypted-volume unlock command. Decryption is not implemented;
-    /// every invocation fails closed with an unsupported error and no key
-    /// material is accepted.
+    /// Verify a LUKS1/LUKS2 credential and optionally write a decrypted
+    /// plaintext image to a separate volume.
     Unlock(UnlockArgs),
     /// Mount a recovery session as a read-only FUSE filesystem.
     /// Browse recovered candidates at their original paths without extraction.
@@ -301,12 +299,13 @@ struct ScanArgs {
     #[arg(long = "volume", value_name = "INDEX")]
     volume: Vec<u32>,
 
-    /// Manual volume offset in bytes (requires --length).
-    #[arg(long, value_name = "BYTES", requires = "length")]
+    /// Manual volume offset in bytes (requires --length when not --unlock;
+    /// encryption volume offset when --unlock is specified).
+    #[arg(long, value_name = "BYTES")]
     offset: Option<String>,
 
-    /// Manual volume length in bytes (requires --offset).
-    #[arg(long, value_name = "BYTES", requires = "offset")]
+    /// Manual volume length in bytes (requires --offset when not --unlock).
+    #[arg(long, value_name = "BYTES")]
     length: Option<String>,
 
     /// Stop after this many candidates.
@@ -368,9 +367,10 @@ struct ScanArgs {
     #[arg(long)]
     no_journal: bool,
 
-    /// Reserved encrypted-volume unlock selector. Decryption is not implemented;
-    /// any attempt fails closed before scanning. Values: bitlocker, luks1, luks2,
-    /// apfs-fv, veracrypt.
+    /// LUKS1/LUKS2 unlock selector. On-the-fly encrypted scanning is not
+    /// implemented; use `relift unlock --out FILE` to write a plaintext copy
+    /// on a separate volume, then scan that image. Values: bitlocker, luks1,
+    /// luks2, apfs-fv, veracrypt.
     #[arg(long, value_enum)]
     unlock: Option<UnlockKind>,
 
@@ -393,7 +393,7 @@ struct ScanArgs {
 
 /// Type of credential supplied for an encrypted-volume unlock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
-enum UnlockCredType {
+pub(crate) enum UnlockCredType {
     /// 48-digit BitLocker recovery key (clear-key protector).
     RecoveryKey,
     /// User password (BitLocker password protector, LUKS passphrase,
@@ -405,9 +405,10 @@ enum UnlockCredType {
     Keyfile,
 }
 
-/// Reserved encryption-kind values accepted for CLI compatibility.
+/// Encryption-kind values accepted by unlock/scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
-enum UnlockKind {
+pub(crate) enum UnlockKind {
+    #[value(name = "bitlocker", alias = "bit-locker")]
     BitLocker,
     Luks1,
     Luks2,
@@ -1669,28 +1670,41 @@ struct MountArgs {
     foreground: bool,
 }
 
-/// Unlock an encrypted volume and test the credential without scanning.
+/// Verify a LUKS1/LUKS2 credential and optionally decrypt to a plaintext image.
 #[derive(Debug, Args)]
 struct UnlockArgs {
-    /// Encrypted volume image or device path (accepted for compatibility).
+    /// Encrypted volume image or device path.
     source: PathBuf,
 
-    /// Reserved unlock scheme: bitlocker, luks1, luks2, apfs-fv, veracrypt.
-    /// Decryption is not implemented and this command always fails closed.
+    /// Unlock scheme: luks1 or luks2 are implemented; bitlocker, apfs-fv, and
+    /// veracrypt fail closed with an unsupported error.
     #[arg(long, value_enum)]
     unlock: UnlockKind,
 
-    /// Credential string (recovery key, password, or passphrase).
+    /// Passphrase for LUKS1/LUKS2. Mutually exclusive with --unlock-cred-file.
     #[arg(long, conflicts_with = "unlock_cred_file")]
     unlock_cred: Option<String>,
 
-    /// Read the credential from a file (one line; trailing newline stripped).
+    /// Read the credential from a file. By default the file is read as a UTF-8
+    /// passphrase with trailing line endings stripped; use --unlock-cred-type
+    /// keyfile for raw LUKS keyfile bytes.
     #[arg(long, conflicts_with = "unlock_cred")]
     unlock_cred_file: Option<PathBuf>,
 
-    /// Credential type hint: recovery-key / password / bek / keyfile.
+    /// Credential type hint. For LUKS: password/passphrase (default) or
+    /// keyfile (raw bytes read from --unlock-cred-file).
     #[arg(long, value_enum)]
     unlock_cred_type: Option<UnlockCredType>,
+
+    /// Byte offset of the LUKS volume inside the source (default 0).
+    #[arg(long, value_name = "BYTES")]
+    offset: Option<String>,
+
+    /// Write the decrypted payload to this new plaintext image on a separate
+    /// storage volume (create-new; never overwrites). Without --out, the
+    /// credential is only verified and volume metadata is printed.
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1973,14 +1987,6 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         return Ok(EXIT_OK);
     }
 
-    let manual_volume = match (args.offset.as_deref(), args.length.as_deref()) {
-        (Some(offset), Some(length)) => Some(ManualVolume {
-            offset: parse_bytes(offset, "offset")?,
-            length: parse_bytes(length, "length")?,
-        }),
-        (None, None) => None,
-        _ => unreachable!("clap enforces --offset/--length together"),
-    };
     let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let identity = src.identity();
@@ -1992,20 +1998,85 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         );
     }
 
-    // Encrypted-volume unlock is fail-closed: no credential, keyfile, or other
-    // key material is read or accepted. Reject before touching credentials.
-    if let Some(unlock_kind) = args.unlock {
-        let _ = (
-            args.unlock_cred,
-            args.unlock_cred_file,
+    // On-the-fly encrypted scanning: unlock the source, then scan the
+    // decrypted view. The session records the decrypted-source identity, so
+    // recovery must be performed on a plaintext copy (produced with
+    // `relift unlock --out`) rather than reopening the encrypted source.
+    let src: Box<dyn ReadOnlySource> = if let Some(unlock_kind) = args.unlock {
+        let offset = match args.offset.as_deref() {
+            Some(value) => parse_bytes(value, "offset")?,
+            None => 0,
+        };
+        let credential = load_unlock_credential_fields(
+            Some(unlock_kind),
+            args.unlock_cred.as_deref(),
+            args.unlock_cred_file.as_ref(),
             args.unlock_cred_type,
+        )?;
+        let credentials = match &credential {
+            UnlockInput::Passphrase(passphrase) => {
+                relift_core::encryption::Credentials::BitLockerPassword(passphrase.clone())
+            }
+            UnlockInput::Keyfile(bytes) => {
+                relift_core::encryption::Credentials::LuksKeyfile(bytes.clone())
+            }
+            UnlockInput::RecoveryKey(recovery_key) => {
+                relift_core::encryption::Credentials::BitLockerRecoveryKey(recovery_key.clone())
+            }
+            UnlockInput::Bek(bytes) => {
+                relift_core::encryption::Credentials::BitLockerBek(bytes.clone())
+            }
+        };
+        let encryption_kind: relift_core::encryption::EncryptionKind = unlock_kind.into();
+        let unlocked =
+            relift_core::encryption::unlock_at(encryption_kind, src.as_ref(), offset, &credentials)
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to unlock {}: {error}", args.source.display())
+                })?;
+        let decrypted =
+            relift_core::encryption::DecryptedSource::new(src, &unlocked).map_err(|error| {
+                anyhow::anyhow!(
+                    "failed to create decrypted view of {}: {error}",
+                    args.source.display()
+                )
+            })?;
+        eprintln!(
+            "note: scanning decrypted view of {} ({})",
+            args.source.display(),
+            unlocked.method
         );
-        anyhow::bail!("failed to unlock {unlock_kind:?} volume: {UNLOCK_UNAVAILABLE}");
-    }
+        Box::new(decrypted)
+    } else {
+        src
+    };
+
+    // --offset/--length define a manual volume only when not unlocking.
+    let manual_volume = if args.unlock.is_none() {
+        match (args.offset.as_deref(), args.length.as_deref()) {
+            (Some(offset), Some(length)) => Some(ManualVolume {
+                offset: parse_bytes(offset, "offset")?,
+                length: parse_bytes(length, "length")?,
+            }),
+            (Some(_), None) => bail!("--offset requires --length when not --unlock"),
+            (None, Some(_)) => bail!("--length requires --offset when not --unlock"),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
 
     if let Some((det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
+        let guidance = match det_kind {
+            relift_core::encryption::EncryptionKind::Luks1
+            | relift_core::encryption::EncryptionKind::Luks2 => {
+                "Relift can unlock LUKS1/LUKS2 with a passphrase or keyfile: run `relift unlock <source> --unlock luks1|luks2 --unlock-cred-file <file> --out <plaintext.img>` to a separate volume, then scan the plaintext image."
+            }
+            _ => {
+                "Credential-based unlock for this scheme is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy."
+            }
+        };
         eprintln!(
-            "warning: {} appears to be {note} ({det_kind}). Credential-based unlock is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy.",
+            "warning: {} appears to be {note} ({det_kind}). {guidance}",
             args.source.display()
         );
         return Ok(EXIT_USAGE);
@@ -4995,11 +5066,262 @@ fn cmd_session(args: SessionArgs, json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
+enum UnlockInput {
+    Passphrase(String),
+    Keyfile(Vec<u8>),
+    RecoveryKey(String),
+    Bek(Vec<u8>),
+}
+
+fn load_unlock_credential_fields(
+    unlock: Option<UnlockKind>,
+    unlock_cred: Option<&str>,
+    unlock_cred_file: Option<&PathBuf>,
+    unlock_cred_type: Option<UnlockCredType>,
+) -> anyhow::Result<UnlockInput> {
+    const MAX_CREDENTIAL_BYTES: u64 = 1024 * 1024;
+    let is_bitlocker = matches!(unlock, Some(UnlockKind::BitLocker));
+    let wants_keyfile = matches!(unlock_cred_type, Some(UnlockCredType::Keyfile));
+    let wants_recovery_key = matches!(unlock_cred_type, Some(UnlockCredType::RecoveryKey));
+    let wants_bek = matches!(unlock_cred_type, Some(UnlockCredType::Bek));
+
+    if is_bitlocker && wants_keyfile {
+        bail!(
+            "BitLocker does not use --unlock-cred-type keyfile; use recovery-key, password, or bek"
+        );
+    }
+    if !is_bitlocker && (wants_recovery_key || wants_bek) {
+        bail!(
+            "--unlock-cred-type recovery-key/bek is for BitLocker; LUKS accepts a passphrase or keyfile"
+        );
+    }
+    if wants_keyfile && unlock_cred.is_some() {
+        bail!(
+            "--unlock-cred-type keyfile requires --unlock-cred-file <path>; --unlock-cred is for a passphrase"
+        );
+    }
+    if let Some(file) = unlock_cred_file {
+        let metadata = std::fs::metadata(file)
+            .with_context(|| format!("could not read credential file {}", file.display()))?;
+        if metadata.len() > MAX_CREDENTIAL_BYTES {
+            bail!(
+                "credential file {} is larger than {} bytes",
+                file.display(),
+                MAX_CREDENTIAL_BYTES
+            );
+        }
+        let bytes = std::fs::read(file)
+            .with_context(|| format!("could not read credential file {}", file.display()))?;
+        if wants_bek {
+            if bytes.len() != 32 {
+                bail!(
+                    "BitLocker .BEK keyfile must be exactly 32 bytes, got {}",
+                    bytes.len()
+                );
+            }
+            return Ok(UnlockInput::Bek(bytes));
+        }
+        if wants_keyfile {
+            if bytes.is_empty() {
+                bail!("keyfile {} is empty", file.display());
+            }
+            return Ok(UnlockInput::Keyfile(bytes));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| {
+            anyhow::anyhow!(
+                "passphrase file {} is not valid UTF-8; use --unlock-cred-type keyfile for binary keyfiles",
+                file.display()
+            )
+        })?;
+        return Ok(UnlockInput::Passphrase(
+            text.trim_end_matches(['\r', '\n']).to_string(),
+        ));
+    }
+    if let Some(passphrase) = unlock_cred {
+        if passphrase.is_empty() {
+            bail!("credential is empty; pass a non-empty --unlock-cred or use a credential file");
+        }
+        if wants_recovery_key || is_bitlocker {
+            return Ok(UnlockInput::RecoveryKey(passphrase.to_string()));
+        }
+        return Ok(UnlockInput::Passphrase(passphrase.to_string()));
+    }
+    if is_bitlocker {
+        bail!("BitLocker unlock requires --unlock-cred <recovery-key|password> or --unlock-cred-file <bek-file>");
+    }
+    bail!("LUKS unlock requires --unlock-cred <passphrase> or --unlock-cred-file <file>")
+}
+
+fn load_unlock_credential(args: &UnlockArgs) -> anyhow::Result<UnlockInput> {
+    load_unlock_credential_fields(
+        Some(args.unlock),
+        args.unlock_cred.as_deref(),
+        args.unlock_cred_file.as_ref(),
+        args.unlock_cred_type,
+    )
+}
+
 fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
-    // Fail closed before opening the source or reading any credential source.
-    // The compiled unlock path accepts no key material in this build.
-    let _ = (args, json);
-    anyhow::bail!(UNLOCK_UNAVAILABLE);
+    let kind = args.unlock;
+    let offset = match args.offset.as_deref() {
+        Some(value) => parse_bytes(value, "offset")?,
+        None => 0,
+    };
+    let credential = load_unlock_credential(&args)?;
+    let src = open_source_cli(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let source_identity = src.identity();
+    let encryption_kind: relift_core::encryption::EncryptionKind = kind.into();
+
+    let credentials = match &credential {
+        UnlockInput::Passphrase(passphrase) => {
+            relift_core::encryption::Credentials::BitLockerPassword(passphrase.clone())
+        }
+        UnlockInput::Keyfile(bytes) => {
+            relift_core::encryption::Credentials::LuksKeyfile(bytes.clone())
+        }
+        UnlockInput::RecoveryKey(recovery_key) => {
+            relift_core::encryption::Credentials::BitLockerRecoveryKey(recovery_key.clone())
+        }
+        UnlockInput::Bek(bytes) => {
+            relift_core::encryption::Credentials::BitLockerBek(bytes.clone())
+        }
+    };
+
+    let unlocked =
+        relift_core::encryption::unlock_at(encryption_kind, src.as_ref(), offset, &credentials)
+            .map_err(|error| {
+                anyhow::anyhow!("failed to unlock {}: {error}", args.source.display())
+            })?;
+
+    let mut output = None;
+    if let Some(out_path) = &args.out {
+        use sha2::{Digest, Sha256};
+        let created = relift_core::safety::create_auxiliary_file(&source_identity, out_path)
+            .with_context(|| {
+                format!(
+                    "refusing to write decrypted image to {} (use a new path on a separate storage volume)",
+                    out_path.display()
+                )
+            })?;
+        let mut file = created.file;
+        let plaintext = relift_core::encryption::DecryptedSource::new(src, &unlocked)?;
+        let total = plaintext.len();
+        let mut at = 0u64;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; 4 * 1024 * 1024];
+        let write_result: anyhow::Result<()> = (|| {
+            while at < total {
+                let want = ((total - at) as usize).min(buffer.len());
+                let read = plaintext
+                    .read_at(at, &mut buffer[..want])
+                    .with_context(|| {
+                        format!("could not read decrypted payload at offset {at:#x}")
+                    })?;
+                if read == 0 {
+                    bail!("unexpected end of decrypted payload at offset {at:#x}");
+                }
+                file.write_all(&buffer[..read]).with_context(|| {
+                    format!("could not write decrypted image at offset {at:#x}")
+                })?;
+                hasher.update(&buffer[..read]);
+                at += read as u64;
+            }
+            file.sync_all().context("could not sync decrypted image")?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&created.path);
+            return Err(error);
+        }
+        let digest = hasher.finalize();
+        output = Some(serde_json::json!({
+            "path": created.path,
+            "bytes_written": at,
+            "sha256": hex(&digest),
+        }));
+    }
+
+    let response = match unlocked.kind {
+        relift_core::encryption::EncryptionKind::BitLocker => {
+            serde_json::json!({
+                "kind": unlocked.kind.to_string(),
+                "method": unlocked.method,
+                "encryption_method": format_args!("0x{:04x}", unlocked.bitlocker.as_ref().map(|r| r.encryption_method).unwrap_or(0)),
+                "volume_size": unlocked.bitlocker.as_ref().map(|r| r.volume_size).unwrap_or(0),
+                "volume_header_offset": unlocked.bitlocker.as_ref().map(|r| r.volume_header_offset).unwrap_or(0),
+                "credential_valid": true,
+                "output": output,
+            })
+        }
+        _ => {
+            let info = unlocked
+                .luks
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("unlock did not return LUKS metadata"))?;
+            serde_json::json!({
+                "kind": unlocked.kind.to_string(),
+                "version": info.version,
+                "method": unlocked.method,
+                "cipher": info.cipher,
+                "key_bits": info.key_bits,
+                "data_offset": info.data_offset,
+                "data_size": info.data_size,
+                "sector_size": info.sector_size,
+                "iv_tweak": info.iv_tweak,
+                "volume_offset": info.volume_offset,
+                "keyslot": info.keyslot,
+                "kdf": info.kdf,
+                "credential_valid": true,
+                "output": output,
+            })
+        }
+    };
+    if json {
+        print_json(&response)?;
+    } else {
+        match unlocked.kind {
+            relift_core::encryption::EncryptionKind::BitLocker => {
+                let bl = unlocked.bitlocker.as_ref().unwrap();
+                println!("Unlocked BitLocker volume ({}):", unlocked.method);
+                println!("  encryption method: 0x{:04x}", bl.encryption_method);
+                println!("  volume size: {} bytes", bl.volume_size);
+                println!("  volume header offset: 0x{:x}", bl.volume_header_offset);
+                if !response["output"].is_null() {
+                    let out = &response["output"];
+                    println!(
+                        "  written:     {} ({} bytes, sha256 {})",
+                        out["path"].as_str().unwrap_or(""),
+                        out["bytes_written"].as_u64().unwrap_or(0),
+                        out["sha256"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            _ => {
+                let info = unlocked.luks.as_ref().unwrap();
+                println!(
+                    "Unlocked LUKS{} volume ({}):",
+                    info.version, unlocked.method
+                );
+                println!("  cipher:      {}", info.cipher);
+                println!("  key size:    {} bits", info.key_bits);
+                println!("  key slot:    {}", info.keyslot);
+                println!("  KDF:         {}", info.kdf);
+                println!("  data offset: {} bytes", info.data_offset);
+                println!("  data size:   {} bytes", info.data_size);
+                if !response["output"].is_null() {
+                    let out = &response["output"];
+                    println!(
+                        "  written:     {} ({} bytes, sha256 {})",
+                        out["path"].as_str().unwrap_or(""),
+                        out["bytes_written"].as_u64().unwrap_or(0),
+                        out["sha256"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+    }
+    Ok(EXIT_OK)
 }
 
 /// Mount a recovery session as a read-only FUSE filesystem.

@@ -53,12 +53,18 @@ full overwrite generally does not.
 
 ### Does Relift support encryption or RAID reconstruction?
 
-Relift does not crack, bypass, or currently unlock encryption (BitLocker, LUKS,
-VeraCrypt, FileVault). Unlock or convert a separate copy with a validated
-external tool first. LVM2/Linux MD RAID detection and research assembly exist,
-but recovery output is quarantined until striped/parity mapping and composite-
-source destination identity are validated. Unsupported or encrypted members must
-be decrypted or assembled with authorized tools first.
+Relift does not crack or bypass encryption. It can verify and decrypt
+LUKS1/LUKS2 volumes with a known passphrase or keyfile (`relift unlock`, writing
+the plaintext to a separate volume with `--out`), after which you can scan that
+plaintext image. BitLocker clear-key, startup key (.BEK), user password, and
+recovery password unlock are implemented via `relift unlock` and `relift scan
+--unlock` (AES-CCM tag verification enforced; wrong credentials fail closed).
+APFS FileVault and VeraCrypt unlock are not implemented; unlock or convert a
+separate copy of those with a validated external tool first.
+LVM2/Linux MD RAID detection and research assembly exist, but recovery output is
+quarantined until striped/parity mapping and composite-source destination
+identity are validated. Unsupported or encrypted members must be decrypted or
+assembled with authorized tools first.
 
 ### Can it read E01, VHD, VMDK, QCOW2, or DMG images?
 

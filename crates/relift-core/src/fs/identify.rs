@@ -278,7 +278,7 @@ pub(super) fn identify_wrapper(volume: &VolumeRef, head: &[u8]) -> Option<Volume
             "LUKS1 encrypted volume"
         });
         w.kind = "luks".into();
-        w.guidance = "The volume is encrypted. Relift cannot decrypt it without a passphrase/key; recover the passphrase first, then unlock and image the plaintext volume with your OS tooling.".into();
+        w.guidance = "The volume is LUKS encrypted. Relift can unlock LUKS1/LUKS2 with a passphrase or keyfile via `relift unlock` and write a decrypted plaintext image to a separate volume; then scan that image. Relift does not crack or bypass encryption.".into();
         return Some(w);
     }
 

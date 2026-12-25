@@ -116,10 +116,7 @@ pub fn scan(source: &dyn ReadOnlySource) -> Result<WinArtifactScanResult> {
 
     // Registry hive: magic `regf`.
     scan_for_magic(source, b"regf", |offset| {
-        let length = source
-            .len()
-            .saturating_sub(offset)
-            .min(64 * 1024 * 1024);
+        let length = source.len().saturating_sub(offset).min(64 * 1024 * 1024);
         match crate::registry::parse(
             source,
             offset,
@@ -510,7 +507,13 @@ mod tests {
         assert_eq!(artifact.kind, ArtifactKind::RegistryHive);
         assert_eq!(artifact.offset, 0);
         assert_eq!(artifact.size, 8192);
-        assert_eq!(artifact.fields.get("hive_name").and_then(Value::as_str), Some("TEST"));
-        assert_eq!(artifact.fields.get("key_count").and_then(Value::as_u64), Some(1));
+        assert_eq!(
+            artifact.fields.get("hive_name").and_then(Value::as_str),
+            Some("TEST")
+        );
+        assert_eq!(
+            artifact.fields.get("key_count").and_then(Value::as_u64),
+            Some(1)
+        );
     }
 }

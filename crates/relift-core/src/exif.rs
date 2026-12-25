@@ -103,17 +103,12 @@ impl ExifMetadata {
         let name = self
             .device()
             .unwrap_or_else(|| "Relift EXIF waypoint".to_string());
-        let mut waypoint = format!(
-            "    <wpt lat=\"{latitude:.6}\" lon=\"{longitude:.6}\">\n"
-        );
+        let mut waypoint = format!("    <wpt lat=\"{latitude:.6}\" lon=\"{longitude:.6}\">\n");
         if let Some(altitude) = self.altitude.filter(|value| value.is_finite()) {
             waypoint.push_str(&format!("      <ele>{altitude:.2}</ele>\n"));
         }
         if let Some(captured) = self.captured_at() {
-            waypoint.push_str(&format!(
-                "      <time>{}</time>\n",
-                xml_escape(captured)
-            ));
+            waypoint.push_str(&format!("      <time>{}</time>\n", xml_escape(captured)));
         }
         waypoint.push_str(&format!("      <name>{}</name>\n", xml_escape(&name)));
         waypoint.push_str("    </wpt>\n");
@@ -623,10 +618,7 @@ mod tests {
         assert!(gpx.contains("xmlns=\"http://www.topografix.com/GPX/1/1\""));
         assert!(gpx.contains("lat=\"51.507222\" lon=\"-0.127500\""), "{gpx}");
         assert!(gpx.contains("<name>TestCam Model X</name>"), "{gpx}");
-        assert!(
-            gpx.contains("<time>2023-05-01T12:34:56</time>"),
-            "{gpx}"
-        );
+        assert!(gpx.contains("<time>2023-05-01T12:34:56</time>"), "{gpx}");
 
         let geojson = metadata.gps_geojson().expect("geojson");
         let value: serde_json::Value = serde_json::from_str(&geojson).unwrap();

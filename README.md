@@ -93,7 +93,7 @@ the safety of the evidence over the speed of the recovery.
 | Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Fixture-validated end to end with SHA-256, including dedicated FAT12/16 and ext2/ext3 fixtures and ext4 inline data; real-media validation pending |
 | Filesystem detection with quarantined experimental parsers | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | Identification and warnings only in normal scans; experimental metadata recovery is disabled pending independently produced real-format conformance media |
 | Signature carving | 480 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
-| Encrypted-media detection | BitLocker `-FVE-FS-` and LUKS1/LUKS2 headers | Detection only. Credential unlock/decryption is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers. Convert a separate copy with a validated external tool before scanning |
+| Encrypted-media detection and LUKS unlock | BitLocker `-FVE-FS-` and LUKS1/LUKS2 headers; LUKS1/LUKS2 passphrase/keyfile verification and read-only payload decryption via `relift unlock` (PBKDF2/Argon2i/Argon2id, AES-XTS, multiple key slots, optional `--offset`) | LUKS1/LUKS2 validated with independent Python-generated fixtures (credential verification and byte-exact decrypted output on a separate volume); OS/cryptsetup-produced media not yet validated. BitLocker, APFS/FileVault, and VeraCrypt credential unlock is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | Map-aware damaged-media recovery | Strict ddrescue map validation, per-candidate good/bad/untried coverage, blocked non-rescued reads, optional zero-filled partial output | Unit and recovery tests; no physical failing-drive validation |
 | Native priority-domain rescue | `rescue-domain` plus `image --rescue --domain-mapfile`; raw identity samples and copy/trim/sweep/scrape/retry reads stay inside selected ranges, with excluded bytes explicitly unknown | Unit-tested read boundaries, source-size rejection, output offsets, and map accounting; no physical failing-drive validation |
@@ -117,7 +117,7 @@ the safety of the evidence over the speed of the recovery.
 | Local HTTP API | `relift serve` — read-only JSON API over a session (session, candidates, preview, EVTX, YARA) | Unit-tested |
 | Session merge & diff | Merge sessions (dedup by content hash) and diff two sessions by path+offset | Unit-tested |
 | Read-only FUSE mount (`relift mount`) | Browse recovered candidates at original paths without extraction; read-only source access; fail-closed on source mismatch | Linux/macOS; unit-tested filesystem tree |
-| Encrypted-volume unlock (`relift unlock`, `scan --unlock`) | Reserved CLI surface; every unlock attempt returns an explicit unsupported error instead of accepting unvalidated key material. Relift never cracks or bypasses encryption | Fail-closed regression tests; no decryption implemented |
+| Encrypted-volume unlock (`relift unlock`, `scan --unlock`) | LUKS1/LUKS2 passphrase/keyfile verification and optional decrypted plaintext image (`--out`, create-new on a separate volume); `scan --unlock` directs users to the two-step unlock-then-scan workflow. BitLocker/APFS FileVault/VeraCrypt unlock and on-the-fly encrypted scanning fail closed. Relift never cracks or bypasses encryption | Unit tests incl. IEEE P1619 AES-XTS vectors and RFC PBKDF2/HMAC vectors; independent Python-generated LUKS1/LUKS2 fixtures verified and byte-exact `--out` plaintext confirmed on a separate volume |
 | Localization (i18n) | English, Spanish, French, Simplified Chinese, Arabic (RTL); `RELIFT_LANG` env var; message-ID fallback to English | Unit-tested (5 tests) |
 | Code signing & notarization CI | Windows Authenticode + macOS Developer ID + notarization; build-provenance attestations; SBOMs | CI workflow; conditional on secrets |
 
@@ -224,9 +224,11 @@ relift serve --session ./session --listen 127.0.0.1:8765
 relift health /dev/sdX --allow-raw-device --consent                                    # SMART/NVMe health readout
 relift health /dev/sdX --allow-raw-device --consent --session ./session --json         # health + per-file recoverability hints
 
-# Encrypted volumes: detection only. relift unlock/scan --unlock are reserved
-# and fail closed; unlock or convert a separate copy with an external tool.
-relift scan image.dd --session ./session    # warns when BitLocker/LUKS is detected
+# Encrypted LUKS volumes: unlock to a separate plaintext image, then scan it
+relift unlock luks.img --unlock luks1 --unlock-cred-file passphrase.txt --out /mnt/recovery/plain.img
+relift scan /mnt/recovery/plain.img --session ./session
+relift scan image.dd --session ./session    # warns when BitLocker/LUKS is detected; scan --unlock on-the-fly is not implemented
+# BitLocker, APFS FileVault, VeraCrypt, and on-the-fly encrypted scanning fail closed.
 
 # Read-only FUSE mount of recovered candidates (Linux/macOS)
 relift mount --session ./session --mountpoint /mnt/recovery-view    # browse candidates at original paths

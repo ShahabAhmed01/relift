@@ -126,21 +126,58 @@ changes, so this table cannot drift silently.
 
 ## Encrypted media
 
-Relift detects BitLocker and LUKS1/LUKS2 signatures. Credential-based unlock and
-decryption are **not implemented** for BitLocker, LUKS, or APFS FileVault. The
-previous experimental derivation did not validate the formats' key metadata and
-has been disabled rather than allowed to accept arbitrary credentials.
+Relift detects BitLocker and LUKS1/LUKS2 signatures.
+
+**LUKS1/LUKS2 unlock is implemented** (`relift unlock`):
+
+- Passphrase or keyfile credentials (multiple active key slots are tried).
+- Key derivation: PBKDF2-HMAC-SHA1/SHA256/SHA512 and Argon2i/Argon2id (LUKS2).
+- Cipher: AES-XTS (`xts-plain64`), 256- or 512-bit keys, 512/1024/2048/4096-byte
+  sector sizes, with `--offset` for a LUKS volume inside a larger image.
+- The recovered volume key is verified against the on-disk digest (LUKS1
+  `mkDigest`, or the LUKS2 digest assigned to the key slot) before plaintext is
+  exposed. Wrong credentials fail closed with an explicit error.
+- `--out` writes the decrypted payload to a create-new file on a **separate
+  storage volume** (same-volume and existing destinations are refused). Without
+  `--out`, only credential verification and volume metadata are returned.
+- Unsupported ciphers, KDFs, authenticated/integrity segments, multiple or
+  missing data segments, and excessive KDF parameters fail closed.
+- Validation: IEEE P1619 AES-XTS vectors and RFC PBKDF2/HMAC vectors in unit
+  tests, plus independent Python-generated LUKS1/LUKS2 fixtures verified
+  through the CLI with byte-exact decrypted output. cryptsetup/OS-produced media
+  is not yet part of the validation corpus.
+
+**BitLocker unlock is implemented** (`relift unlock`, `relift scan --unlock`):
+
+- Clear key (raw 32-byte VMK), startup key / .BEK file (32 bytes), user password
+  (SHA-256(SHA-256(UTF-16LE)) + stretch KDF), and recovery password (48-digit,
+  dash-separated; each group divisible by 11; quotients as u16 LE) protectors.
+- AES-CCM key wrapping (VMK and FVEK entries) with full tag verification.
+- Cipher: AES-128-CBC (0x8002), AES-256-CBC (0x8003), AES-128-XTS (0x8004),
+  AES-256-XTS (0x8005).
+- Wrong credentials and tampered AES-CCM tag/ciphertext fail closed with no
+  plaintext emitted.
+- `--out` writes the decrypted payload to a create-new file on a **separate
+  storage volume**. Without `--out`, only credential verification and volume
+  metadata are returned.
+- Validation: independent Python-generated BitLocker fixtures verified through
+  the CLI with byte-exact decrypted output for all four protector types.
+
+**Not implemented (fail closed):** APFS FileVault, and VeraCrypt credential
+unlock, and on-the-fly encrypted scanning for those schemes (`relift scan
+--unlock`). For LUKS and BitLocker, unlock to a separate plaintext image with
+`relift unlock --out`, then scan that image. For other schemes, unlock or
+convert a **separate copy** with a validated external tool, then scan the
+resulting plaintext image.
 
 Before filesystem probing on each volume, Relift checks for a BitLocker or
 LUKS signature at the volume start. A detected wrapper is reported in the
 volume's filesystem report with guidance and a warning, and metadata recovery,
 signature carving, and fragmented carving are skipped for that volume. Other
-unencrypted volumes in the same image still scan normally. Unlock attempts fail
-closed and accept no key material.
+unencrypted volumes in the same image still scan normally.
 
-Unlock or convert a **separate copy** with a validated external tool, then scan
-the resulting plaintext image. Relift does not crack passwords or bypass
-encryption, and it never modifies the encrypted source.
+Relift does not crack passwords or bypass encryption, and it never modifies
+the encrypted source.
 
 ## Feature matrix
 

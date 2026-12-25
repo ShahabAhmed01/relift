@@ -415,8 +415,14 @@ mod tests {
         assert_eq!(lines[0], "Date,Size,Type,Mode,UID,GID,Meta,File Name");
         assert!(lines[1].contains(",accessed,") || lines[1].contains(",.a..,"));
         assert!(lines.iter().any(|line| line.contains(",...b,")));
-        assert_eq!(TimelineFormat::parse("bodyfile"), Some(TimelineFormat::Bodyfile));
-        assert_eq!(TimelineFormat::parse("mactime"), Some(TimelineFormat::Mactime));
+        assert_eq!(
+            TimelineFormat::parse("bodyfile"),
+            Some(TimelineFormat::Bodyfile)
+        );
+        assert_eq!(
+            TimelineFormat::parse("mactime"),
+            Some(TimelineFormat::Mactime)
+        );
         assert_eq!(TimelineFormat::Bodyfile.extension(), "body");
     }
 

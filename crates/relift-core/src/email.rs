@@ -126,10 +126,7 @@ pub fn parse_message_auto(
     }
     if bytes.len() as u64 > options.max_message_bytes {
         return Ok(vec![parse_single_truncated(
-            bytes,
-            options,
-            location,
-            offset,
+            bytes, options, location, offset,
         )]);
     }
     Ok(vec![parse_eml(bytes, options, location, offset)])
@@ -156,7 +153,9 @@ fn looks_like_mbox(bytes: &[u8]) -> bool {
     }
     // Some mailboxes begin with a blank line or comment before the first
     // separator; allow one leading blank line.
-    let trimmed = head.strip_prefix(b"\r\n").or_else(|| head.strip_prefix(b"\n"));
+    let trimmed = head
+        .strip_prefix(b"\r\n")
+        .or_else(|| head.strip_prefix(b"\n"));
     trimmed.is_some_and(|t| t.starts_with(b"From "))
 }
 
@@ -455,9 +454,7 @@ fn charset_to_string(charset: &str, bytes: &[u8]) -> String {
         "iso-8859-1" | "latin1" | "iso8859-1" | "iso-8859-15" | "latin9" => {
             bytes.iter().map(|b| char::from(*b)).collect()
         }
-        "windows-1252" | "cp1252" | "1252" => {
-            bytes.iter().map(|b| cp1252_char(*b)).collect()
-        }
+        "windows-1252" | "cp1252" | "1252" => bytes.iter().map(|b| cp1252_char(*b)).collect(),
         other => {
             // Big5/GBK/Shift_JIS/EUC-KR and others are not decoded exactly;
             // lossy UTF-8 is reported instead of guessing.
@@ -606,15 +603,17 @@ fn walk_mime_part(
 
     let disposition = headers.get("content-disposition").cloned();
     let filename = extract_filename(&disposition, &params);
-    let content_id = headers
-        .get("content-id")
-        .map(|value| value.trim().trim_matches(|c| c == '<' || c == '>').to_string());
+    let content_id = headers.get("content-id").map(|value| {
+        value
+            .trim()
+            .trim_matches(|c| c == '<' || c == '>')
+            .to_string()
+    });
     let is_attachment = disposition
         .as_deref()
         .is_some_and(|value| value.to_ascii_lowercase().starts_with("attachment"))
         || filename.is_some()
-        || !mime_type.starts_with("text/")
-        && mime_type != "message/rfc822";
+        || !mime_type.starts_with("text/") && mime_type != "message/rfc822";
 
     if is_attachment {
         message.attachments.push(EmailAttachment {
@@ -628,8 +627,7 @@ fn walk_mime_part(
     }
 
     // Leaf text part: decode for the preview when we do not have one yet.
-    if message.body_preview.is_empty() && (mime_type.starts_with("text/") || mime_type.is_empty())
-    {
+    if message.body_preview.is_empty() && (mime_type.starts_with("text/") || mime_type.is_empty()) {
         let decoded = decode_transfer(body, transfer_encoding);
         let text = String::from_utf8_lossy(&decoded);
         let cleaned: String = text
@@ -693,7 +691,10 @@ fn parse_content_type(value: &str) -> (String, BTreeMap<String, String>) {
     (mime_type, params)
 }
 
-fn extract_filename(disposition: &Option<String>, params: &BTreeMap<String, String>) -> Option<String> {
+fn extract_filename(
+    disposition: &Option<String>,
+    params: &BTreeMap<String, String>,
+) -> Option<String> {
     if let Some(value) = disposition {
         let lower = value.to_ascii_lowercase();
         if lower.starts_with("attachment") || lower.starts_with("inline") {
@@ -980,7 +981,12 @@ mod tests {
         let source = BufferSource::new(image);
         let result = scan(&source, &options()).unwrap();
         assert!(result.messages.len() >= 2);
-        let subject = |s: &str| result.messages.iter().find(|m| m.subject.as_deref() == Some(s));
+        let subject = |s: &str| {
+            result
+                .messages
+                .iter()
+                .find(|m| m.subject.as_deref() == Some(s))
+        };
         assert!(subject("Carved find").is_some());
         assert!(subject("Mbox in image").is_some());
         assert!(result.messages.iter().all(|m| m.carved));

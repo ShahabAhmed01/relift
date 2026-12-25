@@ -1109,6 +1109,37 @@ history, cookie, or download recovery.
 relift browser <SOURCE> [--max-hits <N>] [--json]
 ```
 
+### `relift unlock`
+
+Verify a LUKS1/LUKS2 passphrase or keyfile against the on-disk key digest and
+optionally write the decrypted payload to a new plaintext image on a separate
+storage volume. Nothing is written to the encrypted source.
+
+```
+relift unlock <SOURCE> --unlock luks1|luks2 (--unlock-cred <PASSPHRASE> | --unlock-cred-file <FILE>) [OPTIONS]
+```
+
+| Option | Description |
+|--------|-------------|
+| `<SOURCE>` | LUKS image file or raw device (raw devices require global `--allow-raw-device`) |
+| `--unlock <KIND>` | `luks1` or `luks2` are implemented. `bitlocker`, `apfs-fv`, and `veracrypt` fail closed as unsupported |
+| `--unlock-cred <PASSPHRASE>` | LUKS passphrase (mutually exclusive with `--unlock-cred-file`) |
+| `--unlock-cred-file <FILE>` | Read the credential from a file. By default read as UTF-8 with trailing CR/LF stripped; with `--unlock-cred-type keyfile`, use the raw file bytes |
+| `--unlock-cred-type <TYPE>` | `password` (default) or `keyfile` for LUKS. `recovery-key`/`bek` are rejected for LUKS |
+| `--offset <BYTES>` | Byte offset of the LUKS volume inside the source (default `0`) |
+| `--out <FILE>` | Write the decrypted payload to a create-new file on a separate storage volume. Existing files are never overwritten; same-volume destinations are refused with exit code 3 |
+| `--json` | Machine-readable output with version, cipher, key slot, KDF, data geometry, and output SHA-256 when `--out` is used |
+
+Supported LUKS parameters: AES-XTS (`xts-plain64`) with 256- or 512-bit keys,
+512/1024/2048/4096-byte segment sectors, PBKDF2-HMAC-SHA1/SHA256/SHA512, and
+Argon2i/Argon2id key slots. Multiple active key slots are tried; the recovered
+volume key is always verified against the on-disk digest (LUKS1 `mkDigest` or a
+LUKS2 digest assigned to the slot) before plaintext is exposed. Wrong
+credentials return exit code 1. Unsupported ciphers, KDFs, authenticated
+segments, and excessive KDF parameters fail closed. On-the-fly encrypted
+scanning (`relift scan --unlock`) is not implemented: write a decrypted image
+with `relift unlock --out`, then scan that image.
+
 ## Exit codes
 
 | Code | Constant | Meaning |
@@ -1125,6 +1156,7 @@ relift browser <SOURCE> [--max-hits <N>] [--json]
 The following options and services are not part of the current CLI:
 
 - `--mode formatted`, `--mode lost-partition`
+- On-the-fly encrypted scanning with `scan --unlock` (use `relift unlock --out` to write a plaintext image, then scan it)
 - `--quiet`, `--dry-run` on `scan`
 - `--preserve-paths`, `--preserve-times`, `--on-conflict` on `recover`
 - `--map` and `--rate-limit` on `image`
