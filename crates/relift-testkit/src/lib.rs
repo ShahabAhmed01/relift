@@ -7,6 +7,7 @@
 
 use sha2::{Digest, Sha256};
 
+pub mod raid;
 pub mod validation;
 
 pub const FAT32_BYTES_PER_SECTOR: u32 = 512;

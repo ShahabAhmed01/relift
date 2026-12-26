@@ -20,7 +20,8 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 | XFS | Disabled | Quarantined | Identified; malformed-input arithmetic is bounded, but normal recovery is disabled pending real XFS extent/inode conformance media |
 | UDF / ISO 9660 | Disabled | Quarantined | Identified; experimental live-listing parsers are excluded from deleted-only scans pending correct real-layout validation |
 | ReiserFS / ReFS / F2FS / ZFS | Disabled | Quarantined | Identified; heuristic experimental parsers are excluded from normal recovery pending real-format conformance evidence |
-| LVM2 / Linux MD RAID | Disabled for recovery output | Quarantined | Detection and research assembly code exist, but striped/parity mappings, composite identity, and destination separation are not validated for safe recovery |
+| LVM2 | Disabled for recovery output | Quarantined | Detection only; assembly/scanning fail closed pending striped mapping and composite-identity validation |
+| Linux MD RAID | ✓ | Fixture-validated (formula) | Read-only `relift raid detect/assemble/image` for linear/0/1/4/5/6/10-near member images, per-member data offsets, mirror fallback, one-missing parity rebuild (RAID 4/5/6; RAID 6 one-disk rebuilds are Q-verified), and blind geometry. Placement math transcribed from the Linux kernel and validated against an independent testkit generator and hand-computed golden vectors; no mdadm-created or physical-array validation yet. DDF layouts 8-10, RAID10 far/offset, and raw members fail closed |
 
 **Legend**
 
@@ -163,12 +164,13 @@ Relift detects BitLocker and LUKS1/LUKS2 signatures.
 - Validation: independent Python-generated BitLocker fixtures verified through
   the CLI with byte-exact decrypted output for all four protector types.
 
-**Not implemented (fail closed):** APFS FileVault, and VeraCrypt credential
+**Not implemented (fail closed):** APFS FileVault and VeraCrypt credential
 unlock, and on-the-fly encrypted scanning for those schemes (`relift scan
 --unlock`). For LUKS and BitLocker, unlock to a separate plaintext image with
-`relift unlock --out`, then scan that image. For other schemes, unlock or
-convert a **separate copy** with a validated external tool, then scan the
-resulting plaintext image.
+`relift unlock --out`, then scan that image, or scan the decrypted view directly
+with `scan --unlock` (recovery must use the separate plaintext image). For other
+schemes, unlock or convert a **separate copy** with a validated external tool,
+then scan the resulting plaintext image.
 
 Before filesystem probing on each volume, Relift checks for a BitLocker or
 LUKS signature at the volume start. A detected wrapper is reported in the
@@ -225,7 +227,7 @@ the encrypted source.
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |
 | `relift entropy` (Shannon heatmap) | ✓ | ✗ | `--summary`, `--html`, JSON |
 | `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON |
-| `relift lvm` / `relift raid` | Detection only | ✗ | Metadata detection on member images; assemble/scan/image actions fail closed while composite identity, mappings, and destination safety are quarantined |
+| `relift lvm` / `relift raid` | LVM: detection only (assembly/scan quarantined); RAID: `detect`/`assemble`/`image` implemented | ✗ | RAID supports member images for linear/0/1/4/5/6/10-near with `--blind`, `--level`, `--layout`, `--chunk`, `--rebuild-parity`, and create-new `image --dest` with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet |
 | Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
 | Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks |
 | `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✓ | Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS `$MFTMirr` with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (`sparse_super`/`sparse_super2`, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies |

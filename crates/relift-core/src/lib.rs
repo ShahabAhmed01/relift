@@ -33,6 +33,7 @@ pub mod fragmented_carve;
 pub mod fs;
 pub mod fscheck;
 pub mod luks;
+pub mod veracrypt;
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub mod fuse_mount;

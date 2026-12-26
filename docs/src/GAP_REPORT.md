@@ -12,10 +12,14 @@ for FAT12/16 and ext2/3, and ext4 inline data (up to 60 bytes in `i_block`,
 longer data via inode-body `system.data` xattr). HFS+, APFS, Btrfs, XFS, ReFS,
 F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified but quarantined from normal
 metadata recovery until independently produced real-format images prove their
-layout, extent mapping, and live/deleted semantics. LVM2/MD RAID recovery output
-is also quarantined pending striped/parity and composite-identity validation.
-CLI assemble/scan/image actions fail closed; only metadata detection on member
-images is exposed.
+layout, extent mapping, and live/deleted semantics. LVM2 assembly/scanning is
+quarantined (detection only). Linux MD RAID assembly is implemented read-only
+for member images (linear/0/1/4/5/6/10-near, per-member data offsets, mirror
+fallback, one-missing parity rebuild, blind geometry) with destination-separated
+`image --dest`; validation consists of kernel-transcribed layout formulas
+checked against an independent testkit generator and hand-computed vectors, not
+mdadm-created or physical arrays. DDF layouts 8-10, RAID10 far/offset layouts,
+raw members, and encrypted members fail closed.
 
 VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
@@ -534,15 +538,17 @@ adds a read-only duplicate-content report.
   threading, safe content types.
 - **Expanded carving**: 480 validator-gated formats plus custom carvers,
   foremost-style signature DB import/export, and recursive container carving.
-- **Encrypted-media detection and LUKS unlock:** BitLocker and LUKS1/LUKS2
+- **Encrypted-media detection and unlock:** BitLocker and LUKS1/LUKS2
   signatures are detected. LUKS1/LUKS2 passphrase/keyfile verification and
-  read-only decryption are implemented (`relift unlock --out`, `DecryptedSource`)
-  with digest-verified keys, multi-key-slot support, PBKDF2/Argon2, and AES-XTS.
-  Validation uses IEEE P1619/RFC vectors plus independent Python-generated
-  LUKS1/LUKS2 fixtures with byte-exact decrypted output. BitLocker, APFS
-  FileVault, and VeraCrypt unlock, and on-the-fly `scan --unlock`, remain
-  unimplemented and fail closed. cryptsetup/OS-produced media and known-answer
-  fixtures are still required before advertising those schemes.
+  BitLocker recovery-key/user-password/startup-key/clear-key verification are
+  implemented (`relift unlock --out`, `DecryptedSource`, `relift scan --unlock`)
+  with digest/tag-verified keys, multi-key-slot support, PBKDF2/Argon2 or
+  SHA-256 stretch KDFs, AES-XTS/AES-CBC, and AES-CCM key wrapping. Validation
+  uses IEEE P1619/RFC vectors plus independent Python-generated LUKS1/LUKS2 and
+  BitLocker fixtures with byte-exact decrypted output. APFS FileVault and
+  VeraCrypt unlock remain unimplemented and fail closed. cryptsetup/BitLocker-
+  tool-produced OS media and known-answer fixtures are still required before
+  advertising those schemes.
 
 - **Registry parsing** (`registry.rs`, `relift_registry` MCP tool): real REGF
   hive parser with hbin cell, NK key, VK value, subinfo list, LF/LH/LI/RI

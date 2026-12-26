@@ -257,6 +257,10 @@ fn read_exact_at(source: &dyn ReadOnlySource, offset: u64, buf: &mut [u8]) -> Re
 }
 
 /// A single AES block primitive that works for 128- and 256-bit keys.
+///
+/// AES-128's expanded key schedules are larger than AES-256's, but this enum
+/// is created once per unlock attempt, so boxing would only add indirection.
+#[allow(clippy::large_enum_variant)]
 enum AesCipher {
     Aes128(Aes128),
     Aes256(Aes256),

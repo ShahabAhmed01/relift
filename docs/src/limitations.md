@@ -116,8 +116,15 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
 ### Linux
 - Raw block devices normally require root.
 - No io_uring or `O_DIRECT` path; reads use ordinary positioned file I/O.
-- LVM2 and Linux MD RAID assembly are read-only (`relift lvm`, `relift raid`).
-  Encrypted members and unsupported RAID layouts are not reconstructed.
+- LVM2 is detection-only (`relift lvm detect`); assembly and scanning remain
+  quarantined.
+- Linux MD RAID assembly is read-only (`relift raid detect|assemble|image`) for
+  linear/0/1/4/5/6/10-near member images. DDF layouts, RAID10 far/offset
+  layouts, raw member devices, and encrypted members are not reconstructed.
+  Placement math is validated against an independent fixture generator and
+  hand-computed golden vectors, not mdadm-created or physical arrays. RAID 6
+  two-missing-member reconstruction carries no verification guarantee; validate
+  output before relying on it.
 
 ## Recovery
 
@@ -168,12 +175,12 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
 
 ## Boot-sector redundancy (`fs-check`)
 
-- `fs-check` only inspects the documented redundant copies: FAT32 backup boot
+- `fs-check` only inspects documented redundant copies: FAT32 backup boot
   sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
-  (sector 12), and NTFS `$MFTMirr` (from the boot sector's declared LCN). It is
-  read-only and never repairs media. Filesystems without a documented redundant
-  copy (e.g. NTFS boot sector itself beyond the `$MFTMirr` location) report only
-  the primary.
+  (sector 12), NTFS `$MFTMirr`, ext2/3/4 backup superblocks, Btrfs mirrors, the
+  HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB
+  copies. It is read-only and never repairs media. Filesystems without a
+  documented redundant copy report only the primary.
 - An "intact" copy means the signature and structural markers are present; it
   does not guarantee the filesystem is fully consistent or recoverable.
 

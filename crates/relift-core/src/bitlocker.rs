@@ -55,6 +55,10 @@ const VMK_HEADER_SIZE: usize = 28;
 const STRETCH_KEY_HEADER_SIZE: usize = 20;
 
 /// Key entry header size (encryption_method[4]).
+///
+/// Documents the BitLocker metadata layout; the parser reads the field
+/// inline, so the constant is reference-only.
+#[allow(dead_code)]
 const KEY_ENTRY_HEADER_SIZE: usize = 4;
 
 /// Maximum stretch KDF iteration count (0x000FFFFF = 1,048,575).
@@ -76,17 +80,29 @@ pub(crate) const PROT_RECOVERY_PASSWORD: u16 = 0x0800;
 pub(crate) const PROT_PASSWORD: u16 = 0x2000;
 
 /// Metadata entry type constants.
+///
+/// The `STARTUP_KEY` and `VOLUME_HEADER_BLOCK` entries document the BitLocker
+/// metadata layout; Relift's unlock path consumes VMK/FVEK entries and reads
+/// the others' types inline, so these two are reference-only.
 pub(crate) const ENTRY_TYPE_VOLUME_MASTER_KEY: u16 = 0x0002;
 pub(crate) const ENTRY_TYPE_FULL_VOLUME_ENCRYPTION_KEY: u16 = 0x0003;
+#[allow(dead_code)]
 pub(crate) const ENTRY_TYPE_STARTUP_KEY: u16 = 0x0006;
+#[allow(dead_code)]
 pub(crate) const ENTRY_TYPE_VOLUME_HEADER_BLOCK: u16 = 0x000F;
 
 /// Metadata value type constants.
+///
+/// `KEY`, `EXTERNAL_KEY`, and `OFFSET_AND_SIZE` document value types the
+/// unlock path does not consume; they are reference-only.
+#[allow(dead_code)]
 pub(crate) const VALUE_TYPE_KEY: u16 = 0x0001;
 pub(crate) const VALUE_TYPE_STRETCH_KEY: u16 = 0x0003;
 pub(crate) const VALUE_TYPE_AES_CCM_ENCRYPTED_KEY: u16 = 0x0005;
 pub(crate) const VALUE_TYPE_VOLUME_MASTER_KEY: u16 = 0x0008;
+#[allow(dead_code)]
 pub(crate) const VALUE_TYPE_EXTERNAL_KEY: u16 = 0x0009;
+#[allow(dead_code)]
 pub(crate) const VALUE_TYPE_OFFSET_AND_SIZE: u16 = 0x000F;
 
 // ---------------------------------------------------------------------------
@@ -94,9 +110,13 @@ pub(crate) const VALUE_TYPE_OFFSET_AND_SIZE: u16 = 0x000F;
 // ---------------------------------------------------------------------------
 
 /// CCM parameters: Q=3 (3-byte length field), nonce length = 12,
-/// tag length = 16, no AAD.
+/// tag length = 16, no AAD. The individual lengths are folded into
+/// `CCM_FLAGS`/`build_b0`/`build_ctr`; these document them for readers.
+#[allow(dead_code)]
 const CCM_Q: usize = 3;
+#[allow(dead_code)]
 const CCM_NONCE_LEN: usize = 12;
+#[allow(dead_code)]
 const CCM_TAG_LEN: usize = 16;
 
 /// CCM flags byte: OpenSSL-compatible format per RFC 3610 / libbde.
@@ -171,7 +191,11 @@ impl AesCcm {
 
     /// AES-256-CCM encrypt: returns (ciphertext, tag).
     ///
-    /// Standard RFC 3610 CCM with 12-byte nonce, 16-byte tag, no AAD.
+    /// Standard RFC 3610 CCM with 12-byte nonce, 16-byte tag, no AAD. The
+    /// production unlock path is decrypt-only (Relift never writes to
+    /// evidence); this counterpart exists for round-trip tests of the CCM
+    /// implementation.
+    #[allow(dead_code)]
     fn encrypt(&self, nonce: &[u8; 12], plaintext: &[u8]) -> Result<(Vec<u8>, [u8; 16])> {
         let len = plaintext.len() as u32;
         let b0 = Self::build_b0(nonce, len);
@@ -676,10 +700,6 @@ impl BitLockerDecryptedSource {
             volume_offset,
             _key: key_material.key.clone(),
         })
-    }
-
-    fn sector_index(&self, offset: u64) -> u64 {
-        offset / self.sector_size
     }
 
     /// Decrypt a single sector in place.

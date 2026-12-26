@@ -205,10 +205,12 @@ fn broken_tui_fails_closed_instead_of_starting_recovery_workflows() {
 }
 
 #[test]
-fn quarantined_raid_and_lvm_outputs_fail_before_opening_members() {
+fn raid_assembly_opens_members_and_lvm_stays_quarantined() {
     let temp = TestDirectory::new();
     let missing = temp.path().join("missing-member.img");
     let raid_dest = temp.path().join("raid-output.img");
+    // RAID assembly is no longer quarantined: a missing member is a normal
+    // open failure (exit 1), not a policy refusal.
     let output = Command::new(env!("CARGO_BIN_EXE_relift"))
         .arg("raid")
         .arg("image")
@@ -216,11 +218,13 @@ fn quarantined_raid_and_lvm_outputs_fail_before_opening_members() {
         .arg("--dest")
         .arg(&raid_dest)
         .output()
-        .expect("launch quarantined RAID action");
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("quarantined"));
+        .expect("launch RAID image action");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("cannot open member"), "stderr: {stderr}");
     assert!(!raid_dest.exists());
 
+    // LVM assembly remains quarantined pending composite-identity validation.
     let session = temp.path().join("lvm-session");
     let output = Command::new(env!("CARGO_BIN_EXE_relift"))
         .arg("lvm")

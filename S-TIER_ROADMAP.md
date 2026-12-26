@@ -12,8 +12,8 @@
 |---|---|---|
 | Filesystem metadata | FAT/exFAT/NTFS/ext4 validated; HFS+/APFS/Btrfs/XFS/ZFS/F2FS/ReFS/ReiserFS/ISO/UDF experimental | No APFS/Btrfs/XFS extent mapping; no real-media validation |
 | Signature carving | 480 registered IDs, validator-gated | Fragmented reconstruction limited to JPEG RST; no block-graph reassembly |
-| Encryption | LUKS1/LUKS2 unlock implemented (passphrase/keyfile, PBKDF2/Argon2, AES-XTS, `relift unlock --out`) | BitLocker/FileVault/VeraCrypt detection only; on-the-fly encrypted scan not yet wired |
-| RAID/Storage | MD RAID detect + 1-missing-member parity; LVM detect only | No RAID 5/6 multi-member reconstruction; no Storage Spaces/DDF/VMFS/NAS |
+| Encryption | LUKS1/LUKS2 and BitLocker unlock implemented (passphrase/keyfile; recovery key/password/BEK/clear key; `relift unlock --out`, `scan --unlock`) | No APFS FileVault/VeraCrypt; no OS-produced validation media yet |
+| RAID/Storage | MD RAID detect + read-only assembly/image of linear/0/1/4/5/6/10-near, one-missing parity rebuild, mirror fallback, blind geometry; LVM detect only | No DDF/Storage Spaces/VMFS/NAS; no mdadm/physical validation; no RAID10 far/offset; no encrypted members |
 | Imaging/rescue | ddrescue maps, rescue state machine, domain rescue | No reverse/fill/generate; no real-ddrescue interop validation; no bootable media |
 | Forensic triage | YARA, EVTX, WinArt, SQLite, browser, email, docmeta, registry, artifacts, exif, entropy | No VSS/shadow-copy browsing; no mobile backup; no case/PDF reporting |
 | UX/Automation | CLI, Tauri GUI, HTTP API, 42 MCP tools | No TUI; no live pause; GUI accessibility unmeasured; no bootable media |
@@ -31,10 +31,10 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 | Item | Description | Difficulty | Acceptance |
 |---|---|---|---|
 | P0-1 | **DONE (core + CLI + tests).** **LUKS1/LUKS2 pure-Rust decryption** — PBKDF2/Argon2 key derivation, AES-XTS payload decryption, multiple key slots, volume offset, `relift unlock --out` to a separate volume. Validated with IEEE P1619/RFC vectors and independent Python-generated fixtures. Remaining: cryptsetup/OS-produced known-answer media; AES-CBC non-XTS ciphers fail closed | 5 | Unlock LUKS1/LUKS2 test images with known passphrases/keyfiles; fail closed on wrong credentials; no key logging |
-| P0-2 | **BitLocker decryption** — FVEK recovery from recovery key / password, AES-XTS payload decryption | 5 | Unlock BitLocker images with 48-digit recovery key or password; TPM/SID protectors documented as unsupported |
+| P0-2 | **DONE (core + CLI + tests).** **BitLocker decryption** — FVEK recovery from recovery key / password / startup key / clear key, AES-CCM key-wrap verification, AES-CBC/XTS payload decryption, `relift unlock --out`, `scan --unlock` | 5 | Unlock BitLocker images with 48-digit recovery key, password, or `.BEK`; TPM/SID protectors documented as unsupported. Validated with independent Python-generated fixtures; BitLocker-tool-produced media pending |
 | P0-3 | **VeraCrypt decryption** — AES/Serpent/Twofish cascades, PBKDF2/HMAC-Whirlpool/SHA-512, hidden volume support | 5 | Unlock VeraCrypt containers/volumes with known passwords; fail closed on wrong credentials |
 | P0-4 | **APFS/FileVault 2 decryption** — XTS payload decryption, decmpfs methods 3/4/7/8 | 5 | Unlock APFS images with known password; snapshot access after unlock |
-| P0-5 | **Partial.** `unlock` command and `DecryptedSource` wrapper are done; `scan --unlock` currently directs users to `relift unlock --out` then scan the plaintext image (on-the-fly encrypted scanning remains) | 4 | Encrypted source opens read-only, credential gated, decrypted bytes stream to scanner |
+| P0-5 | **DONE.** `unlock` command, `DecryptedSource` wrapper, and `scan --unlock` are implemented for LUKS1/LUKS2 and BitLocker (scan runs against the decrypted view; recovery uses a separate plaintext image from `relift unlock --out`) | 4 | Encrypted source opens read-only, credential gated, decrypted bytes stream to scanner |
 
 ### P0 — Real-Media Validation & Scorecard
 

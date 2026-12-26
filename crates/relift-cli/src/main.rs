@@ -203,7 +203,7 @@ enum Command {
     RescuePlan(RescuePlanArgs),
     /// Execute or resume an ordered rescue plan with read-once good-range handling.
     RescueRun(RescueRunArgs),
-    /// Detect Linux MD RAID metadata; assembly/imaging is quarantined.
+    /// Detect, assemble, or image Linux MD RAID arrays (read-only; superblock or blind geometry).
     Raid(RaidArgs),
     /// Detect Linux LVM2 metadata; assembly/scanning is quarantined.
     Lvm(LvmArgs),
@@ -367,10 +367,9 @@ struct ScanArgs {
     #[arg(long)]
     no_journal: bool,
 
-    /// LUKS1/LUKS2 unlock selector. On-the-fly encrypted scanning is not
-    /// implemented; use `relift unlock --out FILE` to write a plaintext copy
-    /// on a separate volume, then scan that image. Values: bitlocker, luks1,
-    /// luks2, apfs-fv, veracrypt.
+    /// LUKS1/LUKS2/BitLocker/VeraCrypt unlock selector. On-the-fly encrypted scanning is
+    /// implemented for LUKS1/LUKS2, BitLocker, and VeraCrypt; values: bitlocker, luks1,
+    /// luks2, apfs-fv, veracrypt. APFS FileVault fail closed.
     #[arg(long, value_enum)]
     unlock: Option<UnlockKind>,
 
@@ -727,7 +726,8 @@ struct RescueRunManifestPhase {
 
 #[derive(Debug, Args)]
 struct RaidArgs {
-    /// Action: detect is supported; assemble/image are quarantined and fail closed.
+    /// Action: detect superblocks, assemble a read-only virtual array, or
+    /// image the assembled array to a separate destination.
     #[arg(value_enum)]
     action: RaidAction,
 
@@ -739,6 +739,12 @@ struct RaidArgs {
     #[arg(long, value_name = "LEVEL")]
     level: Option<String>,
 
+    /// md layout field for blind assembly (RAID 5/6 parity rotation;
+    /// RAID 10 near_copies in the low byte). Defaults: LEFT_SYMMETRIC (2)
+    /// for RAID 5/6.
+    #[arg(long, value_name = "N")]
+    layout: Option<u32>,
+
     /// Chunk size in bytes for blind assembly (default 65536).
     #[arg(long, value_name = "BYTES")]
     chunk: Option<String>,
@@ -747,7 +753,9 @@ struct RaidArgs {
     #[arg(long)]
     blind: bool,
 
-    /// Rebuild missing/failed members from parity (RAID 5/6 only).
+    /// Rebuild missing/failed members from parity (RAID 4/5/6). RAID 6
+    /// one-disk rebuilds are syndrome-verified; two-disk rebuilds carry no
+    /// verification guarantee (see the RAID documentation).
     #[arg(long)]
     rebuild_parity: bool,
 
@@ -1670,18 +1678,19 @@ struct MountArgs {
     foreground: bool,
 }
 
-/// Verify a LUKS1/LUKS2 credential and optionally decrypt to a plaintext image.
+/// Verify a LUKS1/LUKS2/BitLocker/VeraCrypt credential and optionally decrypt to a plaintext image.
 #[derive(Debug, Args)]
 struct UnlockArgs {
     /// Encrypted volume image or device path.
     source: PathBuf,
 
-    /// Unlock scheme: luks1 or luks2 are implemented; bitlocker, apfs-fv, and
-    /// veracrypt fail closed with an unsupported error.
+    /// Unlock scheme: luks1, luks2, bitlocker, and veracrypt are implemented;
+    /// apfs-fv fails closed with an unsupported error.
     #[arg(long, value_enum)]
     unlock: UnlockKind,
 
-    /// Passphrase for LUKS1/LUKS2. Mutually exclusive with --unlock-cred-file.
+    /// Credential string (password for VeraCrypt/LUKS, recovery-key/password for BitLocker).
+    /// Mutually exclusive with --unlock-cred-file.
     #[arg(long, conflicts_with = "unlock_cred_file")]
     unlock_cred: Option<String>,
 
@@ -2068,8 +2077,9 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     if let Some((det_kind, note)) = relift_core::encryption::detect(src.as_ref(), 0) {
         let guidance = match det_kind {
             relift_core::encryption::EncryptionKind::Luks1
-            | relift_core::encryption::EncryptionKind::Luks2 => {
-                "Relift can unlock LUKS1/LUKS2 with a passphrase or keyfile: run `relift unlock <source> --unlock luks1|luks2 --unlock-cred-file <file> --out <plaintext.img>` to a separate volume, then scan the plaintext image."
+            | relift_core::encryption::EncryptionKind::Luks2
+            | relift_core::encryption::EncryptionKind::BitLocker => {
+                "Relift can unlock this volume with credentials: run `relift unlock <source> --unlock luks1|luks2|bitlocker --unlock-cred-file <file> --out <plaintext.img>` to a separate volume, then scan the plaintext image, or pass `--unlock <scheme>` with the credential to scan the decrypted view in one step."
             }
             _ => {
                 "Credential-based unlock for this scheme is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy."
@@ -5081,6 +5091,7 @@ fn load_unlock_credential_fields(
 ) -> anyhow::Result<UnlockInput> {
     const MAX_CREDENTIAL_BYTES: u64 = 1024 * 1024;
     let is_bitlocker = matches!(unlock, Some(UnlockKind::BitLocker));
+    let is_veracrypt = matches!(unlock, Some(UnlockKind::Veracrypt));
     let wants_keyfile = matches!(unlock_cred_type, Some(UnlockCredType::Keyfile));
     let wants_recovery_key = matches!(unlock_cred_type, Some(UnlockCredType::RecoveryKey));
     let wants_bek = matches!(unlock_cred_type, Some(UnlockCredType::Bek));
@@ -5090,9 +5101,12 @@ fn load_unlock_credential_fields(
             "BitLocker does not use --unlock-cred-type keyfile; use recovery-key, password, or bek"
         );
     }
+    if is_veracrypt && wants_keyfile {
+        bail!("VeraCrypt does not use --unlock-cred-type keyfile; use --unlock-cred <password>");
+    }
     if !is_bitlocker && (wants_recovery_key || wants_bek) {
         bail!(
-            "--unlock-cred-type recovery-key/bek is for BitLocker; LUKS accepts a passphrase or keyfile"
+            "--unlock-cred-type recovery-key/bek is for BitLocker; LUKS and VeraCrypt accept a passphrase"
         );
     }
     if wants_keyfile && unlock_cred.is_some() {
@@ -5141,13 +5155,19 @@ fn load_unlock_credential_fields(
         if passphrase.is_empty() {
             bail!("credential is empty; pass a non-empty --unlock-cred or use a credential file");
         }
-        if wants_recovery_key || is_bitlocker {
+        if wants_recovery_key
+            || (is_bitlocker
+                && matches!(unlock_cred_type, None | Some(UnlockCredType::RecoveryKey)))
+        {
             return Ok(UnlockInput::RecoveryKey(passphrase.to_string()));
         }
         return Ok(UnlockInput::Passphrase(passphrase.to_string()));
     }
     if is_bitlocker {
         bail!("BitLocker unlock requires --unlock-cred <recovery-key|password> or --unlock-cred-file <bek-file>");
+    }
+    if is_veracrypt {
+        bail!("VeraCrypt unlock requires --unlock-cred <password>");
     }
     bail!("LUKS unlock requires --unlock-cred <passphrase> or --unlock-cred-file <file>")
 }
@@ -5174,9 +5194,15 @@ fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
     let encryption_kind: relift_core::encryption::EncryptionKind = kind.into();
 
     let credentials = match &credential {
-        UnlockInput::Passphrase(passphrase) => {
-            relift_core::encryption::Credentials::BitLockerPassword(passphrase.clone())
-        }
+        UnlockInput::Passphrase(passphrase) => match kind {
+            UnlockKind::BitLocker => {
+                relift_core::encryption::Credentials::BitLockerPassword(passphrase.clone())
+            }
+            UnlockKind::Veracrypt => relift_core::encryption::Credentials::VeracryptPassword(
+                passphrase.as_bytes().to_vec(),
+            ),
+            _ => relift_core::encryption::Credentials::LuksPassphrase(passphrase.clone()),
+        },
         UnlockInput::Keyfile(bytes) => {
             relift_core::encryption::Credentials::LuksKeyfile(bytes.clone())
         }
@@ -5254,6 +5280,25 @@ fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
                 "output": output,
             })
         }
+        relift_core::encryption::EncryptionKind::Veracrypt => {
+            let info = unlocked
+                .veracrypt
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("unlock did not return VeraCrypt metadata"))?;
+            serde_json::json!({
+                "kind": unlocked.kind.to_string(),
+                "method": unlocked.method,
+                "layout": info.layout_type,
+                "cascade": info.cascade,
+                "prf": info.prf,
+                "sector_size": info.sector_size,
+                "data_offset": info.data_offset,
+                "data_size": info.data_size,
+                "volume_offset": info.volume_offset,
+                "credential_valid": true,
+                "output": output,
+            })
+        }
         _ => {
             let info = unlocked
                 .luks
@@ -5298,17 +5343,33 @@ fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
                 }
             }
             _ => {
-                let info = unlocked.luks.as_ref().unwrap();
-                println!(
-                    "Unlocked LUKS{} volume ({}):",
-                    info.version, unlocked.method
-                );
-                println!("  cipher:      {}", info.cipher);
-                println!("  key size:    {} bits", info.key_bits);
-                println!("  key slot:    {}", info.keyslot);
-                println!("  KDF:         {}", info.kdf);
-                println!("  data offset: {} bytes", info.data_offset);
-                println!("  data size:   {} bytes", info.data_size);
+                match unlocked.kind {
+                    relift_core::encryption::EncryptionKind::Veracrypt => {
+                        let info = unlocked.veracrypt.as_ref().unwrap();
+                        println!(
+                            "Unlocked VeraCrypt {} volume ({}):",
+                            info.layout_type, unlocked.method
+                        );
+                        println!("  cascade:     {}", info.cascade);
+                        println!("  PRF:         {}", info.prf);
+                        println!("  sector size: {} bytes", info.sector_size);
+                        println!("  data offset: {} bytes", info.data_offset);
+                        println!("  data size:   {} bytes", info.data_size);
+                    }
+                    _ => {
+                        let info = unlocked.luks.as_ref().unwrap();
+                        println!(
+                            "Unlocked LUKS{} volume ({}):",
+                            info.version, unlocked.method
+                        );
+                        println!("  cipher:      {}", info.cipher);
+                        println!("  key size:    {} bits", info.key_bits);
+                        println!("  key slot:    {}", info.keyslot);
+                        println!("  KDF:         {}", info.kdf);
+                        println!("  data offset: {} bytes", info.data_offset);
+                        println!("  data size:   {} bytes", info.data_size);
+                    }
+                }
                 if !response["output"].is_null() {
                     let out = &response["output"];
                     println!(
@@ -6110,6 +6171,52 @@ mod tests {
     }
 
     #[test]
+    fn bitlocker_password_and_recovery_key_credentials_are_distinct() {
+        // Default BitLocker inline credential is the 48-digit recovery key.
+        let recovery = load_unlock_credential_fields(
+            Some(UnlockKind::BitLocker),
+            Some("111111-222222-333333-444444-555555-666666-777777-888888"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(recovery, UnlockInput::RecoveryKey(_)));
+        // Explicit password credential must reach the password protector path,
+        // not be misread as a recovery key.
+        let password = load_unlock_credential_fields(
+            Some(UnlockKind::BitLocker),
+            Some("correct horse battery staple"),
+            None,
+            Some(UnlockCredType::Password),
+        )
+        .unwrap();
+        match password {
+            UnlockInput::Passphrase(value) => assert_eq!(value, "correct horse battery staple"),
+            _ => panic!("expected password credential"),
+        }
+        // LUKS passphrases always use the passphrase path.
+        let luks =
+            load_unlock_credential_fields(Some(UnlockKind::Luks2), Some("passphrase"), None, None)
+                .unwrap();
+        assert!(matches!(luks, UnlockInput::Passphrase(_)));
+        // Keyfile/recovery-key mismatches fail closed.
+        assert!(load_unlock_credential_fields(
+            Some(UnlockKind::BitLocker),
+            Some("secret"),
+            None,
+            Some(UnlockCredType::Keyfile),
+        )
+        .is_err());
+        assert!(load_unlock_credential_fields(
+            Some(UnlockKind::Luks1),
+            Some("secret"),
+            None,
+            Some(UnlockCredType::RecoveryKey),
+        )
+        .is_err());
+    }
+
+    #[test]
     fn cli_filter_replaces_config_default_for_same_field() {
         let config = config::FilterConfig {
             ext: Some(vec!["jpg".into(), "png".into()]),
@@ -6894,20 +7001,13 @@ fn category_from_format(format: &str) -> String {
 }
 
 fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
-    if !matches!(args.action, RaidAction::Detect) {
-        return Err(Error::Unsupported(
-            "RAID assembly/imaging is quarantined pending correct per-level mapping, composite identity, destination separation, and unreadable-member reporting; only superblock detection is currently supported"
-                .into(),
-        )
-        .into());
-    }
     if args
         .member
         .iter()
         .any(|path| relift_core::source::looks_like_device(path))
     {
         return Err(Error::Unsupported(
-            "raw RAID members are not currently supported; image each member to a separate validated destination and run detection on the images"
+            "raw RAID members are not currently supported; image each member to a separate validated destination and run detection/assembly on the images"
                 .into(),
         )
         .into());
@@ -6986,58 +7086,99 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                 if members.len() < 2 {
                     anyhow::bail!("raid: blind assembly needs at least two members");
                 }
-                RaidSource::assemble_blind(&members, level, Some(chunk), cancelled.clone())?
+                RaidSource::assemble_blind(
+                    &members,
+                    level,
+                    args.layout,
+                    Some(chunk),
+                    cancelled.clone(),
+                )?
             } else {
                 RaidSource::assemble(&members, args.rebuild_parity, cancelled.clone())?
             };
 
-            if json {
-                let value = serde_json::json!({
-                    "action": format!("{:?}", args.action),
-                    "level": format!("{:?}", raid.geometry().level),
-                    "raid_disks": raid.geometry().raid_disks,
-                    "chunk_bytes": raid.geometry().chunk_bytes,
-                    "array_len": raid.array_len(),
-                    "members": raid.member_paths(),
-                    "failures": raid.failures().iter().map(|f| serde_json::json!({
-                        "device": f.device,
-                        "offset": f.offset,
-                        "len": f.len,
-                        "reason": f.reason,
-                    })).collect::<Vec<_>>(),
-                });
-                print_json(&value)?;
-            } else {
-                println!("RAID assembly");
-                println!("  level: {:?}", raid.geometry().level);
-                println!("  raid_disks: {}", raid.geometry().raid_disks);
-                println!("  chunk_bytes: {}", raid.geometry().chunk_bytes);
-                println!(
-                    "  array_len: {} ({})",
-                    raid.array_len(),
-                    human_bytes(raid.array_len())
-                );
-                println!("  members: {}", raid.member_paths().len());
-                for p in raid.member_paths() {
-                    println!("    - {p}");
-                }
-                let failures = raid.failures();
-                if !failures.is_empty() {
-                    println!("  member failures: {}", failures.len());
-                    for f in &failures {
+            let is_image = matches!(args.action, RaidAction::Image);
+            let failures = raid.failures();
+            if !is_image {
+                if json {
+                    let value = serde_json::json!({
+                        "action": format!("{:?}", args.action),
+                        "level": format!("{:?}", raid.geometry().level),
+                        "layout": raid.geometry().layout,
+                        "raid_disks": raid.geometry().raid_disks,
+                        "chunk_bytes": raid.geometry().chunk_bytes,
+                        "array_len": raid.array_len(),
+                        "members": raid.member_paths(),
+                        "rebuilt_chunks": raid.rebuilt_chunks(),
+                        "rebuild_failures": raid.rebuild_failures(),
+                        "failures": failures.iter().map(|f| serde_json::json!({
+                            "device": f.device,
+                            "offset": f.offset,
+                            "len": f.len,
+                            "reason": f.reason,
+                        })).collect::<Vec<_>>(),
+                    });
+                    print_json(&value)?;
+                } else {
+                    println!("RAID assembly");
+                    println!("  level: {:?}", raid.geometry().level);
+                    println!("  layout: {}", raid.geometry().layout);
+                    println!("  raid_disks: {}", raid.geometry().raid_disks);
+                    println!("  chunk_bytes: {}", raid.geometry().chunk_bytes);
+                    println!(
+                        "  array_len: {} ({})",
+                        raid.array_len(),
+                        human_bytes(raid.array_len())
+                    );
+                    println!("  members: {}", raid.member_paths().len());
+                    for p in raid.member_paths() {
+                        println!("    - {p}");
+                    }
+                    if raid.rebuilt_chunks() > 0 {
+                        println!("  rebuilt chunks from parity: {}", raid.rebuilt_chunks());
+                    }
+                    if raid.rebuild_failures() > 0 {
                         println!(
-                            "    member {} offset {:#x} len {}: {}",
-                            f.device, f.offset, f.len, f.reason
+                            "  refused reconstructions (verification failed or impossible): {}",
+                            raid.rebuild_failures()
                         );
+                    }
+                    if !failures.is_empty() {
+                        println!("  member failures: {}", failures.len());
+                        for f in failures.iter().take(10) {
+                            println!(
+                                "    member {} offset {:#x} len {}: {}",
+                                f.device, f.offset, f.len, f.reason
+                            );
+                        }
+                        if failures.len() > 10 {
+                            println!("    ... and {} more", failures.len() - 10);
+                        }
                     }
                 }
             }
 
-            if matches!(args.action, RaidAction::Image) {
+            if is_image {
                 let dest = args.dest.ok_or_else(|| {
                     anyhow::anyhow!("raid: --dest is required for the image action")
                 })?;
                 let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+                // The destination must be separated from every member's
+                // volume, not just the composite identity.
+                for p in &args.member {
+                    let src = relift_core::source::FileSource::open(p)
+                        .with_context(|| format!("raid: cannot re-open member {}", p.display()))?;
+                    // with_context (not a fresh anyhow error) keeps the
+                    // UnsafeDestination cause in the chain so exit_code_for
+                    // still maps a same-volume refusal to EXIT_UNSAFE.
+                    relift_core::safety::validate_destination(&src.identity(), parent)
+                        .with_context(|| {
+                            format!(
+                                "raid: destination is not separated from member {}",
+                                p.display()
+                            )
+                        })?;
+                }
                 let _ = relift_core::safety::validate_destination(&raid.identity(), parent)?;
                 if dest.exists() {
                     anyhow::bail!(
@@ -7067,9 +7208,51 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
                     offset += n as u64;
                 }
                 out.flush()?;
-                if !json {
+                let failures = raid.failures();
+                let rebuilt = raid.rebuilt_chunks();
+                let rebuild_failed = raid.rebuild_failures();
+                if json {
+                    let value = serde_json::json!({
+                        "action": "Image",
+                        "level": format!("{:?}", raid.geometry().level),
+                        "layout": raid.geometry().layout,
+                        "raid_disks": raid.geometry().raid_disks,
+                        "chunk_bytes": raid.geometry().chunk_bytes,
+                        "array_len": raid.array_len(),
+                        "members": raid.member_paths(),
+                        "dest": dest_display,
+                        "bytes_written": offset,
+                        "rebuilt_chunks": rebuilt,
+                        "rebuild_failures": rebuild_failed,
+                        "failure_count": failures.len(),
+                        "complete": failures.is_empty() && rebuild_failed == 0,
+                    });
+                    print_json(&value)?;
+                } else {
+                    println!("RAID image");
+                    println!(
+                        "  level: {:?} layout: {} raid_disks: {} chunk: {}",
+                        raid.geometry().level,
+                        raid.geometry().layout,
+                        raid.geometry().raid_disks,
+                        raid.geometry().chunk_bytes
+                    );
                     println!("  imaged {} bytes to {}", offset, dest_display);
+                    if rebuilt > 0 {
+                        println!("  rebuilt {rebuilt} chunk(s) from parity");
+                    }
+                    if !failures.is_empty() || rebuild_failed > 0 {
+                        println!(
+                            "  WARNING: {} member failure(s), {rebuild_failed} refused reconstruction(s); \
+                             affected ranges are zero-filled unless rebuilt — the output is partial",
+                            failures.len()
+                        );
+                    }
                 }
+                if failures.is_empty() && rebuild_failed == 0 {
+                    return Ok(EXIT_OK);
+                }
+                return Ok(EXIT_PARTIAL);
             }
             Ok(EXIT_OK)
         }

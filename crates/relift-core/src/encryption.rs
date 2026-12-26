@@ -10,8 +10,14 @@
 //! verification is enforced on all key wrapping; wrong credentials and
 //! tampered metadata fail closed.
 //!
-//! APFS/FileVault and VeraCrypt detection remains limited to documented
-//! markers; their credential-based unlock is not implemented and fails closed.
+//! VeraCrypt credential-based unlock is implemented for non-system,
+//! file-based volumes (V1/V2 normal and hidden layouts, XTS mode, all
+//! registered ciphers and cascades, HMAC and Argon2id PRFs). The recovered
+//! volume key is verified against on-disk CRC32 digests; wrong credentials
+//! fail closed.
+//!
+//! APFS/FileVault detection remains limited to documented markers; its
+//! credential-based unlock is not implemented and fails closed.
 //! Relift never cracks passwords, bypasses encryption, or modifies the source.
 
 use std::fmt;
@@ -22,6 +28,7 @@ use crate::bitlocker::{unlock_bitlocker, BitLockerDecryptedSource, BitLockerKeyM
 use crate::error::{Error, Result};
 use crate::luks::{unlock_luks, LuksDecryptedSource, LuksUnlockInfo};
 use crate::source::{ReadOnlySource, SourceIdentity};
+use crate::veracrypt::{unlock_veracrypt_volume, VeracryptDecryptedSource, VeracryptUnlockInfo};
 
 pub const UNLOCK_UNAVAILABLE: &str = "credential-based unlock is not implemented for this encryption scheme; LUKS1/LUKS2 can be unlocked with a passphrase or keyfile using `relift unlock`, and other schemes must be unlocked or converted on a separate copy with a validated external tool";
 
@@ -97,8 +104,10 @@ pub enum VolumeKey {
         key: [u8; 32],
         tweak_key: [u8; 32],
     },
+    /// Full AES-XTS key material (32, 64, or up to 192 bytes: primary key
+    /// || tweak key, split per cipher in a cascade).
     VeracryptXts {
-        master_key: [u8; 64],
+        master_key: Zeroizing<Vec<u8>>,
     },
 }
 
@@ -123,6 +132,8 @@ pub struct UnlockedVolume {
     pub luks: Option<LuksUnlockInfo>,
     /// Present for BitLocker volumes; used by [`DecryptedSource::new`].
     pub bitlocker: Option<crate::bitlocker::BitLockerUnlockResult>,
+    /// Present for VeraCrypt volumes; used by [`DecryptedSource::new`].
+    pub veracrypt: Option<VeracryptUnlockInfo>,
 }
 
 impl fmt::Debug for UnlockedVolume {
@@ -133,6 +144,7 @@ impl fmt::Debug for UnlockedVolume {
             .field("key", &self.key)
             .field("luks", &self.luks)
             .field("bitlocker", &self.bitlocker)
+            .field("veracrypt", &self.veracrypt)
             .finish()
     }
 }
@@ -189,11 +201,49 @@ impl DecryptedSource {
                     )?),
                 })
             }
-            EncryptionKind::ApfsFileVault | EncryptionKind::Veracrypt => {
+            EncryptionKind::ApfsFileVault => {
                 Err(Error::NotImplemented(format!(
                     "credential-based unlock for {} is not implemented; unlock or convert a separate copy with a validated external tool",
                     unlocked.kind
                 )))
+            }
+            EncryptionKind::Veracrypt => {
+                let info = unlocked.veracrypt.as_ref().ok_or_else(|| {
+                    Error::InvalidSource(
+                        "unlocked VeraCrypt volume is missing decryption metadata".into(),
+                    )
+                })?;
+                let master_key = match &unlocked.key {
+                    VolumeKey::VeracryptXts { master_key } => master_key.as_slice(),
+                    _ => {
+                        return Err(Error::InvalidSource(
+                            "unlocked VeraCrypt volume key has the wrong type".into(),
+                        ))
+                    }
+                };
+                let cascade = crate::veracrypt::find_cascade(&info.cascade).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "unknown VeraCrypt cascade {} in unlock metadata",
+                        info.cascade
+                    ))
+                })?;
+                let total = cascade.total_key_size();
+                if master_key.len() < total * 2 {
+                    return Err(Error::invalid(
+                        "VeraCrypt master key is too short for the recorded cascade",
+                    ));
+                }
+                let result = crate::veracrypt::VeracryptUnlockResult {
+                    info: info.clone(),
+                    master_key: Zeroizing::new(master_key.to_vec()),
+                };
+                Ok(Self {
+                    inner: Box::new(VeracryptDecryptedSource::new(
+                        inner,
+                        &result,
+                        cascade,
+                    )?),
+                })
             }
         }
     }
@@ -267,6 +317,7 @@ pub fn unlock_at(
                 },
                 luks: Some(unlocked.info),
                 bitlocker: None,
+                veracrypt: None,
             })
         }
         EncryptionKind::BitLocker => {
@@ -281,12 +332,16 @@ pub fn unlock_at(
                 },
                 luks: None,
                 bitlocker: Some(result),
+                veracrypt: None,
             })
         }
-        EncryptionKind::ApfsFileVault | EncryptionKind::Veracrypt => {
+        EncryptionKind::ApfsFileVault => {
             Err(Error::NotImplemented(format!(
                 "credential-based unlock for {kind} is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy"
             )))
+        }
+        EncryptionKind::Veracrypt => {
+            unlock_veracrypt_volume(source, volume_offset, credentials)
         }
     }
 }
@@ -309,12 +364,12 @@ pub fn unlock_apfs_filevault(
     Err(Error::NotImplemented(UNLOCK_UNAVAILABLE.into()))
 }
 
-/// Legacy VeraCrypt entry point; credential unlock is not implemented.
+/// Legacy VeraCrypt entry point; delegates to [`unlock_veracrypt_volume`] at offset 0.
 pub fn unlock_veracrypt(
-    _source: &dyn ReadOnlySource,
-    _credentials: &Credentials,
+    source: &dyn ReadOnlySource,
+    credentials: &Credentials,
 ) -> Result<UnlockedVolume> {
-    Err(Error::NotImplemented(UNLOCK_UNAVAILABLE.into()))
+    unlock_veracrypt_volume(source, 0, credentials)
 }
 
 /// Detect a documented BitLocker or LUKS signature at `volume_offset`.
@@ -418,6 +473,7 @@ mod tests {
             },
             luks: None,
             bitlocker: None,
+            veracrypt: None,
         };
         let result = DecryptedSource::new(Box::new(source), &unlocked);
         assert!(

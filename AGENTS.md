@@ -8,11 +8,23 @@ the canonical command recipes, safety rules, and machine-readable interfaces.
 Relift recovers deleted files from disk images and raw devices (HDD, SSD, USB,
 SD). It uses:
 
-- **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext
-  inodes, HFS+ catalog records) for original names/paths/timestamps
+- **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext2/3/4
+  inodes) for original names/paths/timestamps. Other filesystems are detected
+  and reported but their metadata parsers are quarantined from normal scans.
 - **Signature carving** (480 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
 - **Encrypted-media detection** for BitLocker (`-FVE-FS-`) and LUKS1/LUKS2 headers. **LUKS1/LUKS2 and BitLocker credential verification and read-only decryption are implemented** (`relift unlock`, `relift_core::encryption`, `relift_core::bitlocker`): passphrase or keyfile, PBKDF2-HMAC-SHA1/256/512 or Argon2i/Argon2id (LUKS), SHA-256 stretch KDF (BitLocker), AES-XTS, AES-CBC, AES-CCM key wrapping with full tag verification (BitLocker), multiple key slots, volume offset, and optional `--out` plaintext image on a separate volume. The recovered volume key is verified against the on-disk digest before plaintext is exposed; wrong credentials and unsupported parameters fail closed. APFS/FileVault and VeraCrypt credential unlock is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers. On-the-fly `scan --unlock` is implemented for LUKS1/LUKS2 and BitLocker (unlock then scan the decrypted view; recovery must use a plaintext copy from `relift unlock --out`). No cracking or bypass.
+- **Linux MD RAID** (`relift raid`): read-only superblock detection (`detect`),
+  assembly (`assemble`) of linear/0/1/4/5/6/10-near with per-member data offsets
+  and mirror fallback, optional `--rebuild-parity` for missing members (RAID 4/5
+  XOR; RAID 6 one-disk rebuilds are Q-verified, two-disk rebuilds carry no
+  verification guarantee), blind assembly (`--blind --level --layout --chunk`),
+  and imaging to a separate create-new destination (`image --dest`). The layout
+  math is transcribed from the Linux kernel and checked against independent
+  generated fixtures and hand-computed golden vectors; it has not yet been
+  validated against mdadm-created or physical arrays. DDF layouts 8-10, RAID10
+  far/offset layouts, and raw member devices fail closed; image each member
+  first. LVM2 remains detection-only.
 - **Boot-sector redundancy check** (`relift fs-check`): read-only inspection of
   the primary boot/superblock and every documented redundant copy (FAT32 backup
   boot sector + FSInfo, exFAT backup boot region, NTFS $MFTMirr), reporting
@@ -413,7 +425,8 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 
 - **SSD TRIM:** Deleted data on TRIM-enabled SSDs is usually unrecoverable.
 - **Full format/overwrite:** Zeroed sectors cannot be recovered.
-- **Encryption:** BitLocker/LUKS detection. LUKS1/LUKS2 passphrase/keyfile unlock and decryption to a separate plaintext image are implemented via `relift unlock`; BitLocker/APFS FileVault/VeraCrypt unlock and on-the-fly `scan --unlock` fail closed. No cracking or bypass.
+- **Encryption:** BitLocker and LUKS1/LUKS2 detection. LUKS1/LUKS2 (passphrase/keyfile) and BitLocker (recovery key, user password, startup-key .BEK, clear key) unlock and decryption are implemented via `relift unlock --out` (create-new on a separate volume) and `scan --unlock` (scans the decrypted view; recovery must use the plaintext copy from `relift unlock --out`). APFS FileVault and VeraCrypt credential unlock fail closed. No cracking or bypass.
+- **RAID:** Linux MD RAID assembly is implemented for linear/0/1/4/5/6/10-near member images only. Raw members, DDF layouts, RAID10 far/offset layouts, and encrypted members are not supported. RAID 6 two-missing-disk reconstruction cannot be verified mathematically; validate output before trusting it. No mdadm-created or physical-array validation exists yet; LVM2 remains detection-only.
 - **Physical damage:** Clicking/beeping drives — stop, image first, consider
   professional service.
 - **Fragmented files:** May be partial; confidence score reflects this.

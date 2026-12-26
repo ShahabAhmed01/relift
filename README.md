@@ -93,7 +93,8 @@ the safety of the evidence over the speed of the recovery.
 | Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4 | Fixture-validated end to end with SHA-256, including dedicated FAT12/16 and ext2/ext3 fixtures and ext4 inline data; real-media validation pending |
 | Filesystem detection with quarantined experimental parsers | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | Identification and warnings only in normal scans; experimental metadata recovery is disabled pending independently produced real-format conformance media |
 | Signature carving | 480 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
-| Encrypted-media detection and LUKS unlock | BitLocker `-FVE-FS-` and LUKS1/LUKS2 headers; LUKS1/LUKS2 passphrase/keyfile verification and read-only payload decryption via `relift unlock` (PBKDF2/Argon2i/Argon2id, AES-XTS, multiple key slots, optional `--offset`) | LUKS1/LUKS2 validated with independent Python-generated fixtures (credential verification and byte-exact decrypted output on a separate volume); OS/cryptsetup-produced media not yet validated. BitLocker, APFS/FileVault, and VeraCrypt credential unlock is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers |
+| Encrypted-media detection and unlock | BitLocker `-FVE-FS-` and LUKS1/LUKS2 headers; LUKS1/LUKS2 (passphrase/keyfile, PBKDF2/Argon2i/Argon2id, AES-XTS, multiple key slots, `--offset`) and BitLocker (recovery key, user password, startup-key `.BEK`, clear key; AES-CCM key wrap, AES-CBC/XTS) credential verification and read-only payload decryption via `relift unlock` | Fixture-validated with independent Python-generated LUKS1/LUKS2 and BitLocker fixtures (wrong credentials and tampered AES-CCM tags fail closed; byte-exact decrypted output on a separate volume). OS/cryptsetup-produced media not yet validated. APFS/FileVault and VeraCrypt credential unlock is **not implemented** and fails closed; they are not detected from short markers |
+| Linux MD RAID (`relift raid`) | Superblock detection (`detect`), read-only assembly (`assemble`) of linear/0/1/4/5/6/10-near with per-member data offsets and mirror fallback, parity rebuild of one missing member (RAID 4/5/6; RAID 6 one-disk rebuilds are Q-verified, two-disk rebuilds carry no verification guarantee), blind assembly (`--blind --level --layout --chunk`), imaging to a separate create-new destination (`image --dest`); DDF layouts 8-10, RAID10 far/offset, and raw members fail closed | Kernel-transcribed placement formulas verified by an independent fixture generator and hand-computed golden vectors; no mdadm-created or physical-array validation yet |
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | Map-aware damaged-media recovery | Strict ddrescue map validation, per-candidate good/bad/untried coverage, blocked non-rescued reads, optional zero-filled partial output | Unit and recovery tests; no physical failing-drive validation |
 | Native priority-domain rescue | `rescue-domain` plus `image --rescue --domain-mapfile`; raw identity samples and copy/trim/sweep/scrape/retry reads stay inside selected ranges, with excluded bytes explicitly unknown | Unit-tested read boundaries, source-size rejection, output offsets, and map accounting; no physical failing-drive validation |
@@ -117,7 +118,7 @@ the safety of the evidence over the speed of the recovery.
 | Local HTTP API | `relift serve` — read-only JSON API over a session (session, candidates, preview, EVTX, YARA) | Unit-tested |
 | Session merge & diff | Merge sessions (dedup by content hash) and diff two sessions by path+offset | Unit-tested |
 | Read-only FUSE mount (`relift mount`) | Browse recovered candidates at original paths without extraction; read-only source access; fail-closed on source mismatch | Linux/macOS; unit-tested filesystem tree |
-| Encrypted-volume unlock (`relift unlock`, `scan --unlock`) | LUKS1/LUKS2 passphrase/keyfile verification and optional decrypted plaintext image (`--out`, create-new on a separate volume); `scan --unlock` directs users to the two-step unlock-then-scan workflow. BitLocker/APFS FileVault/VeraCrypt unlock and on-the-fly encrypted scanning fail closed. Relift never cracks or bypasses encryption | Unit tests incl. IEEE P1619 AES-XTS vectors and RFC PBKDF2/HMAC vectors; independent Python-generated LUKS1/LUKS2 fixtures verified and byte-exact `--out` plaintext confirmed on a separate volume |
+| Encrypted-volume unlock (`relift unlock`, `scan --unlock`) | LUKS1/LUKS2 passphrase/keyfile verification and BitLocker recovery-key/user-password/startup-key/clear-key verification; optional decrypted plaintext image (`--out`, create-new on a separate volume); `scan --unlock` scans the decrypted view in one step for LUKS1/LUKS2 and BitLocker (recovery must use a separate plaintext image from `relift unlock --out`). APFS FileVault and VeraCrypt unlock fail closed. Relift never cracks or bypasses encryption | Unit tests incl. IEEE P1619 AES-XTS and RFC PBKDF2/HMAC vectors; independent Python-generated LUKS1/LUKS2 and BitLocker fixtures verified and byte-exact `--out` plaintext confirmed on a separate volume |
 | Localization (i18n) | English, Spanish, French, Simplified Chinese, Arabic (RTL); `RELIFT_LANG` env var; message-ID fallback to English | Unit-tested (5 tests) |
 | Code signing & notarization CI | Windows Authenticode + macOS Developer ID + notarization; build-provenance attestations; SBOMs | CI workflow; conditional on secrets |
 
@@ -224,11 +225,20 @@ relift serve --session ./session --listen 127.0.0.1:8765
 relift health /dev/sdX --allow-raw-device --consent                                    # SMART/NVMe health readout
 relift health /dev/sdX --allow-raw-device --consent --session ./session --json         # health + per-file recoverability hints
 
-# Encrypted LUKS volumes: unlock to a separate plaintext image, then scan it
+# Encrypted LUKS or BitLocker volumes: unlock to a separate plaintext image, then scan it
 relift unlock luks.img --unlock luks1 --unlock-cred-file passphrase.txt --out /mnt/recovery/plain.img
+relift unlock bitlocker.img --unlock bitlocker --unlock-cred-type recovery-key \
+  --unlock-cred 111111-222222-333333-444444-555555-666666-777777-888888 --out /mnt/recovery/plain.img
 relift scan /mnt/recovery/plain.img --session ./session
-relift scan image.dd --session ./session    # warns when BitLocker/LUKS is detected; scan --unlock on-the-fly is not implemented
-# BitLocker, APFS FileVault, VeraCrypt, and on-the-fly encrypted scanning fail closed.
+relift scan bitlocker.img --unlock bitlocker --unlock-cred-type password --unlock-cred-file password.txt --session ./session
+# scan --unlock reads the decrypted view; use `relift unlock --out` + scan when you also need a plaintext copy.
+# APFS FileVault and VeraCrypt unlock fail closed.
+
+# Linux MD RAID member images: detect, assemble read-only, or image to a separate volume
+relift raid detect member0.img member1.img member2.img member3.img
+relift raid assemble member0.img member1.img member2.img member3.img --rebuild-parity --json
+relift raid image member0.img member1.img member2.img member3.img --dest /mnt/recovery/array.img
+relift raid assemble --blind --level 5 --layout 2 --chunk 64K member0.img member1.img member2.img member3.img
 
 # Read-only FUSE mount of recovered candidates (Linux/macOS)
 relift mount --session ./session --mountpoint /mnt/recovery-view    # browse candidates at original paths
@@ -297,7 +307,7 @@ Full detail: [verification record](docs/src/VERIFICATION.md), [support matrix](d
 
 ## Comparison
 
-No representative statistical or physical-media comparative study has been run. Narrow OS-created loopback comparisons are documented separately and are not superiority evidence. Relift's claims are limited to the [support matrix](docs/src/support-matrix.md) and [verification record](docs/src/VERIFICATION.md). LVM2/MD RAID recovery is quarantined, and Relift is not a replacement for in-place partition repair or a certified forensic suite.
+No representative statistical or physical-media comparative study has been run. Narrow OS-created loopback comparisons are documented separately and are not superiority evidence. Relift's claims are limited to the [support matrix](docs/src/support-matrix.md) and [verification record](docs/src/VERIFICATION.md). LVM2 assembly/scanning remains quarantined (detection only); Linux MD RAID assembly is implemented for the listed layouts but has only kernel-transcribed formula, independent-generator, and hand-vector validation, not mdadm or physical-array validation. Relift is not a replacement for in-place partition repair or a certified forensic suite.
 
 ## Benchmarks
 

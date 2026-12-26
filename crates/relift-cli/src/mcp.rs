@@ -1199,7 +1199,7 @@ fn capabilities() -> Value {
         "limitations": [
             "SSD TRIM normally makes deleted content unrecoverable",
             "full-format or overwritten sectors cannot be recovered",
-            "BitLocker credential unlock is implemented for clear-key, startup key (.BEK), user password, and recovery password protectors; LUKS1/LUKS2 credential unlock is also implemented. APFS FileVault and VeraCrypt credential unlock is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy. Relift does not crack or bypass encryption",
+            "BitLocker credential unlock is implemented for clear-key, startup key (.BEK), user password, and recovery password protectors; LUKS1/LUKS2 credential unlock is also implemented. VeraCrypt credential unlock is implemented for non-system file-based volumes (V1/V2 normal and hidden layouts, XTS mode, all registered ciphers/cascades, HMAC and Argon2id PRFs). APFS FileVault credential unlock is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy. Relift does not crack or bypass encryption",
             "fragmented files may be partial; confidence reflects the evidence",
             "validation evidence includes deterministic fixtures, a 12-case OS-created loopback run, and one user-authorized physical USB SSD run; these are not statistical recovery rates"
         ]
@@ -1271,9 +1271,13 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
             unlock_cred_type,
         )?;
         let credentials = match &credential {
-            UnlockInput::Passphrase(passphrase) => {
-                Credentials::BitLockerPassword(passphrase.clone())
-            }
+            UnlockInput::Passphrase(passphrase) => match unlock_kind {
+                UnlockKind::BitLocker => Credentials::BitLockerPassword(passphrase.clone()),
+                UnlockKind::Veracrypt => {
+                    Credentials::VeracryptPassword(passphrase.as_bytes().to_vec())
+                }
+                _ => Credentials::LuksPassphrase(passphrase.clone()),
+            },
             UnlockInput::Keyfile(bytes) => Credentials::LuksKeyfile(bytes.clone()),
             UnlockInput::RecoveryKey(recovery_key) => {
                 Credentials::BitLockerRecoveryKey(recovery_key.clone())

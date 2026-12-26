@@ -60,6 +60,18 @@ cfb = "0.14"
 aes = "=0.8.4"
 argon2 = "0.4"
 
+# VeraCrypt credential unlock: pure-Rust block ciphers and PRF hashes on the
+# cipher 0.4 / digest 0.11 families (matching `aes` and workspace sha2).
+twofish = "0.7.1"
+serpent = "0.5.1"
+camellia = "0.1.0"
+kuznyechik = "0.8.0"
+blake2 = "0.11"
+hmac = "0.13"
+pbkdf2 = "0.13"
+streebog = "0.11"
+whirlpool = "0.11"
+
 # Constant-time secret zeroization for credential handling.
 zeroize = "1"
 
