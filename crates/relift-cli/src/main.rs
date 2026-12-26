@@ -1040,6 +1040,12 @@ struct FsCheckArgs {
     /// reviewable equivalent of an in-place boot-sector repair.
     #[arg(long)]
     repair_plan: bool,
+
+    /// Export the repair plan's proposed bytes as hash-verified patch files
+    /// plus manifest.json into a new or empty directory on a separate volume
+    /// (requires --repair-plan). Relift never applies the bundle to the source.
+    #[arg(long, value_name = "DIR", requires = "repair_plan")]
+    out_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -7946,15 +7952,45 @@ fn cmd_fs_check(args: FsCheckArgs, json: bool) -> anyhow::Result<u8> {
 
     if args.repair_plan {
         let plan = relift_core::fscheck::plan_boot_repair(&*src, &volume)?;
+        let bundle = match &args.out_dir {
+            Some(out_dir) => Some(
+                relift_core::fscheck::export_boot_repair_bundle(&*src, &plan, out_dir)
+                    .context("could not export the boot repair bundle")?,
+            ),
+            None => None,
+        };
         if json {
-            print_json(&serde_json::json!({
+            let mut value = serde_json::json!({
                 "check": report,
                 "repair_plan": plan,
-            }))?;
+            });
+            if let Some(bundle) = &bundle {
+                value["bundle"] = serde_json::json!({
+                    "output_directory": bundle.output_directory.to_string_lossy(),
+                    "manifest": bundle.manifest.to_string_lossy(),
+                    "patch_files": bundle
+                        .patch_files
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect::<Vec<_>>(),
+                });
+            }
+            print_json(&value)?;
             return Ok(EXIT_OK);
         }
         print_fs_check_report(&report);
         print_boot_repair_plan(&plan);
+        if let Some(bundle) = &bundle {
+            println!();
+            println!(
+                "boot repair bundle exported to {} (create-new; the source was not modified)",
+                bundle.output_directory.display()
+            );
+            println!("  manifest: {}", bundle.manifest.display());
+            for patch_file in &bundle.patch_files {
+                println!("  patch:    {}", patch_file.display());
+            }
+        }
         return Ok(EXIT_OK);
     }
 

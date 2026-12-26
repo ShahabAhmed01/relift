@@ -26,10 +26,14 @@ Notable changes to Relift are recorded here.
   size. Each proposed action carries target/source offsets, length, and the
   SHA-256 of the exact backup bytes; nothing is ever written to the source. An
   intact primary, a missing backup, or a non-FAT32/exFAT filesystem yields an
-  empty plan with an explanatory warning. Five synthetic unit tests plus
-  end-to-end CLI checks (human + `--json`) on damaged FAT32/exFAT images and
-  the real physical NTFS drive. Patch-bundle export, FAT32 FSInfo restoration,
-  NTFS boot-sector rebuild, and FAT12/16 are documented follow-ups.
+  empty plan with an explanatory warning. `--out-dir DIR` exports the plan's
+  proposed bytes as SHA-256-verified patch files plus `manifest.json` into a
+  new or empty directory on a separate volume (create-new; the source is never
+  modified), mirroring the partition-repair bundle. Seven synthetic unit tests
+  plus end-to-end CLI checks (human + `--json`, bundle export to a separate
+  volume) on damaged FAT32/exFAT images and the real physical NTFS drive. FAT32
+  FSInfo restoration, NTFS boot-sector rebuild, and FAT12/16 are documented
+  follow-ups.
 - **PDF evidence reports (`relift report --format pdf`, MCP `relift_report`
   `format: "pdf"`, GUI PDF export)**: a print-ready, self-contained evidence
   description with title, session/source metadata, filesystem summary,

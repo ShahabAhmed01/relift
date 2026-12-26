@@ -692,6 +692,7 @@ relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
 relift fs-check image.dd --repair-plan          # propose a boot-sector restore
 relift fs-check image.dd --repair-plan --json   # {check, repair_plan} JSON
+relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 ```
 
 | Option | Description |
@@ -701,6 +702,7 @@ relift fs-check image.dd --repair-plan --json   # {check, repair_plan} JSON
 | `--length <BYTES>` | Volume length in bytes (requires `--offset`) |
 | `--volume <INDEX>` | Volume index to check (requires a partitioned source) |
 | `--repair-plan` | Also compute a read-only boot-sector repair plan (FAT32/exFAT restore-from-backup proposal with SHA-256); nothing is written to the source |
+| `--out-dir <DIR>` | With `--repair-plan`, export the proposed bytes as hash-verified patch files plus `manifest.json` into a new or empty directory on a **separate volume** (create-new; the source is never modified). An operator reviews the manifest and applies patches with a validated external tool only to a separate copy |
 
 ### `relift hex`
 

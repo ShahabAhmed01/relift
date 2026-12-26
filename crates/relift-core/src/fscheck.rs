@@ -15,6 +15,9 @@
 //!
 //! See [`check_volume`] for the entry point.
 
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
 use crate::error::{Error, Result};
 use crate::fs::VolumeRef;
 use crate::source::ReadOnlySource;
@@ -331,6 +334,162 @@ fn try_exfat_backup_repair(
         }));
     }
     Ok(None)
+}
+
+/// Schema version of the read-only boot repair bundle manifest.
+pub const BOOT_REPAIR_BUNDLE_SCHEMA: u32 = 1;
+
+/// One exported patch in a [`BootRepairManifest`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BootRepairPatch {
+    /// Zero-based index of the matching action in [`BootRepairPlan`].
+    pub action_index: usize,
+    pub description: String,
+    pub target_offset: u64,
+    pub source_offset: u64,
+    pub bytes_len: u64,
+    pub sha256: String,
+    /// File name relative to the bundle directory.
+    pub patch_file: String,
+}
+
+/// Manifest written as `manifest.json` inside a boot repair bundle.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BootRepairManifest {
+    pub schema: u32,
+    pub kind: String,
+    pub tool_version: String,
+    pub created: String,
+    pub source: crate::source::SourceIdentity,
+    pub plan: BootRepairPlan,
+    pub patches: Vec<BootRepairPatch>,
+    pub apply_instructions: String,
+}
+
+/// Result of exporting a read-only boot repair bundle.
+#[derive(Debug, Clone)]
+pub struct BootRepairBundle {
+    pub output_directory: PathBuf,
+    pub manifest: PathBuf,
+    pub patch_files: Vec<PathBuf>,
+    pub bundle: BootRepairManifest,
+}
+
+/// Export a [`BootRepairPlan`]'s proposed bytes into a new or empty directory
+/// as hash-verified patch files plus a `manifest.json`.
+///
+/// This is the safe, reviewable equivalent of an in-place boot-sector repair:
+/// the source is only ever read, every patch file is created without replacing
+/// existing entries, and each patch's bytes are re-read from `source_offset`
+/// and verified against the plan's recorded SHA-256 before anything is written.
+/// The manifest records the source identity, hashes, target offsets, and apply
+/// instructions so an operator can review the proposal before applying any
+/// patch with a validated external tool to a separate copy.
+pub fn export_boot_repair_bundle(
+    src: &dyn ReadOnlySource,
+    plan: &BootRepairPlan,
+    out_dir: &Path,
+) -> Result<BootRepairBundle> {
+    if !plan.read_only {
+        return Err(Error::Corrupt(
+            "boot repair bundle requires a read-only plan".into(),
+        ));
+    }
+    if plan.source_bytes != src.len() {
+        return Err(Error::SourceMismatch(format!(
+            "boot repair plan covers {} source bytes but the opened source has {} bytes",
+            plan.source_bytes,
+            src.len()
+        )));
+    }
+    if plan.actions.is_empty() {
+        return Err(Error::invalid("boot repair plan has no actions to export"));
+    }
+    let source_identity = src.identity();
+    let out = crate::safety::open_auxiliary_directory(&source_identity, out_dir)?;
+    let mut entries =
+        std::fs::read_dir(out.path()).map_err(|source| Error::Io { offset: 0, source })?;
+    if entries
+        .next()
+        .transpose()
+        .map_err(|source| Error::Io { offset: 0, source })?
+        .is_some()
+    {
+        return Err(Error::UnsafeDestination(format!(
+            "boot repair bundle output {} is not empty; choose a new or empty directory",
+            out.path().display()
+        )));
+    }
+
+    let mut patches = Vec::with_capacity(plan.actions.len());
+    let mut patch_files = Vec::new();
+    for (index, action) in plan.actions.iter().enumerate() {
+        // Re-read the validated backup bytes and verify the recorded hash
+        // before writing the patch file.
+        let bytes = src.read_vec(action.source_offset, action.bytes_len)?;
+        if bytes.len() as u64 != action.bytes_len {
+            return Err(Error::Corrupt(format!(
+                "boot repair action {index} expected {} bytes but read {}",
+                action.bytes_len,
+                bytes.len()
+            )));
+        }
+        let actual = crate::hash::hash_bytes_with(crate::hash::HashAlgorithm::Sha256, &bytes);
+        if actual != action.proposed_sha256 {
+            return Err(Error::Corrupt(format!(
+                "boot repair action {index} source bytes do not match the recorded SHA-256"
+            )));
+        }
+        let name = format!("patch-{:02}-{}.bin", index + 1, plan.kind);
+        let mut file = out.create_new_file(Path::new(&name))?;
+        file.file
+            .write_all(&bytes)
+            .map_err(|source| Error::Io { offset: 0, source })?;
+        file.file
+            .sync_all()
+            .map_err(|source| Error::Io { offset: 0, source })?;
+        patch_files.push(out.path().join(&name));
+        patches.push(BootRepairPatch {
+            action_index: index,
+            description: action.description.clone(),
+            target_offset: action.target_offset,
+            source_offset: action.source_offset,
+            bytes_len: action.bytes_len,
+            sha256: action.proposed_sha256.clone(),
+            patch_file: name,
+        });
+    }
+
+    let manifest = BootRepairManifest {
+        schema: BOOT_REPAIR_BUNDLE_SCHEMA,
+        kind: "relift-boot-repair-bundle".into(),
+        tool_version: crate::VERSION.into(),
+        created: crate::session::now_iso(),
+        source: source_identity,
+        plan: plan.clone(),
+        patches,
+        apply_instructions: "Review manifest.json and every patch file first. Relift never writes proposed bytes to the source. Verify the source identity and SHA-256 values, then copy each patch file's bytes over its target_offset with a validated external tool only to a separate copy, and never in place on original evidence.".into(),
+    };
+    let mut manifest_file = out.create_new_file(Path::new("manifest.json"))?;
+    serde_json::to_writer_pretty(&mut manifest_file.file, &manifest)
+        .map_err(|error| Error::Other(format!("serialize boot repair manifest: {error}")))?;
+    manifest_file
+        .file
+        .write_all(b"\n")
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    manifest_file
+        .file
+        .sync_all()
+        .map_err(|source| Error::Io { offset: 0, source })?;
+    let manifest_path = manifest_file.path.clone();
+    drop(manifest_file);
+
+    Ok(BootRepairBundle {
+        output_directory: out.path().to_path_buf(),
+        manifest: manifest_path,
+        patch_files,
+        bundle: manifest,
+    })
 }
 
 fn validate_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<()> {
@@ -1832,6 +1991,71 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("not defined for ntfs")));
+    }
+
+    #[test]
+    fn boot_repair_bundle_export_writes_verified_patches() {
+        // A FAT32 image with a destroyed primary boot sector (sector 0); the
+        // sector 6 backup stays intact.
+        let mut bytes = fat32_image().image().to_vec();
+        for b in bytes.iter_mut().take(512) {
+            *b = 0;
+        }
+        let original = bytes.clone();
+        let (_dir, path) = temp_image(&bytes);
+        let src = crate::source::SyntheticVolumeSource::new(FileSource::open(&path).unwrap());
+        let plan = plan_boot_repair(&src, &VolumeRef::new(0, src.len())).unwrap();
+        assert_eq!(plan.kind, "fat32");
+        assert_eq!(plan.actions.len(), 1);
+
+        let out = tempfile::tempdir().unwrap();
+        let bundle = export_boot_repair_bundle(&src, &plan, out.path()).unwrap();
+        assert_eq!(bundle.bundle.schema, BOOT_REPAIR_BUNDLE_SCHEMA);
+        assert_eq!(bundle.bundle.patches.len(), 1);
+        assert_eq!(
+            bundle.manifest,
+            bundle.output_directory.join("manifest.json")
+        );
+        assert!(bundle.manifest.exists());
+        // The source is untouched by the export.
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // The patch file holds exactly the validated backup bytes, matching
+        // both the recorded and the recomputed SHA-256.
+        let patch = &bundle.bundle.patches[0];
+        let patch_bytes = std::fs::read(out.path().join(&patch.patch_file)).unwrap();
+        assert_eq!(patch_bytes.len() as u64, patch.bytes_len);
+        let actual = crate::hash::hash_bytes_with(crate::hash::HashAlgorithm::Sha256, &patch_bytes);
+        assert_eq!(actual, patch.sha256);
+        assert_eq!(actual, plan.actions[0].proposed_sha256);
+        assert_eq!(patch_bytes, &fat32_image().image()[6 * 512..7 * 512]);
+
+        // The manifest round-trips and records the plan.
+        let manifest: BootRepairManifest =
+            serde_json::from_slice(&std::fs::read(&bundle.manifest).unwrap()).unwrap();
+        assert_eq!(manifest.plan.actions.len(), 1);
+        assert_eq!(manifest.schema, BOOT_REPAIR_BUNDLE_SCHEMA);
+
+        // Re-exporting into the now-non-empty directory is refused without
+        // touching it.
+        let before = std::fs::read_dir(out.path()).unwrap().count();
+        let err = export_boot_repair_bundle(&src, &plan, out.path()).unwrap_err();
+        assert!(matches!(err, Error::UnsafeDestination(_)), "{err:?}");
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), before);
+    }
+
+    #[test]
+    fn boot_repair_bundle_export_refuses_empty_plan() {
+        // A healthy FAT32 image yields an empty plan; export must refuse it
+        // before creating any output.
+        let (_dir, path) = temp_image(fat32_image().image());
+        let src = FileSource::open(&path).unwrap();
+        let plan = plan_boot_repair(&src, &VolumeRef::new(0, src.len())).unwrap();
+        assert!(plan.actions.is_empty());
+        let out = tempfile::tempdir().unwrap();
+        let err = export_boot_repair_bundle(&src, &plan, out.path()).unwrap_err();
+        assert!(matches!(err, Error::InvalidSource(_)), "{err:?}");
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
     }
 
     #[test]

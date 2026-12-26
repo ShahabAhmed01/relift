@@ -203,17 +203,28 @@ the primary:
    a missing backup, or a non-FAT32/exFAT filesystem yields an empty plan with
    an explanatory warning. Nothing is written to the source.
 
+### Patch-bundle export
+
+`--out-dir DIR` exports the plan's proposed bytes as SHA-256-verified patch
+files plus `manifest.json` into a new or empty directory on a **separate
+volume** (create-new; the source is never modified), mirroring
+`export_partition_repair_bundle`. Each patch's bytes are re-read from
+`source_offset` and verified against the recorded SHA-256 before writing. The
+manifest carries the source identity, plan, patch list, and apply instructions.
+
 ### Validation
 
-- Five synthetic unit tests on the testkit FAT32/exFAT images: damaged primary
+- Seven synthetic unit tests on the testkit FAT32/exFAT images: damaged primary
   → correct FAT32 (sector 6, 512 B) and exFAT (sector 12, 6144 B) proposals
   with SHA-256 matching the intact backup bytes; intact primary → no repair;
   primary+backup both destroyed → no repair + warning; NTFS → "not defined"
-  warning.
-- End-to-end CLI check on the synthetic damaged images (human + `--json`
-  `{check, repair_plan}` output) and on the real physical NTFS drive E:
-  (healthy → correct "not defined for ntfs" plan), confirming the CLI plumbing
-  and raw-device path.
+  warning; bundle export writes verified patches + manifest, refuses a
+  non-empty directory, and refuses an empty plan.
+- End-to-end CLI checks on the synthetic damaged images (human + `--json`
+  `{check, repair_plan}` output, and `--out-dir` bundle export with the source
+  on C: and the bundle on the E: test volume — separate volumes), plus the real
+  physical NTFS drive E: (healthy → correct "not defined for ntfs" plan). The
+  exported FAT32 patch's SHA-256 matched the pristine backup sector exactly.
 
 ### Remaining follow-ups (not shipped)
 
@@ -222,8 +233,6 @@ the primary:
   is validated synthetically only. A real-media fixture should land before the
   feature is advertised for production repair (same step pending for the ext
   journal paths).
-- **Patch-bundle export** mirroring `export_partition_repair_bundle`
-  (create-new, destination-separated, hash-verified patch files + manifest).
 - **FAT32 FSInfo restoration** (backup FSInfo at backup+1) as a second action.
 - **NTFS boot-sector rebuild** (reconstruct from `$MFTMirr` + geometry, not a
   backup copy) and **FAT12/16** — separate, larger efforts.
