@@ -494,7 +494,7 @@ relift formats [--json]
 
 ### `relift report`
 
-Render a saved session as JSON, HTML or CSV.
+Render a saved session as JSON, HTML, CSV, DFXML, or PDF.
 For image-file sessions, Relift reopens the recorded source read-only and checks
 its identity and storage volume before writing the report. The recorded source
 path must still be accessible and match the session.
@@ -506,10 +506,20 @@ relift report <SESSION> [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `<SESSION>` | Session directory produced by `relift scan` |
-| `--format <FORMAT>` | Report format: `json`, `html`, `csv` or `dfxml` (default: `json`) |
+| `--format <FORMAT>` | Report format: `json`, `html`, `csv`, `dfxml`, or `pdf` (default: `json`) |
 | `--out <FILE>` | Output file (defaults to `<session>/report.<format>`) |
 | `--limit <N>` | Maximum candidates to list (0 means all) (default: 0) |
 | `--json` | Machine-readable JSON output |
+
+The `pdf` format is a print-ready, self-contained evidence description: title,
+session/source metadata, filesystem summary, warnings, and a paginated candidate
+table with repeating headers and page footers ("Page N of M"). It uses the
+base-14 Helvetica fonts with WinAnsi encoding (no font embedding), so any PDF
+viewer can open it. File names outside WinAnsi (for example CJK) render as `?`
+in the PDF; the JSON/HTML/CSV reports remain the authoritative Unicode records.
+Page content streams are zlib-compressed. Like all reports, the PDF is written
+create-new through destination-safety checks and never overwrites an existing
+file.
 
 ### `relift case`
 

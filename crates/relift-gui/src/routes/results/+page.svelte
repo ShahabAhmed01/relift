@@ -178,7 +178,7 @@
   // in this page; required by the backend for preview and recovery.
   let rawConfirmed = $state(false);
   let sessionStatus = $state('');
-  let reportFormat = $state<'html' | 'json' | 'csv' | 'dfxml'>('html');
+  let reportFormat = $state<'html' | 'json' | 'csv' | 'dfxml' | 'pdf'>('html');
   let exportingReport = $state(false);
 
   // File type categories
@@ -922,6 +922,7 @@
         <option value="json">JSON</option>
         <option value="csv">CSV</option>
         <option value="dfxml">DFXML</option>
+        <option value="pdf">PDF</option>
       </select>
       <button class="btn-ghost text-xs" onclick={exportReport} disabled={exportingReport}>
         {#if exportingReport}<Loader2 class="animate-spin w-4 h-4" />{:else}<Download class="w-4 h-4" />{/if}

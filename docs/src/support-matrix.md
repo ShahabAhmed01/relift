@@ -229,6 +229,7 @@ the encrypted source.
 | JSON output | ✓ | ✗ | `--json` |
 | JSON/CSV/HTML reports | ✓ | ✓ | `relift report` or the GUI report-format picker |
 | DFXML forensic report | ✓ | ✓ | `relift report --format dfxml` or GUI DFXML export; byte-run provenance |
+| PDF evidence report | ✓ | ✓ | `relift report --format pdf` or GUI PDF export; print-ready paginated evidence description (base-14 Helvetica/WinAnsi, zlib streams, "Page N of M" footers); non-WinAnsi text renders as `?` — JSON/HTML/CSV stay the authoritative Unicode records; independently parsed with PyPDF2 |
 | Case journal | ✓ | ✓ | Append-only SHA-256-linked notes, tags, and candidate review decisions via `relift case` or the desktop **Case journal** panel; tamper-evident, not a certified chain of custody |
 | Shell completions | ✓ | ✗ | `relift completions` |
 | Self-tests (`doctor`) | ✓ | ✓ | Permission and device checks |

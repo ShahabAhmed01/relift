@@ -1239,7 +1239,7 @@ struct ReportArgs {
     /// Session directory produced by `relift scan`.
     session: PathBuf,
 
-    /// Report format: json, html, csv or dfxml (Digital Forensics XML byte-run export).
+    /// Report format: json, html, csv, dfxml (Digital Forensics XML byte-run export), or pdf (print-ready evidence description).
     #[arg(long, default_value = "json", value_name = "FORMAT")]
     format: String,
 
@@ -3223,7 +3223,7 @@ fn cmd_report(args: ReportArgs, json: bool) -> anyhow::Result<u8> {
     ensure_raw_device_consent(Path::new(&header.source.path))?;
     let format = ReportFormat::parse(&args.format).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown report format {:?}; use json, html, csv or dfxml",
+            "unknown report format {:?}; use json, html, csv, dfxml or pdf",
             args.format
         )
     })?;

@@ -59,6 +59,7 @@ pub mod recovery_list;
 pub mod registry;
 pub mod repair;
 pub mod report;
+mod report_pdf;
 pub mod rescue;
 pub mod rescue_domain;
 pub mod safety;

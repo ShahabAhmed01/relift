@@ -290,7 +290,7 @@ powershell -File docs/assets/demo/scripts/run-demo.ps1 `
 
 ## GUI
 
-The desktop app uses Tauri 2 and Svelte 5. Its start screen explains Quick metadata scans and Deep scans with validated carving. It supports source selection, standard disk imaging with reviewed create-new/resume, progress/cancel, scan checkpoint resume, result filtering, individual previews, a bounded photo-review grid, JSON/CSV/HTML/DFXML report export, and strict or explicitly partial map-aware recovery with hash verification. The photo grid reads up to six images per batch, capped at 16 MiB per image (96 MiB total). Staged rescue resume remains CLI-only; create-new priority-domain rescue and map inspection are also available on desktop. A running scan cannot be paused live.
+The desktop app uses Tauri 2 and Svelte 5. Its start screen explains Quick metadata scans and Deep scans with validated carving. It supports source selection, standard disk imaging with reviewed create-new/resume, progress/cancel, scan checkpoint resume, result filtering, individual previews, a bounded photo-review grid, JSON/CSV/HTML/DFXML/PDF report export, and strict or explicitly partial map-aware recovery with hash verification. The photo grid reads up to six images per batch, capped at 16 MiB per image (96 MiB total). Staged rescue resume remains CLI-only; create-new priority-domain rescue and map inspection are also available on desktop. A running scan cannot be paused live.
 
 Legacy images under `docs/assets/screenshots/` have not been verified as captures
 of the application. The separate `verified-2026-11-28/` capture set is documented

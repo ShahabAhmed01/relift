@@ -2415,7 +2415,7 @@ fn tool_report(args: &Value) -> anyhow::Result<Value> {
     }
     let format_name = optional_str(args, "format").unwrap_or("json");
     let format = ReportFormat::parse(format_name).ok_or_else(|| {
-        anyhow::anyhow!("unknown report format {format_name:?}; use json, html, csv or dfxml")
+        anyhow::anyhow!("unknown report format {format_name:?}; use json, html, csv, dfxml or pdf")
     })?;
     let limit = optional_u64(args, "limit")
         .unwrap_or(0)
@@ -3794,13 +3794,13 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "relift_report",
-            "Write a session report (json, html, csv or dfxml) to a new file on a destination separate from the evidence source. Requires confirm=true.",
+            "Write a session report (json, html, csv, dfxml, or pdf) to a new file on a destination separate from the evidence source. Requires confirm=true.",
             json!({
                 "type": "object",
                 "properties": {
                     "session": { "type": "string" },
                     "dest": { "type": "string", "description": "New report file path; existing files are never replaced." },
-                    "format": { "type": "string", "enum": ["json", "html", "csv", "dfxml"], "default": "json" },
+                    "format": { "type": "string", "enum": ["json", "html", "csv", "dfxml", "pdf"], "default": "json" },
                     "limit": { "type": "integer", "minimum": 0, "default": 0, "description": "Maximum candidates to list; 0 means all." },
                     "confirm": { "type": "boolean", "default": false, "description": "Required to write the report file." },
                     "allow_raw_device": { "type": "boolean", "default": false, "description": "Required when the session source is a raw device, after human confirmation." }

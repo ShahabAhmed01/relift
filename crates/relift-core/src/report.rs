@@ -1,9 +1,11 @@
-//! Session reports: JSON, self-contained HTML and CSV.
+//! Session reports: JSON, self-contained HTML, CSV, DFXML, and PDF.
 //!
 //! Reports are generated from the session files, not from a live scan. The
 //! candidate stream is read line by line, so a large session does not have to
 //! fit in memory. Every value that came from a filesystem is escaped for the
-//! target format.
+//! target format. The PDF format (see [`crate::report_pdf`]) is a print-ready
+//! evidence description using base-14 fonts; non-WinAnsi text is replaced
+//! with `?` there, so JSON/HTML/CSV remain the authoritative Unicode records.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -27,6 +29,9 @@ pub enum ReportFormat {
     /// Digital Forensics XML (DFXML) — byte-run provenance export for
     /// forensic toolchains (Autopsy, Sleuth Kit, bulk_extractor, etc.).
     Dfxml,
+    /// Print-ready PDF evidence description (paginated candidate table,
+    /// repeating headers, page footers). Base-14 fonts, no embedding.
+    Pdf,
 }
 
 impl ReportFormat {
@@ -36,6 +41,7 @@ impl ReportFormat {
             "html" => Some(Self::Html),
             "csv" => Some(Self::Csv),
             "dfxml" => Some(Self::Dfxml),
+            "pdf" => Some(Self::Pdf),
             _ => None,
         }
     }
@@ -46,6 +52,7 @@ impl ReportFormat {
             Self::Html => "html",
             Self::Csv => "csv",
             Self::Dfxml => "dfxml",
+            Self::Pdf => "pdf",
         }
     }
 }
@@ -153,6 +160,17 @@ pub fn write_report(
         }
         ReportFormat::Dfxml => {
             write_dfxml(
+                &mut writer,
+                &header,
+                &mut reader,
+                limit,
+                &generated,
+                &mut listed,
+                &mut truncated,
+            )?;
+        }
+        ReportFormat::Pdf => {
+            crate::report_pdf::write_pdf_report(
                 &mut writer,
                 &header,
                 &mut reader,
@@ -882,9 +900,19 @@ mod tests {
             ReportFormat::Html,
             ReportFormat::Csv,
             ReportFormat::Dfxml,
+            ReportFormat::Pdf,
         ] {
             let out = base.join(format!("report.{}", fmt.as_str()));
             write_report(&session, fmt, &out, 0).unwrap();
+            if fmt == ReportFormat::Pdf {
+                // PDF is binary; structural checks live in the dedicated test.
+                // The EOF marker must be exactly "%%EOF" on its own line —
+                // the "\n" prefix catches doubled-percentage corruption.
+                let bytes = std::fs::read(&out).unwrap();
+                assert!(bytes.starts_with(b"%PDF-1.4"));
+                assert!(bytes.ends_with(b"\n%%EOF\n"));
+                continue;
+            }
             let text = std::fs::read_to_string(&out).unwrap();
             assert!(!text.is_empty());
             if fmt == ReportFormat::Html {
@@ -899,6 +927,149 @@ mod tests {
                 assert!(!text.contains("<script>alert(1)</script>"));
             }
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// Decompress every FlateDecode stream in a PDF and return their contents.
+    fn pdf_stream_contents(bytes: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while let Some(rel) = find_bytes(&bytes[pos..], b">>\nstream\n") {
+            let data_start = pos + rel + b">>\nstream\n".len();
+            let Some(rel_end) = find_bytes(&bytes[data_start..], b"\nendstream") else {
+                break;
+            };
+            let mut decoder =
+                flate2::read::ZlibDecoder::new(&bytes[data_start..data_start + rel_end]);
+            let mut plain = Vec::new();
+            std::io::Read::read_to_end(&mut decoder, &mut plain).unwrap();
+            out.push(String::from_utf8_lossy(&plain).to_string());
+            pos = data_start + rel_end;
+        }
+        out
+    }
+
+    #[test]
+    fn pdf_report_structure_offsets_pagination_and_truncation() {
+        let base = std::env::temp_dir().join(format!("relift-report-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let session = base.join("session");
+        let identity = SourceIdentity {
+            kind: SourceKind::Image,
+            path: "test-volume://report-pdf-test.img".into(),
+            device_id: None,
+            storage_id: None,
+            backing_storage_ids: Vec::new(),
+            size: 1,
+            fingerprint: "d".repeat(64),
+        };
+        let mut s = Session::create(&session, identity, SessionOptions::default()).unwrap();
+        for i in 0..150u32 {
+            let c = Candidate::new(
+                format!("file_{i:03}.txt"),
+                100 + u64::from(i),
+                "txt",
+                DataLocation::resident(vec![b'x'; 4]),
+                RecoveryMethod::FatDirectory,
+                Confidence::verified(90, "test"),
+                "fat32",
+            );
+            CandidateSink::emit(&mut s, c).unwrap();
+        }
+        s.finish(SessionStatus::Complete).unwrap();
+
+        let out = base.join("report.pdf");
+        let info = write_report(&session, ReportFormat::Pdf, &out, 0).unwrap();
+        assert_eq!(info.format, "pdf");
+        assert_eq!(info.candidates_listed, 150);
+        assert!(!info.truncated);
+
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(bytes.starts_with(b"%PDF-1.4"));
+        assert!(bytes.ends_with(b"\n%%EOF\n"));
+
+        // Every xref offset must point at its object header. The trailer is
+        // at the end of the file, so search backwards for the marker.
+        let pos = bytes
+            .windows(b"startxref".len())
+            .rposition(|w| w == b"startxref")
+            .unwrap();
+        let after = std::str::from_utf8(&bytes[pos + b"startxref".len()..])
+            .unwrap()
+            .trim();
+        let startxref: usize = after.split('\n').next().unwrap().trim().parse().unwrap();
+        assert_eq!(&bytes[startxref..startxref + 4], b"xref");
+        let mut p = startxref + 4;
+        while bytes[p] == b'\n' || bytes[p] == b'\r' {
+            p += 1;
+        }
+        let mut q = p;
+        while bytes[q].is_ascii_digit() || bytes[q] == b' ' {
+            q += 1;
+        }
+        let header = std::str::from_utf8(&bytes[p..q]).unwrap();
+        let mut fields = header.split_whitespace();
+        let first_obj: usize = fields.next().unwrap().parse().unwrap();
+        let obj_count: usize = fields.next().unwrap().parse().unwrap();
+        assert_eq!(first_obj, 0);
+        for i in 0..obj_count {
+            let entry = std::str::from_utf8(&bytes[q + i * 20..q + (i + 1) * 20]).unwrap();
+            let mut parts = entry.split_whitespace();
+            let offset: u64 = parts.next().unwrap().parse().unwrap();
+            let generation: u64 = parts.next().unwrap().parse().unwrap();
+            let kind = parts.next().unwrap();
+            if i == 0 {
+                assert_eq!(kind, "f");
+                assert_eq!(generation, 65535);
+            } else {
+                assert_eq!(kind, "n");
+                let expected = format!("{i} 0 obj");
+                let actual =
+                    std::str::from_utf8(&bytes[offset as usize..offset as usize + expected.len()])
+                        .unwrap();
+                assert_eq!(actual, expected, "xref offset for object {i}");
+            }
+        }
+
+        // Pagination: 150 rows cannot fit on one page, and every page footer
+        // must agree on the total.
+        let lossy = String::from_utf8_lossy(&bytes);
+        let page_count = lossy.matches("/Type /Page /Parent").count();
+        assert!(page_count >= 2, "expected multiple pages, got {page_count}");
+        let contents = pdf_stream_contents(&bytes);
+        assert_eq!(contents.len(), page_count);
+        for (index, content) in contents.iter().enumerate() {
+            assert!(
+                content.contains(&format!("Page {} of {}", index + 1, page_count)),
+                "page {} footer missing",
+                index + 1
+            );
+        }
+        let header = load_header(&session).unwrap();
+        assert!(contents[0].contains("Relift Recovery Report"));
+        assert!(contents[0].contains(&header.session_id));
+        assert!(contents.iter().any(|c| c.contains("file_000.txt")));
+        assert!(contents.iter().any(|c| c.contains("file_149.txt")));
+
+        // Truncation: a limit records the cut and prints the notice.
+        let limited = base.join("report-limited.pdf");
+        let info2 = write_report(&session, ReportFormat::Pdf, &limited, 5).unwrap();
+        assert_eq!(info2.candidates_listed, 5);
+        assert!(info2.truncated);
+        let bytes2 = std::fs::read(&limited).unwrap();
+        let contents2 = pdf_stream_contents(&bytes2);
+        assert!(
+            contents2
+                .iter()
+                .any(|c| c.contains("List truncated at 5 candidates")),
+            "truncation notice missing"
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

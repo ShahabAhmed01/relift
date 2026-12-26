@@ -13,6 +13,19 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **PDF evidence reports (`relift report --format pdf`, MCP `relift_report`
+  `format: "pdf"`, GUI PDF export)**: a print-ready, self-contained evidence
+  description with title, session/source metadata, filesystem summary,
+  warnings, and a paginated candidate table with repeating headers and
+  "Page N of M" footers. Implemented as a dependency-free PDF 1.4 writer
+  (`crates/relift-core/src/report_pdf.rs`): base-14 Helvetica/Helvetica-Bold
+  with WinAnsi encoding (no font embedding), zlib-compressed page streams
+  (`/FlateDecode`), byte-exact cross-reference table. Non-WinAnsi text (for
+  example CJK file names) renders as `?` in the PDF — JSON/HTML/CSV remain the
+  authoritative Unicode records. Written create-new through the same
+  destination-safety checks as every other report. Validated by structural
+  unit tests (xref offsets, pagination, truncation, stream round-trip) and by
+  independent parsing with PyPDF2.
 - **Streaming Windows-artifact scans**: `relift win-artifacts` (and the MCP
   `relift_winartifacts` tool) now read the source in bounded 16 MiB windows
   with 128 KiB overlap instead of buffering the whole window in memory, so

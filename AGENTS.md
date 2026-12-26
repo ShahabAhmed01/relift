@@ -380,7 +380,7 @@ Tools:
 | `relift_fs_check` | Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS) |
 | `relift_partitions_scan` | Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions |
 | `relift_partitions_repair` | Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (`out_dir`) |
-| `relift_report` | Write a JSON, HTML, CSV or DFXML session report; requires `confirm: true` |
+| `relift_report` | Write a JSON, HTML, CSV, DFXML or PDF session report; requires `confirm: true` |
 | `relift_preview` | Bounded read-only preview of a recovered/host file (text, hex, metadata) |
 | `relift_case` | Read or append the hash-linked case journal (`show`/`verify` read-only; mutations and export require `confirm: true`) |
 | `relift_mapfile` | Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage |

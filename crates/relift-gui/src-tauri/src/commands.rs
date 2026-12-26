@@ -1709,7 +1709,7 @@ pub async fn export_report_cmd(
         let format =
             relift_core::report::ReportFormat::parse(&request.format).ok_or_else(|| {
                 format!(
-                    "unsupported report format {:?}; use json, csv, html, or dfxml",
+                    "unsupported report format {:?}; use json, csv, html, dfxml, or pdf",
                     request.format
                 )
             })?;
