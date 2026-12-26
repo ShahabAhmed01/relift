@@ -14,12 +14,38 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::candidate::DataLocation;
+use crate::case::{CaseJournal, CASE_JOURNAL_FILE};
 use crate::error::{Error, Result};
 use crate::safety::{ensure_destination_directory, DestinationDirectory};
 use crate::session::{load_header, now_iso, CandidateReader, SessionHeader};
 use crate::source::{ensure_same_source, open_source, SourceIdentity, SourceKind};
 use crate::util::human_bytes;
 use crate::VERSION;
+
+/// Read-only case-journal view for human-readable reports.
+///
+/// A report never fails because a case journal is missing; it also never
+/// silently drops a journal that exists but failed verification, because a
+/// tampered journal is exactly the kind of evidence an examiner must see.
+#[derive(Debug)]
+pub(crate) enum CaseJournalView {
+    /// No case journal exists for this session.
+    Absent,
+    /// A verified, append-only SHA-256-linked journal.
+    Present(CaseJournal),
+    /// A journal file exists but failed verification; the error must be shown.
+    Failed(String),
+}
+
+fn load_case_journal_view(session_dir: &Path) -> CaseJournalView {
+    if !session_dir.join(CASE_JOURNAL_FILE).exists() {
+        return CaseJournalView::Absent;
+    }
+    match CaseJournal::open(session_dir) {
+        Ok(journal) => CaseJournalView::Present(journal),
+        Err(error) => CaseJournalView::Failed(error.to_string()),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportFormat {
@@ -125,6 +151,7 @@ pub fn write_report(
     let mut listed = 0u64;
     let mut truncated = false;
     let mut reader = CandidateReader::open(session_dir)?;
+    let case_view = load_case_journal_view(session_dir);
     match format {
         ReportFormat::Json => {
             write_json(
@@ -146,6 +173,7 @@ pub fn write_report(
                 &generated,
                 &mut listed,
                 &mut truncated,
+                &case_view,
             )?;
         }
         ReportFormat::Csv => {
@@ -178,6 +206,7 @@ pub fn write_report(
                 &generated,
                 &mut listed,
                 &mut truncated,
+                &case_view,
             )?;
         }
     }
@@ -249,6 +278,7 @@ fn write_html(
     generated: &str,
     listed: &mut u64,
     truncated: &mut bool,
+    case_view: &CaseJournalView,
 ) -> Result<()> {
     let title = format!("Relift recovery report — {}", header.session_id);
     write!(
@@ -352,6 +382,8 @@ fn write_html(
         write!(w, "</ul></section>")?;
     }
 
+    write_html_case_journal(w, case_view)?;
+
     write!(
         w,
         "<section><h2>Candidates</h2>\
@@ -402,6 +434,73 @@ fn write_html(
         esc(VERSION)
     )?;
     Ok(())
+}
+
+/// Render the case-journal section of the HTML report. A missing journal is
+/// omitted; a journal that exists but failed verification is surfaced as a
+/// warning rather than dropped.
+fn write_html_case_journal(w: &mut BufWriter<File>, case_view: &CaseJournalView) -> Result<()> {
+    match case_view {
+        CaseJournalView::Absent => Ok(()),
+        CaseJournalView::Failed(error) => {
+            write!(
+                w,
+                "<section><h2>Case journal</h2>\
+                 <p class=\"warn\">A case journal exists but failed verification and was not \
+                 included: {}</p></section>",
+                esc(error)
+            )?;
+            Ok(())
+        }
+        CaseJournalView::Present(journal) => {
+            write!(
+                w,
+                "<section><h2>Case journal</h2>\
+                 <p class=\"muted\">Append-only SHA-256-linked journal; tamper-evident, not a \
+                 certified chain of custody. Head <code>{}</code>. {} event(s).</p>",
+                esc(journal.head_hash()),
+                journal.events.len()
+            )?;
+            let tags: Vec<String> = journal.tags().into_iter().collect();
+            if !tags.is_empty() {
+                write!(w, "<p><strong>Tags:</strong> {}</p>", esc(&tags.join(", ")))?;
+            }
+            let notes = journal.notes();
+            if !notes.is_empty() {
+                write!(w, "<h3>Examiner notes</h3><ul>")?;
+                for note in notes {
+                    write!(
+                        w,
+                        "<li><strong>{}</strong> <span class=\"muted\">{}</span>: {}</li>",
+                        esc(&note.actor),
+                        esc(&note.timestamp),
+                        esc(&note.summary)
+                    )?;
+                }
+                write!(w, "</ul>")?;
+            }
+            let decisions = journal.decisions();
+            if !decisions.is_empty() {
+                write!(
+                    w,
+                    "<h3>Review decisions</h3><table><thead><tr><th>Candidate</th>\
+                     <th>Decision</th><th>When</th><th>Rationale</th></tr></thead><tbody>"
+                )?;
+                for (id, review) in decisions {
+                    write!(
+                        w,
+                        "<tr><td>{id}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        esc(&review.decision),
+                        esc(&review.timestamp),
+                        esc(&review.rationale)
+                    )?;
+                }
+                write!(w, "</tbody></table>")?;
+            }
+            write!(w, "</section>")?;
+            Ok(())
+        }
+    }
 }
 
 fn write_csv(
@@ -1068,6 +1167,91 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("List truncated at 5 candidates")),
             "truncation notice missing"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reports_include_case_journal_and_flag_verification_failure() {
+        let base = std::env::temp_dir().join(format!("relift-report-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let session = base.join("session");
+        let identity = SourceIdentity {
+            kind: SourceKind::Image,
+            path: "test-volume://report-case-test.img".into(),
+            device_id: None,
+            storage_id: None,
+            backing_storage_ids: Vec::new(),
+            size: 1,
+            fingerprint: "f".repeat(64),
+        };
+        let mut s = Session::create(&session, identity, SessionOptions::default()).unwrap();
+        let c = Candidate::new(
+            "evidence.txt",
+            10,
+            "txt",
+            DataLocation::resident(b"hi".to_vec()),
+            RecoveryMethod::FatDirectory,
+            Confidence::verified(90, "test"),
+            "fat32",
+        );
+        CandidateSink::emit(&mut s, c).unwrap();
+        s.finish(SessionStatus::Complete).unwrap();
+
+        // Build a verified case journal with a note, a tag, and a decision.
+        let candidate_id = crate::session::load_candidates(&session).unwrap()[0].id;
+        let mut journal = CaseJournal::create(&session, "Examiner").unwrap();
+        journal
+            .note(
+                &session,
+                "Examiner",
+                "Preserved the original before analysis",
+            )
+            .unwrap();
+        journal.add_tag(&session, "Examiner", "photos").unwrap();
+        journal
+            .review(
+                &session,
+                "Examiner",
+                candidate_id,
+                "approved",
+                "Structure and recovered bytes match the original",
+            )
+            .unwrap();
+
+        // HTML report includes the journal content.
+        let html = base.join("report.html");
+        write_report(&session, ReportFormat::Html, &html, 0).unwrap();
+        let html_text = std::fs::read_to_string(&html).unwrap();
+        assert!(html_text.contains("Preserved the original before analysis"));
+        assert!(html_text.contains("Examiner notes"));
+        assert!(html_text.contains("photos"));
+        assert!(html_text.contains("Structure and recovered bytes match"));
+
+        // PDF report includes the journal content.
+        let pdf = base.join("report.pdf");
+        write_report(&session, ReportFormat::Pdf, &pdf, 0).unwrap();
+        let pdf_bytes = std::fs::read(&pdf).unwrap();
+        let contents = pdf_stream_contents(&pdf_bytes);
+        assert!(
+            contents
+                .iter()
+                .any(|c| c.contains("Preserved the original before analysis")),
+            "PDF case journal note missing"
+        );
+
+        // A journal that exists but fails verification must be surfaced, not
+        // silently dropped. Overwrite it with a malformed line.
+        std::fs::write(session.join(CASE_JOURNAL_FILE), b"not-json\n").unwrap();
+        let html2 = base.join("report-bad.html");
+        write_report(&session, ReportFormat::Html, &html2, 0).unwrap();
+        let html2_text = std::fs::read_to_string(&html2).unwrap();
+        assert!(html2_text.contains("failed verification"));
+        assert!(
+            !html2_text.contains("Preserved the original before analysis"),
+            "tampered journal content must not be presented as evidence"
         );
 
         let _ = std::fs::remove_dir_all(&base);

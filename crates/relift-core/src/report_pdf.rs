@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use crate::error::{Error, Result};
+use crate::report::CaseJournalView;
 use crate::session::{CandidateReader, SessionHeader};
 use crate::util::human_bytes;
 use crate::VERSION;
@@ -396,6 +397,58 @@ fn candidate_row_fields(c: &crate::candidate::Candidate) -> Vec<String> {
     ]
 }
 
+/// Render the case-journal section of the PDF report. A missing journal is
+/// omitted; a journal that exists but failed verification is surfaced as a
+/// warning line rather than dropped. Page breaks are handled per line.
+fn pdf_case_journal_section(doc: &mut PdfDoc, y: &mut f64, case_view: &CaseJournalView) {
+    let lines: Vec<String> = match case_view {
+        CaseJournalView::Absent => return,
+        CaseJournalView::Failed(error) => {
+            vec![format!(
+                "WARNING: a case journal exists but failed verification: {error}"
+            )]
+        }
+        CaseJournalView::Present(journal) => {
+            let mut lines = vec![format!(
+                "Append-only SHA-256-linked journal; tamper-evident, not a certified chain \
+                 of custody. Head {} ({} events).",
+                journal.head_hash(),
+                journal.events.len()
+            )];
+            let tags: Vec<String> = journal.tags().into_iter().collect();
+            if !tags.is_empty() {
+                lines.push(format!("Tags: {}", tags.join(", ")));
+            }
+            for note in journal.notes() {
+                lines.push(format!(
+                    "Note [{}] {}: {}",
+                    note.timestamp, note.actor, note.summary
+                ));
+            }
+            for (id, review) in journal.decisions() {
+                lines.push(format!(
+                    "Review candidate {id}: {} [{}] {}",
+                    review.decision, review.timestamp, review.rationale
+                ));
+            }
+            lines
+        }
+    };
+
+    heading(doc, y, "Case journal");
+    for line in lines {
+        if *y + 11.0 > BOTTOM_LIMIT {
+            doc.new_page();
+            *y = TOP;
+            heading(doc, y, "Case journal (cont.)");
+        }
+        doc.page()
+            .text(MARGIN + 4.0, *y, 8.0, false, &truncate_to_chars(&line, 120));
+        *y += 10.0;
+    }
+    *y += 6.0;
+}
+
 /// Write the PDF report. Streams candidates from `reader`, honouring `limit`,
 /// and records how many were listed in `listed` / whether `truncated`.
 pub(crate) fn write_pdf_report(
@@ -406,6 +459,7 @@ pub(crate) fn write_pdf_report(
     generated: &str,
     listed: &mut u64,
     truncated: &mut bool,
+    case_view: &CaseJournalView,
 ) -> Result<()> {
     let mut doc = PdfDoc::new();
     let mut y = TOP;
@@ -552,6 +606,9 @@ pub(crate) fn write_pdf_report(
         }
         y += 6.0;
     }
+
+    // ---- Case journal ----
+    pdf_case_journal_section(&mut doc, &mut y, case_view);
 
     // ---- Candidates ----
     if y + 40.0 > BOTTOM_LIMIT {
