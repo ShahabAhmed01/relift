@@ -295,8 +295,15 @@ are not carved. See the constants in <code>crates/relift-core/src/carve.rs</code
 <ul>
 <li>Raw block devices normally require root.</li>
 <li>No io_uring or <code>O_DIRECT</code> path; reads use ordinary positioned file I/O.</li>
-<li>LVM2 and Linux MD RAID assembly are read-only (<code>relift lvm</code>, <code>relift raid</code>).
-Encrypted members and unsupported RAID layouts are not reconstructed.</li>
+<li>LVM2 is detection-only (<code>relift lvm detect</code>); assembly and scanning remain
+quarantined.</li>
+<li>Linux MD RAID assembly is read-only (<code>relift raid detect|assemble|image</code>) for
+linear/0/1/4/5/6/10-near member images. DDF layouts, RAID10 far/offset
+layouts, raw member devices, and encrypted members are not reconstructed.
+Placement math is validated against an independent fixture generator and
+hand-computed golden vectors, not mdadm-created or physical arrays. RAID 6
+two-missing-member reconstruction carries no verification guarantee; validate
+output before relying on it.</li>
 </ul>
 <h2 id="recovery"><a class="header" href="#recovery">Recovery</a></h2>
 <h3 id="destination-safety"><a class="header" href="#destination-safety">Destination safety</a></h3>
@@ -350,12 +357,12 @@ underlying image identity is unchanged.</li>
 </ul>
 <h2 id="boot-sector-redundancy-fs-check"><a class="header" href="#boot-sector-redundancy-fs-check">Boot-sector redundancy (<code>fs-check</code>)</a></h2>
 <ul>
-<li><code>fs-check</code> only inspects the documented redundant copies: FAT32 backup boot
+<li><code>fs-check</code> only inspects documented redundant copies: FAT32 backup boot
 sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
-(sector 12), and NTFS <code>$MFTMirr</code> (from the boot sector's declared LCN). It is
-read-only and never repairs media. Filesystems without a documented redundant
-copy (e.g. NTFS boot sector itself beyond the <code>$MFTMirr</code> location) report only
-the primary.</li>
+(sector 12), NTFS <code>$MFTMirr</code>, ext2/3/4 backup superblocks, Btrfs mirrors, the
+HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB
+copies. It is read-only and never repairs media. Filesystems without a
+documented redundant copy report only the primary.</li>
 <li>An &quot;intact&quot; copy means the signature and structural markers are present; it
 does not guarantee the filesystem is fully consistent or recoverable.</li>
 </ul>

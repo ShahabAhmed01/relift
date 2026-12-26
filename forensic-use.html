@@ -233,10 +233,12 @@ raw with a validated external tool.</li>
 <li>Normal metadata recovery has deterministic FAT32/exFAT/NTFS/ext4 fixture
 evidence and narrow OS-created loopback runs, not representative physical-
 media validation. Secondary parsers are quarantined.</li>
-<li>Relift can verify and decrypt LUKS1/LUKS2 volumes with a known passphrase or
-keyfile (<code>relift unlock --out</code> to a separate plaintext image). It does not
-decrypt BitLocker, FileVault, or VeraCrypt, and RAID/LVM recovery is
-quarantined. Partition repair is planning-only; nothing is written to media.</li>
+<li>Relift can verify and decrypt LUKS1/LUKS2 and BitLocker volumes with known
+credentials (<code>relift unlock --out</code> to a separate plaintext image, or <code>scan --unlock</code> to scan the decrypted view without writing plaintext). It does not
+decrypt APFS FileVault or VeraCrypt. LVM2 is detection-only; Linux MD RAID
+assembly is implemented for member images (linear/0/1/4/5/6/10-near) with
+formula and independent-fixture validation, not mdadm/physical-array
+validation. Partition repair is planning-only; nothing is written to media.</li>
 <li>There is no <code>--forensic</code>, <code>--case-id</code>, or <code>--investigator</code> mode. SHA-256
 recovery verification is on by default and can be disabled with <code>--no-verify</code>;
 JSON/CSV/HTML/DFXML reports are available.</li>

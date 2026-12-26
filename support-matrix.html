@@ -189,7 +189,8 @@ means there is code plus at least a deterministic fixture or end-to-end test.</p
 <tr><td>XFS</td><td>Disabled</td><td>Quarantined</td><td>Identified; malformed-input arithmetic is bounded, but normal recovery is disabled pending real XFS extent/inode conformance media</td></tr>
 <tr><td>UDF / ISO 9660</td><td>Disabled</td><td>Quarantined</td><td>Identified; experimental live-listing parsers are excluded from deleted-only scans pending correct real-layout validation</td></tr>
 <tr><td>ReiserFS / ReFS / F2FS / ZFS</td><td>Disabled</td><td>Quarantined</td><td>Identified; heuristic experimental parsers are excluded from normal recovery pending real-format conformance evidence</td></tr>
-<tr><td>LVM2 / Linux MD RAID</td><td>Disabled for recovery output</td><td>Quarantined</td><td>Detection and research assembly code exist, but striped/parity mappings, composite identity, and destination separation are not validated for safe recovery</td></tr>
+<tr><td>LVM2</td><td>Disabled for recovery output</td><td>Quarantined</td><td>Detection only; assembly/scanning fail closed pending striped mapping and composite-identity validation</td></tr>
+<tr><td>Linux MD RAID</td><td>✓</td><td>Fixture-validated (formula)</td><td>Read-only <code>relift raid detect/assemble/image</code> for linear/0/1/4/5/6/10-near member images, per-member data offsets, mirror fallback, one-missing parity rebuild (RAID 4/5/6; RAID 6 one-disk rebuilds are Q-verified), and blind geometry. Placement math transcribed from the Linux kernel and validated against an independent testkit generator and hand-computed golden vectors; no mdadm-created or physical-array validation yet. DDF layouts 8-10, RAID10 far/offset, and raw members fail closed</td></tr>
 </tbody></table>
 </div>
 <p><strong>Legend</strong></p>
@@ -321,11 +322,12 @@ metadata are returned.</li>
 <li>Validation: independent Python-generated BitLocker fixtures verified through
 the CLI with byte-exact decrypted output for all four protector types.</li>
 </ul>
-<p><strong>Not implemented (fail closed):</strong> APFS FileVault, and VeraCrypt credential
+<p><strong>Not implemented (fail closed):</strong> APFS FileVault and VeraCrypt credential
 unlock, and on-the-fly encrypted scanning for those schemes (<code>relift scan --unlock</code>). For LUKS and BitLocker, unlock to a separate plaintext image with
-<code>relift unlock --out</code>, then scan that image. For other schemes, unlock or
-convert a <strong>separate copy</strong> with a validated external tool, then scan the
-resulting plaintext image.</p>
+<code>relift unlock --out</code>, then scan that image, or scan the decrypted view directly
+with <code>scan --unlock</code> (recovery must use the separate plaintext image). For other
+schemes, unlock or convert a <strong>separate copy</strong> with a validated external tool,
+then scan the resulting plaintext image.</p>
 <p>Before filesystem probing on each volume, Relift checks for a BitLocker or
 LUKS signature at the volume start. A detected wrapper is reported in the
 volume's filesystem report with guidance and a warning, and metadata recovery,
@@ -377,7 +379,7 @@ the encrypted source.</p>
 <tr><td><code>relift salvage</code> (ZIP recovery)</td><td>✓</td><td>✗</td><td><code>--dest</code>, <code>--zip</code>, <code>--allow-bad-crc</code>, JSON</td></tr>
 <tr><td><code>relift entropy</code> (Shannon heatmap)</td><td>✓</td><td>✗</td><td><code>--summary</code>, <code>--html</code>, JSON</td></tr>
 <tr><td><code>relift win-artifacts</code> ($Recycle.Bin / USN)</td><td>✓</td><td>✗</td><td><code>--min-year</code>, JSON</td></tr>
-<tr><td><code>relift lvm</code> / <code>relift raid</code></td><td>Detection only</td><td>✗</td><td>Metadata detection on member images; assemble/scan/image actions fail closed while composite identity, mappings, and destination safety are quarantined</td></tr>
+<tr><td><code>relift lvm</code> / <code>relift raid</code></td><td>LVM: detection only (assembly/scan quarantined); RAID: <code>detect</code>/<code>assemble</code>/<code>image</code> implemented</td><td>✗</td><td>RAID supports member images for linear/0/1/4/5/6/10-near with <code>--blind</code>, <code>--level</code>, <code>--layout</code>, <code>--chunk</code>, <code>--rebuild-parity</code>, and create-new <code>image --dest</code> with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet</td></tr>
 <tr><td>Signature DB import (<code>--signature-db</code>)</td><td>✓</td><td>✗</td><td>Foremost-style .conf parsing, custom carver compilation</td></tr>
 <tr><td>Signature DB export (<code>--signature-db-export</code>)</td><td>✓</td><td>✗</td><td>Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks</td></tr>
 <tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies</td></tr>
