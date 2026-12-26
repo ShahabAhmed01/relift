@@ -31,16 +31,22 @@ tracked work list.
 - The allocation bitmap is used for probing, not as a complete free-space map.
 
 ### ext2/3/4
-- Deletion commonly zeroes extent/block pointers. Recovery uses surviving
-  inode fields, directory entries and contiguous-run heuristics.
+- Deletion commonly zeroes extent/block pointers and clears directory entries.
+  Recovery uses surviving inode fields, directory entries, contiguous-run
+  heuristics, and (for ext3/ext4) jbd2 journal copies.
 - Inline data up to 60 bytes stored in `i_block` and longer inline data stored
   in the inode-body `system.data` xattr (with `extra_isize` and xattr-entry
   validation) are recovered; inline data stored in external xattr inodes is
   refused.
 - fscrypt-encrypted inodes are reported as unverified, not decrypted.
 - `bigalloc` is refused as unsupported.
-- Journal replay is not performed; the JBD2 journal is read only to recover
-  older inode copies when a usable copy is present.
+- Full journal replay is not performed. The JBD2 journal is read to recover
+  older inode-table copies (size + extent map) when a usable copy is present,
+  and older directory-block copies that pass a strict record-chain validator to
+  restore deleted-file names and parent paths. Name hits are file-type checked
+  against the live inode, capped, and reported as `likely` with transaction
+  provenance, never `verified`. Indirect-block-mapped (typical ext3) and
+  extent-mapped journal inodes are both supported.
 
 ### HFS+
 - Catalog B-tree leaf-node parsing implemented, including linked records and

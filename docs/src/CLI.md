@@ -98,6 +98,11 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 | `--signature-db-export <PATH>` | Export all registered carve formats as a foremost-style signature database (.conf) and exit. The source is opened read-only for identity checks; output is create-new, alias-rejecting, and destination-validated |
 | `--jobs <N>` | Worker threads for the signature scan (`1` is sequential). Default: config `scan.jobs` or `1`. |
 | `--recursive-depth <N>` | Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. `0` disables. Default: config `scan.recursive_depth` or `0`. |
+| `--unallocated` | Only carve unallocated (free) space, skipping blocks the filesystem's allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext. |
+| `--fragmented` | Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/MP4 extents plus RST-sequence JPEG reassembly, labeled `likely`). |
+| `--dedup` | Skip carved candidates whose content SHA-256 was already emitted. |
+| `--no-journal` | Disable jbd2 journal recovery for ext3/ext4. By default the journal is scanned: journaled inode-table copies rebuild deleted inodes whose extent tree was zeroed on deletion, and journaled directory blocks restore names and parent paths of deleted inodes whose directory entries were cleared (reported as `likely` with transaction provenance). |
+| `--unlock <KIND>` | On-the-fly encrypted scanning for `bitlocker`, `luks1`, `luks2`, or `veracrypt` (APFS FileVault fails closed); pair with `--unlock-cred`/`--unlock-cred-file` and optional `--unlock-cred-type`. |
 | `--json` | Machine-readable JSON output |
 
 **Examples:**

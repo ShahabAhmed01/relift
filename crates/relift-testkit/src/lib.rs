@@ -2655,6 +2655,371 @@ pub fn ext4_journal_image() -> Ext4Fixture {
     }
 }
 
+/// Build a deterministic 1 MiB ext4 image with a jbd2 journal that holds an
+/// older copy of a *directory* data block, for testing journal-based recovery
+/// of deleted files whose directory entries were cleared on deletion (the
+/// OS-created ext4 shape, where both the name and the extent tree are gone).
+/// It contains:
+///
+/// - `/docs/secret.txt` — deleted; the live inode has zero size, zero links,
+///   and a zeroed extent tree, and the live `docs` directory block no longer
+///   lists the entry. Two journaled transactions restore it: transaction 100
+///   holds the pre-deletion inode-table block (original size + extent), and
+///   transaction 101 holds the pre-deletion `docs` directory block (the
+///   `secret.txt` entry intact). The file's data block is marked free in the
+///   block bitmap, as a real deletion leaves it.
+pub fn ext4_journal_dir_image() -> Ext4Fixture {
+    let mut b = Ext4Builder::new();
+    // HAS_JOURNAL compat feature so the scanner looks for the journal.
+    b.bytes[1024 + 92..1024 + 96].copy_from_slice(&0x0004u32.to_le_bytes());
+
+    let root_block = b.alloc_block(); // 21
+    let docs_block = b.alloc_block(); // 22
+    let content_block = b.alloc_block(); // 23
+    let journal_start = b.alloc_block(); // 24
+    let journal_blocks = 10u32;
+    for _ in 1..journal_blocks {
+        b.alloc_block();
+    }
+
+    let content = b"secret content recovered via journaled directory block\n".to_vec();
+    b.write_block(content_block, &content);
+
+    // Live directory state after the deletion: the entry is gone.
+    let root_entries = [(".", 2u32, 2u8), ("..", 2, 2), ("docs", 12, 2)];
+    let docs_live_entries = [(".", 12u32, 2u8), ("..", 2, 2)];
+    // Pre-deletion directory state, preserved only in the journal.
+    let docs_old_entries = [(".", 12u32, 2u8), ("..", 2, 2), ("secret.txt", 13, 1)];
+    b.write_block(root_block, &ext4_directory(&root_entries));
+    b.write_block(docs_block, &ext4_directory(&docs_live_entries));
+
+    let dir = |size: u64, block: u32| Ext4Inode {
+        mode: 0o040755,
+        size,
+        links: 2,
+        sectors: 2,
+        generation: 1,
+        flags: 0x0008_0000,
+        i_block: ext4_extent_tree(&[(0, 1, block as u64)]),
+        dtime: 0,
+    };
+    b.set_inode(2, dir(EXT4_BLOCK_SIZE as u64, root_block), true);
+    // Journal inode (8): 10 journal blocks starting at journal_start.
+    b.set_inode(
+        8,
+        Ext4Inode {
+            mode: 0o100600,
+            size: journal_blocks as u64 * EXT4_BLOCK_SIZE as u64,
+            links: 1,
+            sectors: journal_blocks * 2,
+            generation: 1,
+            flags: 0x0008_0000,
+            i_block: ext4_extent_tree(&[(0, journal_blocks as u16, journal_start as u64)]),
+            dtime: 0,
+        },
+        true,
+    );
+    b.set_inode(12, dir(EXT4_BLOCK_SIZE as u64, docs_block), true);
+    // Deleted file: Linux-style deletion clears the original size, sector
+    // count, link count, and extent tree.
+    let victim = Ext4Inode {
+        mode: 0o100644,
+        size: 0,
+        links: 0,
+        sectors: 0,
+        generation: 2,
+        flags: 0x0008_0000,
+        i_block: [0u8; 60],
+        dtime: EXT4_TIMESTAMP,
+    };
+    b.set_inode(13, victim, false);
+    // The data block was freed by the deletion; the bitmap must show it free
+    // so recovery-chance scoring sees no reallocation.
+    b.block_used[content_block as usize] = false;
+    b.flush_metadata();
+
+    // ---- jbd2 journal content ----
+    // inode 13 lives at index 12 -> inode-table block 5 + 12*256/1024 = 8,
+    // offset 0 within that block.
+    const INODE_TABLE_BLOCK: u32 = 8;
+    const OFF_IN_BLOCK: usize = 0;
+
+    let be = |v: u32| v.to_be_bytes();
+    // Journal superblock (journal logical block 0).
+    let jsb_block = journal_start;
+    let mut jsb = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    jsb[0..4].copy_from_slice(&be(0xC03B_3998));
+    jsb[4..8].copy_from_slice(&be(4)); // superblock v2
+    jsb[8..12].copy_from_slice(&be(101)); // sequence
+    jsb[0x0C..0x10].copy_from_slice(&be(EXT4_BLOCK_SIZE));
+    jsb[0x10..0x14].copy_from_slice(&be(journal_blocks)); // maxlen
+    jsb[0x14..0x18].copy_from_slice(&be(1)); // first
+    jsb[0x18..0x1C].copy_from_slice(&be(101)); // sequence
+    jsb[0x1C..0x20].copy_from_slice(&be(1)); // start
+    jsb[0x24..0x28].copy_from_slice(&be(0)); // feature_compat
+    jsb[0x28..0x2C].copy_from_slice(&be(0)); // feature_incompat (v1 tags)
+    b.write_block(jsb_block, &jsb);
+
+    // Transaction 100: descriptor (journal logical 1) with one tag for the
+    // inode-table block, SAME_UUID | LAST_TAG, followed by one data block.
+    let desc_block = journal_start + 1;
+    let mut desc = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    desc[0..4].copy_from_slice(&be(0xC03B_3998));
+    desc[4..8].copy_from_slice(&be(1)); // descriptor
+    desc[8..12].copy_from_slice(&be(100)); // sequence
+    desc[12..16].copy_from_slice(&be(INODE_TABLE_BLOCK)); // tag blocknr
+    desc[16..18].copy_from_slice(&0u16.to_be_bytes()); // tag checksum
+    desc[18..20].copy_from_slice(&10u16.to_be_bytes()); // SAME_UUID | LAST_TAG
+    b.write_block(desc_block, &desc);
+
+    // Data block (journal logical 2): pre-deletion copy of the inode-table
+    // block, with inode 13's original size and extent tree intact.
+    let data_block_j = journal_start + 2;
+    let mut old_table = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    let live_off = INODE_TABLE_BLOCK as usize * EXT4_BLOCK_SIZE as usize;
+    old_table.copy_from_slice(&b.bytes[live_off..live_off + EXT4_BLOCK_SIZE as usize]);
+    let mut old_inode = [0u8; EXT4_INODE_SIZE as usize];
+    write_ext4_inode(
+        &mut old_inode,
+        &Ext4Inode {
+            mode: 0o100644,
+            size: content.len() as u64,
+            links: 1,
+            sectors: 2,
+            generation: 2,
+            flags: 0x0008_0000,
+            i_block: ext4_extent_tree(&[(0, 1, content_block as u64)]),
+            dtime: 0,
+        },
+    );
+    old_table[OFF_IN_BLOCK..OFF_IN_BLOCK + EXT4_INODE_SIZE as usize].copy_from_slice(&old_inode);
+    b.write_block(data_block_j, &old_table);
+
+    // Commit block (journal logical 3).
+    let commit_block = journal_start + 3;
+    let mut commit = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    commit[0..4].copy_from_slice(&be(0xC03B_3998));
+    commit[4..8].copy_from_slice(&be(2)); // commit
+    commit[8..12].copy_from_slice(&be(100));
+    b.write_block(commit_block, &commit);
+
+    // Transaction 101: descriptor (journal logical 4) with one tag for the
+    // docs directory block, SAME_UUID | LAST_TAG, followed by one data block.
+    let desc_block2 = journal_start + 4;
+    let mut desc2 = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    desc2[0..4].copy_from_slice(&be(0xC03B_3998));
+    desc2[4..8].copy_from_slice(&be(1)); // descriptor
+    desc2[8..12].copy_from_slice(&be(101)); // sequence
+    desc2[12..16].copy_from_slice(&be(docs_block)); // tag blocknr
+    desc2[16..18].copy_from_slice(&0u16.to_be_bytes()); // tag checksum
+    desc2[18..20].copy_from_slice(&10u16.to_be_bytes()); // SAME_UUID | LAST_TAG
+    b.write_block(desc_block2, &desc2);
+
+    // Data block (journal logical 5): pre-deletion copy of the docs directory
+    // block with the secret.txt entry intact.
+    let dir_block_j = journal_start + 5;
+    b.write_block(dir_block_j, &ext4_directory(&docs_old_entries));
+
+    // Commit block (journal logical 6).
+    let commit_block2 = journal_start + 6;
+    let mut commit2 = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    commit2[0..4].copy_from_slice(&be(0xC03B_3998));
+    commit2[4..8].copy_from_slice(&be(2)); // commit
+    commit2[8..12].copy_from_slice(&be(101));
+    b.write_block(commit_block2, &commit2);
+
+    let files = vec![FixtureFile {
+        path: "/docs/secret.txt".to_string(),
+        sha256: sha256_hex(&content),
+        data: content,
+        deleted: true,
+        chain_retained: true,
+        first_cluster: content_block,
+    }];
+    Ext4Fixture {
+        bytes: b.bytes,
+        files,
+        deleted_name: "secret.txt".to_string(),
+        live_name: String::new(),
+    }
+}
+
+/// Build a deterministic 1 MiB ext3 image with a jbd2 journal whose inode 8
+/// is *indirect-block mapped* (the shape real mkfs.ext3 produces, because
+/// ext3 does not enable the extents feature by default). It proves journal
+/// recovery works on ext3: a deleted file's name comes from a journaled
+/// directory block and its content from a journaled inode-table copy with
+/// direct block pointers.
+///
+/// - `/docs/secret3.txt` — deleted; live inode zeroed (size, links, direct
+///   pointers) with the deletion time set; live `docs` block no longer lists
+///   the entry. Transaction 100 holds the pre-deletion inode-table block
+///   (direct pointer to the content block); transaction 101 holds the
+///   pre-deletion directory block (the entry intact).
+pub fn ext3_journal_image() -> Ext4Fixture {
+    let mut b = Ext4Builder::new();
+    // ext3 shape: HAS_JOURNAL compat, FILETYPE-only incompat (no extents).
+    b.bytes[1024 + 92..1024 + 96].copy_from_slice(&0x0004u32.to_le_bytes());
+    b.bytes[1024 + 96..1024 + 100].copy_from_slice(&0x0002u32.to_le_bytes());
+
+    let root_block = b.alloc_block(); // 21
+    let docs_block = b.alloc_block(); // 22
+    let content_block = b.alloc_block(); // 23
+    let journal_start = b.alloc_block(); // 24
+    let journal_blocks = 10u32;
+    for _ in 1..journal_blocks {
+        b.alloc_block();
+    }
+
+    let content = b"ext3 journal content with direct block pointers\n".to_vec();
+    b.write_block(content_block, &content);
+
+    let root_entries = [(".", 2u32, 2u8), ("..", 2, 2), ("docs", 12, 2)];
+    let docs_live_entries = [(".", 12u32, 2u8), ("..", 2, 2)];
+    let docs_old_entries = [(".", 12u32, 2u8), ("..", 2, 2), ("secret3.txt", 13, 1)];
+    b.write_block(root_block, &ext4_directory(&root_entries));
+    b.write_block(docs_block, &ext4_directory(&docs_live_entries));
+
+    // Directories keep the extents flag off in this ext3 image: they use
+    // direct block pointers like every other ext3 inode.
+    let dir = |size: u64, block: u32| Ext4Inode {
+        mode: 0o040755,
+        size,
+        links: 2,
+        sectors: 2,
+        generation: 1,
+        flags: 0,
+        i_block: ext4_direct_block(&[block], 0),
+        dtime: 0,
+    };
+    b.set_inode(2, dir(EXT4_BLOCK_SIZE as u64, root_block), true);
+    // Journal inode (8): 10 directly mapped journal blocks.
+    let journal_direct: Vec<u32> = (0..journal_blocks).map(|i| journal_start + i).collect();
+    b.set_inode(
+        8,
+        Ext4Inode {
+            mode: 0o100600,
+            size: journal_blocks as u64 * EXT4_BLOCK_SIZE as u64,
+            links: 1,
+            sectors: journal_blocks * 2,
+            generation: 1,
+            flags: 0,
+            i_block: ext4_direct_block(&journal_direct, 0),
+            dtime: 0,
+        },
+        true,
+    );
+    b.set_inode(12, dir(EXT4_BLOCK_SIZE as u64, docs_block), true);
+    // Deleted file: direct pointers and size cleared, deletion time set.
+    let victim = Ext4Inode {
+        mode: 0o100644,
+        size: 0,
+        links: 0,
+        sectors: 0,
+        generation: 2,
+        flags: 0,
+        i_block: [0u8; 60],
+        dtime: EXT4_TIMESTAMP,
+    };
+    b.set_inode(13, victim, false);
+    b.block_used[content_block as usize] = false;
+    b.flush_metadata();
+
+    // ---- jbd2 journal content ----
+    // inode 13 lives at index 12 -> inode-table block 5 + 12*256/1024 = 8,
+    // offset 0 within that block.
+    const INODE_TABLE_BLOCK: u32 = 8;
+    const OFF_IN_BLOCK: usize = 0;
+
+    let be = |v: u32| v.to_be_bytes();
+    let jsb_block = journal_start;
+    let mut jsb = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    jsb[0..4].copy_from_slice(&be(0xC03B_3998));
+    jsb[4..8].copy_from_slice(&be(4)); // superblock v2
+    jsb[8..12].copy_from_slice(&be(101)); // sequence
+    jsb[0x0C..0x10].copy_from_slice(&be(EXT4_BLOCK_SIZE));
+    jsb[0x10..0x14].copy_from_slice(&be(journal_blocks)); // maxlen
+    jsb[0x14..0x18].copy_from_slice(&be(1)); // first
+    jsb[0x18..0x1C].copy_from_slice(&be(101)); // sequence
+    jsb[0x1C..0x20].copy_from_slice(&be(1)); // start
+    jsb[0x24..0x28].copy_from_slice(&be(0)); // feature_compat
+    jsb[0x28..0x2C].copy_from_slice(&be(0)); // feature_incompat (v1 tags)
+    b.write_block(jsb_block, &jsb);
+
+    let desc_block = journal_start + 1;
+    let mut desc = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    desc[0..4].copy_from_slice(&be(0xC03B_3998));
+    desc[4..8].copy_from_slice(&be(1)); // descriptor
+    desc[8..12].copy_from_slice(&be(100)); // sequence
+    desc[12..16].copy_from_slice(&be(INODE_TABLE_BLOCK)); // tag blocknr
+    desc[16..18].copy_from_slice(&0u16.to_be_bytes()); // tag checksum
+    desc[18..20].copy_from_slice(&10u16.to_be_bytes()); // SAME_UUID | LAST_TAG
+    b.write_block(desc_block, &desc);
+
+    let data_block_j = journal_start + 2;
+    let mut old_table = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    let live_off = INODE_TABLE_BLOCK as usize * EXT4_BLOCK_SIZE as usize;
+    old_table.copy_from_slice(&b.bytes[live_off..live_off + EXT4_BLOCK_SIZE as usize]);
+    let mut old_inode = [0u8; EXT4_INODE_SIZE as usize];
+    write_ext4_inode(
+        &mut old_inode,
+        &Ext4Inode {
+            mode: 0o100644,
+            size: content.len() as u64,
+            links: 1,
+            sectors: 2,
+            generation: 2,
+            flags: 0,
+            i_block: ext4_direct_block(&[content_block], 0),
+            dtime: 0,
+        },
+    );
+    old_table[OFF_IN_BLOCK..OFF_IN_BLOCK + EXT4_INODE_SIZE as usize].copy_from_slice(&old_inode);
+    b.write_block(data_block_j, &old_table);
+
+    let commit_block = journal_start + 3;
+    let mut commit = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    commit[0..4].copy_from_slice(&be(0xC03B_3998));
+    commit[4..8].copy_from_slice(&be(2)); // commit
+    commit[8..12].copy_from_slice(&be(100));
+    b.write_block(commit_block, &commit);
+
+    let desc_block2 = journal_start + 4;
+    let mut desc2 = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    desc2[0..4].copy_from_slice(&be(0xC03B_3998));
+    desc2[4..8].copy_from_slice(&be(1)); // descriptor
+    desc2[8..12].copy_from_slice(&be(101)); // sequence
+    desc2[12..16].copy_from_slice(&be(docs_block)); // tag blocknr
+    desc2[16..18].copy_from_slice(&0u16.to_be_bytes()); // tag checksum
+    desc2[18..20].copy_from_slice(&10u16.to_be_bytes()); // SAME_UUID | LAST_TAG
+    b.write_block(desc_block2, &desc2);
+
+    let dir_block_j = journal_start + 5;
+    b.write_block(dir_block_j, &ext4_directory(&docs_old_entries));
+
+    let commit_block2 = journal_start + 6;
+    let mut commit2 = vec![0u8; EXT4_BLOCK_SIZE as usize];
+    commit2[0..4].copy_from_slice(&be(0xC03B_3998));
+    commit2[4..8].copy_from_slice(&be(2)); // commit
+    commit2[8..12].copy_from_slice(&be(101));
+    b.write_block(commit_block2, &commit2);
+
+    let files = vec![FixtureFile {
+        path: "/docs/secret3.txt".to_string(),
+        sha256: sha256_hex(&content),
+        data: content,
+        deleted: true,
+        chain_retained: true,
+        first_cluster: content_block,
+    }];
+    Ext4Fixture {
+        bytes: b.bytes,
+        files,
+        deleted_name: "secret3.txt".to_string(),
+        live_name: String::new(),
+    }
+}
+
 /// Build a deterministic ext4 image exercising inline data both inside the
 /// 60-byte inode body and the inode-body `system.data` xattr tail. It
 /// contains:

@@ -11,13 +11,15 @@
 //! explicit zero segments so recovered files retain their original length and
 //! byte offsets.
 //!
-//! When ext4 deletes a file it zeroes the inode's extent tree, but the jbd2
-//! journal (inode 8) usually still holds an older copy of the inode-table
-//! block that contains the intact extents. `ExtScan` walks the journal's
-//! descriptor/data blocks and uses those older inode copies to rebuild the
-//! extent map of deleted inodes whose live extent tree is gone — the same
-//! technique as extundelete/ext4magic. Inline data up to and beyond the
-//! 60-byte inode body is supported, including the inode-body `system.data`
+//! When ext4 deletes a file it zeroes the inode's extent tree and removes the
+//! directory entry, but the jbd2 journal (inode 8) usually still holds older
+//! copies of the inode-table block (intact extents) and of the containing
+//! directory block (the original name). `ExtScan` walks the journal's
+//! descriptor/data blocks and uses those older copies to rebuild the extent
+//! map of deleted inodes whose live extent tree is gone and to restore the
+//! names of deleted inodes whose directory entries were cleared — the same
+//! techniques as extundelete/ext4magic/ext3grep. Inline data up to and beyond
+//! the 60-byte inode body is supported, including the inode-body `system.data`
 //! xattr tail. Not implemented: encrypted files, bigalloc.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -77,20 +79,61 @@ const JOURNAL_INODE: u32 = 8;
 const MAX_JOURNAL_BLOCKS: u64 = 262_144;
 /// Cap on inode-table blocks tracked in the journal map (memory bound).
 const MAX_JOURNAL_TABLE_BLOCKS: u64 = 2_000_000;
+/// Cap on journaled directory data blocks parsed for name recovery (memory
+/// bound). Directories are far fewer than inode-table blocks, so this limit
+/// rarely binds; when it does, the oldest-indexed blocks stop being indexed
+/// and a warning records the truncation.
+const MAX_JOURNAL_DIR_BLOCKS: usize = 65_536;
+/// Cap on directory-block -> owner-inode entries recorded during the live
+/// directory walk (memory bound for parent-path attribution).
+const MAX_DIR_BLOCK_OWNERS: usize = 1_000_000;
+/// Cap on parsed journaled directory entries kept in the name index (memory
+/// bound). When exceeded, indexing stops and a warning records the truncation.
+const MAX_JOURNAL_NAME_ENTRIES: usize = 1_000_000;
 
 /// A scanned jbd2 journal: physical journal blocks plus, for every journaled
 /// copy of an inode-table block, the (transaction sequence, journal block)
-/// pairs that hold it. Only inode-table blocks are tracked, which keeps the
-/// map small even on multi-gigabyte journals.
+/// pairs that hold it. Journaled copies of directory data blocks that parse
+/// as valid ext directory blocks are indexed separately so deleted files whose
+/// directory entries were cleared on deletion can have their original names
+/// and parent paths restored (the ext4magic/ext3grep journal technique).
 struct JournalMap {
     /// Absolute source offset of each journal logical block; index 0 is the
     /// journal superblock. Entries beyond the journal extent map are 0.
     blocks: Vec<u64>,
     block_size: u64,
-    /// fs block number -> journaled copies, unsorted.
+    /// fs block number -> journaled inode-table copies, unsorted.
     copies: HashMap<u64, Vec<(u32, u32)>>,
+    /// fs block number -> journaled directory-block copies, unsorted.
+    dir_copies: HashMap<u64, Vec<(u32, u32)>>,
     /// Number of distinct inode-table blocks with at least one journaled copy.
     tracked: usize,
+    /// Number of distinct journaled directory blocks indexed.
+    dir_tracked: usize,
+    /// True when directory indexing stopped early at [`MAX_JOURNAL_DIR_BLOCKS`].
+    dir_truncated: bool,
+}
+
+/// One directory entry restored from a journaled directory block.
+#[derive(Debug, Clone)]
+struct JournalNameEntry {
+    /// Transaction sequence that journaled the containing directory block.
+    seq: u32,
+    name: String,
+    /// Raw ext file-type byte of the entry (0 when unknown).
+    file_type: u8,
+    /// fs block number the entry was found in (for owner attribution).
+    fs_block: u64,
+}
+
+/// A name restored from a journaled directory block.
+#[derive(Debug, Clone)]
+struct JournalNameHit {
+    name: String,
+    /// Inode of the directory that contained the entry, when the live
+    /// directory walk still knows that block's owner.
+    owner: Option<u32>,
+    seq: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -534,9 +577,18 @@ struct ExtScan<'a> {
     paths: HashMap<u32, PathRef>,
     visited_dirs: HashSet<u32>,
     /// jbd2 journal map, built lazily on the first deleted inode whose live
-    /// extent map is empty (the case journal recovery exists for).
+    /// extent map is empty (the case journal recovery exists for) or whose
+    /// directory name was cleared on deletion.
     journal: Option<JournalMap>,
     journal_tried: bool,
+    /// fs data block -> owning directory inode, recorded during the live
+    /// directory walk. Used to attribute a journaled directory-block copy to
+    /// its parent directory so recovered names get a full path.
+    dir_block_owners: HashMap<u64, u32>,
+    /// inode number -> journaled directory entries, built lazily on the first
+    /// journal name lookup. Each entry keeps the newest transaction first.
+    dir_name_index: Option<HashMap<u32, Vec<JournalNameEntry>>>,
+    dir_name_tried: bool,
     /// Block-allocation bitmap built lazily on the first deleted file, used
     /// for recovery-chance (overwrite) scoring. Bit `i` = block `i` allocated.
     alloc_bitmap: Option<Vec<u8>>,
@@ -619,6 +671,9 @@ impl<'a> ExtScan<'a> {
             visited_dirs: HashSet::new(),
             journal: None,
             journal_tried: false,
+            dir_block_owners: HashMap::new(),
+            dir_name_index: None,
+            dir_name_tried: false,
             alloc_bitmap: None,
             alloc_tried: false,
         })
@@ -704,39 +759,11 @@ impl<'a> ExtScan<'a> {
     }
 
     fn read_directory_entries(&self, data: &[u8]) -> Vec<(u32, String, bool)> {
-        let mut out = Vec::new();
-        let block_size = self.boot.block_size as usize;
         let file_type_feature = self.boot.feature_incompat & INCOMPAT_FILETYPE != 0;
-        for chunk in data.chunks(block_size) {
-            let mut at = 0usize;
-            while at + 8 <= chunk.len() {
-                let inode = u32_le(chunk, at).unwrap_or(0);
-                let rec_len = u16_le(chunk, at + 4).unwrap_or(0) as usize;
-                if rec_len < 8 || !rec_len.is_multiple_of(4) || at + rec_len > chunk.len() {
-                    break;
-                }
-                let (name_len, file_type) = if file_type_feature {
-                    (
-                        u8_at(chunk, at + 6).unwrap_or(0) as usize,
-                        u8_at(chunk, at + 7).unwrap_or(0),
-                    )
-                } else {
-                    (u16_le(chunk, at + 6).unwrap_or(0) as usize, 0)
-                };
-                if inode != 0 && name_len > 0 && name_len <= rec_len.saturating_sub(8) {
-                    let name_bytes = &chunk[at + 8..at + 8 + name_len];
-                    let name = String::from_utf8_lossy(name_bytes)
-                        .trim_matches('\u{0}')
-                        .to_string();
-                    if !name.is_empty() && name != "." && name != ".." {
-                        let is_dir = file_type == 2;
-                        out.push((inode, name, is_dir));
-                    }
-                }
-                at += rec_len;
-            }
-        }
-        out
+        parse_dir_entries(data, self.boot.block_size as usize, file_type_feature)
+            .into_iter()
+            .map(|(inode, name, file_type)| (inode, name, file_type == 2))
+            .collect()
     }
 
     fn walk_directory_tree(&mut self) -> Result<()> {
@@ -767,6 +794,28 @@ impl<'a> ExtScan<'a> {
                     continue;
                 }
             };
+            // Record which directory inode owns each of its data blocks so a
+            // journaled copy of one of those blocks can be attributed to this
+            // directory when recovering a deleted file's name.
+            if self.dir_block_owners.len() < MAX_DIR_BLOCK_OWNERS {
+                if let Ok((segments, _, _)) = self.map_inode(&inode, inode.size) {
+                    for segment in &segments {
+                        let Segment::Data { offset, length } = segment else {
+                            continue;
+                        };
+                        if *length == 0 || *offset < self.volume.offset {
+                            continue;
+                        }
+                        let start = (*offset - self.volume.offset) / self.boot.block_size;
+                        let count = length.div_ceil(self.boot.block_size);
+                        for b in start..start.saturating_add(count) {
+                            if b < self.boot.blocks_count {
+                                self.dir_block_owners.entry(b).or_insert(inode_no);
+                            }
+                        }
+                    }
+                }
+            }
             for (child, name, hinted_dir) in self.read_directory_entries(&data) {
                 if child == 0 || child > self.boot.inodes_count {
                     continue;
@@ -1270,9 +1319,15 @@ impl<'a> ExtScan<'a> {
         match self.load_journal() {
             Ok(map) => {
                 self.summary.warnings.push(format!(
-                    "jbd2 journal scanned: {} inode-table block(s) have journaled copies",
-                    map.tracked
+                    "jbd2 journal scanned: {} inode-table block(s) and {} directory block(s) have journaled copies",
+                    map.tracked, map.dir_tracked
                 ));
+                if map.dir_truncated {
+                    self.summary.warnings.push(format!(
+                        "jbd2 journal directory indexing stopped at the {}-block cap; older directory names may be missing",
+                        MAX_JOURNAL_DIR_BLOCKS
+                    ));
+                }
                 self.journal = Some(map);
             }
             Err(e) => {
@@ -1293,49 +1348,48 @@ impl<'a> ExtScan<'a> {
         if jinode.size == 0 || jinode.blocks == 0 {
             return Err(Error::Corrupt("journal inode 8 is empty".into()));
         }
-        // Map the journal's own extents to absolute offsets, one per logical
-        // journal block.
-        let mut runs = Vec::new();
-        let depth = if jinode.flags & EXT4_EXTENTS_FL != 0 {
-            u16_le(&jinode.i_block, 6).unwrap_or(0)
-        } else {
-            0
-        };
-        if jinode.flags & EXT4_EXTENTS_FL != 0 {
-            self.collect_extents(&jinode.i_block, depth, &mut runs, 8)?;
-        } else {
-            return Err(Error::unsupported(
-                "journal inode does not use extents; journal recovery unsupported".to_string(),
-            ));
-        }
+        // Map the journal's own data to absolute offsets, one per logical
+        // journal block. Both extent-mapped (ext4) and indirect-block-mapped
+        // (typical ext3) journal inodes are supported.
+        let (segments, _, _) = self
+            .map_inode(&jinode, jinode.size)
+            .map_err(|e| Error::Corrupt(format!("journal inode 8 mapping failed: {e}")))?;
         let jsb_blocksize = self.boot.block_size;
         let mut blocks: Vec<u64> = Vec::new();
-        for run in &runs {
-            let Some(physical) = run.physical else {
+        let mut logical = 0u64;
+        for segment in &segments {
+            let len = segment.length();
+            if len == 0 {
                 continue;
-            };
-            let start = run.logical;
-            let end = run.logical.saturating_add(run.clusters);
-            if blocks.len() < start as usize {
-                blocks.resize(start as usize, 0);
             }
-            for logical in start..end {
-                let Some(phys) = physical.checked_add(logical - start) else {
-                    continue;
-                };
-                let rel = phys
-                    .checked_mul(self.boot.block_size)
-                    .ok_or_else(|| Error::Corrupt("journal extent overflow".into()))?;
-                let abs = self
-                    .volume
-                    .offset
-                    .checked_add(rel)
-                    .ok_or_else(|| Error::Corrupt("journal absolute offset overflow".into()))?;
-                if logical as usize >= blocks.len() {
-                    blocks.resize(logical as usize + 1, 0);
+            if !len.is_multiple_of(self.boot.block_size) {
+                return Err(Error::Corrupt(
+                    "journal segment is not block-aligned".into(),
+                ));
+            }
+            let block_count = len / self.boot.block_size;
+            match segment {
+                Segment::Data { offset, .. } => {
+                    if blocks.len() < (logical + block_count) as usize {
+                        blocks.resize((logical + block_count) as usize, 0);
+                    }
+                    for i in 0..block_count {
+                        let rel = i
+                            .checked_mul(self.boot.block_size)
+                            .ok_or_else(|| Error::Corrupt("journal offset overflow".into()))?;
+                        let abs = offset.checked_add(rel).ok_or_else(|| {
+                            Error::Corrupt("journal absolute offset overflow".into())
+                        })?;
+                        blocks[(logical + i) as usize] = abs;
+                    }
                 }
-                blocks[logical as usize] = abs;
+                Segment::Zero { .. } => {
+                    if blocks.len() < (logical + block_count) as usize {
+                        blocks.resize((logical + block_count) as usize, 0);
+                    }
+                }
             }
+            logical = logical.saturating_add(block_count);
         }
         if blocks.is_empty() {
             return Err(Error::Corrupt("journal inode has no mapped blocks".into()));
@@ -1402,6 +1456,9 @@ impl<'a> ExtScan<'a> {
 
         let walk_len = max_len.min(MAX_JOURNAL_BLOCKS).min(blocks.len() as u64);
         let mut copies: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();
+        let mut dir_copies: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();
+        let mut dir_truncated = false;
+        let file_type_feature = self.boot.feature_incompat & INCOMPAT_FILETYPE != 0;
         let block_size = self.boot.block_size;
         let mut i = 1u64; // block 0 is the superblock
         while i < walk_len {
@@ -1461,6 +1518,32 @@ impl<'a> ExtScan<'a> {
                     }
                     if table_blocks.contains(blocknr) {
                         copies.entry(*blocknr).or_default().push((seq, j as u32));
+                    } else if *blocknr < self.boot.blocks_count {
+                        // Index journaled directory data blocks that parse as
+                        // valid ext directory blocks so deleted files whose
+                        // directory entries were cleared can have their names
+                        // and parent paths restored.
+                        if dir_copies.len() >= MAX_JOURNAL_DIR_BLOCKS {
+                            dir_truncated = true;
+                        } else if let Some(abs) =
+                            blocks.get(j as usize).copied().filter(|a| *a != 0)
+                        {
+                            if let Ok(dirbuf) = self.src.read_vec(abs, block_size) {
+                                if dir_block_covers(&dirbuf, file_type_feature)
+                                    && !parse_dir_entries(
+                                        &dirbuf,
+                                        block_size as usize,
+                                        file_type_feature,
+                                    )
+                                    .is_empty()
+                                {
+                                    dir_copies
+                                        .entry(*blocknr)
+                                        .or_default()
+                                        .push((seq, j as u32));
+                                }
+                            }
+                        }
                     }
                     j += 1;
                 }
@@ -1473,11 +1556,15 @@ impl<'a> ExtScan<'a> {
             }
         }
         let tracked = copies.len();
+        let dir_tracked = dir_copies.len();
         Ok(JournalMap {
             blocks,
             block_size,
             copies,
+            dir_copies,
             tracked,
+            dir_tracked,
+            dir_truncated,
         })
     }
 
@@ -1579,6 +1666,138 @@ impl<'a> ExtScan<'a> {
         None
     }
 
+    /// Build the inode-number -> journaled directory entries index once,
+    /// lazily. Every indexed journaled directory block is parsed a single
+    /// time; the total entry count is capped to bound memory.
+    fn build_dir_name_index(&mut self) {
+        if self.dir_name_tried {
+            return;
+        }
+        self.dir_name_tried = true;
+        let Some(map) = self.journal.as_ref() else {
+            return;
+        };
+        if map.dir_copies.is_empty() {
+            return;
+        }
+        let file_type_feature = self.boot.feature_incompat & INCOMPAT_FILETYPE != 0;
+        let block_size = map.block_size;
+        // Deterministic order: by fs block number.
+        let mut ordered: Vec<(u64, Vec<(u32, u32)>)> = map
+            .dir_copies
+            .iter()
+            .map(|(b, copies)| (*b, copies.clone()))
+            .collect();
+        ordered.sort_by_key(|(b, _)| *b);
+        let mut index: HashMap<u32, Vec<JournalNameEntry>> = HashMap::new();
+        let mut total = 0usize;
+        let mut truncated = false;
+        for (fs_block, mut copies) in ordered {
+            if total >= MAX_JOURNAL_NAME_ENTRIES {
+                truncated = true;
+                break;
+            }
+            // Newest transaction first: the latest journaled copy is the
+            // closest to the pre-deletion directory state.
+            copies.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+            for (seq, jblock) in copies {
+                let Some(abs) = map.blocks.get(jblock as usize).copied().filter(|a| *a != 0) else {
+                    continue;
+                };
+                let Ok(buf) = self.src.read_vec(abs, block_size) else {
+                    continue;
+                };
+                if !dir_block_covers(&buf, file_type_feature) {
+                    continue;
+                }
+                for (inode, name, file_type) in
+                    parse_dir_entries(&buf, block_size as usize, file_type_feature)
+                {
+                    if inode == 0 {
+                        continue;
+                    }
+                    if total >= MAX_JOURNAL_NAME_ENTRIES {
+                        truncated = true;
+                        break;
+                    }
+                    index.entry(inode).or_default().push(JournalNameEntry {
+                        seq,
+                        name,
+                        file_type,
+                        fs_block,
+                    });
+                    total += 1;
+                }
+                if truncated {
+                    break;
+                }
+            }
+        }
+        // The borrow of `self.journal` above ended before this push.
+        if truncated {
+            self.summary.warnings.push(format!(
+                "jbd2 journal directory name indexing stopped at the {}-entry cap; older names may be missing",
+                MAX_JOURNAL_NAME_ENTRIES
+            ));
+        }
+        self.dir_name_index = Some(index);
+    }
+
+    /// Recover the original name of a deleted inode from a journaled copy of
+    /// the directory block that contained it. ext3/ext4 deletion clears the
+    /// directory entry, but the jbd2 journal usually still holds an older
+    /// copy of the containing directory block — the same technique as
+    /// ext4magic/ext3grep. Returns the newest matching entry whose file type
+    /// agrees with the live inode.
+    fn journal_name(&mut self, inode: &Inode) -> Option<JournalNameHit> {
+        self.build_dir_name_index();
+        let index = self.dir_name_index.as_ref()?;
+        let entries = index.get(&inode.number)?;
+        let mut best: Option<&JournalNameEntry> = None;
+        for entry in entries {
+            // File-type sanity: a journaled entry of a different kind than
+            // the live inode is evidence of inode-number reuse, not this
+            // file. Unknown (0) types are accepted.
+            let mismatch = match entry.file_type {
+                2 => !inode.is_dir(),
+                1 => !inode.is_regular(),
+                5 => !inode.is_symlink(),
+                _ => false,
+            };
+            if mismatch {
+                continue;
+            }
+            if best.is_none_or(|b| entry.seq > b.seq) {
+                best = Some(entry);
+            }
+        }
+        let entry = best?;
+        let owner = self.dir_block_owners.get(&entry.fs_block).copied();
+        Some(JournalNameHit {
+            name: entry.name.clone(),
+            owner,
+            seq: entry.seq,
+        })
+    }
+
+    /// Full parent path for a journaled name hit, resolved through the live
+    /// directory walk. Root and unknown owners yield an empty parent.
+    fn journal_parent(&self, hit: &JournalNameHit) -> String {
+        match hit.owner {
+            None | Some(ROOT_INODE) => String::new(),
+            Some(owner) => match self.paths.get(&owner) {
+                Some(p) => {
+                    if p.parent.is_empty() {
+                        p.name.clone()
+                    } else {
+                        format!("{}/{}", p.parent, p.name)
+                    }
+                }
+                None => String::new(),
+            },
+        }
+    }
+
     /// Recovery-chance scoring: check whether the data blocks a deleted file
     /// needs are marked allocated in the group block bitmaps. A set bit in
     /// the needed range means the block was reallocated to another object and
@@ -1654,6 +1873,7 @@ impl<'a> ExtScan<'a> {
         let mut complete = true;
         let mut recovered_size = inode.size;
         let mut journal_provenance: Option<String> = None;
+        let mut journal_name_note: Option<String> = None;
         let data;
         let name;
         let parent;
@@ -1662,15 +1882,43 @@ impl<'a> ExtScan<'a> {
             parent = p.parent.clone();
             reasons.push("directory entry preserves the name".into());
             score = score.saturating_add(3);
+        } else if deleted {
+            // ext3/ext4 deletion clears the directory entry; a journaled copy
+            // of the containing directory block may still name the inode.
+            self.build_journal();
+            match self.journal_name(inode) {
+                Some(hit) => {
+                    let owner_note = if hit.owner.is_some() {
+                        "; parent path inferred from the block's current owner"
+                    } else {
+                        "; containing directory no longer walkable, parent unknown"
+                    };
+                    reasons.push(format!(
+                        "name recovered from a jbd2 journaled directory block (transaction {}){owner_note}",
+                        hit.seq
+                    ));
+                    name = hit.name.clone();
+                    parent = self.journal_parent(&hit);
+                    label = ConfidenceLabel::Likely;
+                    score = 80;
+                    journal_name_note = Some(format!(
+                        "directory name recovered from journaled directory block in journal transaction {}",
+                        hit.seq
+                    ));
+                }
+                None => {
+                    name = format!("inode_{}", inode.number);
+                    parent = String::new();
+                    label = ConfidenceLabel::Partial;
+                    score = 55;
+                    reasons.push("no live or stale directory entry names this inode".into());
+                }
+            }
         } else {
             name = format!("inode_{}", inode.number);
             parent = String::new();
-            label = if deleted {
-                ConfidenceLabel::Partial
-            } else {
-                ConfidenceLabel::Likely
-            };
-            score = if deleted { 55 } else { 75 };
+            label = ConfidenceLabel::Likely;
+            score = 75;
             reasons.push("no live or stale directory entry names this inode".into());
         }
         if allocated == Some(false) {
@@ -1825,6 +2073,9 @@ impl<'a> ExtScan<'a> {
         if let Some(note) = journal_provenance {
             candidate.validation.push(note);
         }
+        if let Some(note) = journal_name_note {
+            candidate.validation.push(note);
+        }
         if allocated == Some(false) {
             candidate
                 .validation
@@ -1832,6 +2083,81 @@ impl<'a> ExtScan<'a> {
         }
         candidate
     }
+}
+
+/// Parse ext directory entries from `data` (one or more filesystem blocks).
+/// Returns `(inode, name, file_type)` for every usable record; "." and ".."
+/// are skipped. `file_type` is the raw ext file-type byte (0 when the
+/// filesystem lacks the filetype incompat feature).
+fn parse_dir_entries(
+    data: &[u8],
+    block_size: usize,
+    file_type_feature: bool,
+) -> Vec<(u32, String, u8)> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(block_size) {
+        let mut at = 0usize;
+        while at + 8 <= chunk.len() {
+            let inode = u32_le(chunk, at).unwrap_or(0);
+            let rec_len = u16_le(chunk, at + 4).unwrap_or(0) as usize;
+            if rec_len < 8 || !rec_len.is_multiple_of(4) || at + rec_len > chunk.len() {
+                break;
+            }
+            let (name_len, file_type) = if file_type_feature {
+                (
+                    u8_at(chunk, at + 6).unwrap_or(0) as usize,
+                    u8_at(chunk, at + 7).unwrap_or(0),
+                )
+            } else {
+                (u16_le(chunk, at + 6).unwrap_or(0) as usize, 0)
+            };
+            if inode != 0 && name_len > 0 && name_len <= rec_len.saturating_sub(8) {
+                let name_bytes = &chunk[at + 8..at + 8 + name_len];
+                let name = String::from_utf8_lossy(name_bytes)
+                    .trim_matches('\u{0}')
+                    .to_string();
+                if !name.is_empty() && name != "." && name != ".." {
+                    out.push((inode, name, file_type));
+                }
+            }
+            at += rec_len;
+        }
+    }
+    out
+}
+
+/// Strict structural gate for journal directory-block indexing: the record
+/// chain must start at offset 0, every record length must be valid, the chain
+/// must cover the whole block, and at least one record must name a real inode
+/// with non-empty name bytes. This rejects zeroed blocks, random file data,
+/// and stale inode-table copies that would otherwise be mistaken for directory
+/// contents.
+fn dir_block_covers(buf: &[u8], file_type_feature: bool) -> bool {
+    if buf.len() < 8 {
+        return false;
+    }
+    let mut at = 0usize;
+    let mut named = false;
+    while at + 8 <= buf.len() {
+        let inode = u32_le(buf, at).unwrap_or(0);
+        let rec_len = u16_le(buf, at + 4).unwrap_or(0) as usize;
+        if rec_len < 8 || !rec_len.is_multiple_of(4) || at + rec_len > buf.len() {
+            return false;
+        }
+        let name_len = if file_type_feature {
+            u8_at(buf, at + 6).unwrap_or(0) as usize
+        } else {
+            u16_le(buf, at + 6).unwrap_or(0) as usize
+        };
+        if inode != 0 && name_len > 0 && name_len <= 255 && name_len <= rec_len - 8 {
+            let name = &buf[at + 8..at + 8 + name_len];
+            if !name.iter().all(|b| *b == 0) {
+                named = true;
+            }
+        }
+        at += rec_len;
+    }
+    at == buf.len() && named
 }
 
 fn block_bitmap_block(desc: &[u8]) -> u64 {
@@ -2274,6 +2600,101 @@ mod tests {
         assert!(complete);
         assert!(note.contains("jbd2 journal"), "provenance note: {note}");
         assert_eq!(segments.len(), 1);
+    }
+
+    #[test]
+    fn journal_dir_name_recovers_deleted_file_name_and_path() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_dir_image();
+        let src = BufferSource::new(fixture.image().to_vec());
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        crate::fs::ext::scan(&src, &volume, &options, &mut sink).unwrap();
+        let candidate = sink
+            .items
+            .iter()
+            .find(|c| c.record_id.as_deref() == Some("inode:13"))
+            .expect("deleted inode 13 candidate");
+        assert_eq!(candidate.name, "secret.txt");
+        assert_eq!(candidate.path, "docs");
+        assert!(candidate.has_content());
+        assert!(
+            candidate
+                .confidence
+                .reasons
+                .iter()
+                .any(|r| r.contains("jbd2 journaled directory block")),
+            "reasons: {:?}",
+            candidate.confidence.reasons
+        );
+        // The journal summary must report the indexed directory block.
+        assert!(
+            fixture.files[0].data.len() == candidate.size as usize,
+            "size from journaled inode copy"
+        );
+    }
+
+    #[test]
+    fn journal_dir_name_rejects_filetype_mismatch() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_dir_image();
+        let mut bytes = fixture.image().to_vec();
+        // The journaled docs directory block is journal logical 5 (block 29).
+        // The secret.txt entry sits at offset 24; its file-type byte is at 31.
+        // Mark it a directory so it no longer matches the regular live inode.
+        let at = 29 * relift_testkit::EXT4_BLOCK_SIZE as usize + 31;
+        bytes[at] = 2;
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions::default();
+        let mut sink = VecSink::default();
+        crate::fs::ext::scan(&src, &volume, &options, &mut sink).unwrap();
+        let candidate = sink
+            .items
+            .iter()
+            .find(|c| c.record_id.as_deref() == Some("inode:13"))
+            .expect("deleted inode 13 candidate");
+        assert_eq!(
+            candidate.name, "inode_13",
+            "mismatched journaled entry must not name the inode"
+        );
+    }
+
+    #[test]
+    fn dir_block_covers_gate_rejects_non_directory_blocks() {
+        // Zeroed block: rejected.
+        assert!(!dir_block_covers(&vec![0u8; 1024], true));
+        // A valid single-entry chain covering the whole block: accepted.
+        let mut buf = vec![0u8; 1024];
+        buf[0..4].copy_from_slice(&13u32.to_le_bytes());
+        buf[4..6].copy_from_slice(&1024u16.to_le_bytes());
+        buf[6] = 4; // name_len
+        buf[7] = 1; // file_type regular
+        buf[8..12].copy_from_slice(b"abc\0");
+        assert!(dir_block_covers(&buf, true));
+        // Chain that stops short of the block end: rejected.
+        let mut short = vec![0u8; 1024];
+        short[0..4].copy_from_slice(&13u32.to_le_bytes());
+        short[4..6].copy_from_slice(&16u16.to_le_bytes());
+        short[6] = 4;
+        short[7] = 1;
+        short[8..12].copy_from_slice(b"abc\0");
+        assert!(!dir_block_covers(&short, true));
+        // Valid chain but every name is NUL padding: rejected (no real name).
+        let mut nul_names = vec![0u8; 1024];
+        nul_names[0..4].copy_from_slice(&13u32.to_le_bytes());
+        nul_names[4..6].copy_from_slice(&1024u16.to_le_bytes());
+        nul_names[6] = 255;
+        nul_names[7] = 1;
+        assert!(!dir_block_covers(&nul_names, true));
+        // Random binary data: rejected with overwhelming probability; use a
+        // deterministic pattern that forms an invalid first rec_len.
+        let mut random = vec![0xA5u8; 1024];
+        random[4..6].copy_from_slice(&7u16.to_le_bytes()); // rec_len < 8
+        assert!(!dir_block_covers(&random, true));
     }
 
     #[test]

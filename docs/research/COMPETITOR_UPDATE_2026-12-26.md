@@ -1,0 +1,157 @@
+# Competitor Capability Update — 2026-12-26
+
+This doc records a deep competitor sweep (PhotoRec/TestDisk 7.2, R-Studio,
+UFS Explorer, DMDE, Disk Drill, Autopsy/Sleuth Kit, GNU ddrescue,
+ext4magic/ext3grep/extundelete, bulk_extractor, scalpel, foremost, Magika,
+Unearth, xcarver, FileSurgeon, BreadCrumb, libvshadow/vss_carver), the
+gaps it exposed, and the Relift work completed in response. All claims are
+evidence-bounded: fixture-tested means deterministic synthetic fixtures with
+byte comparison, not real-media validation.
+
+---
+
+## Findings: what competitors do that Relift did not
+
+| # | Competitor capability | Source | Relift status before | Action |
+|---|---|---|---|---|
+| 1 | **ext3/ext4 journal-based undelete**: ext3+ zero block pointers on delete; ext4magic/ext3grep/extundelete recover names and data from jbd2 journal copies of inode-table and *directory* blocks | ext4magic.sourceforge.net, ext3grep manpage, AlexSta field notes (2026-10) | Relift rebuilt extents/sizes from journaled inode-table copies, but **not** names: deleted ext3/ext4 files lost their directory entries entirely | **Closed (this update)**: journaled directory blocks now restore names + parent paths |
+| 2 | **ext3 indirect-mapped journal inodes**: mkfs.ext3 does not enable extents, so real ext3 journal inode 8 is indirect-block mapped | Linux kernel/ext4 conventions | Relift's journal scan rejected non-extent journal inodes ("journal recovery unsupported"), so ext3 journal recovery only worked on the unusual extent-enabled ext3 | **Closed (this update)**: journal inode mapping now supports both layouts |
+| 3 | **TestDisk boot-sector/FAT/MFT repair (writes)** | cgsecurity.org | Relift is read-only by construction; `partitions --repair-plan` exports hashed patch bundles for GPT/MBR only | Open by design philosophy; FAT/NTFS boot-sector repair plans are a possible extension |
+| 4 | **PhotoRec expert mode (forced block size/offset)** | PhotoRec docs | Not a gap: Relift carving is byte-level, which subsumes block-aligned scanning | None needed |
+| 5 | **VSS/shadow-copy browsing** | libvshadow, vss_carver, FileHound, Kinoa FTK | Not implemented | Open (P1); needs OS-produced shadow-copy fixtures |
+| 6 | **AI file-type identification (Magika, ~99% precision, 5 ms/file)** | google/magika | Relift uses structural validators (stronger guarantees, no ML dependency); Magika needs ONNX Runtime, too heavy for the lean binary | Open option: optional external engine |
+| 7 | **ddrescue fill/generate modes** | ddrescue manual | Relift has copy/trim/sweep/scrape/retry + reverse, not fill/generate | Open (low value) |
+| 8 | **Autopsy integrated case ingest/multi-user web workflow** | sleuthkit.org | Relift has case journal + HTTP API + web UI, not multi-user ingest | Open (ecosystem) |
+| 9 | **Mobile backup parsers (iPhone/Android)** | various | Not implemented | Open (P1-13) |
+| 10 | **R-Studio/UFS IntelliRAW custom rules** | vendor manuals | Partially closed by `find --format` (registered validators); user-defined rules remain open | Open |
+
+## Specification verification performed
+
+- **USN journal record layout**: `winart.rs`'s `$UsnJrnl:$J` parser was checked
+  field-by-field against MS-FSCC 2.3.62.2 (`USN_RECORD_V2`: `RecordLength` at
+  0x00, `MajorVersion`/`MinorVersion` at 0x04/0x06, 64-bit file/parent
+  references at 0x08/0x10, `Usn` 0x18, `TimeStamp` 0x20, `Reason` 0x28,
+  `SourceInfo`/`SecurityId`/`FileAttributes` 0x2C/0x30/0x34,
+  `FileNameLength`/`FileNameOffset` 0x38/0x3A). **The existing parser is
+  correct.** The 128-bit-file-id V3 variant (ReFS) has a different name offset
+  and is rejected fail-closed; this is now documented in `winart.rs`.
+- A speculative duplicate USN parser written against a misremembered layout
+  was discarded before merge after the MS-FSCC check; no duplicate code landed.
+
+## Work completed in response (this update)
+
+### 1. ext3/ext4 jbd2 directory-name recovery (`crates/relift-core/src/fs/ext.rs`)
+
+Deleted ext3/ext4 files lose both their extent trees and their directory
+entries. The jbd2 journal scan now also indexes journaled copies of
+*directory* data blocks:
+
+- Every journaled non-inode-table data block is checked with a strict
+  record-chain validator (`dir_block_covers`): valid record lengths, full
+  block coverage, at least one real named entry. Zeroed blocks, random file
+  data, and stale inode-table copies are rejected.
+- Valid blocks are indexed per fs block number with their transaction
+  sequence; a lazily built inode-number → entries index (capped at 1,000,000
+  entries; 65,536 blocks) answers name lookups.
+- A deleted inode with no live/stale directory entry gets its name from the
+  newest matching journaled entry whose file type agrees with the live inode
+  (inode-reuse guard). The parent path is attributed through the live
+  directory walk's block-ownership map; unknown owners yield an honest empty
+  parent with a reason note.
+- Results are labeled `likely` (never `verified`) with transaction provenance
+  in `confidence.reasons` and `candidate.validation`.
+- Caps and truncation are reported as session warnings. `--no-journal`
+  disables everything (tested).
+
+### 2. ext3 indirect-mapped journal inodes
+
+`load_journal` now maps the journal inode through the generic segment mapper
+(`map_inode`), supporting extent-mapped (ext4) and indirect-block-mapped
+(typical ext3, mkfs.ext3 default) journal inodes. Unaligned journal segments
+fail closed.
+
+### 3. Streaming Windows-artifact scans (`crates/relift-core/src/winart.rs`)
+
+`relift win-artifacts` previously buffered the entire scan window in memory;
+on a full multi-terabyte image (the default window) that is an OOM. Both the
+`$I` recycle-bin and `$UsnJrnl:$J` scanners now stream in 16 MiB windows with
+128 KiB overlap (≥ the largest record, so boundary-straddling records are
+always fully visible in one window). A consumed-offset watermark prevents
+double-emitting records visible in two windows. Constant memory regardless of
+source size.
+
+### 4. Clippy gate repair (pre-existing, found during verification)
+
+`veracrypt::CipherImpl` (added in `8d1dc62`) tripped `clippy::large_enum_variant`
+under rustc/clippy 1.100 stable with `-D warnings`, blocking the workspace
+quality gate. The cipher payloads are now boxed (pointer-sized enum,
+behavior-neutral, cipher test vectors unchanged). The full workspace is
+clippy-clean again.
+
+### 5. Documentation
+
+- `AGENTS.md`: ext journal recovery described; stale "VeraCrypt not
+  implemented" claims corrected (VeraCrypt unlock landed in `8d1dc62`).
+- `docs/src/GAP_REPORT.md`, `support-matrix.md`, `limitations.md`, `CLI.md`
+  (undocumented `--unallocated`, `--fragmented`, `--dedup`, `--no-journal`,
+  `--unlock` scan flags added), `S-TIER_ROADMAP.md` (P1-4 partial),
+  `CHANGELOG.md`.
+
+## Tests added
+
+| Test | What it proves |
+|---|---|
+| `fs::ext::tests::journal_dir_name_recovers_deleted_file_name_and_path` | Name + path + content recovered end-to-end from the two journaled transactions |
+| `fs::ext::tests::journal_dir_name_rejects_filetype_mismatch` | Inode-reuse guard: mismatched journaled entry does not name the inode |
+| `fs::ext::tests::dir_block_covers_gate_rejects_non_directory_blocks` | Validator rejects zeroed/short/NUL-name/binary blocks |
+| `end_to_end_tests::recovers_ext4_name_and_content_from_jbd2_journal` | Scan → recover → SHA-256 byte comparison |
+| `end_to_end_tests::ext4_journal_dir_disabled_keeps_synthetic_name` | `--no-journal` disables name recovery |
+| `end_to_end_tests::recovers_ext3_journal_name_and_content_indirect_journal` | ext3 shape (indirect-mapped journal inode, FILETYPE-only incompat) recovers byte-exactly |
+| `winart::tests::usn_scan_streams_across_window_boundaries` | Boundary-straddling USN record found exactly once with absolute offsets |
+| `winart::tests::recyclebin_scan_streams_across_window_boundaries` | Same for `$I` records |
+
+Fixtures: `relift_testkit::ext4_journal_dir_image` and
+`relift_testkit::ext3_journal_image` (deterministic, byte-built, two
+transactions each).
+
+## Verification status
+
+- Full workspace test run (`cargo test --workspace --tests`, Windows x64,
+  debug): **958 passed, 0 failed** across all targets, with the 18 slow
+  pre-existing Veracrypt KDF tests skipped in that run.
+- Veracrypt suite (separate run): **17 of 18 passed**, including every cipher
+  test vector, XTS, Argon2 parameter, header-parse, and fail-closed test.
+  The eighteenth (`unlock_veracrypt_rejects_wrong_password`) had not
+  completed after ~60 minutes of CPU in a debug build when the run was cut
+  short; see the known-issue note below. No failure was observed.
+- `cargo clippy --workspace --all-targets -- -D warnings`: **clean** after
+  the `CipherImpl` boxing fix (item 4 above).
+- `cargo fmt --all -- --check`: **clean**.
+- Rustdoc was not re-run locally for this change set; the added doc comments
+  contain no intra-doc links or HTML. CI's rustdoc gate remains authoritative.
+- No real-media validation was performed for the new ext journal paths; the
+  fixtures are synthetic, exactly like every other fixture in this project.
+  mke2fs-produced ext3/ext4 images remain the next validation step (tracked
+  in `docs/VALIDATION/README.md`).
+
+## Known issue observed (pre-existing, not from this change set)
+
+`veracrypt::tests::unlock_veracrypt_rejects_wrong_password` runs 24 full
+PBKDF2/Argon2 derivations (6 PRFs × 4 header positions) against a zero buffer
+in debug builds. It had not completed after ~60 minutes of CPU when the 2026-12-26
+verification run was cut short; the other 17 Veracrypt tests (including all
+cipher vectors) passed. Fixes worth doing as a follow-up: memoize the
+header-key derivation per unique (PRF, salt) across the four header positions
+(the zero buffer reuses one salt → 4× fewer derivations), and/or give the
+fail-closed tests a small synthetic header fixture instead of a zero buffer.
+Not touched here to keep this change set scoped.
+
+## Remaining open gaps (priority order)
+
+1. VSS/shadow-copy browsing (needs OS-produced fixtures).
+2. APFS/FileVault credentialed unlock (last major encryption gap).
+3. Mobile backup parsers (iPhone Manifest.db, Android `.trashed-*`).
+4. Chain-of-custody PDF report.
+5. Real-media conformance corpus (mke2fs/cryptsetup/vssadmin-produced images)
+   for every fixture-validated parser.
+6. Optional Magika external-engine integration for AI file identification.

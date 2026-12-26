@@ -409,6 +409,190 @@ fn ext4_journal_disabled_reports_unmapped_data() {
     let _ = fs::remove_dir_all(&base);
 }
 
+/// A deleted ext4 file whose directory entry was cleared on deletion must get
+/// its original name and parent path back from a journaled copy of the
+/// containing directory block, and its content from the journaled inode-table
+/// block: scan, recover, and byte-compare.
+#[test]
+fn recovers_ext4_name_and_content_from_jbd2_journal() {
+    use relift_testkit::ext4_journal_dir_image;
+
+    let fixture = ext4_journal_dir_image();
+    let base = case_dir("ext4-journal-dir");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+    let session = base.join("session");
+    let request = ScanRequest::new(&session);
+    let mut scan_progress = |_p: ScanProgress| {};
+    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+    assert_eq!(header.status, crate::session::SessionStatus::Complete);
+
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.display_path() == "docs/secret.txt")
+        .unwrap_or_else(|| {
+            panic!(
+                "no docs/secret.txt candidate; candidates: {:?}",
+                candidates
+                    .iter()
+                    .map(|c| (c.display_path(), c.state, c.validation.clone()))
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(candidate.state, EntryState::Deleted);
+    assert_eq!(candidate.name, "secret.txt");
+    assert_eq!(candidate.path, "docs");
+    assert_eq!(candidate.size, fixture.files[0].data.len() as u64);
+    assert!(candidate.has_content());
+    assert!(candidate.complete);
+    assert!(
+        candidate
+            .confidence
+            .reasons
+            .iter()
+            .any(|r| r.contains("jbd2 journaled directory block")),
+        "candidate should record journal name provenance: {:?}",
+        candidate.confidence.reasons
+    );
+    assert!(
+        candidate
+            .validation
+            .iter()
+            .any(|n| n.contains("directory name recovered from journaled directory block")),
+        "candidate should record journaled name in validation: {:?}",
+        candidate.validation
+    );
+
+    let dest = base.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let options = RecoverOptions::new(&dest);
+    let mut recovery_progress = |_p| {};
+    let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
+    assert_eq!(
+        summary.failed, 0,
+        "recovery failures: {:?}",
+        summary.results
+    );
+    let record = summary
+        .results
+        .iter()
+        .find(|r| r.id == candidate.id)
+        .expect("recovery record for docs/secret.txt");
+    assert_eq!(record.status, RecoveryStatus::Recovered);
+    let bytes = fs::read(record.output_path.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        bytes, fixture.files[0].data,
+        "journal-recovered bytes mismatch"
+    );
+    assert_eq!(sha256_hex(&bytes), fixture.files[0].sha256);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// An ext3 image whose journal inode 8 is indirect-block mapped (the real
+/// mkfs.ext3 shape) must still recover the deleted file's name from the
+/// journaled directory block and its content from the journaled inode-table
+/// block with direct pointers: scan, recover, and byte-compare.
+#[test]
+fn recovers_ext3_journal_name_and_content_indirect_journal() {
+    use relift_testkit::ext3_journal_image;
+
+    let fixture = ext3_journal_image();
+    let base = case_dir("ext3-journal");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+    let session = base.join("session");
+    let request = ScanRequest::new(&session);
+    let mut scan_progress = |_p: ScanProgress| {};
+    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
+    assert_eq!(header.status, crate::session::SessionStatus::Complete);
+
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.display_path() == "docs/secret3.txt")
+        .unwrap_or_else(|| {
+            panic!(
+                "no docs/secret3.txt candidate; candidates: {:?}",
+                candidates
+                    .iter()
+                    .map(|c| (c.display_path(), c.state, c.validation.clone()))
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert_eq!(candidate.state, EntryState::Deleted);
+    assert_eq!(candidate.name, "secret3.txt");
+    assert_eq!(candidate.path, "docs");
+    assert_eq!(candidate.size, fixture.files[0].data.len() as u64);
+    assert!(candidate.has_content());
+
+    let dest = base.join("out");
+    fs::create_dir_all(&dest).unwrap();
+    let options = RecoverOptions::new(&dest);
+    let mut recovery_progress = |_p| {};
+    let summary = run_recovery(&session, &src, &options, &mut recovery_progress).unwrap();
+    assert_eq!(
+        summary.failed, 0,
+        "recovery failures: {:?}",
+        summary.results
+    );
+    let record = summary
+        .results
+        .iter()
+        .find(|r| r.id == candidate.id)
+        .expect("recovery record for docs/secret3.txt");
+    assert_eq!(record.status, RecoveryStatus::Recovered);
+    let bytes = fs::read(record.output_path.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        bytes, fixture.files[0].data,
+        "ext3 journal-recovered bytes mismatch"
+    );
+    assert_eq!(sha256_hex(&bytes), fixture.files[0].sha256);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// With journal scanning disabled, the journaled directory name must NOT be
+/// used: the deleted file keeps its synthetic inode name.
+#[test]
+fn ext4_journal_dir_disabled_keeps_synthetic_name() {
+    use relift_testkit::ext4_journal_dir_image;
+
+    let fixture = ext4_journal_dir_image();
+    let base = case_dir("ext4-journal-dir-off");
+    let image_path = base.join("source.img");
+    fs::write(&image_path, fixture.image()).unwrap();
+    let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
+
+    let session = base.join("session");
+    let mut request = ScanRequest::new(&session);
+    request.journal = false;
+    let mut scan_progress = |_p: ScanProgress| {};
+    run_scan(&src, &request, &mut scan_progress).unwrap();
+    let candidates = crate::session::load_candidates(&session).unwrap();
+    let candidate = candidates
+        .iter()
+        .find(|c| c.record_id.as_deref() == Some("inode:13"))
+        .expect("inode 13 candidate exists");
+    assert_eq!(candidate.name, "inode_13");
+    assert_eq!(candidate.path, "");
+    assert!(
+        !candidate
+            .validation
+            .iter()
+            .any(|n| n.contains("journaled directory block")),
+        "journal name recovery must be off: {:?}",
+        candidate.validation
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 /// HFS+ catalog-slack recovery: a deleted file whose catalog record survives
 /// only in the leaf node's slack space (not referenced by the offset array)
 /// must still be recovered, and a linked deleted file must recover too.

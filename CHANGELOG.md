@@ -4,8 +4,34 @@ Notable changes to Relift are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Clippy `large_enum_variant` on current stable**: `veracrypt::CipherImpl`
+  now boxes its cipher payloads, keeping the enum pointer-sized under
+  `clippy -D warnings` on rustc/clippy 1.100 (the pre-existing lint blocked
+  the workspace quality gate). Behavior-neutral; cipher test vectors unchanged.
+
 ### Added
 
+- **Streaming Windows-artifact scans**: `relift win-artifacts` (and the MCP
+  `relift_winartifacts` tool) now read the source in bounded 16 MiB windows
+  with 128 KiB overlap instead of buffering the whole window in memory, so
+  full multi-terabyte disk images scan with constant memory. Records
+  straddling a window boundary are picked up by the overlapping window, and
+  a consumed-offset watermark prevents double-emitting records visible in two
+  windows. Two new tests cover boundary straddling for both the `$I`
+  recycle-bin and `$UsnJrnl:$J` scanners.
+- **ext3/ext4 journal directory-name recovery**: deleted ext3/ext4 files lose
+  both their extent trees and their directory entries on deletion. The jbd2
+  journal scan now also indexes journaled copies of *directory* data blocks
+  (strict record-chain validation, 65,536-block / 1,000,000-entry caps), so a
+  deleted inode whose live entry was cleared gets its original name back, with
+  the parent path attributed through the live directory walk. Name hits are
+  file-type checked against the live inode, capped, reported as `likely` with
+  transaction provenance in `confidence.reasons` and `validation`, and never
+  `verified`. New `ext4_journal_dir_image` testkit fixture plus two
+  end-to-end byte-comparison tests and three unit tests; existing journal
+  inode-table recovery is unchanged.
 - **Photo forensics (`relift photo-forensics`, MCP `relift_photo_forensics`)**:
   bounded read-only JPEG/PNG analysis covering Error Level Analysis (with an
   optional ELA heatmap PNG written only to a separate destination), LSB

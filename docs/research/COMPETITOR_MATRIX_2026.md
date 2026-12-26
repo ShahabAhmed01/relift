@@ -8,6 +8,8 @@
 
 > **Feature follow-up (2026-12-23):** The baseline below predates `relift find`. The current worktree adds exact byte-sequence lookup for reference files up to 16 MiB in CLI and MCP. This is partial overlap with R-Studio/UFS Explorer known-content workflows; catalog-driven matching and damaged-copy search remain open. Automated verification is pending. See [`COMPETITOR_UPDATE_2026-12-21.md`](COMPETITOR_UPDATE_2026-12-21.md).
 
+> **Feature follow-up (2026-12-26):** A deep competitor sweep (PhotoRec/TestDisk 7.2, R-Studio, UFS Explorer, DMDE, Autopsy, ddrescue, ext4magic/ext3grep/extundelete, bulk_extractor, scalpel, foremost, Magika, Unearth, xcarver, libvshadow) closed the ext3/ext4 journal gap: journaled directory blocks now restore deleted-file names and parent paths, and indirect-block-mapped (real ext3) journal inodes are supported. Windows-artifact scans now stream in bounded windows (no whole-image buffering). The USN `$J` record layout was verified against MS-FSCC. Fixture-tested only; no real-media validation. See [`COMPETITOR_UPDATE_2026-12-26.md`](COMPETITOR_UPDATE_2026-12-26.md).
+
 ## Method, evidence grades, and limits
 
 This is primarily a documentation and source review, not a hands-on cross-tool bake-off. Relift alone was run on one public corpus image; no competing product was installed or run here. Vendor and project claims are reported as claims. Feature-page silence is **not** proof of absence; those cells say **not established**.

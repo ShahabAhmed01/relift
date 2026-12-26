@@ -102,10 +102,24 @@ normal-support claims.
   `extra_isize`, xattr entries, rejects external xattr inode fail-closed).
 - Encryption: encrypted inodes reported as unverified, not decrypted.
 - bigalloc: filesystem refused as unsupported.
-- Journal replay: not performed; orphan and deleted-inode recovery only.
+- jbd2 journal recovery (ext3/ext4): the journal (inode 8) is scanned for
+  descriptor/data/commit blocks (v1/v2 superblocks, 64-bit tags, checksum
+  v2/v3 tag strides, revoke blocks). Journaled copies of inode-table blocks
+  rebuild the size and extent map of deleted inodes whose live metadata was
+  cleared on deletion, and — since the 2026-12-26 extension — journaled
+  copies of directory data blocks that pass a strict record-chain validator
+  restore the original names of deleted inodes whose directory entries were
+  cleared, with parent paths attributed through the live directory walk
+  (the ext4magic/ext3grep technique). Name hits are file-type checked
+  against the live inode, capped (65,536 directory blocks / 1,000,000
+  entries), and reported as `likely` with transaction provenance, never
+  `verified`. Full journal *replay* (redo/undo of arbitrary transactions,
+  time-window selection) is still not performed.
 - Dedicated deterministic ext2 and ext3 end-to-end fixtures now exist with
   128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files,
-  and ext3 `HAS_JOURNAL` compat flag.
+  and ext3 `HAS_JOURNAL` compat flag. The ext4 journal fixtures
+  (`ext4_journal_image`, `ext4_journal_dir_image`) cover inode-table rebuild
+  and directory-name recovery end to end with byte comparison.
 
 ### HFS+, APFS, Btrfs, XFS
 - HFS+: catalog B-tree leaf-node parsing is implemented, including linked

@@ -362,8 +362,9 @@ struct ScanArgs {
     #[arg(long, value_name = "N")]
     recursive_depth: Option<u32>,
 
-    /// Disable jbd2 journal recovery for ext3/ext4 (journal scan recovers
-    /// deleted inodes whose extent tree was zeroed on deletion).
+    /// Disable jbd2 journal recovery for ext3/ext4 (journal scan rebuilds
+    /// deleted inodes whose extent tree was zeroed on deletion and restores
+    /// names of deleted inodes whose directory entries were cleared).
     #[arg(long)]
     no_journal: bool,
 

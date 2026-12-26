@@ -12,8 +12,8 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 | FAT12/16 | ✓ | Fixture-validated | Dedicated deterministic FAT12 and FAT16 end-to-end SHA-256 recovery fixtures; shares FAT directory/LFN, cluster chain, first-character reconstruction, and FAT2 fallback evidence |
 | exFAT | ✓ | Fixture-validated | Entry sets, allocation bitmap, NoFatChain |
 | NTFS | ✓ | Fixture-validated | MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed |
-| ext4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, inline data (up to 60 bytes in `i_block`, longer data via inode-body `system.data` xattr), JBD2 recovery |
-| ext2/3 | ✓ | Fixture-validated | Dedicated deterministic ext2 and ext3 end-to-end SHA-256 recovery fixtures with 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files; ext3 declares `HAS_JOURNAL`. Real-media validation remains pending |
+| ext4 | ✓ | Fixture-validated | Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, inline data (up to 60 bytes in `i_block`, longer data via inode-body `system.data` xattr), JBD2 recovery: journaled inode-table copies rebuild cleared sizes/extents, and journaled directory blocks restore deleted-file names and parent paths (`ext4_journal_dir_image` end-to-end fixture) |
+| ext2/3 | ✓ | Fixture-validated | Dedicated deterministic ext2 and ext3 end-to-end SHA-256 recovery fixtures with 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files; ext3 declares `HAS_JOURNAL` and shares the JBD2 journal recovery path. Real-media validation remains pending |
 | HFS+ | Disabled | Quarantined | Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media |
 | APFS | Disabled | Quarantined | Identified; normal metadata recovery is disabled pending real-format extent, record-layout, timestamp, and scan-loop validation |
 | Btrfs | Disabled | Quarantined | Identified; synthetic tree-layout tests exist, but subvolume/chunk/extent mapping and real-media recovery are not validated |
@@ -127,7 +127,10 @@ changes, so this table cannot drift silently.
 
 ## Encrypted media
 
-Relift detects BitLocker and LUKS1/LUKS2 signatures.
+Relift detects BitLocker and LUKS1/LUKS2 signatures. VeraCrypt and TrueCrypt
+headers expose no reliable plaintext magic, so they are never guessed from
+short markers; VeraCrypt volumes are unlocked only when explicitly selected
+with `--unlock veracrypt`.
 
 **LUKS1/LUKS2 unlock is implemented** (`relift unlock`):
 
@@ -164,9 +167,24 @@ Relift detects BitLocker and LUKS1/LUKS2 signatures.
 - Validation: independent Python-generated BitLocker fixtures verified through
   the CLI with byte-exact decrypted output for all four protector types.
 
-**Not implemented (fail closed):** APFS FileVault and VeraCrypt credential
-unlock, and on-the-fly encrypted scanning for those schemes (`relift scan
---unlock`). For LUKS and BitLocker, unlock to a separate plaintext image with
+**VeraCrypt unlock is implemented** (`relift unlock`, `relift scan --unlock`):
+
+- Password credentials for non-system, file-based volumes; V1/V2 normal and
+  hidden layouts are tried automatically. Keyfiles are rejected for VeraCrypt.
+- XTS mode; the registered cipher set and cascades (AES, Serpent, Twofish,
+  Camellia, Kuznyechik) and the HMAC/Argon2id PRF family are supported. The
+  PIM is fixed at the VeraCrypt default (not yet exposed via CLI).
+- The recovered master key is verified against the on-disk CRC32 digests before
+  plaintext is exposed. Wrong credentials and tampered headers fail closed.
+- `--out` writes the decrypted payload to a create-new file on a **separate
+  storage volume**. `scan --unlock veracrypt` scans the decrypted view in one
+  step; recovery must use the separate plaintext image.
+- Validation: VeraCrypt EncryptionTest.cpp cipher vectors in unit tests;
+  VeraCrypt-produced media is not yet part of the validation corpus.
+
+**Not implemented (fail closed):** APFS FileVault credential unlock and
+on-the-fly encrypted scanning for that scheme (`relift scan --unlock`). For
+LUKS, BitLocker, and VeraCrypt, unlock to a separate plaintext image with
 `relift unlock --out`, then scan that image, or scan the decrypted view directly
 with `scan --unlock` (recovery must use the separate plaintext image). For other
 schemes, unlock or convert a **separate copy** with a validated external tool,
@@ -226,7 +244,7 @@ the encrypted source.
 | `relift sqlite` (deleted-row carver) | ✓ | ✗ | `--live`, `--limit`, JSON; `--include-wal`/`--include-journal` carve checksum-verified companion page images |
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |
 | `relift entropy` (Shannon heatmap) | ✓ | ✗ | `--summary`, `--html`, JSON |
-| `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON |
+| `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON; MS-FSCC `USN_RECORD_V2` layout; streaming 16 MiB-window scans so full disk images run with constant memory; ReFS 128-bit-id V3 records fail closed |
 | `relift lvm` / `relift raid` | LVM: detection only (assembly/scan quarantined); RAID: `detect`/`assemble`/`image` implemented | ✗ | RAID supports member images for linear/0/1/4/5/6/10-near with `--blind`, `--level`, `--layout`, `--chunk`, `--rebuild-parity`, and create-new `image --dest` with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet |
 | Signature DB import (`--signature-db`) | ✓ | ✗ | Foremost-style .conf parsing, custom carver compilation |
 | Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks |

@@ -9,11 +9,15 @@ Relift recovers deleted files from disk images and raw devices (HDD, SSD, USB,
 SD). It uses:
 
 - **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext2/3/4
-  inodes) for original names/paths/timestamps. Other filesystems are detected
-  and reported but their metadata parsers are quarantined from normal scans.
+  inodes) for original names/paths/timestamps. For ext3/ext4, deleted inodes
+  whose extent trees and directory entries were cleared on deletion are
+  rebuilt from jbd2 journal copies of inode-table blocks (size + extents) and
+  directory blocks (original names + parent paths), reported as `likely` with
+  transaction provenance. Other filesystems are detected and reported but
+  their metadata parsers are quarantined from normal scans.
 - **Signature carving** (480 registered format identifiers; some are markers
   only. Every emitted candidate must pass a format-specific validator.)
-- **Encrypted-media detection** for BitLocker (`-FVE-FS-`) and LUKS1/LUKS2 headers. **LUKS1/LUKS2 and BitLocker credential verification and read-only decryption are implemented** (`relift unlock`, `relift_core::encryption`, `relift_core::bitlocker`): passphrase or keyfile, PBKDF2-HMAC-SHA1/256/512 or Argon2i/Argon2id (LUKS), SHA-256 stretch KDF (BitLocker), AES-XTS, AES-CBC, AES-CCM key wrapping with full tag verification (BitLocker), multiple key slots, volume offset, and optional `--out` plaintext image on a separate volume. The recovered volume key is verified against the on-disk digest before plaintext is exposed; wrong credentials and unsupported parameters fail closed. APFS/FileVault and VeraCrypt credential unlock is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers. On-the-fly `scan --unlock` is implemented for LUKS1/LUKS2 and BitLocker (unlock then scan the decrypted view; recovery must use a plaintext copy from `relift unlock --out`). No cracking or bypass.
+- **Encrypted-media detection** for BitLocker (`-FVE-FS-`) and LUKS1/LUKS2 headers. **LUKS1/LUKS2 and BitLocker credential verification and read-only decryption are implemented** (`relift unlock`, `relift_core::encryption`, `relift_core::bitlocker`): passphrase or keyfile, PBKDF2-HMAC-SHA1/256/512 or Argon2i/Argon2id (LUKS), SHA-256 stretch KDF (BitLocker), AES-XTS, AES-CBC, AES-CCM key wrapping with full tag verification (BitLocker), multiple key slots, volume offset, and optional `--out` plaintext image on a separate volume. The recovered volume key is verified against the on-disk digest before plaintext is exposed; wrong credentials and unsupported parameters fail closed. **VeraCrypt credential unlock is implemented** for non-system file-based volumes (V1/V2 normal and hidden layouts, XTS mode, registered ciphers and cascades, HMAC and Argon2id PRFs; key verified against on-disk CRC32 digests; wrong credentials fail closed). APFS/FileVault credential unlock is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers. On-the-fly `scan --unlock` is implemented for LUKS1/LUKS2 and BitLocker (unlock then scan the decrypted view; recovery must use a plaintext copy from `relift unlock --out`). No cracking or bypass.
 - **Linux MD RAID** (`relift raid`): read-only superblock detection (`detect`),
   assembly (`assemble`) of linear/0/1/4/5/6/10-near with per-member data offsets
   and mirror fallback, optional `--rebuild-parity` for missing members (RAID 4/5
@@ -425,7 +429,7 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 
 - **SSD TRIM:** Deleted data on TRIM-enabled SSDs is usually unrecoverable.
 - **Full format/overwrite:** Zeroed sectors cannot be recovered.
-- **Encryption:** BitLocker and LUKS1/LUKS2 detection. LUKS1/LUKS2 (passphrase/keyfile) and BitLocker (recovery key, user password, startup-key .BEK, clear key) unlock and decryption are implemented via `relift unlock --out` (create-new on a separate volume) and `scan --unlock` (scans the decrypted view; recovery must use the plaintext copy from `relift unlock --out`). APFS FileVault and VeraCrypt credential unlock fail closed. No cracking or bypass.
+- **Encryption:** BitLocker, LUKS1/LUKS2, and VeraCrypt detection. LUKS1/LUKS2 (passphrase/keyfile), BitLocker (recovery key, user password, startup-key .BEK, clear key), and VeraCrypt (non-system file-based volumes: passphrase/keyfile, registered ciphers and cascades) unlock and decryption are implemented via `relift unlock --out` (create-new on a separate volume) and `scan --unlock` (scans the decrypted view; recovery must use the plaintext copy from `relift unlock --out`). APFS FileVault credential unlock fails closed. No cracking or bypass.
 - **RAID:** Linux MD RAID assembly is implemented for linear/0/1/4/5/6/10-near member images only. Raw members, DDF layouts, RAID10 far/offset layouts, and encrypted members are not supported. RAID 6 two-missing-disk reconstruction cannot be verified mathematically; validate output before trusting it. No mdadm-created or physical-array validation exists yet; LVM2 remains detection-only.
 - **Physical damage:** Clicking/beeping drives — stop, image first, consider
   professional service.

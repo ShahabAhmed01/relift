@@ -1,6 +1,39 @@
 # Test Results — Relift
 
-## Latest full-workspace run (2026-12-16)
+## Full-workspace run (2026-12-26)
+
+Command: `cargo test --workspace --tests -- --skip veracrypt` (Windows 11
+x86_64, debug). The run passed **958 tests** with no failures: 773 core lib
+(18 slow Veracrypt KDF tests skipped in this run — see below), 51 CLI unit,
+35 CLI contract, 2 CLI case, 7 MCP stdio, 6 RAID integration, 38 GUI backend,
+6 testkit, and the remaining benchmark/auxiliary targets. The same tree passed
+`cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D
+warnings` (after boxing `veracrypt::CipherImpl` payloads to clear a
+pre-existing `large_enum_variant` lint on rustc/clippy 1.100 stable). Rustdoc
+was not re-run locally for this change set; the added doc comments contain no
+intra-doc links or HTML.
+
+New regressions in this run cover ext3/ext4 jbd2 journal directory-name
+recovery (name + parent path + content from two journaled transactions,
+extent- and indirect-mapped journal inodes, file-type mismatch guard, strict
+directory-block validator, `--no-journal` opt-out) and streaming
+Windows-artifact scans (boundary-straddling `$I` and `$J` records found
+exactly once with absolute offsets). See
+[`research/COMPETITOR_UPDATE_2026-12-26.md`](research/COMPETITOR_UPDATE_2026-12-26.md).
+
+**Veracrypt suite note:** 17 of 18 `veracrypt::tests` passed in a separate
+run, including every cipher test vector (AES/Serpent/Twofish/Camellia/
+Kuznyechik), XTS, Argon2 parameter, header-parse, and wrong/empty-password
+fail-closed tests. The eighteenth,
+`unlock_veracrypt_rejects_wrong_password`, runs 24 full PBKDF2/Argon2
+derivations (6 PRFs × 4 header positions) against a zero buffer and had not
+completed after ~60 minutes of CPU in a debug build when this run was cut
+short. It is a pre-existing test-speed issue unrelated to the 2026-12-26
+change set (which only boxes the cipher enum payloads); the memoized
+header-key derivation follow-up is tracked in the research doc. No failure
+was observed for that test in this session.
+
+## Previous full-workspace run (2026-12-16)
 
 Command: `cargo test --workspace --all-targets --locked` (Windows 11 x86_64).
 The run passed **749 tests** with no failures or ignored tests: 593 core,

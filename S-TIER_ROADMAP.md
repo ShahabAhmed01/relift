@@ -69,7 +69,7 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 | P1-1 | **Btrfs extent + chunk mapping** — real deleted-file content recovery, not metadata-only |
 | P1-2 | **XFS extent mapping** — B+tree-mapped files, real content |
 | P1-3 | **APFS snapshots** — enumerate snapshots, recover from snapshot |
-| P1-4 | **ext4 journal forensics** — JBD2 directory-block history, time-window selection, magic/disaster modes |
+| P1-4 | **ext4 journal forensics** — JBD2 directory-block history **DONE (2026-12-26: journaled directory blocks restore deleted-file names + parent paths; inode-table copies restore extents/sizes; `ext4_journal_dir_image` fixture + e2e tests)**; time-window selection, magic/disaster modes remain |
 | P1-5 | **HFS+ real-media validation** — move from fixture-validated to real-volume validated |
 
 ### P1 — Fragment Reconstruction

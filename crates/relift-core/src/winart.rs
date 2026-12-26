@@ -16,8 +16,11 @@
 //! Both scanners are structural: a candidate is accepted only when every
 //! length, offset, alignment and timestamp field is consistent. That keeps the
 //! false-positive rate low enough to be useful on raw unallocated space.
-//! Results are evidence leads, not proof of deletion; correlate with `$MFT`,
-//! `$LogFile` and application metadata.
+//! Both stream the source in bounded windows (16 MiB with 128 KiB overlap),
+//! so full multi-terabyte disk images are scanned with constant memory; a
+//! record straddling a window boundary is picked up by the overlapping
+//! window. Results are evidence leads, not proof of deletion; correlate with
+//! `$MFT`, `$LogFile` and application metadata.
 
 use memchr::memmem;
 use serde_json::json;
@@ -176,87 +179,152 @@ pub fn scan(
     })
 }
 
-/// Scan a window for `$I` recycle-bin metadata records.
+/// Streaming window size (bytes). Bounded memory regardless of source size,
+/// so full multi-terabyte disk images can be scanned without buffering them.
+const SCAN_WINDOW: u64 = 16 * 1024 * 1024;
+/// Overlap between consecutive windows. Must be at least [`MAX_USN_RECORD`]
+/// and the largest `$I` record, so a record straddling a window boundary is
+/// fully visible in exactly one of the two windows that cover it.
+const SCAN_OVERLAP: u64 = 128 * 1024;
+
+/// Scan a window for `$I` recycle-bin metadata records. The source is read in
+/// bounded streaming windows, never buffered whole.
 pub fn scan_recyclebin(
     source: &dyn ReadOnlySource,
     base: u64,
     length: u64,
     options: &WinArtifactOptions,
 ) -> Result<(Vec<RecycleBinEntry>, Vec<String>)> {
-    let (buf, base) = read_window(source, base, length)?;
+    scan_recyclebin_windowed(source, base, length, options, SCAN_WINDOW, SCAN_OVERLAP)
+}
+
+fn scan_recyclebin_windowed(
+    source: &dyn ReadOnlySource,
+    base: u64,
+    length: u64,
+    options: &WinArtifactOptions,
+    window: u64,
+    overlap: u64,
+) -> Result<(Vec<RecycleBinEntry>, Vec<String>)> {
+    let end = base.saturating_add(length).min(source.len());
     let mut out = Vec::new();
     let mut warnings = Vec::new();
-    let mut seen = Vec::new();
-    let mut next_free = 0usize;
-
-    let mut candidates = Vec::new();
-    for pattern in [[1u8, 0, 0, 0, 0, 0, 0, 0], [2u8, 0, 0, 0, 0, 0, 0, 0]] {
-        for hit in memmem::find_iter(&buf, pattern.as_slice()) {
-            candidates.push(hit);
+    // Absolute offset before which every record has been consumed or emitted;
+    // prevents double-emitting records visible in two overlapping windows.
+    let mut consumed = base;
+    let mut start = base;
+    while start < end {
+        let win_end = start.saturating_add(window + overlap).min(end);
+        let buf = match source.read_vec(start, win_end.saturating_sub(start)) {
+            Ok(b) => b,
+            Err(e) => {
+                warnings.push(format!("recycle-bin window read failed at {start:#x}: {e}"));
+                break;
+            }
+        };
+        let mut candidates = Vec::new();
+        for pattern in [[1u8, 0, 0, 0, 0, 0, 0, 0], [2u8, 0, 0, 0, 0, 0, 0, 0]] {
+            for hit in memmem::find_iter(&buf, pattern.as_slice()) {
+                candidates.push(hit);
+            }
         }
-    }
-    candidates.sort_unstable();
-    candidates.dedup();
+        candidates.sort_unstable();
+        candidates.dedup();
 
-    for at in candidates {
-        if out.len() >= options.max_records {
-            warnings.push(format!("recycle-bin limit {} reached", options.max_records));
+        let mut next_free = start;
+        for at in candidates {
+            if out.len() >= options.max_records {
+                warnings.push(format!("recycle-bin limit {} reached", options.max_records));
+                return Ok((out, warnings));
+            }
+            let abs = start + at as u64;
+            if abs < consumed.max(next_free) {
+                continue;
+            }
+            if let Some((entry, record_end)) = parse_recyclebin_at(&buf, at, start, options) {
+                // `record_end` is buffer-relative; the watermarks are absolute.
+                next_free = next_free.max(start + record_end as u64);
+                consumed = consumed.max(next_free);
+                out.push(entry);
+            }
+        }
+        if win_end >= end {
             break;
         }
-        if at < next_free || seen.contains(&at) {
-            continue;
-        }
-        if let Some((entry, end)) = parse_recyclebin_at(&buf, at, base, options) {
-            seen.push(at);
-            next_free = end;
-            out.push(entry);
-        }
+        start = start.saturating_add(window);
     }
     Ok((out, warnings))
 }
 
-/// Scan a window for `$UsnJrnl:$J` records.
+/// Scan a window for `$UsnJrnl:$J` records. The source is read in bounded
+/// streaming windows, never buffered whole, so a full disk image can be
+/// scanned with constant memory.
 pub fn scan_usn(
     source: &dyn ReadOnlySource,
     base: u64,
     length: u64,
     options: &WinArtifactOptions,
 ) -> Result<(Vec<UsnRecord>, Vec<String>)> {
-    let (buf, base) = read_window(source, base, length)?;
-    let mut out = Vec::new();
-    let mut warnings = Vec::new();
-    let mut candidates = Vec::new();
-    for pattern in [[2u8, 0, 0, 0], [3u8, 0, 0, 0]] {
-        for hit in memmem::find_iter(&buf, pattern.as_slice()) {
-            if hit >= 4 {
-                candidates.push(hit - 4);
-            }
-        }
-    }
-    candidates.sort_unstable();
-    candidates.dedup();
-    let mut next_free = 0usize;
-    for at in candidates {
-        if out.len() >= options.max_records {
-            warnings.push(format!("USN limit {} reached", options.max_records));
-            break;
-        }
-        if at < next_free {
-            continue;
-        }
-        if let Some(record) = parse_usn_at(&buf, at, base, options) {
-            next_free = at + record.length as usize;
-            out.push(record);
-        }
-    }
-    Ok((out, warnings))
+    scan_usn_windowed(source, base, length, options, SCAN_WINDOW, SCAN_OVERLAP)
 }
 
-fn read_window(source: &dyn ReadOnlySource, base: u64, length: u64) -> Result<(Vec<u8>, u64)> {
-    let base = base.min(source.len());
+fn scan_usn_windowed(
+    source: &dyn ReadOnlySource,
+    base: u64,
+    length: u64,
+    options: &WinArtifactOptions,
+    window: u64,
+    overlap: u64,
+) -> Result<(Vec<UsnRecord>, Vec<String>)> {
     let end = base.saturating_add(length).min(source.len());
-    let buf = source.read_vec(base, end.saturating_sub(base))?;
-    Ok((buf, base))
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    // Absolute offset before which every record has been consumed or emitted;
+    // prevents double-emitting records visible in two overlapping windows.
+    let mut consumed = base;
+    let mut start = base;
+    while start < end {
+        let win_end = start.saturating_add(window + overlap).min(end);
+        let buf = match source.read_vec(start, win_end.saturating_sub(start)) {
+            Ok(b) => b,
+            Err(e) => {
+                warnings.push(format!("USN window read failed at {start:#x}: {e}"));
+                break;
+            }
+        };
+        let mut candidates = Vec::new();
+        for pattern in [[2u8, 0, 0, 0], [3u8, 0, 0, 0]] {
+            for hit in memmem::find_iter(&buf, pattern.as_slice()) {
+                if hit >= 4 {
+                    candidates.push(hit - 4);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let mut next_free = start;
+        for at in candidates {
+            if out.len() >= options.max_records {
+                warnings.push(format!("USN limit {} reached", options.max_records));
+                return Ok((out, warnings));
+            }
+            let abs = start + at as u64;
+            if abs < consumed.max(next_free) {
+                continue;
+            }
+            if let Some(record) = parse_usn_at(&buf, at, start, options) {
+                next_free = next_free.max(abs + record.length as u64);
+                consumed = consumed.max(next_free);
+                out.push(record);
+            }
+        }
+        if win_end >= end {
+            break;
+        }
+        start = start.saturating_add(window);
+    }
+    Ok((out, warnings))
 }
 
 fn parse_recyclebin_at(
@@ -339,6 +407,15 @@ fn parse_recyclebin_at(
     }
 }
 
+/// Parse one `$J` record at `at`. The layout follows MS-FSCC 2.3.62.2
+/// (`USN_RECORD_V2`): `RecordLength` at 0x00, `MajorVersion`/`MinorVersion`
+/// at 0x04/0x06, 64-bit file and parent references at 0x08/0x10, `Usn` at
+/// 0x18, `TimeStamp` at 0x20, `Reason` at 0x28, `SourceInfo`/`SecurityId`/
+/// `FileAttributes` at 0x2C/0x30/0x34, `FileNameLength`/`FileNameOffset` at
+/// 0x38/0x3A, and the UTF-16LE name at `FileNameOffset`. Records whose
+/// `FileNameOffset` is not 60 (for example the 128-bit-file-id V3 variant
+/// seen on ReFS) are rejected fail-closed rather than misparsed; NTFS
+/// journals contain V2 records.
 fn parse_usn_at(
     buf: &[u8],
     at: usize,
@@ -676,6 +753,68 @@ mod tests {
         let scan = scan(&source, 0, source.len(), &WinArtifactOptions::default()).unwrap();
         assert!(scan.recyclebin.is_empty());
         assert!(scan.usn.is_empty());
+    }
+
+    #[test]
+    fn usn_scan_streams_across_window_boundaries() {
+        // window=100, overlap=64: rec_c straddles the first window's end and
+        // is only fully visible in the second window. All three records must
+        // be emitted exactly once.
+        let mut data = Vec::new();
+        let rec_a = usn_record(2, REASON_FILE_CREATE, "a.txt");
+        let rec_b = usn_record(2, REASON_FILE_DELETE, "b.txt");
+        let rec_c = usn_record(2, REASON_CLOSE, "c.txt");
+        data.extend_from_slice(&rec_a);
+        data.extend_from_slice(&rec_b);
+        data.extend_from_slice(&rec_c);
+        data.extend(std::iter::repeat_n(0xAAu8, 84));
+        let source = BufferSource::new(data);
+        let (records, warnings) = scan_usn_windowed(
+            &source,
+            0,
+            source.len() as u64,
+            &WinArtifactOptions::default(),
+            100,
+            64,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let names: Vec<&str> = records.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["a.txt", "b.txt", "c.txt"]);
+        // Offsets must be absolute source offsets, not window-relative.
+        assert_eq!(records[0].offset, 0);
+        assert_eq!(records[1].offset, rec_a.len() as u64);
+        assert_eq!(records[2].offset, (rec_a.len() + rec_b.len()) as u64);
+    }
+
+    #[test]
+    fn recyclebin_scan_streams_across_window_boundaries() {
+        // V1 records are 544 bytes; window=600, overlap=600 so the third
+        // record straddles the first window and is found in the second.
+        let mut data = Vec::new();
+        let v1 = recycle_v1(1000, 1_700_000_000, "C:\\one.txt");
+        let v2 = recycle_v1(2000, 1_700_000_100, "C:\\two.txt");
+        let v3 = recycle_v1(3000, 1_700_000_200, "C:\\three.txt");
+        data.extend_from_slice(&v1);
+        data.extend_from_slice(&v2);
+        data.extend_from_slice(&v3);
+        data.extend(std::iter::repeat_n(0xAAu8, 168));
+        let source = BufferSource::new(data);
+        let (entries, warnings) = scan_recyclebin_windowed(
+            &source,
+            0,
+            source.len() as u64,
+            &WinArtifactOptions::default(),
+            600,
+            600,
+        )
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let paths: Vec<&str> = entries.iter().map(|e| e.original_path.as_str()).collect();
+        assert_eq!(paths, vec!["C:\\one.txt", "C:\\two.txt", "C:\\three.txt"]);
+        assert_eq!(entries[0].offset, 0);
+        assert_eq!(entries[1].offset, 544);
+        assert_eq!(entries[2].offset, 1088);
     }
 
     #[test]

@@ -254,14 +254,16 @@ fn crc32(data: &[u8]) -> u32 {
 // dyn compatibility)
 // ---------------------------------------------------------------------------
 
-/// A single 128-bit block cipher instance with a 32-byte key.
+/// A single 128-bit block cipher instance with a 32-byte key. The payloads
+/// are boxed so the enum stays pointer-sized regardless of which cipher's
+/// key schedule is largest (clippy::large_enum_variant).
 #[derive(Clone, Debug)]
 enum CipherImpl {
-    Aes(Aes256),
-    Serpent(Serpent),
-    Twofish(Twofish),
-    Camellia(Camellia256),
-    Kuznyechik(Kuznyechik),
+    Aes(Box<Aes256>),
+    Serpent(Box<Serpent>),
+    Twofish(Box<Twofish>),
+    Camellia(Box<Camellia256>),
+    Kuznyechik(Box<Kuznyechik>),
 }
 
 impl CipherImpl {
@@ -273,23 +275,23 @@ impl CipherImpl {
             )));
         }
         Ok(match name {
-            "AES" => Self::Aes(
+            "AES" => Self::Aes(Box::new(
                 Aes256::new_from_slice(key).map_err(|_| Error::invalid("invalid AES key"))?,
-            ),
-            "Serpent" => Self::Serpent(
+            )),
+            "Serpent" => Self::Serpent(Box::new(
                 Serpent::new_from_slice(key).map_err(|_| Error::invalid("invalid Serpent key"))?,
-            ),
-            "Twofish" => Self::Twofish(
+            )),
+            "Twofish" => Self::Twofish(Box::new(
                 Twofish::new_from_slice(key).map_err(|_| Error::invalid("invalid Twofish key"))?,
-            ),
-            "Camellia" => Self::Camellia(
+            )),
+            "Camellia" => Self::Camellia(Box::new(
                 Camellia256::new_from_slice(key)
                     .map_err(|_| Error::invalid("invalid Camellia key"))?,
-            ),
-            "Kuznyechik" => Self::Kuznyechik(
+            )),
+            "Kuznyechik" => Self::Kuznyechik(Box::new(
                 Kuznyechik::new_from_slice(key)
                     .map_err(|_| Error::invalid("invalid Kuznyechik key"))?,
-            ),
+            )),
             other => return Err(Error::invalid(format!("unknown cipher {other}"))),
         })
     }
