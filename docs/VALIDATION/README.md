@@ -23,9 +23,9 @@ real-media reliability.
 3. **Public corpus tested** — RELIC v1.0's CC0 NTFS deleted-file image has
    been scored with its published ground truth; see the result below. This is
    one image and one Relift run, not a general recovery-rate estimate.
-4. **Physical-media tested** — real drives or volumes. One user-authorized USB
-   SSD run exists (below); it is a single NTFS volume with a TRIM-limited result,
-   not a general recovery-rate estimate.
+4. **Physical-media tested** — real drives or volumes. Several user-authorized
+   runs exist (below), all on single NTFS USB volumes with TRIM-limited deleted
+   content; none is a general recovery-rate estimate.
 
 ## Byte-built benchmark crate
 
@@ -267,6 +267,47 @@ recovery rate is claimed from these checks.
   os error 5 before any raw read. No elevation bypass or alternate internal disk
   was attempted. The later successful checks used only the authorized raw TESTS
   volume path.
+
+### Physical USB flash volume on Windows — 2026-12-26
+
+A second physical test was run with explicit operator authorization on a
+disposable 119 GB USB 3.0 flash volume (single NTFS volume, MBR-partitioned,
+on its own physical disk). Identifying details are omitted. Sessions, recovery
+output, and reports were written to an internal NVMe volume on a different
+physical disk; the source was opened read-only only as an exact raw volume path
+with explicit raw-device confirmation. No internal raw device was accessed, and
+no deleted-file recovery rate is claimed.
+
+- **Deleted metadata:** two test files (a 262,144-byte binary and a 5,041-byte
+  text file, original SHA-256 recorded before deletion) were created and
+  permanently deleted, then a Quick scan of the raw volume identified both with
+  original names, parent paths, and sizes at confidence `likely`. The scan
+  surfaced six deleted records in total; four older deleted records from prior
+  testing on the same volume were also present.
+- **Deleted content:** did not survive. Both recovered files were all zeros and
+  Relift appended its explicit all-zero/TRIM note — the same behavior documented
+  for the 2026-12-11 SSD. The planned byte count (267,185 = 262,144 + 5,041) and
+  the original directory structure were correct.
+- **Live control (byte-exact):** a 131,072-byte live file was scanned with
+  `--live` (candidate confidence `verified`) and recovered byte-exactly from the
+  raw volume (SHA-256
+  `C8D9D258CD71A5D421072F75972C470434D9333D0F5DBBC566EFA7C978A4D30F` matched
+  the pre-delete original). This verifies the raw-device NTFS read and recovery
+  path independently of deletion and TRIM.
+- **Destination separation:** the raw source on the USB volume with its session,
+  recovery output, and reports on the internal NVMe volume (different physical
+  disk) was accepted; the separation check passed as designed.
+- **PDF report:** a PDF evidence report of the 20-candidate session was
+  generated and independently parsed (page count, metadata, candidate names,
+  page footers), confirming the new PDF format on real forensic data.
+- **Fail-closed MFT handling:** one MFT record with a non-resident attribute
+  (empty runlist, nonzero VCN) was withheld with a warning rather than guessed.
+
+These results confirm the documented TRIM limitation on physical media and
+independently verify byte-exact live recovery and deleted-file metadata recovery
+on a second physical device. They are not a statistical recovery-rate estimate.
+Raw sessions, recovered files, and reports remained in the local work directory
+and are not committed.
 
 ### Latest complete matrix — 2026-12-08
 
