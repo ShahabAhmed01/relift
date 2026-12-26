@@ -181,8 +181,8 @@ means there is code plus at least a deterministic fixture or end-to-end test.</p
 <tr><td>FAT12/16</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic FAT12 and FAT16 end-to-end SHA-256 recovery fixtures; shares FAT directory/LFN, cluster chain, first-character reconstruction, and FAT2 fallback evidence</td></tr>
 <tr><td>exFAT</td><td>✓</td><td>Fixture-validated</td><td>Entry sets, allocation bitmap, NoFatChain</td></tr>
 <tr><td>NTFS</td><td>✓</td><td>Fixture-validated</td><td>MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed</td></tr>
-<tr><td>ext4</td><td>✓</td><td>Fixture-validated</td><td>Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, inline data (up to 60 bytes in <code>i_block</code>, longer data via inode-body <code>system.data</code> xattr), JBD2 recovery</td></tr>
-<tr><td>ext2/3</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic ext2 and ext3 end-to-end SHA-256 recovery fixtures with 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files; ext3 declares <code>HAS_JOURNAL</code>. Real-media validation remains pending</td></tr>
+<tr><td>ext4</td><td>✓</td><td>Fixture-validated</td><td>Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, inline data (up to 60 bytes in <code>i_block</code>, longer data via inode-body <code>system.data</code> xattr), JBD2 recovery: journaled inode-table copies rebuild cleared sizes/extents, and journaled directory blocks restore deleted-file names and parent paths (<code>ext4_journal_dir_image</code> end-to-end fixture)</td></tr>
+<tr><td>ext2/3</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic ext2 and ext3 end-to-end SHA-256 recovery fixtures with 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files; ext3 declares <code>HAS_JOURNAL</code> and shares the JBD2 journal recovery path. Real-media validation remains pending</td></tr>
 <tr><td>HFS+</td><td>Disabled</td><td>Quarantined</td><td>Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media</td></tr>
 <tr><td>APFS</td><td>Disabled</td><td>Quarantined</td><td>Identified; normal metadata recovery is disabled pending real-format extent, record-layout, timestamp, and scan-loop validation</td></tr>
 <tr><td>Btrfs</td><td>Disabled</td><td>Quarantined</td><td>Identified; synthetic tree-layout tests exist, but subvolume/chunk/extent mapping and real-media recovery are not validated</td></tr>
@@ -286,7 +286,10 @@ never proof.</p>
 <p>The <code>registered_format_count_is_stable</code> unit test fails when the marker set
 changes, so this table cannot drift silently.</p>
 <h2 id="encrypted-media"><a class="header" href="#encrypted-media">Encrypted media</a></h2>
-<p>Relift detects BitLocker and LUKS1/LUKS2 signatures.</p>
+<p>Relift detects BitLocker and LUKS1/LUKS2 signatures. VeraCrypt and TrueCrypt
+headers expose no reliable plaintext magic, so they are never guessed from
+short markers; VeraCrypt volumes are unlocked only when explicitly selected
+with <code>--unlock veracrypt</code>.</p>
 <p><strong>LUKS1/LUKS2 unlock is implemented</strong> (<code>relift unlock</code>):</p>
 <ul>
 <li>Passphrase or keyfile credentials (multiple active key slots are tried).</li>
@@ -322,8 +325,24 @@ metadata are returned.</li>
 <li>Validation: independent Python-generated BitLocker fixtures verified through
 the CLI with byte-exact decrypted output for all four protector types.</li>
 </ul>
-<p><strong>Not implemented (fail closed):</strong> APFS FileVault and VeraCrypt credential
-unlock, and on-the-fly encrypted scanning for those schemes (<code>relift scan --unlock</code>). For LUKS and BitLocker, unlock to a separate plaintext image with
+<p><strong>VeraCrypt unlock is implemented</strong> (<code>relift unlock</code>, <code>relift scan --unlock</code>):</p>
+<ul>
+<li>Password credentials for non-system, file-based volumes; V1/V2 normal and
+hidden layouts are tried automatically. Keyfiles are rejected for VeraCrypt.</li>
+<li>XTS mode; the registered cipher set and cascades (AES, Serpent, Twofish,
+Camellia, Kuznyechik) and the HMAC/Argon2id PRF family are supported. The
+PIM is fixed at the VeraCrypt default (not yet exposed via CLI).</li>
+<li>The recovered master key is verified against the on-disk CRC32 digests before
+plaintext is exposed. Wrong credentials and tampered headers fail closed.</li>
+<li><code>--out</code> writes the decrypted payload to a create-new file on a <strong>separate
+storage volume</strong>. <code>scan --unlock veracrypt</code> scans the decrypted view in one
+step; recovery must use the separate plaintext image.</li>
+<li>Validation: VeraCrypt EncryptionTest.cpp cipher vectors in unit tests;
+VeraCrypt-produced media is not yet part of the validation corpus.</li>
+</ul>
+<p><strong>Not implemented (fail closed):</strong> APFS FileVault credential unlock and
+on-the-fly encrypted scanning for that scheme (<code>relift scan --unlock</code>). For
+LUKS, BitLocker, and VeraCrypt, unlock to a separate plaintext image with
 <code>relift unlock --out</code>, then scan that image, or scan the decrypted view directly
 with <code>scan --unlock</code> (recovery must use the separate plaintext image). For other
 schemes, unlock or convert a <strong>separate copy</strong> with a validated external tool,
@@ -363,6 +382,7 @@ the encrypted source.</p>
 <tr><td>JSON output</td><td>✓</td><td>✗</td><td><code>--json</code></td></tr>
 <tr><td>JSON/CSV/HTML reports</td><td>✓</td><td>✓</td><td><code>relift report</code> or the GUI report-format picker</td></tr>
 <tr><td>DFXML forensic report</td><td>✓</td><td>✓</td><td><code>relift report --format dfxml</code> or GUI DFXML export; byte-run provenance</td></tr>
+<tr><td>PDF evidence report</td><td>✓</td><td>✓</td><td><code>relift report --format pdf</code> or GUI PDF export; print-ready paginated evidence description (base-14 Helvetica/WinAnsi, zlib streams, &quot;Page N of M&quot; footers); non-WinAnsi text renders as <code>?</code> — JSON/HTML/CSV stay the authoritative Unicode records; independently parsed with PyPDF2</td></tr>
 <tr><td>Case journal</td><td>✓</td><td>✓</td><td>Append-only SHA-256-linked notes, tags, and candidate review decisions via <code>relift case</code> or the desktop <strong>Case journal</strong> panel; tamper-evident, not a certified chain of custody</td></tr>
 <tr><td>Shell completions</td><td>✓</td><td>✗</td><td><code>relift completions</code></td></tr>
 <tr><td>Self-tests (<code>doctor</code>)</td><td>✓</td><td>✓</td><td>Permission and device checks</td></tr>
@@ -378,11 +398,11 @@ the encrypted source.</p>
 <tr><td><code>relift sqlite</code> (deleted-row carver)</td><td>✓</td><td>✗</td><td><code>--live</code>, <code>--limit</code>, JSON; <code>--include-wal</code>/<code>--include-journal</code> carve checksum-verified companion page images</td></tr>
 <tr><td><code>relift salvage</code> (ZIP recovery)</td><td>✓</td><td>✗</td><td><code>--dest</code>, <code>--zip</code>, <code>--allow-bad-crc</code>, JSON</td></tr>
 <tr><td><code>relift entropy</code> (Shannon heatmap)</td><td>✓</td><td>✗</td><td><code>--summary</code>, <code>--html</code>, JSON</td></tr>
-<tr><td><code>relift win-artifacts</code> ($Recycle.Bin / USN)</td><td>✓</td><td>✗</td><td><code>--min-year</code>, JSON</td></tr>
+<tr><td><code>relift win-artifacts</code> ($Recycle.Bin / USN)</td><td>✓</td><td>✗</td><td><code>--min-year</code>, JSON; MS-FSCC <code>USN_RECORD_V2</code> layout; streaming 16 MiB-window scans so full disk images run with constant memory; ReFS 128-bit-id V3 records fail closed</td></tr>
 <tr><td><code>relift lvm</code> / <code>relift raid</code></td><td>LVM: detection only (assembly/scan quarantined); RAID: <code>detect</code>/<code>assemble</code>/<code>image</code> implemented</td><td>✗</td><td>RAID supports member images for linear/0/1/4/5/6/10-near with <code>--blind</code>, <code>--level</code>, <code>--layout</code>, <code>--chunk</code>, <code>--rebuild-parity</code>, and create-new <code>image --dest</code> with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet</td></tr>
 <tr><td>Signature DB import (<code>--signature-db</code>)</td><td>✓</td><td>✗</td><td>Foremost-style .conf parsing, custom carver compilation</td></tr>
 <tr><td>Signature DB export (<code>--signature-db-export</code>)</td><td>✓</td><td>✗</td><td>Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks</td></tr>
-<tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies</td></tr>
+<tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies. <code>--repair-plan</code> additionally proposes a read-only FAT32/exFAT boot-sector restore-from-validated-backup (geometry recovered by trial over standard sector sizes × standard backup locations, strict-validated, SHA-256 per action); <code>--out-dir</code> exports it as hash-verified patch files + manifest into a separate-volume create-new directory; nothing is written to the source</td></tr>
 <tr><td>Partition repair plan (<code>partitions --repair-plan</code>) and bundle export (<code>--out-dir</code>)</td><td>✓</td><td>✗</td><td>Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range and verified patch files + manifest written create-new only into a separate destination directory; nothing written to source or applied automatically</td></tr>
 <tr><td>Embedded web UI (<code>serve</code> at <code>GET /</code>)</td><td>✓</td><td>✗</td><td>Single-file offline UI; no network assets; no telemetry</td></tr>
 <tr><td>HTTP Range requests (<code>candidates/:id/content</code>, <code>raw?path=</code>)</td><td>✓</td><td>✗</td><td><code>Range: bytes=</code> header supported; <code>HEAD</code> on all routes</td></tr>

@@ -270,10 +270,24 @@ from the inode-body <code>system.data</code> xattr (validates magic <code>0xEA02
 <code>extra_isize</code>, xattr entries, rejects external xattr inode fail-closed).</li>
 <li>Encryption: encrypted inodes reported as unverified, not decrypted.</li>
 <li>bigalloc: filesystem refused as unsupported.</li>
-<li>Journal replay: not performed; orphan and deleted-inode recovery only.</li>
+<li>jbd2 journal recovery (ext3/ext4): the journal (inode 8) is scanned for
+descriptor/data/commit blocks (v1/v2 superblocks, 64-bit tags, checksum
+v2/v3 tag strides, revoke blocks). Journaled copies of inode-table blocks
+rebuild the size and extent map of deleted inodes whose live metadata was
+cleared on deletion, and — since the 2026-12-26 extension — journaled
+copies of directory data blocks that pass a strict record-chain validator
+restore the original names of deleted inodes whose directory entries were
+cleared, with parent paths attributed through the live directory walk
+(the ext4magic/ext3grep technique). Name hits are file-type checked
+against the live inode, capped (65,536 directory blocks / 1,000,000
+entries), and reported as <code>likely</code> with transaction provenance, never
+<code>verified</code>. Full journal <em>replay</em> (redo/undo of arbitrary transactions,
+time-window selection) is still not performed.</li>
 <li>Dedicated deterministic ext2 and ext3 end-to-end fixtures now exist with
 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files,
-and ext3 <code>HAS_JOURNAL</code> compat flag.</li>
+and ext3 <code>HAS_JOURNAL</code> compat flag. The ext4 journal fixtures
+(<code>ext4_journal_image</code>, <code>ext4_journal_dir_image</code>) cover inode-table rebuild
+and directory-name recovery end to end with byte comparison.</li>
 </ul>
 <h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
 <ul>
@@ -354,11 +368,18 @@ copy read-only and reports which are intact: FAT32 backup boot sector (sector
 update-sequence fixup), ext2/3/4 backup superblocks (<code>sparse_super</code> /
 <code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs superblock
 mirrors, the HFS+ alternate volume header, bounded XFS per-AG superblocks, and
-APFS checkpoint NXSB copies. No media is ever written; repair planning remains
-out of scope (Relift recovers only to a separate destination). Partition repair
-plans are now exportable via <code>relift partitions --repair-plan --out-dir DIR</code>
-as patch bytes plus a hashed <code>manifest.json</code> written create-new only into a
-separate destination directory; nothing is applied automatically.</li>
+APFS checkpoint NXSB copies. No media is ever written; Relift recovers only to
+a separate destination. Partition repair plans are exportable via
+<code>relift partitions --repair-plan --out-dir DIR</code> as patch bytes plus a hashed
+<code>manifest.json</code> written create-new only into a separate destination directory;
+nothing is applied automatically. <code>relift fs-check --repair-plan</code> adds a
+read-only boot-sector repair <em>proposal</em>: when a FAT32/exFAT primary boot sector
+is destroyed but a validated redundant copy exists, it proposes the exact
+byte-copy restoration (target/source offsets, length, SHA-256) by recovering
+the sector geometry through trial over the standard sector sizes and backup
+locations, each candidate confirmed by the existing strict validators. The
+plan is never applied by Relift. Patch-bundle export, FAT32 FSInfo
+restoration, NTFS boot-sector rebuild, and FAT12/16 remain open.</li>
 </ul>
 <h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
 <ul>

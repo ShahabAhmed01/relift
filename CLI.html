@@ -252,6 +252,11 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--signature-db-export &lt;PATH&gt;</code></td><td>Export all registered carve formats as a foremost-style signature database (.conf) and exit. The source is opened read-only for identity checks; output is create-new, alias-rejecting, and destination-validated</td></tr>
 <tr><td><code>--jobs &lt;N&gt;</code></td><td>Worker threads for the signature scan (<code>1</code> is sequential). Default: config <code>scan.jobs</code> or <code>1</code>.</td></tr>
 <tr><td><code>--recursive-depth &lt;N&gt;</code></td><td>Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. <code>0</code> disables. Default: config <code>scan.recursive_depth</code> or <code>0</code>.</td></tr>
+<tr><td><code>--unallocated</code></td><td>Only carve unallocated (free) space, skipping blocks the filesystem's allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext.</td></tr>
+<tr><td><code>--fragmented</code></td><td>Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/MP4 extents plus RST-sequence JPEG reassembly, labeled <code>likely</code>).</td></tr>
+<tr><td><code>--dedup</code></td><td>Skip carved candidates whose content SHA-256 was already emitted.</td></tr>
+<tr><td><code>--no-journal</code></td><td>Disable jbd2 journal recovery for ext3/ext4. By default the journal is scanned: journaled inode-table copies rebuild deleted inodes whose extent tree was zeroed on deletion, and journaled directory blocks restore names and parent paths of deleted inodes whose directory entries were cleared (reported as <code>likely</code> with transaction provenance).</td></tr>
+<tr><td><code>--unlock &lt;KIND&gt;</code></td><td>On-the-fly encrypted scanning for <code>bitlocker</code>, <code>luks1</code>, <code>luks2</code>, or <code>veracrypt</code> (APFS FileVault fails closed); pair with <code>--unlock-cred</code>/<code>--unlock-cred-file</code> and optional <code>--unlock-cred-type</code>.</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
@@ -575,7 +580,7 @@ or the MCP <code>relift_scan</code> <code>carve_formats</code> array.</p>
 <pre><code>relift formats [--json]
 </code></pre>
 <h3 id="relift-report"><a class="header" href="#relift-report"><code>relift report</code></a></h3>
-<p>Render a saved session as JSON, HTML or CSV.
+<p>Render a saved session as JSON, HTML, CSV, DFXML, or PDF.
 For image-file sessions, Relift reopens the recorded source read-only and checks
 its identity and storage volume before writing the report. The recorded source
 path must still be accessible and match the session.</p>
@@ -583,12 +588,21 @@ path must still be accessible and match the session.</p>
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SESSION&gt;</code></td><td>Session directory produced by <code>relift scan</code></td></tr>
-<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Report format: <code>json</code>, <code>html</code>, <code>csv</code> or <code>dfxml</code> (default: <code>json</code>)</td></tr>
+<tr><td><code>--format &lt;FORMAT&gt;</code></td><td>Report format: <code>json</code>, <code>html</code>, <code>csv</code>, <code>dfxml</code>, or <code>pdf</code> (default: <code>json</code>)</td></tr>
 <tr><td><code>--out &lt;FILE&gt;</code></td><td>Output file (defaults to <code>&lt;session&gt;/report.&lt;format&gt;</code>)</td></tr>
 <tr><td><code>--limit &lt;N&gt;</code></td><td>Maximum candidates to list (0 means all) (default: 0)</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
 </div>
+<p>The <code>pdf</code> format is a print-ready, self-contained evidence description: title,
+session/source metadata, filesystem summary, warnings, and a paginated candidate
+table with repeating headers and page footers (&quot;Page N of M&quot;). It uses the
+base-14 Helvetica fonts with WinAnsi encoding (no font embedding), so any PDF
+viewer can open it. File names outside WinAnsi (for example CJK) render as <code>?</code>
+in the PDF; the JSON/HTML/CSV reports remain the authoritative Unicode records.
+Page content streams are zlib-compressed. Like all reports, the PDF is written
+create-new through destination-safety checks and never overwrites an existing
+file.</p>
 <h3 id="relift-case"><a class="header" href="#relift-case"><code>relift case</code></a></h3>
 <p>Manage a session-local append-only case journal with examiner notes, tags,
 candidate review decisions, and SHA-256-linked history.</p>
@@ -692,6 +706,19 @@ to 250,000 so the histogram covers the whole volume rather than just the first
 <p>Inspect every documented redundant boot-sector / superblock copy read-only and
 report which are intact. Nothing is ever written to media; <code>partitions --repair-plan --out-dir DIR</code> can export an unapplied patch bundle for a
 separate copy.</p>
+<p>With <code>--repair-plan</code>, also compute a read-only boot-sector repair proposal:
+when the primary boot sector is destroyed but a validated redundant copy
+exists, propose the exact byte-copy restoration (target/source offsets, length,
+and SHA-256) without writing anything. This is the safe, reviewable equivalent
+of TestDisk's &quot;recover boot sector from backup&quot;. Because a destroyed primary's
+BPB (which declares the sector size and backup location) is unreadable, the
+planner recovers geometry by trial: for each standard sector size (512–4096) it
+reads the standard backup location — FAT32 sector 6, exFAT sector 12 — and
+accepts it only when the existing strict validators confirm it. A plan is
+proposed only for FAT32/exFAT with a validated intact backup; an intact
+primary, a missing backup, or another filesystem yields an empty plan with an
+explanatory note. FAT32 FSInfo restoration, patch-bundle export, NTFS
+boot-sector <em>rebuild</em>, and FAT12/16 remain follow-ups.</p>
 <p>Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
@@ -705,12 +732,17 @@ checkpoint container superblocks in the checkpoint descriptor area.</p>
 <pre><code class="language-sh">relift fs-check image.dd
 relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
+relift fs-check image.dd --repair-plan          # propose a boot-sector restore
+relift fs-check image.dd --repair-plan --json   # {check, repair_plan} JSON
+relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 </code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
 <tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start the volume at this byte offset (requires <code>--length</code>)</td></tr>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--volume &lt;INDEX&gt;</code></td><td>Volume index to check (requires a partitioned source)</td></tr>
+<tr><td><code>--repair-plan</code></td><td>Also compute a read-only boot-sector repair plan (FAT32/exFAT restore-from-backup proposal with SHA-256); nothing is written to the source</td></tr>
+<tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>With <code>--repair-plan</code>, export the proposed bytes as hash-verified patch files plus <code>manifest.json</code> into a new or empty directory on a <strong>separate volume</strong> (create-new; the source is never modified). An operator reviews the manifest and applies patches with a validated external tool only to a separate copy</td></tr>
 </tbody></table>
 </div>
 <h3 id="relift-hex"><a class="header" href="#relift-hex"><code>relift hex</code></a></h3>

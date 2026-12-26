@@ -316,7 +316,14 @@ recovery restores the historical size and exact bytes, while journal-disabled
 and legacy metadata-only cases skip without creating verified empty outputs or
 dry-run side effects. Journal regressions reject stale generations and retained-
 size mismatches and fall back from a malformed newer transaction to an older
-valid copy. Indirect tests distinguish sparse null pointers from invalid blocks.
+valid copy. A 2026-12-26 extension adds journaled directory-block name
+recovery: deterministic ext4 and ext3 fixtures (the ext3 shape uses an
+indirect-block-mapped journal inode) clear the live directory entry and the
+deleted inode's extent tree, and two journaled transactions restore the
+original name, parent path, size, and exact bytes end to end; a file-type
+mismatch guard refuses inode-reuse names, a strict record-chain validator
+rejects non-directory blocks, and <code>--no-journal</code> disables the path. Indirect
+tests distinguish sparse null pointers from invalid blocks.
 Separate FAT and live-ext4 regressions preserve authoritative zero-length plans
 and recovery.</p>
 <p>A fresh <code>relift-benchmark full --seeds 1</code> run generated nine byte-built images
