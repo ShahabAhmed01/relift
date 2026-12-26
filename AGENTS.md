@@ -32,7 +32,10 @@ SD). It uses:
 - **Boot-sector redundancy check** (`relift fs-check`): read-only inspection of
   the primary boot/superblock and every documented redundant copy (FAT32 backup
   boot sector + FSInfo, exFAT backup boot region, NTFS $MFTMirr), reporting
-  which copies are intact.
+  which copies are intact. `--repair-plan` adds a read-only FAT32/exFAT
+  boot-sector restore-from-validated-backup proposal (geometry recovered by
+  trial over standard sector sizes × standard backup locations, strict-validated,
+  SHA-256 per action); Relift never writes the repair to the source.
 - **Lost-partition deep scan** (`relift partitions-scan --deep`): finds lost
   partitions by filesystem signature and deep-scans each found range into its
   own sub-session, read-only.

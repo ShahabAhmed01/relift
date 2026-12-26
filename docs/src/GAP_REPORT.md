@@ -199,11 +199,18 @@ normal-support claims.
   update-sequence fixup), ext2/3/4 backup superblocks (`sparse_super` /
   `sparse_super2`, UUID/geometry, metadata_csum CRC32C), Btrfs superblock
   mirrors, the HFS+ alternate volume header, bounded XFS per-AG superblocks, and
-  APFS checkpoint NXSB copies. No media is ever written; repair planning remains
-  out of scope (Relift recovers only to a separate destination). Partition repair
-  plans are now exportable via `relift partitions --repair-plan --out-dir DIR`
-  as patch bytes plus a hashed `manifest.json` written create-new only into a
-  separate destination directory; nothing is applied automatically.
+  APFS checkpoint NXSB copies. No media is ever written; Relift recovers only to
+  a separate destination. Partition repair plans are exportable via
+  `relift partitions --repair-plan --out-dir DIR` as patch bytes plus a hashed
+  `manifest.json` written create-new only into a separate destination directory;
+  nothing is applied automatically. `relift fs-check --repair-plan` adds a
+  read-only boot-sector repair *proposal*: when a FAT32/exFAT primary boot sector
+  is destroyed but a validated redundant copy exists, it proposes the exact
+  byte-copy restoration (target/source offsets, length, SHA-256) by recovering
+  the sector geometry through trial over the standard sector sizes and backup
+  locations, each candidate confirmed by the existing strict validators. The
+  plan is never applied by Relift. Patch-bundle export, FAT32 FSInfo
+  restoration, NTFS boot-sector rebuild, and FAT12/16 remain open.
 
 ## Lost-partition deep scan (extended)
 

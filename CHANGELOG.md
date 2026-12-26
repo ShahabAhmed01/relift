@@ -13,6 +13,23 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Boot-sector repair planning (`relift fs-check --repair-plan`)**: a read-only
+  proposal to restore a destroyed FAT32/exFAT primary boot sector from its
+  validated redundant copy — the safe, reviewable equivalent of TestDisk's
+  in-place "recover boot sector from backup". Because a destroyed primary's BPB
+  (which declares the sector size and backup location) is unreadable, the
+  planner recovers geometry by trial: for each standard sector size
+  (512–4096) it reads the standard backup location (FAT32 sector 6, exFAT
+  sector 12) and accepts it only when the existing strict validators
+  (`check_fat32_boot_at` / `check_exfat_boot_region`) confirm it, with a
+  consistency guard that the backup's own BPB/SectorShift agrees with the trial
+  size. Each proposed action carries target/source offsets, length, and the
+  SHA-256 of the exact backup bytes; nothing is ever written to the source. An
+  intact primary, a missing backup, or a non-FAT32/exFAT filesystem yields an
+  empty plan with an explanatory warning. Five synthetic unit tests plus
+  end-to-end CLI checks (human + `--json`) on damaged FAT32/exFAT images and
+  the real physical NTFS drive. Patch-bundle export, FAT32 FSInfo restoration,
+  NTFS boot-sector rebuild, and FAT12/16 are documented follow-ups.
 - **PDF evidence reports (`relift report --format pdf`, MCP `relift_report`
   `format: "pdf"`, GUI PDF export)**: a print-ready, self-contained evidence
   description with title, session/source metadata, filesystem summary,

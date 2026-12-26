@@ -1032,6 +1032,14 @@ struct FsCheckArgs {
     /// Volume index to check when the source has a partition table.
     #[arg(long, value_name = "INDEX")]
     volume: Option<u32>,
+
+    /// Also compute a read-only boot-sector repair plan: when the primary boot
+    /// sector is destroyed but a validated redundant copy exists (FAT32 sector
+    /// 6, exFAT sector 12), propose the exact byte-copy restoration with a
+    /// SHA-256. Nothing is ever written to the source; this is the safe,
+    /// reviewable equivalent of an in-place boot-sector repair.
+    #[arg(long)]
+    repair_plan: bool,
 }
 
 #[derive(Debug, Args)]
@@ -7919,27 +7927,47 @@ fn cmd_fs_check(args: FsCheckArgs, json: bool) -> anyhow::Result<u8> {
     let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
     let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
-    let volume = VolumeRef::new(offset, length);
 
-    let report = if let Some(index) = args.volume {
-        // Check a specific volume of a partitioned source.
+    // Resolve the volume to check: a partition-table index, or the manual
+    // window / whole-source default.
+    let volume = if let Some(index) = args.volume {
         let table = relift_core::partitions::read_partition_table(&*src)?;
         let vol = table
             .volumes
             .iter()
             .find(|v| v.index == index)
             .ok_or_else(|| anyhow::anyhow!("volume {index} does not exist"))?;
-        let volume_ref = VolumeRef::new(vol.offset, vol.length);
-        relift_core::fscheck::check_volume(&*src, &volume_ref)?
+        VolumeRef::new(vol.offset, vol.length)
     } else {
-        relift_core::fscheck::check_volume(&*src, &volume)?
+        VolumeRef::new(offset, length)
     };
+
+    let report = relift_core::fscheck::check_volume(&*src, &volume)?;
+
+    if args.repair_plan {
+        let plan = relift_core::fscheck::plan_boot_repair(&*src, &volume)?;
+        if json {
+            print_json(&serde_json::json!({
+                "check": report,
+                "repair_plan": plan,
+            }))?;
+            return Ok(EXIT_OK);
+        }
+        print_fs_check_report(&report);
+        print_boot_repair_plan(&plan);
+        return Ok(EXIT_OK);
+    }
 
     if json {
         print_json(&report)?;
         return Ok(EXIT_OK);
     }
 
+    print_fs_check_report(&report);
+    Ok(EXIT_OK)
+}
+
+fn print_fs_check_report(report: &relift_core::fscheck::FsCheckReport) {
     println!(
         "fs-check: {} at volume offset {:#x} (length {} bytes)",
         report.kind, report.volume_offset, report.volume_length
@@ -7961,7 +7989,34 @@ fn cmd_fs_check(args: FsCheckArgs, json: bool) -> anyhow::Result<u8> {
         report.copies.len(),
         report.verdict
     );
-    Ok(EXIT_OK)
+}
+
+fn print_boot_repair_plan(plan: &relift_core::fscheck::BootRepairPlan) {
+    println!();
+    if plan.actions.is_empty() {
+        println!("boot repair plan: no repair proposed ({})", plan.kind);
+        for warning in &plan.warnings {
+            println!("  note: {warning}");
+        }
+        return;
+    }
+    println!(
+        "boot repair plan: {} at volume offset {:#x} (read-only; nothing is written to the source)",
+        plan.kind, plan.volume_offset
+    );
+    for (index, action) in plan.actions.iter().enumerate() {
+        println!("  action {}: {}", index + 1, action.description);
+        println!("    target: {:#x} (damaged primary)", action.target_offset);
+        println!("    source: {:#x} (validated backup)", action.source_offset);
+        println!("    length: {} bytes", action.bytes_len);
+        println!("    sha256: {}", action.proposed_sha256);
+    }
+    for warning in &plan.warnings {
+        println!("  note: {warning}");
+    }
+    println!(
+        "  review the plan, verify the source identity and the SHA-256 above, then apply the copy with a validated external tool only to a separate copy — never in place on original evidence."
+    );
 }
 
 fn cmd_winartifacts(args: WinArtifactsArgs, json: bool) -> anyhow::Result<u8> {

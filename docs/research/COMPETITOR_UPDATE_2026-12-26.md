@@ -161,15 +161,16 @@ now fixed with assertions that pin the exact `\n%%EOF\n` boundary. Full
 workspace: 963 tests pass, clippy `-D warnings` clean, fmt clean, svelte-check
 clean, 24 frontend tests pass.
 
-## Boot-sector repair planning: designed, deliberately deferred
+## Boot-sector repair planning: implemented (plan), validated synthetically
 
 TestDisk's signature capability is boot-sector repair ("recover FAT32 boot
 sector from its backup", "restore exFAT boot sector from backup"). Relift's
 read-only model already produces the safe equivalent for partition tables
 (`partitions --repair-plan` hashed patch bundles), and `fs-check` already
-validates every redundant boot/superblock copy. The natural next step — a
-`fs-check --repair-plan` that proposes restoring a damaged primary from an
-intact backup — was analyzed and **deliberately not shipped** in this session.
+validates every redundant boot/superblock copy. This increment ships
+`fs-check --repair-plan`: a read-only proposal to restore a damaged primary
+from a validated redundant copy. Relift still never writes to the source — the
+plan is the safe, reviewable equivalent of TestDisk's in-place repair.
 
 ### The core difficulty (geometry chicken-and-egg)
 
@@ -180,49 +181,64 @@ classifies the volume as `unknown` and never even probes the backup, because
 the BPB that would locate it is gone. A repair planner cannot trust a damaged
 primary's BPB.
 
-### The robust design (for the follow-up)
+### The implemented approach (geometry by trial + strict validation)
 
-Recover geometry by trial over the tiny standard set, validating every
-candidate by its own internal structure — never by trusting the primary:
+`plan_boot_repair` recovers geometry by trial over the tiny standard set,
+validating every candidate by its own internal structure — never by trusting
+the primary:
 
-1. For `bytes_per_sector` in {512, 1024, 2048, 4096} (the only FAT/exFAT
-   values):
-   - **FAT32**: read sector 6 (the spec-standard `BPB_BkBootSec`; the BPB
-     field is 6 on effectively all real volumes) at `6 * bps` and validate it
-     with the existing `check_fat32_boot_at` (signature, BPB sanity, FAT
-     geometry). The first size that validates is the backup; its own BPB then
-     supplies authoritative geometry for the FSInfo sector (offset 48) and the
-     backup FSInfo (backup+1).
+1. When `fs-check` classifies the primary as `unknown` (destroyed), for
+   `bytes_per_sector` in {512, 1024, 2048, 4096} (the only FAT/exFAT values):
+   - **FAT32**: read sector 6 (the spec-standard `BPB_BkBootSec`) at `6 * bps`
+     and validate it with the existing `check_fat32_boot_at`; the backup's own
+     BPB must agree with the trial size (consistency guard). The first size
+     that validates wins.
    - **exFAT**: the backup boot region is spec-mandated at sector 12; read
      `12 * bps` at `12 * bps` and validate with the existing
-     `check_exfat_boot_region` (checksum chain).
-2. Only propose a byte-copy action when the primary is damaged/unknown AND a
-   strictly validated intact backup was found. Actions carry target/source
-   offsets, length, and SHA-256; bundle export mirrors
-   `export_partition_repair_bundle` (create-new, destination-separated,
-   hash-verified patch files + manifest with source identity and apply
-   instructions). Never write to the source.
-3. ext superblock restore-from-backup and NTFS boot-sector *rebuild* (TestDisk
-   reconstructs from `$MFTMirr` + geometry, not a copy) are separate, larger
-   efforts and stay out of scope.
+     `check_exfat_boot_region` (EXFAT signature + repeated-checksum chain); the
+     region's own `SectorShift` must agree with the trial size.
+2. A byte-copy action is proposed only when the primary is unrecognizable AND
+   a strictly validated intact backup exists. Actions carry target/source
+   offsets, length, and SHA-256 of the exact backup bytes. An intact primary,
+   a missing backup, or a non-FAT32/exFAT filesystem yields an empty plan with
+   an explanatory warning. Nothing is written to the source.
 
-### Why deferred rather than shipped now
+### Validation
 
-The design is sound, but on-disk repair semantics are exactly what this
-project quarantines features over until real-media conformance exists, and
-this host has no Docker/WSL/mke2fs to produce real FAT32/exFAT media. A
-rushed planner that mis-locates a backup on real media would be worse than
-none. The follow-up should land together with mke2fs-produced fixtures (the
-same real-media validation step already pending for the ext journal paths).
+- Five synthetic unit tests on the testkit FAT32/exFAT images: damaged primary
+  → correct FAT32 (sector 6, 512 B) and exFAT (sector 12, 6144 B) proposals
+  with SHA-256 matching the intact backup bytes; intact primary → no repair;
+  primary+backup both destroyed → no repair + warning; NTFS → "not defined"
+  warning.
+- End-to-end CLI check on the synthetic damaged images (human + `--json`
+  `{check, repair_plan}` output) and on the real physical NTFS drive E:
+  (healthy → correct "not defined for ntfs" plan), confirming the CLI plumbing
+  and raw-device path.
+
+### Remaining follow-ups (not shipped)
+
+- **Real-media conformance**: this host has no mkfs.fat/mkfs.exfat to produce
+  real FAT32/exFAT media with a controlled damaged primary, so the repair path
+  is validated synthetically only. A real-media fixture should land before the
+  feature is advertised for production repair (same step pending for the ext
+  journal paths).
+- **Patch-bundle export** mirroring `export_partition_repair_bundle`
+  (create-new, destination-separated, hash-verified patch files + manifest).
+- **FAT32 FSInfo restoration** (backup FSInfo at backup+1) as a second action.
+- **NTFS boot-sector rebuild** (reconstruct from `$MFTMirr` + geometry, not a
+  backup copy) and **FAT12/16** — separate, larger efforts.
 
 ## Remaining open gaps (priority order)
 
 1. VSS/shadow-copy browsing (needs OS-produced fixtures).
 2. APFS/FileVault credentialed unlock (last major encryption gap).
-3. Boot-sector repair planning (design above; needs real-media validation).
+3. Boot-sector repair **bundle export** (patch files + manifest), FAT32 FSInfo
+   restoration as a second action, NTFS boot-sector *rebuild*, and FAT12/16 —
+   the read-only FAT32/exFAT restore-from-backup *plan* shipped this session;
+   it still needs real-media conformance before production-repair advertising.
 4. Mobile backup parsers (iPhone Manifest.db, Android `.trashed-*`).
-5. Chain-of-custody PDF case report — PDF evidence report shipped; case-journal
-   operator-note integration and read-back manifest remain.
-6. Real-media conformance corpus (mke2fs/cryptsetup/vssadmin-produced images)
-   for every fixture-validated parser.
+5. Chain-of-custody case report — PDF evidence report and case-journal
+   integration shipped; the read-back manifest remains.
+6. Real-media conformance corpus (mkfs.fat/mkfs.exfat/mke2fs/cryptsetup/
+   vssadmin-produced images) for every fixture-validated parser.
 7. Optional Magika external-engine integration for AI file identification.

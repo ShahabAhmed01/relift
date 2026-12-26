@@ -661,6 +661,20 @@ report which are intact. Nothing is ever written to media; `partitions
 --repair-plan --out-dir DIR` can export an unapplied patch bundle for a
 separate copy.
 
+With `--repair-plan`, also compute a read-only boot-sector repair proposal:
+when the primary boot sector is destroyed but a validated redundant copy
+exists, propose the exact byte-copy restoration (target/source offsets, length,
+and SHA-256) without writing anything. This is the safe, reviewable equivalent
+of TestDisk's "recover boot sector from backup". Because a destroyed primary's
+BPB (which declares the sector size and backup location) is unreadable, the
+planner recovers geometry by trial: for each standard sector size (512–4096) it
+reads the standard backup location — FAT32 sector 6, exFAT sector 12 — and
+accepts it only when the existing strict validators confirm it. A plan is
+proposed only for FAT32/exFAT with a validated intact backup; an intact
+primary, a missing backup, or another filesystem yields an empty plan with an
+explanatory note. FAT32 FSInfo restoration, patch-bundle export, NTFS
+boot-sector *rebuild*, and FAT12/16 remain follow-ups.
+
 Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
@@ -676,6 +690,8 @@ checkpoint container superblocks in the checkpoint descriptor area.
 relift fs-check image.dd
 relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
+relift fs-check image.dd --repair-plan          # propose a boot-sector restore
+relift fs-check image.dd --repair-plan --json   # {check, repair_plan} JSON
 ```
 
 | Option | Description |
@@ -684,6 +700,7 @@ relift fs-check image.dd --offset 0 --length 100M
 | `--offset <BYTES>` | Start the volume at this byte offset (requires `--length`) |
 | `--length <BYTES>` | Volume length in bytes (requires `--offset`) |
 | `--volume <INDEX>` | Volume index to check (requires a partitioned source) |
+| `--repair-plan` | Also compute a read-only boot-sector repair plan (FAT32/exFAT restore-from-backup proposal with SHA-256); nothing is written to the source |
 
 ### `relift hex`
 

@@ -110,6 +110,229 @@ pub fn check_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<FsCh
     })
 }
 
+/// One proposed byte-copy repair action in a [`BootRepairPlan`]. The action
+/// describes copying validated backup bytes over a damaged primary location;
+/// Relift never performs the copy itself.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BootRepairAction {
+    /// Human-readable description of what would be restored and from where.
+    pub description: String,
+    /// Filesystem being repaired: `fat32` or `exfat`.
+    /// Absolute source offset of the damaged primary location to overwrite.
+    pub target_offset: u64,
+    /// Absolute source offset of the validated intact backup.
+    pub source_offset: u64,
+    /// Number of bytes the action would copy.
+    pub bytes_len: u64,
+    /// SHA-256 of the exact backup bytes the action would copy. An operator
+    /// (or a future bundle export) re-reads `source_offset` and verifies this
+    /// hash before applying the copy with an external tool.
+    pub proposed_sha256: String,
+}
+
+/// A read-only boot-sector repair proposal. `read_only` is always true: this
+/// is a reviewable plan, never an in-place repair. An empty `actions` list
+/// means no backup-based repair is proposed (the primary is intact, or no
+/// validated backup exists, or the filesystem has no backup-copy repair).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BootRepairPlan {
+    /// Filesystem the plan would repair (`fat32`, `exfat`), or `none`.
+    pub kind: String,
+    /// Absolute byte offset of the volume.
+    pub volume_offset: u64,
+    /// Total source size, so a bundle/export step can re-verify the source.
+    pub source_bytes: u64,
+    /// Always true: this is a reviewable plan, never an in-place repair.
+    pub read_only: bool,
+    /// Proposed byte-copy actions, in application order.
+    pub actions: Vec<BootRepairAction>,
+    /// Non-fatal notes (why no repair is proposed, caps, assumptions).
+    pub warnings: Vec<String>,
+}
+
+/// Standard FAT32/exFAT sector sizes to try when the primary boot sector is
+/// destroyed and its BPB (which declares `bytes_per_sector`) is unreadable.
+/// Each candidate backup is validated by its own internal structure, so a
+/// wrong size simply fails validation; only the real size finds a backup.
+const BOOT_REPAIR_SECTOR_SIZES: [u64; 4] = [512, 1024, 2048, 4096];
+/// FAT32 `BPB_BkBootSec` is 6 on effectively every real volume; the field is
+/// unreadable when the primary is destroyed, so the standard location is tried.
+const FAT32_BACKUP_SECTOR: u64 = 6;
+/// The exFAT specification mandates the backup boot region at sector 12.
+const EXFAT_BACKUP_SECTOR: u64 = 12;
+
+/// Propose a read-only boot-sector repair for `volume` from a validated
+/// redundant copy.
+///
+/// This is the safe, reviewable equivalent of TestDisk's "recover boot sector
+/// from backup": Relift never writes to the source. The planner is driven by
+/// the geometry-recovery problem a destroyed primary creates — the BPB that
+/// declares the sector size and backup location lives in the primary boot
+/// sector itself — so it recovers geometry by trial: for each standard sector
+/// size it reads the standard backup location (FAT32 sector 6, exFAT sector
+/// 12) and accepts it only when the existing strict validators
+/// ([`check_fat32_boot_at`] / [`check_exfat_boot_region`]) confirm it. A plan
+/// is proposed only when the primary is unrecognizable and a validated backup
+/// exists; an intact primary, a missing backup, or a filesystem without a
+/// backup-copy repair yields an empty action list with an explanatory warning.
+///
+/// FAT32 FSInfo restoration, exFAT/FAT12/16 variants, NTFS boot-sector
+/// *rebuild* (which reconstructs from `$MFTMirr` rather than copying a
+/// backup), and patch-bundle export are deliberate follow-ups; see
+/// `docs/research/COMPETITOR_UPDATE_2026-12-26.md`.
+pub fn plan_boot_repair(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<BootRepairPlan> {
+    let report = check_volume(src, volume)?;
+    let plan = |kind: &str, actions: Vec<BootRepairAction>, warnings: Vec<String>| BootRepairPlan {
+        kind: kind.to_string(),
+        volume_offset: volume.offset,
+        source_bytes: src.len(),
+        read_only: true,
+        actions,
+        warnings,
+    };
+
+    match report.kind.as_str() {
+        // The primary signature is intact; fs-check's primary probe is
+        // signature-level, so a recognized FAT32/FAT12/16/exFAT primary is
+        // not "destroyed" and gets no backup-copy proposal. Deep BPB
+        // validation is a separate concern.
+        "fat12" | "fat16" | "fat32" | "exfat" => Ok(plan(
+            "none",
+            Vec::new(),
+            vec![
+                "the primary boot sector is intact; no backup-based repair is proposed".into(),
+            ],
+        )),
+        // The primary is destroyed or unrecognizable. Recover geometry by
+        // trial over the standard backup locations and sector sizes.
+        "unknown" => {
+            if let Some(found) = try_fat32_backup_repair(src, volume)? {
+                return Ok(found);
+            }
+            if let Some(found) = try_exfat_backup_repair(src, volume)? {
+                return Ok(found);
+            }
+            Ok(plan(
+                "none",
+                Vec::new(),
+                vec![
+                    "the primary boot sector is damaged and no validated FAT32/exFAT backup was found at the standard locations; carving is the only path"
+                        .into(),
+                ],
+            ))
+        }
+        other => Ok(plan(
+            "none",
+            Vec::new(),
+            vec![format!(
+                "backup-based boot repair is not defined for {other}; NTFS/ext repair requires reconstruction or a superblock copy, not a boot-sector backup copy"
+            )],
+        )),
+    }
+}
+
+/// SHA-256 of the exact bytes a repair action would copy.
+fn boot_repair_sha256(bytes: &[u8]) -> String {
+    crate::hash::hash_bytes_with(crate::hash::HashAlgorithm::Sha256, bytes)
+}
+
+fn try_fat32_backup_repair(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Result<Option<BootRepairPlan>> {
+    for &bps in &BOOT_REPAIR_SECTOR_SIZES {
+        let backup_rel = FAT32_BACKUP_SECTOR.saturating_mul(bps);
+        if backup_rel.saturating_add(bps) > volume.length {
+            continue;
+        }
+        // Validate the candidate backup boot sector with the strict existing
+        // checker (0x55AA + "FAT32   " signatures).
+        if check_fat32_boot_at(src, volume, backup_rel).is_err() {
+            continue;
+        }
+        // Read the full boot sector (its true size is the BPB-declared
+        // bytes_per_sector, recovered from the backup's own BPB).
+        let boot = match read_volume_bytes(src, volume, backup_rel, bps) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let boot_bps = u16_le(&boot, 11).unwrap_or(0) as u64;
+        // The backup's own BPB must agree with the sector size that located
+        // it; a mismatch means this is not a consistent FAT32 boot sector.
+        if boot_bps != bps {
+            continue;
+        }
+        let action = BootRepairAction {
+            description: format!(
+                "Restore the FAT32 boot sector ({bps} bytes) from the validated backup at sector {FAT32_BACKUP_SECTOR}"
+            ),
+            target_offset: volume.offset,
+            source_offset: volume.offset.saturating_add(backup_rel),
+            bytes_len: bps,
+            proposed_sha256: boot_repair_sha256(&boot),
+        };
+        return Ok(Some(BootRepairPlan {
+            kind: "fat32".to_string(),
+            volume_offset: volume.offset,
+            source_bytes: src.len(),
+            read_only: true,
+            actions: vec![action],
+            warnings: vec![format!(
+                "geometry recovered by trial: a validated FAT32 backup boot sector was found at sector {FAT32_BACKUP_SECTOR} with {bps}-byte sectors; its BPB is authoritative for the restored copy"
+            )],
+        }));
+    }
+    Ok(None)
+}
+
+fn try_exfat_backup_repair(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Result<Option<BootRepairPlan>> {
+    for &bps in &BOOT_REPAIR_SECTOR_SIZES {
+        let backup_rel = EXFAT_BACKUP_SECTOR.saturating_mul(bps);
+        let region_len = 12u64.saturating_mul(bps);
+        if backup_rel.saturating_add(region_len) > volume.length {
+            continue;
+        }
+        let region = match read_volume_bytes(src, volume, backup_rel, region_len) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        // The strict existing checker validates the EXFAT signature, the
+        // 12-sector region length, and the repeated checksum sector.
+        if check_exfat_boot_region(&region, bps as usize).is_err() {
+            continue;
+        }
+        // The region's own sector shift must agree with the size that located
+        // it; a mismatch means inconsistency.
+        let shift = region.get(108).copied().unwrap_or(0);
+        if !(9..=12).contains(&shift) || (1u64 << shift) != bps {
+            continue;
+        }
+        let action = BootRepairAction {
+            description: format!(
+                "Restore the exFAT boot region ({region_len} bytes, 12 sectors) from the validated backup at sector {EXFAT_BACKUP_SECTOR}"
+            ),
+            target_offset: volume.offset,
+            source_offset: volume.offset.saturating_add(backup_rel),
+            bytes_len: region_len,
+            proposed_sha256: boot_repair_sha256(&region),
+        };
+        return Ok(Some(BootRepairPlan {
+            kind: "exfat".to_string(),
+            volume_offset: volume.offset,
+            source_bytes: src.len(),
+            read_only: true,
+            actions: vec![action],
+            warnings: vec![format!(
+                "geometry recovered by trial: a validated exFAT backup boot region was found at sector {EXFAT_BACKUP_SECTOR} with {bps}-byte sectors; its checksum verifies the restored copy"
+            )],
+        }));
+    }
+    Ok(None)
+}
+
 fn validate_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<()> {
     if volume.length < 512 {
         return Err(Error::invalid(
@@ -1513,6 +1736,102 @@ mod tests {
         let src = FileSource::open(&path).unwrap();
         let volume = VolumeRef::new(0, src.len());
         check_volume(&src, &volume).unwrap()
+    }
+
+    fn plan(bytes: &[u8]) -> BootRepairPlan {
+        let (_dir, path) = temp_image(bytes);
+        let src = FileSource::open(&path).unwrap();
+        let volume = VolumeRef::new(0, src.len());
+        plan_boot_repair(&src, &volume).unwrap()
+    }
+
+    #[test]
+    fn fat32_damaged_primary_proposes_backup_restore() {
+        let original = fat32_image();
+        let mut bytes = original.image().to_vec();
+        // Destroy the primary boot sector (sector 0) so the volume is no
+        // longer recognizable; the sector 6 backup stays intact.
+        for b in bytes.iter_mut().take(512) {
+            *b = 0;
+        }
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "fat32");
+        assert!(plan.read_only);
+        assert_eq!(plan.actions.len(), 1);
+        let action = &plan.actions[0];
+        assert_eq!(action.target_offset, 0);
+        assert_eq!(action.source_offset, 6 * 512);
+        assert_eq!(action.bytes_len, 512);
+        // The proposed hash must match the intact backup boot sector bytes.
+        let expected_backup = &original.image()[6 * 512..7 * 512];
+        assert_eq!(action.proposed_sha256, boot_repair_sha256(expected_backup));
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("geometry recovered by trial")));
+    }
+
+    #[test]
+    fn exfat_damaged_primary_proposes_backup_restore() {
+        let original = exfat_image();
+        let mut bytes = original.image().to_vec();
+        // Destroy the primary exFAT boot sector (sector 0, EXFAT signature);
+        // the sector 12 backup region stays intact and checksum-valid.
+        for b in bytes.iter_mut().take(512) {
+            *b = 0;
+        }
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "exfat");
+        assert!(plan.read_only);
+        assert_eq!(plan.actions.len(), 1);
+        let action = &plan.actions[0];
+        assert_eq!(action.target_offset, 0);
+        assert_eq!(action.source_offset, 12 * 512);
+        assert_eq!(action.bytes_len, 12 * 512);
+        let expected_backup = &original.image()[12 * 512..24 * 512];
+        assert_eq!(action.proposed_sha256, boot_repair_sha256(expected_backup));
+    }
+
+    #[test]
+    fn intact_fat32_primary_proposes_no_repair() {
+        let plan = plan(fat32_image().image());
+        assert_eq!(plan.kind, "none");
+        assert!(plan.actions.is_empty());
+        assert!(plan.read_only);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("primary boot sector is intact")));
+    }
+
+    #[test]
+    fn damaged_fat32_primary_without_backup_proposes_no_repair() {
+        let mut bytes = fat32_image().image().to_vec();
+        // Destroy both the primary (sector 0) and the backup (sector 6).
+        for b in bytes.iter_mut().take(512) {
+            *b = 0;
+        }
+        for b in bytes.iter_mut().skip(6 * 512).take(512) {
+            *b = 0;
+        }
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "none");
+        assert!(plan.actions.is_empty());
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("no validated FAT32/exFAT backup")));
+    }
+
+    #[test]
+    fn ntfs_gets_not_defined_warning() {
+        let plan = plan(ntfs_image().image());
+        assert_eq!(plan.kind, "none");
+        assert!(plan.actions.is_empty());
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("not defined for ntfs")));
     }
 
     #[test]
