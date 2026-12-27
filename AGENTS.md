@@ -258,6 +258,14 @@ max_candidates = 1000000
 # Optional: restrict carving to these registered format names (all when unset).
 # Unknown names are rejected. CLI --carve-format overrides this list.
 carve_formats = ["jpg", "png", "pdf"]
+# Optional: NTFS-only "extra found" pass (orphan FILE records outside the live
+# $MFT extents). CLI --ntfs-extra-found overrides this.
+ntfs_extra_found = false
+# Optional: ext4magic-style jbd2 journal time window (epoch seconds).
+# journal_after = 1704078246
+# journal_before = 1704164646
+# Optional: FAT12/16/32 chain source — "fat1", "fat2", or "both" (default).
+# fat_table = "both"
 
 [recover]
 verify = true

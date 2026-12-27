@@ -174,7 +174,7 @@ const EXFAT_BACKUP_SECTOR: u64 = 12;
 /// sector itself — so it recovers geometry by trial: for each standard sector
 /// size it reads the standard backup location (FAT32 sector 6, exFAT sector
 /// 12) and accepts it only when the existing strict validators
-/// ([`check_fat32_boot_at`] / [`check_exfat_boot_region`]) confirm it. A plan
+/// (`check_fat32_boot_at` / `check_exfat_boot_region`) confirm it. A plan
 /// is proposed only when the primary is unrecognizable and a validated backup
 /// exists; an intact primary, a missing backup, or a filesystem without a
 /// backup-copy repair yields an empty action list with an explanatory warning.

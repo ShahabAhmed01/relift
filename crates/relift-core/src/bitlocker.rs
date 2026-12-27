@@ -607,8 +607,8 @@ pub struct BitLockerKeyMaterial {
     /// FVEK key bytes. Length depends on method:
     ///   AES-128-CBC: 16
     ///   AES-256-CBC: 32
-    ///   AES-128-XTS: 32 (data[16] || tweak[16])
-    ///   AES-256-XTS: 64 (data[32] || tweak[32])
+    ///   AES-128-XTS: 32 (data\[16\] || tweak\[16\])
+    ///   AES-256-XTS: 64 (data\[32\] || tweak\[32\])
     pub key: Zeroizing<Vec<u8>>,
     /// Tweak key for diffuser methods (AES-CBC+diffuser). 32 bytes when present.
     pub tweak_key: Option<Zeroizing<Vec<u8>>>,

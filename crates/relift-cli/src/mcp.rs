@@ -1219,6 +1219,24 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
     let mut request = ScanRequest::new(session);
     request.cancelled = cancelled;
     request.include_live = optional_bool(args, "include_live").unwrap_or(false);
+    request.journal = optional_bool(args, "journal").unwrap_or(true);
+    request.journal_after = optional_u64(args, "journal_after").filter(|_| request.journal);
+    request.journal_before = optional_u64(args, "journal_before").filter(|_| request.journal);
+    if let (Some(after), Some(before)) = (request.journal_after, request.journal_before) {
+        if after > before {
+            bail!("journal_after ({after}) is later than journal_before ({before})");
+        }
+    }
+    request.ntfs_extra_found = optional_bool(args, "ntfs_extra_found").unwrap_or(false);
+    request.fat_table = match optional_str(args, "fat_table")
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("both") => relift_core::fs::FatTableChoice::Both,
+        Some("fat1") => relift_core::fs::FatTableChoice::Fat1,
+        Some("fat2") => relift_core::fs::FatTableChoice::Fat2,
+        Some(other) => bail!("invalid fat_table {other:?}; use fat1, fat2, or both"),
+    };
     request.carve =
         optional_bool(args, "carve").unwrap_or(false) || mode.eq_ignore_ascii_case("deep");
     request.max_candidates = optional_u64(args, "max_candidates")
@@ -3345,6 +3363,11 @@ fn tool_definitions() -> Vec<Value> {
                         "description": "Restrict carving to these registered formats (see relift_formats). Omit for all formats."
                     },
                     "include_live": { "type": "boolean", "default": false, "description": "Include files that are not marked deleted." },
+                    "journal": { "type": "boolean", "default": true, "description": "ext3/ext4: consult the jbd2 journal for older copies of deleted inodes whose extent tree was zeroed on deletion." },
+                    "journal_after": { "type": "integer", "minimum": 0, "description": "ext3/ext4: journal time-window lower bound (Unix epoch seconds). The newest-first copy search stops at a journaled deletion older than this." },
+                    "journal_before": { "type": "integer", "minimum": 0, "description": "ext3/ext4: journal time-window upper bound (Unix epoch seconds). Journaled copies whose inode ctime is after this are rejected." },
+                    "ntfs_extra_found": { "type": "boolean", "default": false, "description": "NTFS only: also scan the volume for FILE records outside the live $MFT extents (extra found pass). Emits Partial-confidence candidates with mft-extra: record ids." },
+                    "fat_table": { "type": "string", "enum": ["fat1", "fat2", "both"], "default": "both", "description": "FAT12/16/32: which allocation-table copy chain recovery may use. 'both' (default) uses whichever copy best describes each chain; fat1/fat2 force a single copy." },
                     "max_candidates": { "type": "integer", "minimum": 1, "default": 1000000 },
                     "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length when not unlocking; encryption volume offset when unlocking." },
                     "length": { "type": "string", "description": "Manual volume length, for example 512MiB. Requires offset when not unlocking." },

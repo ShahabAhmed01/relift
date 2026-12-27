@@ -3,7 +3,7 @@
 //! Reports are generated from the session files, not from a live scan. The
 //! candidate stream is read line by line, so a large session does not have to
 //! fit in memory. Every value that came from a filesystem is escaped for the
-//! target format. The PDF format (see [`crate::report_pdf`]) is a print-ready
+//! target format. The PDF format (see the `report_pdf` module) is a print-ready
 //! evidence description using base-14 fonts; non-WinAnsi text is replaced
 //! with `?` there, so JSON/HTML/CSV remain the authoritative Unicode records.
 

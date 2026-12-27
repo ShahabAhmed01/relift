@@ -46,6 +46,10 @@
     max_candidates: number;
     carve_formats?: string[] | null;
     allow_raw_device?: boolean;
+    ntfs_extra_found?: boolean;
+    journal_after?: number | null;
+    journal_before?: number | null;
+    fat_table?: 'fat1' | 'fat2' | 'both';
   }
 
   interface FilesystemSummary {

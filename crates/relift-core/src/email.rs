@@ -7,7 +7,7 @@
 //!   message. It handles RFC 5322 header folding, RFC 2047 encoded-word
 //!   subjects, MIME multipart traversal, attachment metadata, and
 //!   base64/quoted-printable body decoding for a bounded preview.
-//! * [`scan_file`] is a convenience wrapper for host files (`.eml`, `.mbox`,
+//! * [`parse_file`] is a convenience wrapper for host files (`.eml`, `.mbox`,
 //!   or any text that looks like email).
 //! * [`scan`] carves messages out of a raw source (disk image/device) using
 //!   bounded heuristic anchors (`Message-ID:`, `Return-Path:`, `Received:`,

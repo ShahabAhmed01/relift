@@ -70,6 +70,14 @@ normal-support claims.
 - FAT2 (secondary FAT copy) is read as fallback chain evidence when FAT1
   clusters are zeroed or missing. Allocation bitmap treats a cluster as
   allocated when either FAT copy marks it allocated.
+- FAT copy disagreement is reported: a healthy volume writes both copies
+  identically, so the scan compares them and warns with the differing-byte
+  count when they diverge (a stale or partially corrupted allocation table)
+  instead of silently papering over it. An opt-in `--fat-table fat1|fat2|both`
+  (config `scan.fat_table`, MCP `fat_table`) forces a single copy for damaged
+  or stale tables; the default `both` preserves the historical
+  FAT1-primary/FAT2-fallback behaviour. Bad-sector-aware table testing remains
+  open.
 
 ### NTFS
 - `$ATTRIBUTE_LIST`: multi-attribute records are followed with bounded list
@@ -95,6 +103,21 @@ normal-support claims.
 - `$UsnJrnl`: journal not replayed.
 - `$I30` directory-index slack is recovered by the dedicated scanner (see
   above).
+- Opt-in `--ntfs-extra-found` pass (the R-Studio/DMDE "extra found files"
+  technique): after the live $MFT scan, the whole volume is streamed for
+  `FILE` records outside the $MFT extents, the first metadata records at the
+  declared MFT LCN, and the `$MFTMirr` area. Every hit must pass the live
+  scan's structural validation (update-sequence fixup, bounds-checked
+  attribute chain, at least one `$FILE_NAME`); orphan copies deduplicate by
+  (name, sequence, size); emitted candidates are `partial` with
+  `mft-extra:<absolute offset>` record ids. The volume is streamed in 4 MiB
+  chunks with a 3-byte overlap so a record straddling a chunk boundary is
+  found exactly once. Unit-tested on the synthetic fixture (orphan emission,
+  false-positive rejection, dedup, an undamaged-volume baseline that emits
+  nothing, and an 8 MiB volume with orphans placed around the 4 MiB chunk
+  boundary); the 2026-12-27 physical run on a 119 GB NTFS volume emitted zero
+  candidates, as a healthy volume should. No real-media moved/extended-MFT
+  corpus yet.
 
 ### ext2/3/4
 - Inline data up to 60 bytes stored in `i_block`; longer inline data recovered
@@ -113,8 +136,13 @@ normal-support claims.
   (the ext4magic/ext3grep technique). Name hits are file-type checked
   against the live inode, capped (65,536 directory blocks / 1,000,000
   entries), and reported as `likely` with transaction provenance, never
-  `verified`. Full journal *replay* (redo/undo of arbitrary transactions,
-  time-window selection) is still not performed.
+  `verified`. An opt-in ext4magic-style time window (`--journal-after` /
+  `--journal-before`, epoch seconds) rejects copies whose inode ctime is
+  after the upper bound and stops the newest-first search at a journaled
+  deletion older than the lower bound; the window applies to extent/size
+  rebuilding only — journaled directory-name recovery is not time-filtered
+  because journal transactions carry no timestamps. Full journal *replay*
+  (redo/undo of arbitrary transactions) is still not performed.
 - Dedicated deterministic ext2 and ext3 end-to-end fixtures now exist with
   128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files,
   and ext3 `HAS_JOURNAL` compat flag. The ext4 journal fixtures
@@ -386,6 +414,41 @@ normal-support claims.
 The following capabilities were added since the last gap report and are
 unit/fixture tested:
 
+- **FAT allocation-table awareness (`relift scan --fat-table`, config
+  `scan.fat_table`, MCP `relift_scan.fat_table`)**: the FAT scan now compares
+  the two allocation-table copies and warns with the differing-byte count when
+  they disagree (a healthy volume writes both identically, so any divergence is
+  a stale/corrupted-table signal surfaced rather than hidden). An opt-in
+  `--fat-table fat1|fat2|both` forces a single copy for damaged or stale
+  tables; the default `both` preserves the historical FAT1-primary /
+  FAT2-fallback behaviour exactly. Two new fixture tests (disagreement warning,
+  forced-Fat1 ignores the secondary copy).
+- **ext4magic-style jbd2 journal time window (`relift scan --journal-after
+  / --journal-before`, config `scan.journal_after` / `scan.journal_before`,
+  MCP `relift_scan.journal_after` / `journal_before`)**: opt-in epoch-second
+  bounds on which journaled inode-table copies may rebuild a deleted inode's
+  size/extent map. Copies whose inode ctime is after `--journal-before` are
+  rejected (ext4magic's c_time > BEFORE rule); the newest-first search stops
+  at a journaled deletion older than `--journal-after` (ext4magic's
+  d_time < AFTER stop rule), which skips inode-reuse cycles from before the
+  window. Active windows are disclosed in the journal-scan summary warnings
+  and in each rebuild's provenance note; window bounds are recorded in the
+  session options so resume reproduces the same selection. Three new
+  fixture tests (accept within window, reject newer copy, two-transaction
+  stop rule with an older deletion plus a usable older copy). Journaled
+  directory-name recovery is not time-filtered (transactions carry no
+  timestamps); full journal replay remains open.
+- **NTFS "extra found" pass (`relift scan --ntfs-extra-found`, config
+  `scan.ntfs_extra_found`, MCP `relift_scan.ntfs_extra_found`)**: a
+  volume-wide search for FILE records that survive outside the live $MFT
+  extents — the technique professional recovery suites (R-Studio, DMDE) use
+  for moved, extended, or partially overwritten MFTs. Chunked streaming scan
+  with boundary-overlap handling, exclusion of the live $MFT ranges, the
+  first 16 metadata records at the MFT LCN, and the $MFTMirr area; strict
+  structural revalidation of every hit; (name, sequence, size) dedup of
+  orphan copies; `partial` confidence with `mft-extra:<offset>` record ids;
+  resident/non-resident/encrypted $DATA handling matches the live scan.
+  Three new unit tests on the synthetic NTFS fixture.
 - **Photo forensics (`relift photo-forensics`, MCP `relift_photo_forensics`)**:
   bounded read-only JPEG/PNG analysis with ELA (optional heatmap PNG via
   destination safety), LSB chi-square, EXIF thumbnail mismatch, quantization

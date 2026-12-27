@@ -1493,10 +1493,12 @@ struct NtfsBuilder {
 }
 
 impl NtfsBuilder {
-    fn new() -> Self {
-        let total = NTFS_TOTAL_SECTORS as usize * NTFS_BYTES_PER_SECTOR as usize;
+    /// Build a zeroed NTFS volume of `total_sectors` sectors with a valid boot
+    /// sector. The MFT/data layout written on top is independent of the size.
+    fn with_sectors(total_sectors: u32) -> Self {
+        let total = total_sectors as usize * NTFS_BYTES_PER_SECTOR as usize;
         let mut bytes = vec![0u8; total];
-        write_ntfs_boot(&mut bytes);
+        write_ntfs_boot_sized(&mut bytes, total_sectors);
         Self { bytes }
     }
 
@@ -1732,14 +1734,17 @@ fn ntfs_volume_name(label: &str) -> Vec<u8> {
     attr
 }
 
-fn write_ntfs_boot(bytes: &mut [u8]) {
+/// Write an NTFS boot sector for a volume of `total_sectors` sectors. The MFT
+/// and data-cluster layout is independent of the volume size, so a larger
+/// volume can be built without touching the shared default geometry.
+fn write_ntfs_boot_sized(bytes: &mut [u8], total_sectors: u32) {
     bytes[0] = 0xEB;
     bytes[1] = 0x52;
     bytes[2] = 0x90;
     bytes[3..11].copy_from_slice(b"NTFS    ");
     bytes[11..13].copy_from_slice(&(NTFS_BYTES_PER_SECTOR as u16).to_le_bytes());
     bytes[13] = NTFS_SECTORS_PER_CLUSTER as u8;
-    bytes[40..48].copy_from_slice(&(NTFS_TOTAL_SECTORS as u64).to_le_bytes());
+    bytes[40..48].copy_from_slice(&(total_sectors as u64).to_le_bytes());
     bytes[48..56].copy_from_slice(&NTFS_MFT_LCN.to_le_bytes());
     bytes[56..64].copy_from_slice(&(NTFS_MFT_LCN + NTFS_MFT_CLUSTERS).to_le_bytes());
     bytes[64] = (-10i8) as u8; // 1024-byte MFT record
@@ -1752,7 +1757,16 @@ fn write_ntfs_boot(bytes: &mut [u8]) {
 /// Build a deterministic NTFS image with resident and non-resident deleted
 /// files, a deleted parent directory, sparse runs and a fragmented runlist.
 pub fn ntfs_image() -> NtfsFixture {
-    let mut b = NtfsBuilder::new();
+    ntfs_image_sized(NTFS_TOTAL_SECTORS)
+}
+
+/// [`ntfs_image`] with an explicit total-sector count. All MFT records, data
+/// clusters, and ground-truth files are identical regardless of size; a larger
+/// `total_sectors` only enlarges the free space past the recorded layout, which
+/// lets tests place orphan records far from the MFT (for example, straddling a
+/// scanner chunk boundary).
+pub fn ntfs_image_sized(total_sectors: u32) -> NtfsFixture {
+    let mut b = NtfsBuilder::with_sectors(total_sectors);
     let mut files = Vec::new();
     let mut metadata_only = Vec::new();
 

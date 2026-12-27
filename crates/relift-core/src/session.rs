@@ -89,6 +89,19 @@ pub struct SessionOptions {
     /// Whether ext3/ext4 journal recovery was enabled.
     #[serde(default = "default_journal_enabled")]
     pub journal: bool,
+    /// ext4magic-style journal time window bounds (epoch seconds) recorded
+    /// with the scan so a resumed session reproduces the same selection.
+    #[serde(default)]
+    pub journal_after: Option<u64>,
+    #[serde(default)]
+    pub journal_before: Option<u64>,
+    /// Whether the NTFS "extra found" pass (orphan FILE records outside the
+    /// live $MFT extent) was enabled.
+    #[serde(default)]
+    pub ntfs_extra_found: bool,
+    /// Which FAT copy chain recovery was allowed to use (FAT12/16/32).
+    #[serde(default)]
+    pub fat_table: crate::fs::FatTableChoice,
     /// Whether the fragmented-carving pass ran (contiguous JPEG/MP4 extents
     /// plus RST-sequenced JPEG reassembly across free-space ranges).
     #[serde(default)]
@@ -122,6 +135,10 @@ impl Default for SessionOptions {
             embed_max_bytes: default_embed_max_bytes(),
             unallocated: false,
             journal: true,
+            journal_after: None,
+            journal_before: None,
+            ntfs_extra_found: false,
+            fat_table: crate::fs::FatTableChoice::default(),
             fragmented: false,
             custom_carvers: None,
         }

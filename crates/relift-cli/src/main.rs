@@ -368,6 +368,36 @@ struct ScanArgs {
     #[arg(long)]
     no_journal: bool,
 
+    /// ext4magic-style time window for jbd2 journal inode-copy selection, as
+    /// Unix epoch seconds. Journaled copies whose inode ctime is after
+    /// --journal-before are rejected; the newest-first search stops at a
+    /// journaled deletion older than --journal-after. Opt-in; without either
+    /// flag the historical newest-copy-first behaviour is unchanged. Applies
+    /// to extent/size rebuilding; journaled directory-name recovery is not
+    /// time-filtered (journal transactions carry no timestamps).
+    #[arg(long, value_name = "EPOCH")]
+    journal_after: Option<u64>,
+
+    /// Upper bound of the jbd2 journal time window (Unix epoch seconds); see
+    /// --journal-after.
+    #[arg(long, value_name = "EPOCH")]
+    journal_before: Option<u64>,
+
+    /// Run the NTFS "extra found" pass: in addition to the live $MFT scan,
+    /// search the volume for FILE records that survive outside the $MFT
+    /// extents (moved or extended tables, older MFT locations, records
+    /// overwritten into free space). Every hit must pass the same structural
+    /// validation as the live scan; emitted candidates are labeled Partial
+    /// with an `mft-extra:` record id. NTFS volumes only; opt-in.
+    #[arg(long)]
+    ntfs_extra_found: bool,
+
+    /// Which FAT allocation-table copy chain recovery may use (FAT12/16/32
+    /// only). `both` (default) uses whichever copy best describes each chain;
+    /// `fat1` and `fat2` force a single copy for damaged or stale tables.
+    #[arg(long, value_enum, value_name = "KIND")]
+    fat_table: Option<FatTableKind>,
+
     /// LUKS1/LUKS2/BitLocker/VeraCrypt unlock selector. On-the-fly encrypted scanning is
     /// implemented for LUKS1/LUKS2, BitLocker, and VeraCrypt; values: bitlocker, luks1,
     /// luks2, apfs-fv, veracrypt. APFS FileVault fail closed.
@@ -389,6 +419,17 @@ struct ScanArgs {
     /// (LUKS), password (APFS FileVault), password (VeraCrypt).
     #[arg(long, value_enum, requires = "unlock")]
     unlock_cred_type: Option<UnlockCredType>,
+}
+
+/// Which FAT allocation-table copy chain recovery may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum FatTableKind {
+    /// Use only the primary FAT (FAT1).
+    Fat1,
+    /// Use only the backup FAT (FAT2) where readable.
+    Fat2,
+    /// Use whichever copy best describes each chain (default).
+    Both,
 }
 
 /// Type of credential supplied for an encrypted-volume unlock.
@@ -2170,6 +2211,46 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
         .embed_max_bytes
         .unwrap_or_else(relift_core::session::default_embed_max_bytes);
     request.journal = !args.no_journal && config.scan.journal.unwrap_or(true);
+    request.journal_after = args
+        .journal_after
+        .or(config.scan.journal_after)
+        .filter(|_| request.journal);
+    request.journal_before = args
+        .journal_before
+        .or(config.scan.journal_before)
+        .filter(|_| request.journal);
+    if let (Some(after), Some(before)) = (request.journal_after, request.journal_before) {
+        if after > before {
+            anyhow::bail!(
+                "--journal-after ({after}) is later than --journal-before ({before}); \
+                 the window would be empty"
+            );
+        }
+    }
+    request.ntfs_extra_found =
+        args.ntfs_extra_found || config.scan.ntfs_extra_found.unwrap_or(false);
+    request.fat_table = if let Some(kind) = args.fat_table {
+        match kind {
+            FatTableKind::Fat1 => relift_core::fs::FatTableChoice::Fat1,
+            FatTableKind::Fat2 => relift_core::fs::FatTableChoice::Fat2,
+            FatTableKind::Both => relift_core::fs::FatTableChoice::Both,
+        }
+    } else {
+        match config
+            .scan
+            .fat_table
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("both") => relift_core::fs::FatTableChoice::Both,
+            Some("fat1") => relift_core::fs::FatTableChoice::Fat1,
+            Some("fat2") => relift_core::fs::FatTableChoice::Fat2,
+            Some(other) => {
+                anyhow::bail!("invalid scan.fat_table {other:?}; use fat1, fat2, or both")
+            }
+        }
+    };
 
     // Import signature DB(s) and merge with custom carvers.
     if !args.signature_db.is_empty() {

@@ -13,6 +13,17 @@ ignore = [
     # Jiff directly; the remaining path is `evtx -> winstructs`, which has no
     # maintained compatible replacement yet. Review on every dependency update.
     "RUSTSEC-2026-0543",
+    # Wasmtime is pulled in transitively by `yara-x` (Relift's YARA engine),
+    # which is at its latest release (1.25.0) with no patched-wasmtime version
+    # published yet. These advisories concern executing untrusted WebAssembly
+    # modules (nested-Wasm stack limits, the Winch table operations, and Wasm
+    # GC stack-root tracking). Relift uses yara-x only to compile its built-in
+    # DFIR rules and scan files/sources with them (`Compiler`/`Rules`/`Scanner`);
+    # it never loads or runs untrusted Wasm, so the vulnerable code paths are
+    # not reached. Re-review and remove when yara-x ships a wasmtime fix.
+    "RUSTSEC-2026-0691",
+    "RUSTSEC-2026-0692",
+    "RUSTSEC-2026-0693",
 ]
 
 [licenses]

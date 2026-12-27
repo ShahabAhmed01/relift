@@ -367,6 +367,10 @@ struct Inode {
     mtime: Option<String>,
     deleted_time: Option<String>,
     dtime_raw: u32,
+    /// Raw inode-change time (seconds since the epoch). Used by the jbd2
+    /// journal time-window filter, which compares against user-supplied
+    /// epoch bounds without formatting round-trips.
+    ctime_raw: u32,
     links: u16,
     blocks: u64,
     generation: u32,
@@ -547,6 +551,7 @@ fn parse_inode(number: u32, raw: Vec<u8>, inode_size: u32) -> Option<Inode> {
             None
         },
         dtime_raw: u32_le(&raw, 20).unwrap_or(0),
+        ctime_raw: u32_le(&raw, 12).unwrap_or(0),
         links: u16_le(&raw, 26).unwrap_or(0),
         blocks: if flags & 0x0004_0000 != 0 {
             // EXT4_HUGE_FILE_FL: i_blocks is in filesystem blocks, not 512-byte
@@ -1322,6 +1327,21 @@ impl<'a> ExtScan<'a> {
                     "jbd2 journal scanned: {} inode-table block(s) and {} directory block(s) have journaled copies",
                     map.tracked, map.dir_tracked
                 ));
+                if let (Some(after), Some(before)) =
+                    (self.options.journal_after, self.options.journal_before)
+                {
+                    self.summary.warnings.push(format!(
+                        "jbd2 journal time window applied: copies with ctime after {before} rejected; copies deleted before {after} stop the search (epoch seconds)"
+                    ));
+                } else if let Some(before) = self.options.journal_before {
+                    self.summary.warnings.push(format!(
+                        "jbd2 journal time window applied: copies with ctime after {before} rejected (epoch seconds)"
+                    ));
+                } else if let Some(after) = self.options.journal_after {
+                    self.summary.warnings.push(format!(
+                        "jbd2 journal time window applied: copies deleted before {after} stop the search (epoch seconds)"
+                    ));
+                }
                 if map.dir_truncated {
                     self.summary.warnings.push(format!(
                         "jbd2 journal directory indexing stopped at the {}-block cap; older directory names may be missing",
@@ -1613,13 +1633,35 @@ impl<'a> ExtScan<'a> {
             let Some(jinode) = parse_inode(inode.number, raw, self.boot.inode_size) else {
                 continue;
             };
+            // ext4magic-style time window over the journaled copies. Copies
+            // are examined newest transaction first.
+            if let Some(before) = self.options.journal_before {
+                if u64::from(jinode.ctime_raw) > before {
+                    // This copy reflects an inode change after the window's
+                    // end; ext4magic refuses to use it.
+                    continue;
+                }
+            }
+            if jinode.dtime_raw != 0 {
+                // The copy is from the deletion (or a later) transaction: it
+                // records when the file was deleted, but extents are only
+                // rebuilt from copies where the file still existed. A
+                // deletion older than the window makes every older copy
+                // irrelevant, so the newest-first search stops here
+                // (ext4magic's "stop at d_time < AFTER" rule).
+                if let Some(after) = self.options.journal_after {
+                    if u64::from(jinode.dtime_raw) < after {
+                        break;
+                    }
+                }
+                continue;
+            }
             // A journaled copy is useful when it describes the same kind of
             // object and still carries a block map the live inode lost. The
             // historical size is part of the recovery: Linux can clear i_size
             // together with the extent tree when the last link is removed.
             let usable = jinode.file_type() == inode.file_type()
                 && jinode.generation == inode.generation
-                && jinode.dtime_raw == 0
                 && jinode.size > 0
                 // A nonzero live size is retained evidence. Only a zeroed
                 // live size may be restored from the historical inode.
@@ -1654,12 +1696,18 @@ impl<'a> ExtScan<'a> {
             if mapped.0.is_empty() {
                 continue;
             }
+            let window_note =
+                if self.options.journal_after.is_some() || self.options.journal_before.is_some() {
+                    " within the requested journal time window"
+                } else {
+                    ""
+                };
             return Some((
                 jinode.size,
                 mapped.0,
                 mapped.1,
                 format!(
-                    "size and extent map rebuilt from jbd2 journal transaction {seq} (live inode metadata was cleared)"
+                    "size and extent map rebuilt from jbd2 journal transaction {seq} (live inode metadata was cleared){window_note}"
                 ),
             ));
         }
@@ -2600,6 +2648,144 @@ mod tests {
         assert!(complete);
         assert!(note.contains("jbd2 journal"), "provenance note: {note}");
         assert_eq!(segments.len(), 1);
+    }
+
+    /// The journaled inode-table copy in `ext4_journal_image` carries
+    /// atime/ctime/mtime = EXT4_TIMESTAMP and dtime = 0 (pre-deletion state).
+    #[test]
+    fn journal_window_before_accepts_copies_within_window() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_image();
+        let src = BufferSource::new(fixture.image().to_vec());
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions {
+            journal_before: Some(u64::from(relift_testkit::EXT4_TIMESTAMP) + 10),
+            ..FsScanOptions::default()
+        };
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        scanner.build_journal();
+        let inode = scanner.read_inode(11).unwrap();
+        let (size, _, _, note) = scanner
+            .journal_inode_segments(&inode)
+            .expect("copy within the window must be used");
+        assert_eq!(size, fixture.files[0].data.len() as u64);
+        assert!(
+            note.contains("time window"),
+            "provenance must disclose the window: {note}"
+        );
+    }
+
+    #[test]
+    fn journal_window_before_rejects_newer_copies() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_image();
+        let src = BufferSource::new(fixture.image().to_vec());
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions {
+            // The copy's ctime is EXT4_TIMESTAMP; a window ending earlier
+            // must refuse it (ext4magic: copies with c_time > BEFORE unused).
+            journal_before: Some(u64::from(relift_testkit::EXT4_TIMESTAMP) - 10),
+            ..FsScanOptions::default()
+        };
+        let mut sink = VecSink::default();
+        let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+        scanner.build_journal();
+        let inode = scanner.read_inode(11).unwrap();
+        assert!(
+            scanner.journal_inode_segments(&inode).is_none(),
+            "a copy changed after the window must not be used"
+        );
+    }
+
+    #[test]
+    fn journal_window_after_stops_search_at_older_deletion() {
+        use crate::fs::VecSink;
+        use crate::source::BufferSource;
+        let fixture = relift_testkit::ext4_journal_image();
+        let mut bytes = fixture.image().to_vec();
+        let bs = relift_testkit::EXT4_BLOCK_SIZE as usize;
+        let t = u64::from(relift_testkit::EXT4_TIMESTAMP);
+
+        // Locate the journal superblock by its magic (first JBD2 block wins).
+        let magic = 0xC03B_3998u32.to_be_bytes();
+        let journal_start = (0..bytes.len() / bs)
+            .find(|blk| bytes[blk * bs..blk * bs + 4] == magic)
+            .expect("journal superblock") as u64;
+
+        // Transaction 100's copy becomes an OLD deletion record: dtime far in
+        // the past (as an inode-reuse cycle would leave behind).
+        let tx100_data = (journal_start + 2) as usize * bs;
+        let dtime_at = tx100_data + 512 + 20;
+        bytes[dtime_at..dtime_at + 4]
+            .copy_from_slice(&(relift_testkit::EXT4_TIMESTAMP - 100_000).to_le_bytes());
+
+        // Add transaction 99 (older) holding a usable pre-deletion copy, so
+        // the stop rule can be told apart from ordinary rejection.
+        let be = |v: u32| v.to_be_bytes();
+        let desc = (journal_start + 4) as usize * bs;
+        bytes[desc..desc + 4].copy_from_slice(&magic);
+        bytes[desc + 4..desc + 8].copy_from_slice(&be(1)); // descriptor
+        bytes[desc + 8..desc + 12].copy_from_slice(&be(99)); // sequence
+        bytes[desc + 12..desc + 16].copy_from_slice(&be(7)); // tag: inode-table block 7
+        bytes[desc + 18..desc + 20].copy_from_slice(&10u16.to_be_bytes()); // SAME_UUID | LAST_TAG
+        let data99 = (journal_start + 5) as usize * bs;
+        let table99 = 7 * bs;
+        let table_snapshot = bytes[table99..table99 + bs].to_vec();
+        bytes[data99..data99 + bs].copy_from_slice(&table_snapshot);
+        // Restore inode 11's pre-deletion state inside the transaction-99
+        // copy: size, links, sectors, dtime=0, and the extent tree.
+        let inode_at = data99 + 512;
+        let content_len = fixture.files[0].data.len() as u32;
+        bytes[inode_at + 4..inode_at + 8].copy_from_slice(&content_len.to_le_bytes());
+        bytes[inode_at + 20..inode_at + 24].copy_from_slice(&0u32.to_le_bytes()); // dtime
+        bytes[inode_at + 26..inode_at + 28].copy_from_slice(&1u16.to_le_bytes()); // links
+        bytes[inode_at + 28..inode_at + 32].copy_from_slice(&2u32.to_le_bytes()); // sectors
+                                                                                  // Extent header: magic 0xF30A, 1 entry, max 4; entry maps logical 0
+                                                                                  // to physical block 22 for one block.
+        bytes[inode_at + 40..inode_at + 42].copy_from_slice(&0xF30Au16.to_le_bytes());
+        bytes[inode_at + 42..inode_at + 44].copy_from_slice(&1u16.to_le_bytes());
+        bytes[inode_at + 44..inode_at + 46].copy_from_slice(&4u16.to_le_bytes());
+        bytes[inode_at + 52..inode_at + 56].copy_from_slice(&0u32.to_le_bytes()); // logical 0
+        bytes[inode_at + 56..inode_at + 58].copy_from_slice(&1u16.to_le_bytes()); // len 1
+        bytes[inode_at + 60..inode_at + 64].copy_from_slice(&22u32.to_le_bytes()); // physical 22
+        let commit = (journal_start + 6) as usize * bs;
+        bytes[commit..commit + 4].copy_from_slice(&magic);
+        bytes[commit + 4..commit + 8].copy_from_slice(&be(2)); // commit
+        bytes[commit + 8..commit + 12].copy_from_slice(&be(99));
+
+        let rebuild = |after: Option<u64>| {
+            let src = BufferSource::new(bytes.clone());
+            let volume = VolumeRef::new(0, src.len());
+            let options = FsScanOptions {
+                journal_after: after,
+                ..FsScanOptions::default()
+            };
+            let mut sink = VecSink::default();
+            let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+            scanner.build_journal();
+            let inode = scanner.read_inode(11).unwrap();
+            scanner.journal_inode_segments(&inode)
+        };
+
+        // Without a window the older transaction still supplies the extents
+        // (the tx-100 deletion copy is skipped, not used).
+        assert!(rebuild(None).is_some(), "baseline two-transaction rebuild");
+        // A window whose lower bound is NEWER than the old deletion stops the
+        // newest-first search at it: the usable older copy is never reached
+        // (ext4magic's "stop at d_time < AFTER" rule).
+        assert!(
+            rebuild(Some(t - 50_000)).is_none(),
+            "search must stop at a deletion older than the window"
+        );
+        // A window whose lower bound is OLDER than the old deletion passes
+        // the stop rule and reaches the usable transaction-99 copy.
+        let (size, _, complete, _) =
+            rebuild(Some(t - 200_000)).expect("older window reaches tx 99");
+        assert_eq!(size, fixture.files[0].data.len() as u64);
+        assert!(complete);
     }
 
     #[test]

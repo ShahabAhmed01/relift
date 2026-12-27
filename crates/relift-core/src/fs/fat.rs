@@ -14,8 +14,8 @@ use crate::candidate::{
 };
 use crate::error::{Error, Result};
 use crate::fs::{
-    cluster_size as checked_cluster_size, read_at_volume, CandidateSink, FsInfo, FsKind,
-    FsScanOptions, FsSummary, VolumeRef,
+    cluster_size as checked_cluster_size, read_at_volume, CandidateSink, FatTableChoice, FsInfo,
+    FsKind, FsScanOptions, FsSummary, VolumeRef,
 };
 use crate::source::ReadOnlySource;
 use crate::util::{align_up, fat_datetime_to_iso, u16_le, u32_le, u8_at, utf16le_to_string};
@@ -354,6 +354,17 @@ impl Fat {
     }
 }
 
+/// Number of bytes where the two FAT copies differ. Both copies are already
+/// in memory, so this is a linear scan over the shorter copy.
+fn fat_copy_disagreement(f1: &Fat, f2: &Fat) -> usize {
+    let n = f1.bytes.len().min(f2.bytes.len());
+    f1.bytes[..n]
+        .iter()
+        .zip(&f2.bytes[..n])
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
 fn follow_chain(
     fat: &Fat,
     boot: &FatBoot,
@@ -636,11 +647,26 @@ struct FatScan<'a> {
 }
 
 impl<'a> FatScan<'a> {
-    /// Follow a cluster chain using FAT1, then prefer FAT2 when the primary
-    /// copy stops early. A stale FAT2 is exactly what remains after some
-    /// delete/format paths, so it can still describe the deleted chain.
+    /// Follow a cluster chain. The default (`Both`) uses FAT1, then prefers
+    /// FAT2 when the primary copy stops early: a stale FAT2 is exactly what
+    /// remains after some delete/format paths, so it can still describe the
+    /// deleted chain. `Fat1`/`Fat2` force a single copy (the examiner's
+    /// explicit choice) and never mix the two; `Fat2` falls back to FAT1 only
+    /// when FAT2 is unreadable/absent. The trailing bool reports whether the
+    /// returned chain came from the backup copy, for provenance.
     fn chain_for(&self, start: u32, needed: u64) -> (Vec<u32>, bool, &'static str, bool) {
+        // Forced-FAT2 mode: use the backup copy as the primary source.
+        let forced_backup = self.options.fat_table == FatTableChoice::Fat2 && self.fat2.is_some();
+        if forced_backup {
+            let backup = self.fat2.as_ref().expect("forced_backup implies fat2");
+            let (clusters, exact, reason) = follow_chain(backup, &self.boot, start, needed);
+            return (clusters, exact, reason, true);
+        }
         let (clusters, exact, reason) = follow_chain(&self.fat, &self.boot, start, needed);
+        // Forced-FAT1 mode: never consult the backup copy.
+        if self.options.fat_table == FatTableChoice::Fat1 {
+            return (clusters, exact, reason, false);
+        }
         let Some(backup) = &self.fat2 else {
             return (clusters, exact, reason, false);
         };
@@ -1056,6 +1082,17 @@ pub fn scan(
     let fat2 = Fat::read_backup(src, volume, &boot);
     let mut summary = FsSummary::new(boot.fat_type.kind(), boot.volume_label.clone());
     summary.warnings.append(&mut Vec::new());
+    // A healthy volume writes both FAT copies identically, so any disagreement
+    // is a genuine signal of a stale or partially corrupted allocation table.
+    // Surface it instead of silently papering over it with the fallback logic.
+    if let Some(fat2) = &fat2 {
+        let diff = fat_copy_disagreement(&fat, fat2);
+        if diff > 0 {
+            summary.warnings.push(format!(
+                "FAT1 and FAT2 disagree on {diff} byte(s) of the allocation table; the copies may be stale or the volume partially corrupted. Unless a single copy is forced, chain recovery prefers whichever copy better describes each chain."
+            ));
+        }
+    }
     let mut scanner = FatScan {
         src,
         volume,
@@ -1210,6 +1247,96 @@ mod tests {
         assert!(
             !candidate.data.is_none(),
             "candidate should carry locatable content"
+        );
+    }
+
+    /// Zeroing the primary FAT for a deleted chain makes FAT1 and FAT2
+    /// disagree; the scanner must surface that instead of silently papering
+    /// over it.
+    #[test]
+    fn fat_copy_disagreement_is_reported() {
+        use crate::fs::{scan_metadata, VecSink};
+        use crate::source::BufferSource;
+
+        let fixture = relift_testkit::fat32_image();
+        let deleted = fixture
+            .files
+            .iter()
+            .find(|f| f.deleted && f.chain_retained && f.data.len() > 1024)
+            .expect("a multi-cluster deleted fixture file");
+        let mut bytes = fixture.image().to_vec();
+        let fat1 = relift_testkit::FAT32_RESERVED_SECTORS as usize
+            * relift_testkit::FAT32_BYTES_PER_SECTOR as usize;
+        let clusters = deleted
+            .data
+            .len()
+            .div_ceil(relift_testkit::FAT32_CLUSTER_SIZE as usize) as u32;
+        for i in 0..clusters {
+            let at = fat1 + (deleted.first_cluster + i) as usize * 4;
+            bytes[at..at + 4].fill(0);
+        }
+
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let mut sink = VecSink::default();
+        let summary = scan_metadata(&src, &volume, &FsScanOptions::default(), &mut sink).unwrap();
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("FAT1 and FAT2 disagree")),
+            "a zeroed FAT1 chain must trip the disagreement warning: {:?}",
+            summary.warnings
+        );
+    }
+
+    /// Forcing `fat_table = Fat1` must never fall back to the secondary copy,
+    /// even when FAT2 still describes the deleted chain.
+    #[test]
+    fn fat_table_fat1_ignores_secondary_copy() {
+        use crate::fs::{scan_metadata, VecSink};
+        use crate::source::BufferSource;
+
+        let fixture = relift_testkit::fat32_image();
+        let deleted = fixture
+            .files
+            .iter()
+            .find(|f| f.deleted && f.chain_retained && f.data.len() > 1024)
+            .expect("a multi-cluster deleted fixture file");
+        let mut bytes = fixture.image().to_vec();
+        let fat1 = relift_testkit::FAT32_RESERVED_SECTORS as usize
+            * relift_testkit::FAT32_BYTES_PER_SECTOR as usize;
+        let clusters = deleted
+            .data
+            .len()
+            .div_ceil(relift_testkit::FAT32_CLUSTER_SIZE as usize) as u32;
+        for i in 0..clusters {
+            let at = fat1 + (deleted.first_cluster + i) as usize * 4;
+            bytes[at..at + 4].fill(0);
+        }
+
+        let src = BufferSource::new(bytes);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions {
+            fat_table: FatTableChoice::Fat1,
+            ..FsScanOptions::default()
+        };
+        let mut sink = VecSink::default();
+        scan_metadata(&src, &volume, &options, &mut sink).unwrap();
+
+        let candidate = sink
+            .items
+            .iter()
+            .find(|c| c.name == deleted.name())
+            .expect("deleted file is still listed from its directory entry");
+        assert!(
+            !candidate
+                .confidence
+                .reasons
+                .iter()
+                .any(|r| r.contains("secondary FAT")),
+            "forced Fat1 must not use the secondary copy: {:?}",
+            candidate.confidence.reasons
         );
     }
 }

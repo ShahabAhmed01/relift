@@ -4141,7 +4141,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relift-bench"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "criterion",
  "memchr",
@@ -4153,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "relift-benchmark"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4170,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "relift-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4188,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "relift-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -4233,7 +4233,7 @@ dependencies = [
 
 [[package]]
 name = "relift-gui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "relift-core",
@@ -4251,7 +4251,7 @@ dependencies = [
 
 [[package]]
 name = "relift-testkit"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "serde_json",

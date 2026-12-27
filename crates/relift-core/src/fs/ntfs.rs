@@ -1904,6 +1904,19 @@ impl<'a> MftReader<'a> {
         self.size / self.record_size
     }
 
+    /// Absolute source ranges covered by the live $MFT data extents. The
+    /// extra-found pass excludes these so a record already covered by the
+    /// normal MFT scan is never emitted twice.
+    fn covered_ranges(&self) -> Vec<(u64, u64)> {
+        self.segments
+            .iter()
+            .filter_map(|segment| match segment {
+                Segment::Data { offset, length } => Some((*offset, *length)),
+                Segment::Zero { .. } => None,
+            })
+            .collect()
+    }
+
     fn read_record(&self, index: u64) -> Result<Vec<u8>> {
         let offset = index
             .checked_mul(self.record_size)
@@ -3197,7 +3210,222 @@ pub fn scan(
         }
     }
 
+    if options.ntfs_extra_found {
+        scan_extra_found(
+            src,
+            volume,
+            &boot,
+            &mft.covered_ranges(),
+            &summaries,
+            options,
+            sink,
+            &mut summary,
+        )?;
+    }
+
     Ok(summary)
+}
+
+/// R-Studio/DMDE-style "extra found files" pass. Professional recovery suites
+/// scan the raw volume for NTFS FILE records that survive *outside* the live
+/// $MFT extent — a moved or extended table, an older MFT location, or a record
+/// overwritten into free space. Every hit must pass the same structural
+/// validation as the live MFT scan (update-sequence fixup, bounds-checked
+/// attribute chain, at least one `$FILE_NAME`), so random data that happens to
+/// contain the four-byte magic is never emitted.
+///
+/// Emitted candidates carry `record_id` `mft-extra:<absolute offset>` and
+/// Partial confidence: the record structure is proven, but its place in the
+/// volume's history is not, so its data extents may have been reused. The
+/// live $MFT extents, the first metadata records at the declared MFT LCN, and
+/// the $MFTMirr copy area are excluded so nothing already covered by the
+/// normal scan is emitted twice.
+fn scan_extra_found(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+    boot: &NtfsBoot,
+    mft_ranges: &[(u64, u64)],
+    summaries: &HashMap<u64, RecordSummary>,
+    options: &FsScanOptions,
+    sink: &mut dyn CandidateSink,
+    summary: &mut FsSummary,
+) -> Result<()> {
+    const CHUNK: u64 = 4 * 1024 * 1024;
+    let record_size = boot.record_size as usize;
+
+    // Excluded absolute ranges: the live $MFT extents, the first metadata
+    // records at the declared MFT LCN (covers a resident $MFT and the records
+    // the live scan never emits as user data), and the $MFTMirr area.
+    let mut excluded: Vec<(u64, u64)> = mft_ranges.to_vec();
+    if let Some(rel) = boot.cluster_offset(boot.mft_lcn) {
+        excluded.push((
+            volume.offset.saturating_add(rel),
+            boot.record_size.saturating_mul(16).min(volume.length),
+        ));
+    }
+    if boot.mft_mirror_lcn < boot.cluster_count {
+        if let Some(rel) = boot.cluster_offset(boot.mft_mirror_lcn) {
+            excluded.push((
+                volume.offset.saturating_add(rel),
+                boot.record_size.saturating_mul(16).min(volume.length),
+            ));
+        }
+    }
+    let in_excluded = |abs: u64| {
+        excluded
+            .iter()
+            .any(|(start, len)| abs >= *start && abs < start.saturating_add(*len))
+    };
+
+    // Deduplicate orphan copies of the same record (name, sequence, size):
+    // an old MFT fragment and a leftover mirror copy must not be emitted twice.
+    let mut seen: HashSet<(String, u16, u64)> = HashSet::new();
+    let mut emitted = 0u64;
+    let mut hits = 0u64;
+    let mut pos = 0u64;
+    while pos < volume.length {
+        if options.is_cancelled() {
+            break;
+        }
+        if summary.emitted as usize >= options.max_candidates {
+            summary.truncated = true;
+            break;
+        }
+        // Read a little past the chunk so a record straddling the boundary is
+        // still fully covered by this iteration's buffer; hits at or beyond
+        // `chunk_end` are left to the next (overlapping) iteration.
+        let take = CHUNK.saturating_add(3).min(volume.length - pos);
+        let buf = match src.read_vec(volume.offset + pos, take) {
+            Ok(b) => b,
+            Err(e) => {
+                summary.warnings.push(format!(
+                    "extra-found scan could not read volume region {:#x}: {e}",
+                    volume.offset + pos
+                ));
+                break;
+            }
+        };
+        let chunk_end = pos.saturating_add(CHUNK).min(volume.length);
+        for found in memchr::memmem::find_iter(&buf, b"FILE") {
+            let rel = pos + found as u64;
+            if rel >= chunk_end {
+                // This hit lies in the next chunk's window; the overlapping
+                // re-read there picks it up.
+                break;
+            }
+            if rel + record_size as u64 > volume.length {
+                continue;
+            }
+            if in_excluded(volume.offset + rel) {
+                continue;
+            }
+            hits += 1;
+            let mut record = vec![0u8; record_size];
+            if src.read_exact_at(volume.offset + rel, &mut record).is_err() {
+                continue;
+            }
+            let Some(parsed) = parse_record(record, 0, boot, volume) else {
+                continue;
+            };
+            // Only self-contained base records with a validated fixup and a
+            // real name are candidates. `$`-prefixed names are NTFS metadata
+            // objects, not user files.
+            if !parsed.fixup_ok || parsed.base_record != 0 {
+                continue;
+            }
+            let Some(primary) = parsed.primary_name() else {
+                continue;
+            };
+            if primary.name.is_empty() || primary.name.starts_with('$') {
+                continue;
+            }
+            if parsed.in_use && !options.include_live {
+                continue;
+            }
+            let key = (primary.name.clone(), parsed.sequence, primary.real_size);
+            if !seen.insert(key) {
+                continue;
+            }
+
+            let mut path_memo: HashMap<u64, String> = HashMap::new();
+            let mut visiting = HashSet::new();
+            let (parent_path, cycle) =
+                resolve_parent_path(primary.parent, summaries, &mut path_memo, &mut visiting);
+            let mut reasons = vec![
+                "FILE record found outside the live $MFT extent (extra found)".to_string(),
+                "update-sequence fixup validated".to_string(),
+            ];
+            if cycle {
+                reasons.push("the parent chain contains a cycle; recovered path is empty".into());
+            }
+            let mut candidate = Candidate::new(
+                primary.name.clone(),
+                primary.real_size,
+                format_from_name(&primary.name),
+                DataLocation::None,
+                RecoveryMethod::MetadataOnly,
+                Confidence::new(ConfidenceLabel::Partial, 48, reasons),
+                "ntfs",
+            );
+            candidate.path = parent_path;
+            candidate.state = if parsed.in_use {
+                EntryState::Live
+            } else {
+                EntryState::Deleted
+            };
+            candidate.volume_offset = volume.offset;
+            candidate.record_id = Some(format!("mft-extra:{:#x}", volume.offset + rel));
+            candidate
+                .validation
+                .push("extra-found FILE record passed structural validation".into());
+
+            match &parsed.data {
+                Some(d) => {
+                    candidate.size = d.real_size;
+                    let (location, data_complete, note) = data_location(d, boot, volume);
+                    candidate.data = location;
+                    candidate.complete = data_complete;
+                    if let Some(note) = note {
+                        candidate.confidence.reasons.push(note);
+                        if !candidate.data.is_none() {
+                            candidate.confidence.score = candidate.confidence.score.min(62);
+                        }
+                    }
+                    if d.resident {
+                        candidate
+                            .confidence
+                            .reasons
+                            .push("data is resident inside the orphan record".into());
+                    }
+                    if d.encrypted {
+                        candidate.confidence.set_label(ConfidenceLabel::Unverified);
+                        candidate.confidence.score = 25;
+                        candidate.complete = false;
+                    }
+                }
+                None => {
+                    candidate
+                        .confidence
+                        .reasons
+                        .push("no $DATA attribute is present; content cannot be located".into());
+                    candidate.confidence.set_label(ConfidenceLabel::Unverified);
+                    candidate.confidence.score = 25;
+                    candidate.complete = primary.real_size == 0;
+                }
+            }
+
+            sink.emit(candidate)?;
+            summary.emitted += 1;
+            emitted += 1;
+        }
+        pos = pos.saturating_add(CHUNK);
+    }
+    if emitted > 0 {
+        summary.warnings.push(format!(
+            "extra-found scan examined {hits} FILE signature(s) outside the live $MFT and emitted {emitted} orphan record candidate(s)"
+        ));
+    }
+    Ok(())
 }
 
 fn case_insensitive_eq(a: &str, b: &str) -> bool {
@@ -4063,6 +4291,190 @@ mod tests {
         assert_eq!(parsed.streams[0].0, "$ALTERNATE");
         assert_eq!(parsed.streams[0].1.real_size, 36);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ===== extra found (orphan MFT record) pass =====
+
+    /// Fixture geometry: 1 MiB volume, 512-byte sectors/clusters, MFT at LCN 16
+    /// (128 clusters = 64 records of 1024 bytes), $MFTMirr declared at LCN 144.
+    /// LCN 500 (byte 256000) is free space in the fixture.
+    const EXTRA_TEST_FREE_OFFSET: u64 = 500 * 512;
+
+    fn scan_with_extra(image: Vec<u8>, extra: bool, include_live: bool) -> Vec<Candidate> {
+        let src = crate::source::BufferSource::new(image);
+        let volume = VolumeRef::new(0, src.len());
+        let options = FsScanOptions {
+            include_live,
+            ntfs_extra_found: extra,
+            ..FsScanOptions::default()
+        };
+        let mut sink = crate::fs::VecSink::default();
+        scan(&src, &volume, &options, &mut sink).unwrap();
+        sink.items
+    }
+
+    #[test]
+    fn extra_found_emits_orphan_record_outside_the_live_mft() {
+        let mut image = relift_testkit::ntfs_image().image().to_vec();
+        // Copy deleted record 18 ("deleted.txt", resident data) into free
+        // space outside every $MFT extent, as a moved/overwritten table
+        // would leave it.
+        let record_at = relift_testkit::NTFS_MFT_LCN as usize
+            * relift_testkit::NTFS_CLUSTER_SIZE as usize
+            + 18 * 1024;
+        let record = image[record_at..record_at + 1024].to_vec();
+        let free = EXTRA_TEST_FREE_OFFSET as usize;
+        image[free..free + 1024].copy_from_slice(&record);
+
+        let candidates = scan_with_extra(image.clone(), true, false);
+        let extras: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| {
+                c.record_id
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("mft-extra:"))
+            })
+            .collect();
+        assert_eq!(extras.len(), 1, "exactly one orphan candidate expected");
+        let extra = extras[0];
+        assert_eq!(extra.name, "deleted.txt");
+        assert_eq!(extra.state, EntryState::Deleted);
+        assert_eq!(
+            extra.record_id.as_deref(),
+            Some(format!("mft-extra:{:#x}", EXTRA_TEST_FREE_OFFSET).as_str())
+        );
+        // The live MFT copy is still emitted separately.
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.record_id.as_deref() == Some("mft:18")),
+            "live MFT record 18 must still be emitted"
+        );
+        // Resident data inside the orphan record is locatable.
+        assert!(
+            !matches!(extra.data, DataLocation::None),
+            "orphan resident data must have a location"
+        );
+
+        // The pass is opt-in: with the flag off nothing extra is emitted.
+        let off = scan_with_extra(image, false, false);
+        assert!(
+            !off.iter().any(|c| c
+                .record_id
+                .as_deref()
+                .is_some_and(|r| r.starts_with("mft-extra:"))),
+            "no orphan candidates without the flag"
+        );
+    }
+
+    #[test]
+    fn extra_found_rejects_false_positive_file_magic() {
+        let mut image = relift_testkit::ntfs_image().image().to_vec();
+        // Random data that happens to contain the magic but no valid record
+        // structure (zeroed fixup area) must never be emitted.
+        let free = EXTRA_TEST_FREE_OFFSET as usize;
+        image[free..free + 4].copy_from_slice(b"FILE");
+        let candidates = scan_with_extra(image, true, false);
+        assert!(
+            !candidates.iter().any(|c| c
+                .record_id
+                .as_deref()
+                .is_some_and(|r| r.starts_with("mft-extra:"))),
+            "structural validation must reject garbage after the magic"
+        );
+    }
+
+    #[test]
+    fn extra_found_deduplicates_copies_of_the_same_record() {
+        let mut image = relift_testkit::ntfs_image().image().to_vec();
+        let record_at = relift_testkit::NTFS_MFT_LCN as usize
+            * relift_testkit::NTFS_CLUSTER_SIZE as usize
+            + 19 * 1024;
+        let record = image[record_at..record_at + 1024].to_vec();
+        // The same record survives at two orphan locations (old table plus a
+        // stray copy); it must be emitted once.
+        let free = EXTRA_TEST_FREE_OFFSET as usize;
+        image[free..free + 1024].copy_from_slice(&record);
+        let free2 = (free + 4096) as u64;
+        image[free2 as usize..free2 as usize + 1024].copy_from_slice(&record);
+
+        let candidates = scan_with_extra(image, true, false);
+        let extras: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| {
+                c.record_id
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("mft-extra:"))
+            })
+            .collect();
+        assert_eq!(extras.len(), 1, "duplicate orphan copies collapse to one");
+        assert_eq!(extras[0].name, "photo.jpg");
+    }
+
+    #[test]
+    fn extra_found_emits_nothing_on_an_undamaged_volume() {
+        // A healthy volume keeps every record inside the live $MFT, so the
+        // extra-found pass must stay silent (mirrors the 2026-12-27 physical
+        // run on a 119 GB NTFS volume, which emitted zero candidates).
+        let image = relift_testkit::ntfs_image().image().to_vec();
+        let candidates = scan_with_extra(image, true, false);
+        assert!(
+            !candidates.iter().any(|c| c
+                .record_id
+                .as_deref()
+                .is_some_and(|r| r.starts_with("mft-extra:"))),
+            "an undamaged volume has no orphan records to emit"
+        );
+    }
+
+    #[test]
+    fn extra_found_finds_orphans_straddling_chunk_boundary() {
+        // The extra-found scanner reads the volume in 4 MiB chunks with a
+        // 3-byte overlap. Build a volume larger than one chunk and place two
+        // orphan records around the 4 MiB boundary: one whose FILE magic
+        // starts two bytes before the boundary (exercising the overlap path)
+        // and one inside the second chunk. Both must be found exactly once,
+        // each attributed to its true absolute offset.
+        const TOTAL_SECTORS: u32 = 16_384; // 8 MiB
+        let mut image = relift_testkit::ntfs_image_sized(TOTAL_SECTORS)
+            .image()
+            .to_vec();
+        let mft =
+            relift_testkit::NTFS_MFT_LCN as usize * relift_testkit::NTFS_CLUSTER_SIZE as usize;
+        let record18 = image[mft + 18 * 1024..mft + 19 * 1024].to_vec(); // deleted.txt
+        let record19 = image[mft + 19 * 1024..mft + 20 * 1024].to_vec(); // photo.jpg
+
+        const CHUNK: usize = 4 * 1024 * 1024;
+        // Orphan A: FILE magic starts two bytes before the chunk boundary.
+        let off_a = CHUNK - 2;
+        image[off_a..off_a + 1024].copy_from_slice(&record18);
+        // Orphan B: well inside the second chunk, clear of orphan A.
+        let off_b = CHUNK + 2048;
+        image[off_b..off_b + 1024].copy_from_slice(&record19);
+
+        let candidates = scan_with_extra(image, true, false);
+        let extras: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| {
+                c.record_id
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("mft-extra:"))
+            })
+            .collect();
+        assert_eq!(
+            extras.len(),
+            2,
+            "both boundary orphans must be found exactly once each"
+        );
+        let mut names: Vec<&str> = extras.iter().map(|c| c.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["deleted.txt", "photo.jpg"]);
+        assert!(
+            extras
+                .iter()
+                .any(|c| c.record_id.as_deref() == Some(format!("mft-extra:{off_a:#x}").as_str())),
+            "the straddling orphan must keep its true absolute offset"
+        );
     }
 
     /// A deleted non-resident file whose clusters are all free in the bitmap

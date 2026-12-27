@@ -54,6 +54,15 @@ pub struct ScanRequest {
     /// For ext3/ext4, use the jbd2 journal to recover inodes whose extent tree
     /// was zeroed on deletion. Enabled by default; disable with --no-journal.
     pub journal: bool,
+    /// ext4magic-style time window for jbd2 journal inode-copy selection, as
+    /// Unix epoch seconds. Opt-in; `None` preserves the historical behaviour.
+    pub journal_after: Option<u64>,
+    pub journal_before: Option<u64>,
+    /// For NTFS, also run the "extra found" pass: scan the volume for FILE
+    /// records that survive outside the live $MFT extent. Opt-in.
+    pub ntfs_extra_found: bool,
+    /// Which FAT copy chain recovery may use (FAT12/16/32). Default `Both`.
+    pub fat_table: crate::fs::FatTableChoice,
 }
 
 impl ScanRequest {
@@ -76,6 +85,10 @@ impl ScanRequest {
             recursive_depth: 0,
             embed_max_bytes: crate::session::default_embed_max_bytes(),
             journal: true,
+            journal_after: None,
+            journal_before: None,
+            ntfs_extra_found: false,
+            fat_table: crate::fs::FatTableChoice::default(),
         }
     }
 
@@ -126,6 +139,10 @@ fn create_scan(
         embed_max_bytes: request.embed_max_bytes,
         unallocated: request.unallocated,
         journal: request.journal,
+        journal_after: request.journal_after,
+        journal_before: request.journal_before,
+        ntfs_extra_found: request.ntfs_extra_found,
+        fat_table: request.fat_table,
         fragmented: request.fragmented,
         custom_carvers: request.custom_carvers.clone(),
     };
@@ -203,6 +220,10 @@ fn resume_scan(
         recursive_depth: stored.recursive_depth,
         embed_max_bytes: stored.embed_max_bytes,
         journal: stored.journal,
+        journal_after: stored.journal_after,
+        journal_before: stored.journal_before,
+        ntfs_extra_found: stored.ntfs_extra_found,
+        fat_table: stored.fat_table,
         fragmented: stored.fragmented,
     };
     finish_scan(src, &effective, &mut session, progress)
@@ -337,7 +358,11 @@ fn scan_inner(
                     let fs_options = FsScanOptions {
                         include_live: request.include_live,
                         max_candidates: remaining,
+                        fat_table: request.fat_table,
                         journal: request.journal,
+                        journal_after: request.journal_after,
+                        journal_before: request.journal_before,
+                        ntfs_extra_found: request.ntfs_extra_found,
                         cancelled: request.cancelled.clone(),
                     };
                     scan_summary = scan_metadata(src, &vol_ref, &fs_options, session)?;

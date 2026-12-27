@@ -476,7 +476,11 @@
         max_candidates: 1000000,
         carve_formats: null,
         allow_raw_device: rawConfirmed,
-        resume: true
+        resume: true,
+        ntfs_extra_found: false,
+        journal_after: null,
+        journal_before: null,
+        fat_table: 'both'
       }));
       sessionStorage.removeItem('relift_session');
       goto('/scan');

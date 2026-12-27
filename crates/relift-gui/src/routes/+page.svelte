@@ -38,6 +38,15 @@
   let showImagePicker = $state(false);
   // Comma-separated carve format names for deep scans; empty means all formats.
   let carveFormats = $state('');
+  // NTFS "extra found" pass: search for FILE records outside the live $MFT
+  // extents (moved/extended/overwritten tables). Opt-in.
+  let ntfsExtraFound = $state(false);
+  // ext4magic-style jbd2 journal time window (Unix epoch seconds); empty = no
+  // window (historical newest-copy-first behaviour).
+  let journalAfter = $state('');
+  let journalBefore = $state('');
+  // Which FAT allocation-table copy chain recovery may use (FAT12/16/32).
+  let fatTable = $state<'fat1' | 'fat2' | 'both'>('both');
   // Base folder for scan sessions. Must be on a different volume than the
   // source image; the backend rejects a session dir that shares it.
   let sessionBase = $state('');
@@ -130,6 +139,21 @@
         .split(',')
         .map((f) => f.trim())
         .filter((f) => f.length > 0);
+      const parseEpoch = (value: string): number | null => {
+        const trimmed = value.trim();
+        if (!trimmed) return null;
+        if (!/^\d+$/.test(trimmed)) {
+          throw new Error(`"${trimmed}" is not a Unix epoch seconds value`);
+        }
+        return Number(trimmed);
+      };
+      const after = parseEpoch(journalAfter);
+      const before = parseEpoch(journalBefore);
+      if (after !== null && before !== null && after > before) {
+        throw new Error(
+          'The journal time window is empty: the "after" bound is later than the "before" bound'
+        );
+      }
       sessionStorage.setItem('relift_scan_request', JSON.stringify({
         source,
         session_dir: sessionDir,
@@ -138,7 +162,11 @@
         volume_indices: [],
         max_candidates: 1000000,
         carve_formats: formats.length > 0 ? formats : null,
-        allow_raw_device: allowRawDevice
+        allow_raw_device: allowRawDevice,
+        ntfs_extra_found: ntfsExtraFound,
+        journal_after: after,
+        journal_before: before,
+        fat_table: fatTable
       }));
       sessionStorage.removeItem('relift_session');
       goto('/scan');
@@ -423,6 +451,61 @@
               <input id="include-live" type="checkbox" bind:checked={includeLive} class="w-4 h-4 accent-accent" />
               <span class="text-sm text-text">List non-deleted files</span>
             </label>
+          </div>
+          <div>
+            <label class="label" for="ntfs-extra-found">NTFS extra found</label>
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input
+                id="ntfs-extra-found"
+                type="checkbox"
+                bind:checked={ntfsExtraFound}
+                class="w-4 h-4 accent-accent"
+              />
+              <span class="text-sm text-text">Search for orphan MFT records</span>
+            </label>
+            <p class="text-xs text-text-muted mt-1">
+              NTFS only: also scan the volume for FILE records outside the live
+              $MFT (moved, extended, or overwritten tables). Results are marked
+              partial.
+            </p>
+          </div>
+          <div class="sm:col-span-2">
+            <span class="label">jbd2 journal time window (ext3/ext4, epoch seconds)</span>
+            <div class="flex gap-2 items-center">
+              <input
+                id="journal-after"
+                type="text"
+                inputmode="numeric"
+                bind:value={journalAfter}
+                placeholder="after (empty = off)"
+                class="input flex-1"
+              />
+              <span class="text-sm text-text-muted">to</span>
+              <input
+                id="journal-before"
+                type="text"
+                inputmode="numeric"
+                bind:value={journalBefore}
+                placeholder="before (empty = off)"
+                class="input flex-1"
+              />
+            </div>
+            <p class="text-xs text-text-muted mt-1">
+              Limits which journaled inode copies may rebuild deleted files
+              (ext4magic style). Leave empty for the default behaviour.
+            </p>
+          </div>
+          <div>
+            <label class="label" for="fat-table">FAT table (FAT12/16/32)</label>
+            <select id="fat-table" bind:value={fatTable} class="input w-full">
+              <option value="both">Both (whichever is better)</option>
+              <option value="fat1">FAT1 only</option>
+              <option value="fat2">FAT2 only</option>
+            </select>
+            <p class="text-xs text-text-muted mt-1">
+              Which allocation-table copy chain recovery may use. The scan warns
+              if the two copies disagree.
+            </p>
           </div>
           {#if scanMode === 'deep'}
             <div class="sm:col-span-2">

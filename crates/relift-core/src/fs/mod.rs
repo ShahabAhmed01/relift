@@ -173,6 +173,24 @@ pub struct FsInfo {
     pub warnings: Vec<String>,
 }
 
+/// Which FAT allocation-table copy the scanner may use for cluster chains.
+/// FAT volumes keep two copies; examiners occasionally need to force one when
+/// a copy is damaged or stale. `Both` (the default) preserves Relift's
+/// historical behaviour: FAT1 is primary and FAT2 is used as fallback
+/// evidence, preferring whichever copy better describes each chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FatTableChoice {
+    /// Use whichever copy best describes each chain (default).
+    #[default]
+    Both,
+    /// Use only the primary FAT (FAT1); never fall back to FAT2.
+    Fat1,
+    /// Use only the backup FAT (FAT2) where readable; fall back to FAT1 only
+    /// when FAT2 is absent.
+    Fat2,
+}
+
 #[derive(Debug, Clone)]
 pub struct FsScanOptions {
     /// Include entries that are still allocated (forensic listing). Default is
@@ -180,9 +198,26 @@ pub struct FsScanOptions {
     pub include_live: bool,
     /// Hard cap on emitted candidates for this scan.
     pub max_candidates: usize,
+    /// Which FAT copy chain recovery may use (FAT12/16/32 only). Default
+    /// `Both` preserves the historical FAT1-primary / FAT2-fallback behaviour.
+    pub fat_table: FatTableChoice,
     /// For ext3/ext4, consult the jbd2 journal for older copies of inode-table
     /// blocks when a deleted inode's extent tree was zeroed on deletion.
     pub journal: bool,
+    /// ext4magic-style time window for jbd2 journal inode-copy selection, as
+    /// Unix epoch seconds. `journal_before` rejects journaled copies whose
+    /// inode ctime is later than the bound; `journal_after` stops the
+    /// newest-first search at a journaled deletion older than the bound.
+    /// `None` (the default) applies no window and preserves the historical
+    /// newest-copy-first behaviour.
+    pub journal_after: Option<u64>,
+    pub journal_before: Option<u64>,
+    /// For NTFS, also scan the volume for FILE records that survive outside the
+    /// live $MFT extent (an "extra found" pass, the technique professional
+    /// recovery suites use for moved, extended, or partially overwritten MFTs).
+    /// Every hit must pass the same structural validation as the live scan.
+    /// Opt-in; default false.
+    pub ntfs_extra_found: bool,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -191,7 +226,11 @@ impl Default for FsScanOptions {
         Self {
             include_live: false,
             max_candidates: 1_000_000,
+            fat_table: FatTableChoice::default(),
             journal: true,
+            journal_after: None,
+            journal_before: None,
+            ntfs_extra_found: false,
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }

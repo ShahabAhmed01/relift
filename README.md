@@ -4,16 +4,16 @@
   <img src="docs/assets/logo.svg" alt="Relift" width="260" />
 </p>
 
-**Read-only deleted-file recovery for raw disk images and drives.**
+**Free, open-source data recovery — undelete formatted or lost files from NTFS, FAT12/16/32, exFAT, and ext2/3/4 hard drives, SSDs, SD cards, USB flash drives, and disk images. Strictly read-only and forensically safe.**
 
-Relift scans disk images and raw devices without writing to them, records what it finds in a session directory, and recovers validated byte ranges only to a separate destination. Unsupported filesystems and unvalidated carves are reported, never silently presented as recovered.
+Relift is a free, open-source data recovery tool that scans disk images and raw devices — hard drives, SSDs, SD cards, USB flash drives, and forensic images — without ever writing to the source. It recovers deleted files (undelete), inspects lost or formatted partitions, and carves known file types by signature, recording everything in an inspectable, resumable session and writing recovered files only to a separate, verified destination. It handles NTFS, FAT12/16/32, exFAT, and ext2/3/4, with read-only credential unlock for BitLocker, LUKS1/2, and VeraCrypt volumes. Unsupported filesystems and unvalidated carves are reported honestly, never silently presented as recovered.
 
-> **Release: v1.0.0 stable.** Recovery evidence includes deterministic fixtures, one 12-case OS-created loopback run at code revision `7dd08ca` (Quick: 40/40 simple-delete, 43/44 fragmented, 0/44 quick-format; Deep: 40/40, 43/44, 10/44, with duplicate and unexpected outputs), one project-run Quick scan of a third-party RELIC NTFS image, and one operator-authorized physical-device lab. In that 2026-12-11 lab, a 128 GB USB NTFS SSD scan recovered 8/8 deleted metadata records and a live control byte-exactly; SSD TRIM zeroed the deleted content between +3 s and +15 s. These are narrow runs, not independent or representative recovery-rate estimates. [Loopback report](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) · [Validation evidence](docs/VALIDATION/README.md). Release binaries are unsigned and not notarized. The published v1.0.0 bundles still report application version `0.1.0`; current source metadata is aligned at `1.0.0` for a future release. Do not rely on Relift as the only copy or recovery method for important data.
+> **Release: v1.1.0.** This release adds an opt-in NTFS "extra found" pass (FILE records surviving outside the live $MFT), ext4magic-style jbd2 journal time windows, FAT allocation-table selection with copy-disagreement reporting, and matching desktop-GUI controls. Recovery evidence includes deterministic fixtures, one 12-case OS-created loopback run at code revision `7dd08ca` (Quick: 40/40 simple-delete, 43/44 fragmented, 0/44 quick-format; Deep: 40/40, 43/44, 10/44, with duplicate and unexpected outputs), one project-run Quick scan of a third-party RELIC NTFS image, and operator-authorized physical-device labs. A 2026-12-11 128 GB USB NTFS SSD scan recovered 8/8 deleted metadata records and a live control byte-exactly (SSD TRIM zeroed deleted content within seconds); a 2026-12-27 run on a 119 GB USB NTFS volume recovered 5/5 deleted metadata records and a byte-exact live control, and emitted zero extra-found false positives. These are narrow runs, not independent or representative recovery-rate estimates. [Loopback report](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) · [Validation evidence](docs/VALIDATION/README.md). Release binaries are unsigned and not notarized. Do not rely on Relift as the only copy or recovery method for important data.
 
 > **Safety first.** Never write to the source device. Always recover to a different physical volume than the one you are scanning. Use `--dry-run` before writing any recovered files. Stop using the drive immediately after deletion — continued use overwrites deleted data.
 
 [![CI](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v1.0.0%20stable-blue)](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/badge/release-v1.1.0%20stable-blue)](https://github.com/ShahabAhmed01/relift/releases/tag/v1.1.0)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![MSRV](https://img.shields.io/badge/rust-1.95%2B-blue)](Cargo.toml)
 [![Tests](https://img.shields.io/badge/tests-workspace%20suite-brightgreen)](https://github.com/ShahabAhmed01/relift/actions/workflows/ci.yml)
@@ -35,6 +35,24 @@ Relift scans disk images and raw devices without writing to them, records what i
 
 ![Recovery destination safety screen](docs/assets/demo/verified-2026-11-28/recovery-destination.png)
 </details>
+
+## Contents
+
+- [Why Relift](#why-relift)
+- [What it does](#what-it-does)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Synthetic demo](#synthetic-demo)
+- [Exit codes](#exit-codes)
+- [GUI](#gui)
+- [Evidence and limitations](#evidence-and-limitations)
+- [Comparison](#comparison)
+- [Benchmarks](#benchmarks)
+- [Documentation](#documentation)
+- [Tests](#tests)
+- [Security](#security)
+- [Contributing](#contributing)
+- [License](#license)
 
 ## Why Relift
 
@@ -90,7 +108,7 @@ the safety of the evidence over the speed of the recovery.
 
 | Area | Implemented | Evidence status |
 |---|---|---|
-| Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4; ext3/ext4 deleted files additionally rebuilt from jbd2 journal copies (inode-table copies restore cleared sizes/extents; journaled directory blocks restore names and parent paths, `likely` with transaction provenance) | Fixture-validated end to end with SHA-256, including dedicated FAT12/16 and ext2/ext3 fixtures, ext4 inline data, and ext3/ext4 journal fixtures (extent- and indirect-mapped journal inodes); real-media validation pending |
+| Filesystem metadata recovery | FAT12/16/32, exFAT, NTFS, ext2/3/4; ext3/ext4 deleted files additionally rebuilt from jbd2 journal copies (inode-table copies restore cleared sizes/extents; journaled directory blocks restore names and parent paths, `likely` with transaction provenance; opt-in ext4magic-style `--journal-after`/`--journal-before` time window selects which copies may be used); opt-in NTFS `--ntfs-extra-found` pass recovers FILE records surviving outside the live $MFT extents (the professional-suite "extra found files" technique); FAT12/16/32 chain recovery warns when the two allocation-table copies disagree and can force a single copy (`--fat-table`) for damaged or stale tables | Fixture-validated end to end with SHA-256, including dedicated FAT12/16 and ext2/ext3 fixtures, ext4 inline data, and ext3/ext4 journal fixtures (extent- and indirect-mapped journal inodes, plus time-window selection tests); extra-found and FAT-table paths unit-tested on synthetic fixtures; real-media validation pending |
 | Filesystem detection with quarantined experimental parsers | HFS+, APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF | Identification and warnings only in normal scans; experimental metadata recovery is disabled pending independently produced real-format conformance media |
 | Signature carving | 480 registered identifiers; only validator-backed formats emit | Unit-tested inputs; no real-media corpus |
 | Encrypted-media detection and unlock | BitLocker `-FVE-FS-`, LUKS1/LUKS2, and VeraCrypt headers; LUKS1/LUKS2 (passphrase/keyfile, PBKDF2/Argon2i/Argon2id, AES-XTS, multiple key slots, `--offset`), BitLocker (recovery key, user password, startup-key `.BEK`, clear key; AES-CCM key wrap, AES-CBC/XTS), and VeraCrypt (non-system file-based volumes; registered ciphers/cascades, HMAC/Argon2id PRFs, on-disk CRC32 key verification) credential verification and read-only payload decryption via `relift unlock` | Fixture-validated with independent Python-generated LUKS1/LUKS2 and BitLocker fixtures (wrong credentials and tampered AES-CCM tags fail closed; byte-exact decrypted output on a separate volume). OS/cryptsetup/VeraCrypt-produced media not yet validated. APFS/FileVault credential unlock is **not implemented** and fails closed; these schemes are not detected from short markers |
@@ -98,7 +116,7 @@ the safety of the evidence over the speed of the recovery.
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | Map-aware damaged-media recovery | Strict ddrescue map validation, per-candidate good/bad/untried coverage, blocked non-rescued reads, optional zero-filled partial output | Unit and recovery tests; no physical failing-drive validation |
 | Native priority-domain rescue | `rescue-domain` plus `image --rescue --domain-mapfile`; raw identity samples and copy/trim/sweep/scrape/retry reads stay inside selected ranges, with excluded bytes explicitly unknown | Unit-tested read boundaries, source-size rejection, output offsets, and map accounting; no physical failing-drive validation |
-| CLI | scan (--deep/--carve/--fragmented/--unallocated), recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exact known-content `find`, exif, timeline, hash, fuzzy, sqlite, salvage, repair, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, health, mount, unlock, session, self-update, completions, mcp; `tui` is disabled pending safety repair | Process-level contract tests |
+| CLI | scan (--deep/--carve/--fragmented/--unallocated/--ntfs-extra-found), recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exact known-content `find`, exif, timeline, hash, fuzzy, sqlite, salvage, repair, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, health, mount, unlock, session, self-update, completions, mcp; `tui` is disabled pending safety repair | Process-level contract tests |
 | Boot-sector redundancy (`fs-check`) | FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS `$MFTMirr`, ext2/3/4 backup superblocks, Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, APFS checkpoint NXSB; read-only, nothing written to media | Fixture-tested |
 | Lost-partition deep scan (`partitions-scan --deep`) | Signature-found ranges scanned into `{session}/lost-NN` sub-sessions; read-only | Fixture-tested end-to-end |
 | Recovery-chance scoring | FAT/exFAT/ext deleted files downgraded to Partial when clusters/blocks were reallocated | Fixture-tested |
@@ -126,9 +144,9 @@ Experimental HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined fro
 
 ## Install
 
-### Stable v1.0.0 release
+### Stable v1.1.0 release
 
-Download the bundle for your platform from the [v1.0.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0):
+Download the bundle for your platform from the [v1.1.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.1.0):
 
 - Windows: `.msi` or `-setup.exe`
 - macOS: `.dmg` (universal)
@@ -141,7 +159,7 @@ The release includes `SHA256SUMS`. On Linux or macOS, verify a download with:
 sha256sum --check SHA256SUMS
 ```
 
-All assets are unsigned and not notarized. Checksums detect byte mismatches; they do not authenticate the publisher. Releases produced by the updated workflow also publish build-provenance attestations, which bind each asset to this repository's release workflow and can be checked with `gh attestation verify <asset> --repo ShahabAhmed01/relift`; they are not operating-system signatures. The published v1.0.0 assets predate that step. No package-manager submission is currently accepted; see [submission status](SUBMISSION_GUIDE.md).
+All assets are unsigned and not notarized. Checksums detect byte mismatches; they do not authenticate the publisher. Releases produced by the updated workflow also publish build-provenance attestations, which bind each asset to this repository's release workflow and can be checked with `gh attestation verify <asset> --repo ShahabAhmed01/relift`; they are not operating-system signatures. The v1.1.0 assets are produced by that workflow; the published v1.0.0 assets predate it. No package-manager submission is currently accepted; see [submission status](SUBMISSION_GUIDE.md).
 
 ### From source
 

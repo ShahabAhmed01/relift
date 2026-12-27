@@ -44,6 +44,16 @@ pub struct ScanConfig {
     pub embed_max_bytes: Option<u64>,
     /// Use the jbd2 journal for ext3/ext4 deleted-inode extent recovery.
     pub journal: Option<bool>,
+    /// ext4magic-style journal time window bounds (Unix epoch seconds) for
+    /// ext3/ext4 journal inode-copy selection.
+    pub journal_after: Option<u64>,
+    pub journal_before: Option<u64>,
+    /// Run the NTFS "extra found" pass (orphan FILE records outside the live
+    /// $MFT extents). NTFS volumes only.
+    pub ntfs_extra_found: Option<bool>,
+    /// Which FAT copy chain recovery may use (FAT12/16/32): "fat1", "fat2",
+    /// or "both" (default).
+    pub fat_table: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -23,7 +23,7 @@ pub struct RaidFixtureFile {
 /// A generated RAID array: member images plus ground-truth array content.
 #[derive(Debug, Clone)]
 pub struct RaidFixture {
-    /// Member images in array-slot order (slot i == members[i]).
+    /// Member images in array-slot order (slot i == members\[i\]).
     pub members: Vec<Vec<u8>>,
     /// Ground truth: the virtual array equals the concatenation of `files`.
     pub files: Vec<RaidFixtureFile>,

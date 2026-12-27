@@ -203,7 +203,7 @@ pub struct RepairReport {
 /// Detect the format of a damaged file from its leading bytes.
 ///
 /// Exact prefixes are checked first; when a file starts with garbage the
-/// first [`DETECT_WINDOW`] bytes are scanned for a marker instead.
+/// first `DETECT_WINDOW` bytes are scanned for a marker instead.
 pub fn detect_format(head: &[u8]) -> Option<RepairFormat> {
     if head.len() >= 2 && head[0] == 0xFF && head[1] == 0xD8 {
         return Some(RepairFormat::Jpeg);

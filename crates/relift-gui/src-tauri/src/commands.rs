@@ -53,6 +53,20 @@ pub struct ScanOptionsDto {
     /// Continue an interrupted session from its durable volume checkpoint.
     #[serde(default)]
     pub resume: bool,
+    /// NTFS only: also search the volume for FILE records outside the live
+    /// $MFT extents (the "extra found" pass). Opt-in.
+    #[serde(default)]
+    pub ntfs_extra_found: bool,
+    /// ext4magic-style jbd2 journal time-window bounds (Unix epoch seconds);
+    /// opt-in. `journal_after` must not exceed `journal_before`.
+    #[serde(default)]
+    pub journal_after: Option<u64>,
+    #[serde(default)]
+    pub journal_before: Option<u64>,
+    /// Which FAT allocation-table copy chain recovery may use (FAT12/16/32).
+    /// Defaults to `Both`.
+    #[serde(default)]
+    pub fat_table: relift_core::fs::FatTableChoice,
 }
 
 const fn default_recover_dry_run() -> bool {
@@ -881,12 +895,23 @@ pub async fn scan_cmd(
     )
     .map_err(|e| format!("unsafe session directory: {e}"))?;
 
+    if let (Some(after), Some(before)) = (options.journal_after, options.journal_before) {
+        if after > before {
+            return Err(format!(
+                "journal_after ({after}) is later than journal_before ({before}); the window would be empty"
+            ));
+        }
+    }
     let mut request = ScanRequest::new(&options.session_dir);
     request.resume = options.resume;
     request.include_live = options.include_live;
     request.carve = options.carve;
     request.volume_indices = options.volume_indices;
     request.max_candidates = options.max_candidates.max(1);
+    request.ntfs_extra_found = options.ntfs_extra_found;
+    request.journal_after = options.journal_after;
+    request.journal_before = options.journal_before;
+    request.fat_table = options.fat_table;
     request.cancelled = cancel_flag.clone();
     request.carve_formats = options
         .carve_formats

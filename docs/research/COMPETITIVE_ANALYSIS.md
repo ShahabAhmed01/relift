@@ -1,10 +1,33 @@
 # Recovery software landscape and product implications
 
-**Reviewed:** 2026-11-28
+**Reviewed:** 2026-11-28; feature-gap pass extended 2026-12-27
 **Scope:** Representative primary-source desk research. This is not an
 exhaustive market census, a test of competing products, or a head-to-head
 recovery benchmark. Feature summaries reflect vendor/project documentation
 linked below and may change. No shared real-media corpus was used.
+
+## 2026-12-27 feature-gap pass: competitor techniques mapped to Relift
+
+Primary-source review of DMDE's virtual-file-system reconstruction and Full
+Scan manuals, R-Studio's IntelligentScan/Extra Found documentation, and
+ext4magic/extundelete time-option documentation produced this mapping of
+distinctive competitor techniques to Relift's status:
+
+| Competitor technique | Source | Relift status after this pass |
+|---|---|---|
+| **Extra Found Files**: recover FILE records that survive outside the recognized MFT (moved/extended/overwritten tables), validated structurally, deduplicated, placed in a separate result class | R-Studio "Extra Found Files" recovery option; DMDE "Include Extra Found (NTFS)" reconstruction option | **Implemented** as opt-in `relift scan --ntfs-extra-found` (config `scan.ntfs_extra_found`, MCP `relift_scan.ntfs_extra_found`): volume-wide streamed search, live-$MFT/$MFTMirr/metadata-record exclusion, strict fixup+attribute+$FILE_NAME revalidation, (name, sequence, size) dedup, `partial` confidence, `mft-extra:<offset>` record ids. Unit-tested on the synthetic fixture; no real moved/extended-MFT corpus yet |
+| **Virtual file system reconstruction**: rebuild directory structure from found MFT/INDX records with More/Less result tiers, INDX merging with timestamp checks, journal ($LogFile) processing | DMDE reconstruction manual | Partial: Relift resolves parent paths from the full MFT record map and recovers $I30 index slack, but has no tiered reconstruction control and does not process $LogFile (reported unsupported) |
+| **FAT table selection/testing** (FAT1 vs FAT2 vs both, bad-sector avoidance) | DMDE FAT tables options | **Implemented (opt-in), 2026-12-27.** `--fat-table fat1\|fat2\|both` (default `both`) selects the allocation-table copy chain recovery may use; the scan also warns whenever FAT1 and FAT2 disagree, since a healthy volume writes both identically. Relift reads FAT2 as fallback evidence and ORs both copies for the bitmap, as before. Bad-sector-aware table testing remains open |
+| **Shifted MFT records** (records found at non-standard offsets during Full Scan) | DMDE "Include Shifted (NTFS)" | Partial: the extra-found pass now recovers records outside the live table regardless of offset, which covers the shifted-record case for emission, without DMDE's probabilistic assignment |
+| **Journal time windows** (`-a`/`-b` after/before epoch seconds, `-t` transaction numbers, default 24 h window) for selecting which journaled inode copies to use | ext4magic time options; extundelete `--after`/`--before` | **Implemented (opt-in), 2026-12-27.** `--journal-after`/`--journal-before` (epoch seconds) reject copies whose inode ctime is after the upper bound and stop the newest-first search at a journaled deletion older than the lower bound — ext4magic's c_time > BEFORE and d_time < AFTER rules. No default window (Relift never changes historical behaviour silently); directory-name recovery is not time-filtered (transactions carry no timestamps); `-t` transaction selection and full journal replay remain open |
+| **Multi-stage magic recovery** for whole-filesystem deletion (MAGIC-1/MAGIC-2 classes from block-bitmap and lost-in-journal analysis) | ext4magic `-M`/`-m` | Not implemented; tracked as ext journal replay work |
+| **Probabilistic record-type assignment across partition versions** (IntelligentScan) | R-Studio drive scan | Deliberately not copied: Relift emits only structurally validated records and refuses probabilistic filesystem claims. The extra-found pass adopts the technique's *result* (orphan record emission) without its probability model |
+
+Remaining gaps this pass did not close (all previously tracked): $LogFile
+processing, FAT table selection UI, ext4magic transaction-number selection
+(`-t`) and full journal replay, real-media validation corpora, and the
+quarantined secondary parsers. The journal time-window gap was closed
+afterward (see the row above).
 
 ## Recovery products
 
@@ -171,7 +194,14 @@ result is claimed here.
 - [Microsoft Windows File Recovery documentation](https://support.microsoft.com/en-us/windows/experience/backup-recovery/windows-file-recovery)
 - [Recuva download and edition information](https://www.ccleaner.com/recuva/download)
 - [DMDE edition limits](https://dmde.com/manual/editions.html)
+- [DMDE virtual file system reconstruction manual](https://dmde.com/manual/reconstruction.html)
+- [DMDE 4.4 manual (Full Scan)](https://dmde.com/docs/dmde-4-4-4-manual.pdf)
 - [R-Studio feature documentation](https://www.r-studio.com/Unformat_Help/r-studiofeat.html?nav=index)
+- [R-Studio Recovery Manual (IntelligentScan, Extra Found Files)](https://www.r-studio.com/downloads/Recovery_Manual.pdf)
+- [R-Studio file recovery basics](https://www.r-studio.com/file-recovery-basics.html)
+- [ext4magic time options](https://ext4magic.sourceforge.net/time-options_en.html)
+- [ext4magic manpage](https://ext4magic.sourceforge.net/manpage_en.html)
+- [extundelete options](https://extundelete.sourceforge.net/options.html)
 - [GNU ddrescue manual](https://www.gnu.org/software/ddrescue/manual/ddrescue_manual.html)
 - [The Sleuth Kit repository](https://github.com/sleuthkit/sleuthkit)
 - [Foremost repository](https://github.com/korczis/foremost)

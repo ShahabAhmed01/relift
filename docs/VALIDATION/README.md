@@ -309,6 +309,58 @@ on a second physical device. They are not a statistical recovery-rate estimate.
 Raw sessions, recovered files, and reports remained in the local work directory
 and are not committed.
 
+### Same 119 GB USB volume: extra-found pass and stale-MFT attribution — 2026-12-27
+
+A follow-up run with explicit operator authorization on the same 119 GB USB 3.0
+NTFS volume used for the 2026-12-26 test. It exercised the new opt-in NTFS
+`--ntfs-extra-found` pass and stale-MFT-record attribution on physical media.
+Sessions and recovery output were written to an internal NVMe volume on a
+different physical disk; the source was opened read-only only as an exact raw
+volume path with explicit raw-device confirmation.
+
+- **Deleted metadata:** five test files (1,049-byte text, 2,097-byte text in a
+  nested directory, 5,242,880-byte random binary, 90,282-byte JPEG, and a
+  314,572,800-byte random binary; original SHA-256 recorded before deletion)
+  were created and permanently deleted. Quick scan identified 5/5 with original
+  names, parent paths (including the nested directory), and sizes at confidence
+  `likely`/86, with allocation-bitmap evidence that the inspected clusters were
+  free.
+- **Extra-found pass (first physical run):** `--ntfs-extra-found` scanned the
+  entire 119 GB volume and emitted zero candidates — correct for a healthy
+  volume whose records all live inside the $MFT, and a zero-false-positive
+  result on real media. The fixture-level behavior (orphan emission,
+  false-positive rejection, dedup) is covered by unit tests.
+- **Stale-MFT attribution safety net:** the volume still carried ~125 older
+  deleted records from prior testing. Their parent references resolve to
+  record numbers that new test files had since reused, producing paths that
+  point at non-directory parents. Relift downgraded every such record to
+  `partial`/60 with the explicit reason "parent reference does not point at a
+  directory" plus the parent-sequence mismatch reason, instead of presenting
+  the bogus paths as clean results. A `--min-confidence likely` recovery
+  excludes them automatically.
+- **Deleted content:** did not survive. All five recoveries were all zeros and
+  Relift appended its explicit all-zero/TRIM note to each. An independent raw
+  read at the exact extents recorded in the session (e.g. offset 26,046,464 for
+  the 5 MiB file) confirmed the clusters are zero on the media itself, so the
+  recovery read the correct locations; the drive zeroes freed clusters between
+  deletion and scan, as documented for the 2026-12-11 and 2026-12-26 devices.
+- **Live control (byte-exact):** a 131,072-byte live file was scanned with
+  `--live` (candidate `verified`/96) and recovered byte-exactly from the raw
+  volume (SHA-256
+  `8F21AD14620F6C51E12E3A9F1D6175DF9789C18D6E69C9424207247D1A6D96E7` matched
+  the pre-delete original). This verifies the raw-device NTFS read and recovery
+  path independently of deletion and TRIM.
+- **Destination separation:** the raw USB source with its session and recovery
+  output on the internal NVMe volume (different physical disk) was accepted as
+  designed. The test files were deleted from the volume afterwards; only the
+  pre-existing `relift-validation` folder remains.
+
+These results confirm the TRIM limitation a third time on physical media, show
+the extra-found pass is silent on a healthy volume, and demonstrate the
+stale-MFT confidence downgrade on real record-reuse data. They are not a
+statistical recovery-rate estimate. Raw sessions, recovered files, and reports
+remained in the local work directory and are not committed.
+
 ### Latest complete matrix — 2026-12-08
 
 [Run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384)

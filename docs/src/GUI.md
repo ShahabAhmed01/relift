@@ -32,8 +32,11 @@ but takes longer and carved results may have no original name or may include
 extra matches. Both strategies inspect the source read-only.
 
 Advanced options include listing files that are still allocated, selecting
-carve formats for a deep scan, choosing a session output folder on a separate
-volume, and running a read-only FAT32/exFAT/NTFS boot-sector redundancy check.
+carve formats for a deep scan, the opt-in NTFS "extra found" pass (search for
+orphan FILE records outside the live $MFT), the ext4magic-style jbd2 journal
+time window (`after`/`before` epoch seconds), choosing a session output folder
+on a separate volume, and running a read-only FAT32/exFAT/NTFS boot-sector
+redundancy check.
 
 Formatted-partition recovery, lost-partition recovery, and worker-thread
 controls are not implemented in the GUI.

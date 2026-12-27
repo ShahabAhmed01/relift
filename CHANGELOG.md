@@ -4,6 +4,8 @@ Notable changes to Relift are recorded here.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-27
+
 ### Fixed
 
 - **Clippy `large_enum_variant` on current stable**: `veracrypt::CipherImpl`
@@ -13,6 +15,46 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **NTFS "extra found" pass (`relift scan --ntfs-extra-found`, config
+  `scan.ntfs_extra_found`, MCP `relift_scan.ntfs_extra_found`, GUI toggle)**:
+  after the live $MFT scan, an opt-in volume-wide pass recovers FILE records
+  that survive *outside* the $MFT extents — moved, extended, or partially
+  overwritten tables — the technique professional recovery suites (R-Studio,
+  DMDE) use. Every hit must pass the live scan's structural validation
+  (update-sequence fixup, bounds-checked attribute chain, `$FILE_NAME`); the
+  live $MFT extents, the first metadata records at the MFT LCN, and the
+  `$MFTMirr` area are excluded, orphan copies deduplicate by (name, sequence,
+  size), and emitted candidates are `partial` with `mft-extra:<absolute offset>`
+  record ids. The volume is streamed in 4 MiB chunks with a 3-byte overlap so a
+  record straddling a chunk boundary is found exactly once. Validated by five
+  unit tests (orphan emission, false-positive rejection, dedup, undamaged-volume
+  baseline, chunk-boundary straddle) plus a CLI end-to-end run and a 119 GB
+  physical NTFS run that emitted zero false positives.
+- **ext4magic-style jbd2 journal time window (`--journal-after` /
+  `--journal-before`, config `scan.journal_after`/`journal_before`, MCP, GUI)**:
+  opt-in epoch-second bounds on which journaled inode-table copies may rebuild a
+  deleted inode's size/extent map. Copies whose inode ctime is after
+  `--journal-before` are rejected, and the newest-first search stops at a
+  journaled deletion older than `--journal-after` (ext4magic's c_time > BEFORE
+  and d_time < AFTER rules), which skips inode-reuse cycles from before the
+  window. Active windows are disclosed in the journal-scan summary warnings and
+  each rebuild's provenance note, and the bounds are recorded in session options
+  so resume reproduces the same selection. No default window, so the historical
+  newest-copy-first behaviour is unchanged; directory-name recovery is not
+  time-filtered (journal transactions carry no timestamps). Three fixture tests
+  including a two-transaction stop-rule case.
+- **FAT allocation-table awareness (`--fat-table fat1|fat2|both`, config
+  `scan.fat_table`, MCP, GUI)**: the FAT scan compares the two allocation-table
+  copies and warns with the differing-byte count when they disagree — a healthy
+  volume writes both identically, so divergence is a stale or partially
+  corrupted allocation-table signal surfaced rather than hidden. `--fat-table`
+  forces a single copy for damaged or stale tables; the default `both`
+  preserves the historical FAT1-primary / FAT2-fallback behaviour exactly. Two
+  fixture tests (disagreement warning, forced-Fat1 ignores the secondary copy).
+- **Desktop GUI parity for the new passes**: the advanced scan options expose the
+  NTFS "extra found" toggle, the jbd2 journal time window (`after`/`before` epoch
+  seconds with validation), and the FAT table selector, wired through the Tauri
+  command layer and the session resume payload.
 - **Boot-sector repair planning (`relift fs-check --repair-plan`)**: a read-only
   proposal to restore a destroyed FAT32/exFAT primary boot sector from its
   validated redundant copy — the safe, reviewable equivalent of TestDisk's

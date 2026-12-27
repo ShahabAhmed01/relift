@@ -49,6 +49,9 @@ retracted or corrected when the code or tests no longer support it.
 | R14 | LUKS1/LUKS2 signature detection reads a big-endian version | `luks_detection_uses_big_endian_version` | unit-tested | `crates/relift-core/src/encryption.rs` | Yes |
 | R15 | LUKS1/LUKS2 credential unlock verifies the volume key against the on-disk digest and fails closed on wrong credentials or unsupported parameters; `--out` writes a byte-exact plaintext image only to a separate volume | IEEE P1619 AES-XTS and RFC PBKDF2/HMAC vectors; `luks1_roundtrip_unaligned_reads_and_fail_closed`, `luks2_argon2id_roundtrip_and_wrong_credential`, `luks2_pbkdf2_roundtrip_and_header_checksum_check`; independent Python-generated LUKS1/LUKS2 fixtures verified through the CLI with byte-exact `--out` plaintext on a separate volume. No cryptsetup/OS-produced media yet | fixture-validated (independent generator) | `crates/relift-core/src/luks.rs`, `crates/relift-core/src/encryption.rs`, `crates/relift-cli/src/main.rs` | Yes |
 | R16 | Deleted NTFS metadata on a physical SSD is identified with original names, sizes, and parent paths | User-authorized 2026-12-11 USB SSD lab: 8/8 deleted records after an `fsync`ed 8-file delete. Deleted content was zeroed by TRIM between +3 s and +15 s, so no deleted-content recovery is claimed | physical-media-tested | `docs/VALIDATION/README.md` | Yes |
+| R17 | NTFS "extra found" pass emits only structurally validated FILE records found outside the live $MFT extents, deduplicates orphan copies, rejects false-positive magic, and finds records straddling a 4 MiB scan-chunk boundary exactly once | Unit tests: `extra_found_emits_orphan_record_outside_the_live_mft`, `extra_found_rejects_false_positive_file_magic`, `extra_found_deduplicates_copies_of_the_same_record`, `extra_found_emits_nothing_on_an_undamaged_volume`, `extra_found_finds_orphans_straddling_chunk_boundary`; CLI end-to-end on the synthetic fixture emitted exactly the planted orphan; 2026-12-27 physical run on a 119 GB NTFS USB volume emitted zero candidates (correct for a healthy volume) | unit-tested, fixture-validated | `crates/relift-core/src/fs/ntfs.rs` (`scan_extra_found`) | Yes |
+| R18 | ext4magic-style jbd2 journal time window rejects copies changed after the upper bound and stops the copy search at deletions older than the lower bound; active windows are disclosed in warnings and provenance notes | Fixture tests: `journal_window_before_accepts_copies_within_window`, `journal_window_before_rejects_newer_copies`, `journal_window_after_stops_search_at_older_deletion` (two-transaction fixture). Directory-name recovery is not time-filtered; no default window | fixture-validated | `crates/relift-core/src/fs/ext.rs` (`journal_inode_segments`) | Yes |
+| R19 | FAT scan reports when the two allocation-table copies disagree, and `--fat-table fat1\|fat2\|both` forces a single copy; the default `both` preserves the historical FAT1-primary/FAT2-fallback behaviour | Fixture tests: `fat_copy_disagreement_is_reported`, `fat_table_fat1_ignores_secondary_copy`; existing `deleted_chain_is_recovered_from_the_secondary_fat` confirms the default is unchanged | fixture-validated | `crates/relift-core/src/fs/fat.rs` (`scan`, `chain_for`, `fat_copy_disagreement`) | Yes |
 
 ## Carving claims
 
@@ -123,7 +126,7 @@ retracted or corrected when the code or tests no longer support it.
 | G5 | Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault) | LUKS1/LUKS2 passphrase/keyfile verification and decryption implemented via `relift unlock` (fixture-validated with an independent Python generator; no cryptsetup/OS-produced media yet). BitLocker clear-key, startup key (.BEK), user password, and recovery password unlock implemented via `relift unlock` and `relift scan --unlock` (fixture-validated with independent Python generator; AES-CCM tag verification enforced; wrong credentials fail closed). APFS FileVault and VeraCrypt unlock remain unimplemented and fail closed | `crates/relift-core/src/luks.rs`, `crates/relift-core/src/bitlocker.rs`, `crates/relift-core/src/encryption.rs`, `crates/relift-cli/src/main.rs`, `docs/src/support-matrix.md` |
 | G6 | Signed releases / notarization | Not implemented; releases are unsigned | `docs/src/GAP_REPORT.md` |
 | G7 | Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap) | None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted | `../RELEASE_READINESS.md`, `../../SUBMISSION_GUIDE.md` |
-| G8 | Real-media validation | One user-authorized physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records and byte-exact live content, but TRIM zeroed deleted clusters between +3 s and +15 s. No representative multi-device corpus exists | `docs/VALIDATION/README.md` |
+| G8 | Real-media validation | Three user-authorized physical NTFS USB runs are documented in `docs/VALIDATION/README.md` (2026-12-11 SSD lab: 8/8 deleted metadata records, byte-exact live control, TRIM zeroing observed; 2026-12-16 authorized TESTS volume: domain imaging, raw safety refusals; 2026-12-26/27 119 GB USB volume: 5/5 deleted metadata records, byte-exact live control, stale-MFT confidence downgrade, zero-false-positive extra-found pass). TRIM zeroed deleted content in every deleted-content attempt. No representative multi-device corpus exists and no recovery-rate claim is made | `docs/VALIDATION/README.md` |
 
 ## Validation corpus claims
 
@@ -146,11 +149,12 @@ If any of the following change, the corresponding documentation must be updated 
 ## Validation boundary
 
 Most validation evidence above is against deterministic synthetic fixtures.
-One user-authorized physical NTFS USB SSD test was run on 2026-12-11: it
-recovered 8/8 deleted metadata records and a live control byte-exactly, but
-TRIM zeroed deleted clusters between +3 s and +15 s and no deleted content
-survived. No multi-device, deleted-volume, or representative real-media recovery
-corpus has been validated. Claims about general real-world recovery accuracy
-(precision, recall, F1) are **not made** and must not be made until a labelled
+Three user-authorized physical NTFS USB runs are documented in
+`docs/VALIDATION/README.md` (2026-12-11, 2026-12-16, 2026-12-26/27): deleted
+metadata was recovered on every run and live controls byte-exactly, but TRIM
+zeroed deleted content on every deleted-content attempt. No multi-device,
+deleted-volume, or representative real-media recovery corpus has been
+validated. Claims about general real-world recovery accuracy (precision,
+recall, F1) are **not made** and must not be made until a labelled
 ground-truth corpus across representative devices is established (see
 `docs/src/GAP_REPORT.md`).
