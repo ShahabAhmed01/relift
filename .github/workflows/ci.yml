@@ -73,11 +73,12 @@ jobs:
   test:
     name: Tests (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    # The full `cargo test --workspace --all-targets` suite takes ~41 min on
-    # Linux and runs longer on the Windows/macOS/MSRV runners; a 45-min cap
-    # cancelled those jobs mid-run. 90 min gives slow runners headroom while
-    # still bounding a genuine hang.
-    timeout-minutes: 90
+    # The test job compiles the whole workspace from scratch (no cargo cache)
+    # and runs the full 800+-test suite: ~41 min on Linux/Windows, ~84 min on
+    # the MSRV toolchain, and ~110-140 min on the macOS runner. The cap must
+    # cover the slowest platform; it does not slow jobs that finish earlier.
+    # TODO: add a cargo cache and profile the slowest tests to cut this.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
