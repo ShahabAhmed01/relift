@@ -190,15 +190,17 @@ jobs:
           bundle="target/universal-apple-darwin/release/bundle"
           app="$bundle/macos/Relift.app"
           dmgs=("$bundle"/dmg/*.dmg)
-          archives=("$bundle"/macos/*.app.tar.gz)
           test -d "$app"
           test "${#dmgs[@]}" -eq 1
-          test "${#archives[@]}" -eq 1
+          # Tauri's universal bundle emits the .app and .dmg but no app archive,
+          # and package-macos-release.sh rebuilds both distributed containers
+          # from the final app anyway. Name the archive directly; the publish
+          # step expects exactly Relift.app.tar.gz.
           bash scripts/package-macos-release.sh gui \
             --app "$app" \
             --dist dist \
             --dmg-name "$(basename "${dmgs[0]}")" \
-            --archive-name "$(basename "${archives[0]}")"
+            --archive-name "$(basename "$app").tar.gz"
           test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 2
 
       - name: Store final GUI assets for publication
