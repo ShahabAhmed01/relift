@@ -73,7 +73,11 @@ jobs:
   test:
     name: Tests (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # The full `cargo test --workspace --all-targets` suite takes ~41 min on
+    # Linux and runs longer on the Windows/macOS/MSRV runners; a 45-min cap
+    # cancelled those jobs mid-run. 90 min gives slow runners headroom while
+    # still bounding a genuine hang.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
