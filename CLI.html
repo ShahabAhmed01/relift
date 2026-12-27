@@ -195,6 +195,11 @@ dedup = false                 # skip duplicate carved content
 jobs = 1                      # worker threads for signature scan
 recursive_depth = 0           # container recursion levels; 0 disables
 embed_max_bytes = 33554432     # per-container/member bound; must be positive
+journal = true                # jbd2 journal recovery for ext3/ext4
+# journal_after = 1704078246  # optional ext4magic-style window bounds (epoch seconds)
+# journal_before = 1704164646
+ntfs_extra_found = false      # NTFS extra-found pass (orphan MFT records)
+# fat_table = &quot;both&quot;          # FAT12/16/32 chain source: fat1, fat2, or both
 
 [recover]
 verify = true
@@ -256,6 +261,10 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--fragmented</code></td><td>Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/MP4 extents plus RST-sequence JPEG reassembly, labeled <code>likely</code>).</td></tr>
 <tr><td><code>--dedup</code></td><td>Skip carved candidates whose content SHA-256 was already emitted.</td></tr>
 <tr><td><code>--no-journal</code></td><td>Disable jbd2 journal recovery for ext3/ext4. By default the journal is scanned: journaled inode-table copies rebuild deleted inodes whose extent tree was zeroed on deletion, and journaled directory blocks restore names and parent paths of deleted inodes whose directory entries were cleared (reported as <code>likely</code> with transaction provenance).</td></tr>
+<tr><td><code>--journal-after &lt;EPOCH&gt;</code></td><td>ext4magic-style journal time window (lower bound, Unix epoch seconds). The newest-first search of journaled inode copies stops at a journaled deletion older than this, skipping inode-reuse cycles from before the window. Opt-in.</td></tr>
+<tr><td><code>--journal-before &lt;EPOCH&gt;</code></td><td>Upper bound of the same window. Journaled copies whose inode ctime is after this are rejected. The window applies to extent/size rebuilding; journaled directory-name recovery is not time-filtered (journal transactions carry no timestamps). Without either flag the historical newest-copy-first behaviour is unchanged.</td></tr>
+<tr><td><code>--ntfs-extra-found</code></td><td>NTFS only: after the live $MFT scan, search the whole volume for FILE records that survive outside the $MFT extents (moved/extended tables, older MFT locations, records overwritten into free space) — the &quot;extra found files&quot; technique used by professional recovery suites. Every hit must pass the same structural validation (update-sequence fixup, attribute chain, <code>$FILE_NAME</code>); emitted candidates are <code>partial</code> with <code>mft-extra:&lt;offset&gt;</code> record ids. Opt-in; config key <code>scan.ntfs_extra_found</code>.</td></tr>
+<tr><td><code>--fat-table &lt;KIND&gt;</code></td><td>FAT12/16/32 only: <code>fat1</code>, <code>fat2</code>, or <code>both</code> (default). <code>both</code> uses whichever copy best describes each chain (the historical behaviour); <code>fat1</code>/<code>fat2</code> force a single copy for damaged or stale tables. The scan always warns when FAT1 and FAT2 disagree, since a healthy volume writes both copies identically. Config key <code>scan.fat_table</code>.</td></tr>
 <tr><td><code>--unlock &lt;KIND&gt;</code></td><td>On-the-fly encrypted scanning for <code>bitlocker</code>, <code>luks1</code>, <code>luks2</code>, or <code>veracrypt</code> (APFS FileVault fails closed); pair with <code>--unlock-cred</code>/<code>--unlock-cred-file</code> and optional <code>--unlock-cred-type</code>.</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>

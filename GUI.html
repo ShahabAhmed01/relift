@@ -199,8 +199,11 @@ signature carving; it can find content after formatting or filesystem damage,
 but takes longer and carved results may have no original name or may include
 extra matches. Both strategies inspect the source read-only.</p>
 <p>Advanced options include listing files that are still allocated, selecting
-carve formats for a deep scan, choosing a session output folder on a separate
-volume, and running a read-only FAT32/exFAT/NTFS boot-sector redundancy check.</p>
+carve formats for a deep scan, the opt-in NTFS &quot;extra found&quot; pass (search for
+orphan FILE records outside the live $MFT), the ext4magic-style jbd2 journal
+time window (<code>after</code>/<code>before</code> epoch seconds), choosing a session output folder
+on a separate volume, and running a read-only FAT32/exFAT/NTFS boot-sector
+redundancy check.</p>
 <p>Formatted-partition recovery, lost-partition recovery, and worker-thread
 controls are not implemented in the GUI.</p>
 <h2 id="scan"><a class="header" href="#scan">Scan</a></h2>

@@ -303,6 +303,11 @@ dedup = false                 # skip duplicate carved content
 jobs = 1                      # worker threads for signature scan
 recursive_depth = 0           # container recursion levels; 0 disables
 embed_max_bytes = 33554432     # per-container/member bound; must be positive
+journal = true                # jbd2 journal recovery for ext3/ext4
+# journal_after = 1704078246  # optional ext4magic-style window bounds (epoch seconds)
+# journal_before = 1704164646
+ntfs_extra_found = false      # NTFS extra-found pass (orphan MFT records)
+# fat_table = &quot;both&quot;          # FAT12/16/32 chain source: fat1, fat2, or both
 
 [recover]
 verify = true
@@ -364,6 +369,10 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--fragmented</code></td><td>Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/MP4 extents plus RST-sequence JPEG reassembly, labeled <code>likely</code>).</td></tr>
 <tr><td><code>--dedup</code></td><td>Skip carved candidates whose content SHA-256 was already emitted.</td></tr>
 <tr><td><code>--no-journal</code></td><td>Disable jbd2 journal recovery for ext3/ext4. By default the journal is scanned: journaled inode-table copies rebuild deleted inodes whose extent tree was zeroed on deletion, and journaled directory blocks restore names and parent paths of deleted inodes whose directory entries were cleared (reported as <code>likely</code> with transaction provenance).</td></tr>
+<tr><td><code>--journal-after &lt;EPOCH&gt;</code></td><td>ext4magic-style journal time window (lower bound, Unix epoch seconds). The newest-first search of journaled inode copies stops at a journaled deletion older than this, skipping inode-reuse cycles from before the window. Opt-in.</td></tr>
+<tr><td><code>--journal-before &lt;EPOCH&gt;</code></td><td>Upper bound of the same window. Journaled copies whose inode ctime is after this are rejected. The window applies to extent/size rebuilding; journaled directory-name recovery is not time-filtered (journal transactions carry no timestamps). Without either flag the historical newest-copy-first behaviour is unchanged.</td></tr>
+<tr><td><code>--ntfs-extra-found</code></td><td>NTFS only: after the live $MFT scan, search the whole volume for FILE records that survive outside the $MFT extents (moved/extended tables, older MFT locations, records overwritten into free space) — the &quot;extra found files&quot; technique used by professional recovery suites. Every hit must pass the same structural validation (update-sequence fixup, attribute chain, <code>$FILE_NAME</code>); emitted candidates are <code>partial</code> with <code>mft-extra:&lt;offset&gt;</code> record ids. Opt-in; config key <code>scan.ntfs_extra_found</code>.</td></tr>
+<tr><td><code>--fat-table &lt;KIND&gt;</code></td><td>FAT12/16/32 only: <code>fat1</code>, <code>fat2</code>, or <code>both</code> (default). <code>both</code> uses whichever copy best describes each chain (the historical behaviour); <code>fat1</code>/<code>fat2</code> force a single copy for damaged or stale tables. The scan always warns when FAT1 and FAT2 disagree, since a healthy volume writes both copies identically. Config key <code>scan.fat_table</code>.</td></tr>
 <tr><td><code>--unlock &lt;KIND&gt;</code></td><td>On-the-fly encrypted scanning for <code>bitlocker</code>, <code>luks1</code>, <code>luks2</code>, or <code>veracrypt</code> (APFS FileVault fails closed); pair with <code>--unlock-cred</code>/<code>--unlock-cred-file</code> and optional <code>--unlock-cred-type</code>.</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output</td></tr>
 </tbody></table>
@@ -1266,7 +1275,7 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_devices</code></td><td>optional <code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Metadata-only enumeration by default; exact-path raw probe only with confirmation</td></tr>
 <tr><td><code>relift_doctor</code></td><td>optional <code>raw_device</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Local self-tests without physical access by default; opt-in exact-path raw read</td></tr>
 <tr><td><code>relift_formats</code></td><td><code>cursor</code>, <code>page_size</code></td><td>Every registered carve format</td></tr>
-<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>carve_formats</code>, <code>jobs</code>, <code>recursive_depth</code>, <code>allow_raw_device</code>, <code>unlock</code>, <code>unlock_cred</code>, <code>unlock_cred_file</code>, <code>unlock_cred_type</code></td><td>Read-only scan into a session; optional credential unlock before scanning</td></tr>
+<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>journal</code>, <code>journal_after</code>, <code>journal_before</code>, <code>ntfs_extra_found</code>, <code>fat_table</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>carve_formats</code>, <code>jobs</code>, <code>recursive_depth</code>, <code>allow_raw_device</code>, <code>unlock</code>, <code>unlock_cred</code>, <code>unlock_cred_file</code>, <code>unlock_cred_type</code></td><td>Read-only scan into a session; optional credential unlock before scanning. <code>ntfs_extra_found</code> runs the opt-in NTFS orphan-MFT-record pass; <code>journal_after</code>/<code>journal_before</code> (epoch seconds) apply the opt-in ext4magic-style jbd2 time window; <code>fat_table</code> (fat1/fat2/both) selects the FAT allocation-table copy for chain recovery</td></tr>
 <tr><td><code>relift_list</code></td><td><code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code>, <code>cursor</code>, <code>page_size</code></td><td>Filter and page candidates</td></tr>
 <tr><td><code>relift_session_info</code></td><td><code>session</code>, <code>cursor</code>, <code>page_size</code></td><td>Session header and candidate count</td></tr>
 <tr><td><code>relift_recover</code></td><td><code>session</code>, <code>dest</code>, <code>source</code>, <code>dry_run</code>, <code>confirm</code>, <code>verify</code>, <code>ids</code>, <code>min_confidence</code>, <code>filter</code>, <code>mapfile</code>, <code>allow_map_partial</code>, <code>allow_raw_device</code></td><td>Plan or perform recovery, optionally enforcing ddrescue map coverage</td></tr>
@@ -1440,8 +1449,11 @@ signature carving; it can find content after formatting or filesystem damage,
 but takes longer and carved results may have no original name or may include
 extra matches. Both strategies inspect the source read-only.</p>
 <p>Advanced options include listing files that are still allocated, selecting
-carve formats for a deep scan, choosing a session output folder on a separate
-volume, and running a read-only FAT32/exFAT/NTFS boot-sector redundancy check.</p>
+carve formats for a deep scan, the opt-in NTFS &quot;extra found&quot; pass (search for
+orphan FILE records outside the live $MFT), the ext4magic-style jbd2 journal
+time window (<code>after</code>/<code>before</code> epoch seconds), choosing a session output folder
+on a separate volume, and running a read-only FAT32/exFAT/NTFS boot-sector
+redundancy check.</p>
 <p>Formatted-partition recovery, lost-partition recovery, and worker-thread
 controls are not implemented in the GUI.</p>
 <h2 id="scan"><a class="header" href="#scan">Scan</a></h2>
@@ -1644,10 +1656,10 @@ identified or experimental. It is intentionally conservative: a checkmark
 means there is code plus at least a deterministic fixture or end-to-end test.</p>
 <h2 id="filesystem-support"><a class="header" href="#filesystem-support">Filesystem support</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Filesystem</th><th>Metadata undelete</th><th>Status</th><th>Notes</th></tr></thead><tbody>
-<tr><td>FAT32</td><td>✓</td><td>Fixture-validated</td><td>End-to-end SHA-256 recovery; directory entries, LFN, cluster chains, first-character reconstruction, FAT2 fallback evidence</td></tr>
-<tr><td>FAT12/16</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic FAT12 and FAT16 end-to-end SHA-256 recovery fixtures; shares FAT directory/LFN, cluster chain, first-character reconstruction, and FAT2 fallback evidence</td></tr>
+<tr><td>FAT32</td><td>✓</td><td>Fixture-validated</td><td>End-to-end SHA-256 recovery; directory entries, LFN, cluster chains, first-character reconstruction, FAT2 fallback evidence; FAT1/FAT2 disagreement is reported and <code>--fat-table fat1\|fat2\|both</code> forces a copy</td></tr>
+<tr><td>FAT12/16</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic FAT12 and FAT16 end-to-end SHA-256 recovery fixtures; shares FAT directory/LFN, cluster chain, first-character reconstruction, FAT2 fallback evidence, and <code>--fat-table</code> copy selection</td></tr>
 <tr><td>exFAT</td><td>✓</td><td>Fixture-validated</td><td>Entry sets, allocation bitmap, NoFatChain</td></tr>
-<tr><td>NTFS</td><td>✓</td><td>Fixture-validated</td><td>MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed</td></tr>
+<tr><td>NTFS</td><td>✓</td><td>Fixture-validated</td><td>MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed. Opt-in <code>--ntfs-extra-found</code> pass scans the volume for FILE records outside the live $MFT extents (moved/extended/overwritten tables); hits require the same structural validation and are reported <code>partial</code> with <code>mft-extra:</code> ids</td></tr>
 <tr><td>ext4</td><td>✓</td><td>Fixture-validated</td><td>Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, inline data (up to 60 bytes in <code>i_block</code>, longer data via inode-body <code>system.data</code> xattr), JBD2 recovery: journaled inode-table copies rebuild cleared sizes/extents, and journaled directory blocks restore deleted-file names and parent paths (<code>ext4_journal_dir_image</code> end-to-end fixture)</td></tr>
 <tr><td>ext2/3</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic ext2 and ext3 end-to-end SHA-256 recovery fixtures with 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files; ext3 declares <code>HAS_JOURNAL</code> and shares the JBD2 journal recovery path. Real-media validation remains pending</td></tr>
 <tr><td>HFS+</td><td>Disabled</td><td>Quarantined</td><td>Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media</td></tr>
@@ -2633,6 +2645,9 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>R14</td><td>LUKS1/LUKS2 signature detection reads a big-endian version</td><td><code>luks_detection_uses_big_endian_version</code></td><td>unit-tested</td><td><code>crates/relift-core/src/encryption.rs</code></td><td>Yes</td></tr>
 <tr><td>R15</td><td>LUKS1/LUKS2 credential unlock verifies the volume key against the on-disk digest and fails closed on wrong credentials or unsupported parameters; <code>--out</code> writes a byte-exact plaintext image only to a separate volume</td><td>IEEE P1619 AES-XTS and RFC PBKDF2/HMAC vectors; <code>luks1_roundtrip_unaligned_reads_and_fail_closed</code>, <code>luks2_argon2id_roundtrip_and_wrong_credential</code>, <code>luks2_pbkdf2_roundtrip_and_header_checksum_check</code>; independent Python-generated LUKS1/LUKS2 fixtures verified through the CLI with byte-exact <code>--out</code> plaintext on a separate volume. No cryptsetup/OS-produced media yet</td><td>fixture-validated (independent generator)</td><td><code>crates/relift-core/src/luks.rs</code>, <code>crates/relift-core/src/encryption.rs</code>, <code>crates/relift-cli/src/main.rs</code></td><td>Yes</td></tr>
 <tr><td>R16</td><td>Deleted NTFS metadata on a physical SSD is identified with original names, sizes, and parent paths</td><td>User-authorized 2026-12-11 USB SSD lab: 8/8 deleted records after an <code>fsync</code>ed 8-file delete. Deleted content was zeroed by TRIM between +3 s and +15 s, so no deleted-content recovery is claimed</td><td>physical-media-tested</td><td><code>docs/VALIDATION/README.md</code></td><td>Yes</td></tr>
+<tr><td>R17</td><td>NTFS &quot;extra found&quot; pass emits only structurally validated FILE records found outside the live $MFT extents, deduplicates orphan copies, rejects false-positive magic, and finds records straddling a 4 MiB scan-chunk boundary exactly once</td><td>Unit tests: <code>extra_found_emits_orphan_record_outside_the_live_mft</code>, <code>extra_found_rejects_false_positive_file_magic</code>, <code>extra_found_deduplicates_copies_of_the_same_record</code>, <code>extra_found_emits_nothing_on_an_undamaged_volume</code>, <code>extra_found_finds_orphans_straddling_chunk_boundary</code>; CLI end-to-end on the synthetic fixture emitted exactly the planted orphan; 2026-12-27 physical run on a 119 GB NTFS USB volume emitted zero candidates (correct for a healthy volume)</td><td>unit-tested, fixture-validated</td><td><code>crates/relift-core/src/fs/ntfs.rs</code> (<code>scan_extra_found</code>)</td><td>Yes</td></tr>
+<tr><td>R18</td><td>ext4magic-style jbd2 journal time window rejects copies changed after the upper bound and stops the copy search at deletions older than the lower bound; active windows are disclosed in warnings and provenance notes</td><td>Fixture tests: <code>journal_window_before_accepts_copies_within_window</code>, <code>journal_window_before_rejects_newer_copies</code>, <code>journal_window_after_stops_search_at_older_deletion</code> (two-transaction fixture). Directory-name recovery is not time-filtered; no default window</td><td>fixture-validated</td><td><code>crates/relift-core/src/fs/ext.rs</code> (<code>journal_inode_segments</code>)</td><td>Yes</td></tr>
+<tr><td>R19</td><td>FAT scan reports when the two allocation-table copies disagree, and <code>--fat-table fat1\|fat2\|both</code> forces a single copy; the default <code>both</code> preserves the historical FAT1-primary/FAT2-fallback behaviour</td><td>Fixture tests: <code>fat_copy_disagreement_is_reported</code>, <code>fat_table_fat1_ignores_secondary_copy</code>; existing <code>deleted_chain_is_recovered_from_the_secondary_fat</code> confirms the default is unchanged</td><td>fixture-validated</td><td><code>crates/relift-core/src/fs/fat.rs</code> (<code>scan</code>, <code>chain_for</code>, <code>fat_copy_disagreement</code>)</td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="carving-claims"><a class="header" href="#carving-claims">Carving claims</a></h2>
@@ -2699,7 +2714,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault)</td><td>LUKS1/LUKS2 passphrase/keyfile verification and decryption implemented via <code>relift unlock</code> (fixture-validated with an independent Python generator; no cryptsetup/OS-produced media yet). BitLocker clear-key, startup key (.BEK), user password, and recovery password unlock implemented via <code>relift unlock</code> and <code>relift scan --unlock</code> (fixture-validated with independent Python generator; AES-CCM tag verification enforced; wrong credentials fail closed). APFS FileVault and VeraCrypt unlock remain unimplemented and fail closed</td><td><code>crates/relift-core/src/luks.rs</code>, <code>crates/relift-core/src/bitlocker.rs</code>, <code>crates/relift-core/src/encryption.rs</code>, <code>crates/relift-cli/src/main.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
 <tr><td>G6</td><td>Signed releases / notarization</td><td>Not implemented; releases are unsigned</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G7</td><td>Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap)</td><td>None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted</td><td><code>../RELEASE_READINESS.md</code>, <code>../../SUBMISSION_GUIDE.md</code></td></tr>
-<tr><td>G8</td><td>Real-media validation</td><td>One user-authorized physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records and byte-exact live content, but TRIM zeroed deleted clusters between +3 s and +15 s. No representative multi-device corpus exists</td><td><code>docs/VALIDATION/README.md</code></td></tr>
+<tr><td>G8</td><td>Real-media validation</td><td>Three user-authorized physical NTFS USB runs are documented in <code>docs/VALIDATION/README.md</code> (2026-12-11 SSD lab: 8/8 deleted metadata records, byte-exact live control, TRIM zeroing observed; 2026-12-16 authorized TESTS volume: domain imaging, raw safety refusals; 2026-12-26/27 119 GB USB volume: 5/5 deleted metadata records, byte-exact live control, stale-MFT confidence downgrade, zero-false-positive extra-found pass). TRIM zeroed deleted content in every deleted-content attempt. No representative multi-device corpus exists and no recovery-rate claim is made</td><td><code>docs/VALIDATION/README.md</code></td></tr>
 </tbody></table>
 </div>
 <h2 id="validation-corpus-claims"><a class="header" href="#validation-corpus-claims">Validation corpus claims</a></h2>
@@ -2720,12 +2735,13 @@ retracted or corrected when the code or tests no longer support it.</p>
 </ul>
 <h2 id="validation-boundary"><a class="header" href="#validation-boundary">Validation boundary</a></h2>
 <p>Most validation evidence above is against deterministic synthetic fixtures.
-One user-authorized physical NTFS USB SSD test was run on 2026-12-11: it
-recovered 8/8 deleted metadata records and a live control byte-exactly, but
-TRIM zeroed deleted clusters between +3 s and +15 s and no deleted content
-survived. No multi-device, deleted-volume, or representative real-media recovery
-corpus has been validated. Claims about general real-world recovery accuracy
-(precision, recall, F1) are <strong>not made</strong> and must not be made until a labelled
+Three user-authorized physical NTFS USB runs are documented in
+<code>docs/VALIDATION/README.md</code> (2026-12-11, 2026-12-16, 2026-12-26/27): deleted
+metadata was recovered on every run and live controls byte-exactly, but TRIM
+zeroed deleted content on every deleted-content attempt. No multi-device,
+deleted-volume, or representative real-media recovery corpus has been
+validated. Claims about general real-world recovery accuracy (precision,
+recall, F1) are <strong>not made</strong> and must not be made until a labelled
 ground-truth corpus across representative devices is established (see
 <code>docs/src/GAP_REPORT.md</code>).</p>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="recovery-tool-comparison"><a class="header" href="#recovery-tool-comparison">Recovery Tool Comparison</a></h1>
@@ -3281,6 +3297,14 @@ candidate confidence reasons.</li>
 <li>FAT2 (secondary FAT copy) is read as fallback chain evidence when FAT1
 clusters are zeroed or missing. Allocation bitmap treats a cluster as
 allocated when either FAT copy marks it allocated.</li>
+<li>FAT copy disagreement is reported: a healthy volume writes both copies
+identically, so the scan compares them and warns with the differing-byte
+count when they diverge (a stale or partially corrupted allocation table)
+instead of silently papering over it. An opt-in <code>--fat-table fat1|fat2|both</code>
+(config <code>scan.fat_table</code>, MCP <code>fat_table</code>) forces a single copy for damaged
+or stale tables; the default <code>both</code> preserves the historical
+FAT1-primary/FAT2-fallback behaviour. Bad-sector-aware table testing remains
+open.</li>
 </ul>
 <h3 id="ntfs-2"><a class="header" href="#ntfs-2">NTFS</a></h3>
 <ul>
@@ -3307,6 +3331,21 @@ as decompressed bytes during recovery. End-to-end byte-verified test exists
 <li><code>$UsnJrnl</code>: journal not replayed.</li>
 <li><code>$I30</code> directory-index slack is recovered by the dedicated scanner (see
 above).</li>
+<li>Opt-in <code>--ntfs-extra-found</code> pass (the R-Studio/DMDE &quot;extra found files&quot;
+technique): after the live $MFT scan, the whole volume is streamed for
+<code>FILE</code> records outside the $MFT extents, the first metadata records at the
+declared MFT LCN, and the <code>$MFTMirr</code> area. Every hit must pass the live
+scan's structural validation (update-sequence fixup, bounds-checked
+attribute chain, at least one <code>$FILE_NAME</code>); orphan copies deduplicate by
+(name, sequence, size); emitted candidates are <code>partial</code> with
+<code>mft-extra:&lt;absolute offset&gt;</code> record ids. The volume is streamed in 4 MiB
+chunks with a 3-byte overlap so a record straddling a chunk boundary is
+found exactly once. Unit-tested on the synthetic fixture (orphan emission,
+false-positive rejection, dedup, an undamaged-volume baseline that emits
+nothing, and an 8 MiB volume with orphans placed around the 4 MiB chunk
+boundary); the 2026-12-27 physical run on a 119 GB NTFS volume emitted zero
+candidates, as a healthy volume should. No real-media moved/extended-MFT
+corpus yet.</li>
 </ul>
 <h3 id="ext234-1"><a class="header" href="#ext234-1">ext2/3/4</a></h3>
 <ul>
@@ -3326,8 +3365,13 @@ cleared, with parent paths attributed through the live directory walk
 (the ext4magic/ext3grep technique). Name hits are file-type checked
 against the live inode, capped (65,536 directory blocks / 1,000,000
 entries), and reported as <code>likely</code> with transaction provenance, never
-<code>verified</code>. Full journal <em>replay</em> (redo/undo of arbitrary transactions,
-time-window selection) is still not performed.</li>
+<code>verified</code>. An opt-in ext4magic-style time window (<code>--journal-after</code> /
+<code>--journal-before</code>, epoch seconds) rejects copies whose inode ctime is
+after the upper bound and stops the newest-first search at a journaled
+deletion older than the lower bound; the window applies to extent/size
+rebuilding only — journaled directory-name recovery is not time-filtered
+because journal transactions carry no timestamps. Full journal <em>replay</em>
+(redo/undo of arbitrary transactions) is still not performed.</li>
 <li>Dedicated deterministic ext2 and ext3 end-to-end fixtures now exist with
 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files,
 and ext3 <code>HAS_JOURNAL</code> compat flag. The ext4 journal fixtures
@@ -3599,6 +3643,40 @@ origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session
 <p>The following capabilities were added since the last gap report and are
 unit/fixture tested:</p>
 <ul>
+<li><strong>FAT allocation-table awareness (<code>relift scan --fat-table</code>, config
+<code>scan.fat_table</code>, MCP <code>relift_scan.fat_table</code>)</strong>: the FAT scan now compares
+the two allocation-table copies and warns with the differing-byte count when
+they disagree (a healthy volume writes both identically, so any divergence is
+a stale/corrupted-table signal surfaced rather than hidden). An opt-in
+<code>--fat-table fat1|fat2|both</code> forces a single copy for damaged or stale
+tables; the default <code>both</code> preserves the historical FAT1-primary /
+FAT2-fallback behaviour exactly. Two new fixture tests (disagreement warning,
+forced-Fat1 ignores the secondary copy).</li>
+<li><strong>ext4magic-style jbd2 journal time window (<code>relift scan --journal-after / --journal-before</code>, config <code>scan.journal_after</code> / <code>scan.journal_before</code>,
+MCP <code>relift_scan.journal_after</code> / <code>journal_before</code>)</strong>: opt-in epoch-second
+bounds on which journaled inode-table copies may rebuild a deleted inode's
+size/extent map. Copies whose inode ctime is after <code>--journal-before</code> are
+rejected (ext4magic's c_time &gt; BEFORE rule); the newest-first search stops
+at a journaled deletion older than <code>--journal-after</code> (ext4magic's
+d_time &lt; AFTER stop rule), which skips inode-reuse cycles from before the
+window. Active windows are disclosed in the journal-scan summary warnings
+and in each rebuild's provenance note; window bounds are recorded in the
+session options so resume reproduces the same selection. Three new
+fixture tests (accept within window, reject newer copy, two-transaction
+stop rule with an older deletion plus a usable older copy). Journaled
+directory-name recovery is not time-filtered (transactions carry no
+timestamps); full journal replay remains open.</li>
+<li><strong>NTFS &quot;extra found&quot; pass (<code>relift scan --ntfs-extra-found</code>, config
+<code>scan.ntfs_extra_found</code>, MCP <code>relift_scan.ntfs_extra_found</code>)</strong>: a
+volume-wide search for FILE records that survive outside the live $MFT
+extents — the technique professional recovery suites (R-Studio, DMDE) use
+for moved, extended, or partially overwritten MFTs. Chunked streaming scan
+with boundary-overlap handling, exclusion of the live $MFT ranges, the
+first 16 metadata records at the MFT LCN, and the $MFTMirr area; strict
+structural revalidation of every hit; (name, sequence, size) dedup of
+orphan copies; <code>partial</code> confidence with <code>mft-extra:&lt;offset&gt;</code> record ids;
+resident/non-resident/encrypted $DATA handling matches the live scan.
+Three new unit tests on the synthetic NTFS fixture.</li>
 <li><strong>Photo forensics (<code>relift photo-forensics</code>, MCP <code>relift_photo_forensics</code>)</strong>:
 bounded read-only JPEG/PNG analysis with ELA (optional heatmap PNG via
 destination safety), LSB chi-square, EXIF thumbnail mismatch, quantization
