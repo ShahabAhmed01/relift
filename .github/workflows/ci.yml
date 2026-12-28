@@ -73,12 +73,12 @@ jobs:
   test:
     name: Tests (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    # The test job compiles the whole workspace from scratch (no cargo cache)
-    # and runs the full 800+-test suite: ~41 min on Linux/Windows, ~84 min on
-    # the MSRV toolchain, and ~110-140 min on the macOS runner. The cap must
-    # cover the slowest platform; it does not slow jobs that finish earlier.
-    # TODO: add a cargo cache and profile the slowest tests to cut this.
-    timeout-minutes: 180
+    # A cold build compiles the workspace in a few minutes per platform and the
+    # full 800+-test suite now runs in under a minute (one debug-mode VeraCrypt
+    # KDF test previously accounted for 38-110 min on its own). 60 minutes
+    # covers the slowest runner with generous headroom, and the cap does not
+    # slow jobs that finish earlier.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -105,6 +105,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-09
         with:
           toolchain: ${{ matrix.toolchain }}
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-${{ matrix.os }}-${{ matrix.toolchain }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -223,13 +227,10 @@ jobs:
     name: Code coverage
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Coverage is an informational metric, not a correctness gate — the `test`
-    # job above is the gate. Instrumenting the full 800+-test workspace under
-    # tarpaulin can exceed a standard hosted runner's memory/time budget (the
-    # relift-core suite alone runs ~45 min uninstrumented), so a coverage
-    # failure here must never block the release pipeline. Coverage still runs
-    # and uploads to Codecov whenever it completes within budget.
-    continue-on-error: true
+    # Coverage is a required check. The full 800+-test suite runs in well under
+    # a minute uninstrumented; tarpaulin's per-test response timeout is raised
+    # to 300s so instrumented tests on a busy hosted runner never trip the
+    # default 60s watchdog. The report is uploaded to Codecov.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux GUI dependencies
@@ -253,7 +254,7 @@ jobs:
       - name: Install cargo-tarpaulin
         run: cargo install cargo-tarpaulin --version 0.38.1 --locked
       - name: Generate coverage report
-        run: cargo tarpaulin --workspace --all-targets --locked --out Xml
+        run: cargo tarpaulin --workspace --all-targets --locked --timeout 300 --out Xml
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:

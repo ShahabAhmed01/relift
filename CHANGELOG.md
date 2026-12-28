@@ -4,6 +4,27 @@ Notable changes to Relift are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **CI and local test time**: `veracrypt::tests::unlock_veracrypt_rejects_wrong_password`
+  ran the full production KDF sweep (five 500,000-iteration PBKDF2 variants plus
+  416 MiB Argon2id) in an unoptimized debug test. That single test took
+  38-110 minutes on CI runners and tripped tarpaulin's 60-second per-test
+  response timeout. Header KDF cost is now an internal `KdfCost` parameter:
+  production unlocks keep the exact VeraCrypt defaults (asserted by a dedicated
+  test), while tests encrypt a real V2-normal header and verify both acceptance
+  of the correct password and rejection of wrong passwords and non-VeraCrypt
+  data using a fast KDF. The full `relift-core` suite now finishes in well under
+  a minute (~25 seconds locally) instead of 40+ minutes.
+
+### Changed
+
+- **CI coverage and caching**: added `Swatinem/rust-cache` to the test matrix,
+  raised tarpaulin's per-test response timeout to 300 seconds, and restored the
+  coverage job as a required check now that the suite completes well within
+  budget. Reduced the test job timeout from 180 to 60 minutes to match measured
+  runtimes.
+
 ## [1.1.0] - 2026-12-27
 
 ### Fixed
