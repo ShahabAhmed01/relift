@@ -114,75 +114,82 @@ impl Prf {
         }
     }
 
-    /// PBKDF2 iteration count for a given PIM (non-boot volumes).
-    /// `pim <= 0` => 500000; otherwise `15000 + pim * 1000`.
-    fn pbkdf2_iterations(self, _pim: i32) -> u32 {
-        match self {
-            Prf::Argon2 => 0, // not used; Argon2 has its own time/memory params
-            _ => 500_000,     // pim <= 0 (default PIM 0)
-        }
-    }
-
-    /// Derive the 192-byte header key from password + salt.
+    /// Derive the 192-byte header key from password + salt using `cost`.
     fn derive_header_key(
         self,
         password: &[u8],
         salt: &[u8],
-        _pim: i32,
+        cost: &KdfCost,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let mut out = vec![0u8; HEADER_KEY_DERIVATION_SIZE];
         match self {
             Prf::Argon2 => {
-                let (t_cost, m_cost_kib) = argon2_params(DEFAULT_PIM);
-                argon2_derive(password, salt, t_cost, m_cost_kib, 1, &mut out)?;
+                argon2_derive(
+                    password,
+                    salt,
+                    cost.argon2_t_cost,
+                    cost.argon2_m_kib,
+                    1,
+                    &mut out,
+                )?;
             }
             Prf::Sha512 => {
-                pbkdf2::<SimpleHmac<Sha512>>(
-                    password,
-                    salt,
-                    self.pbkdf2_iterations(DEFAULT_PIM),
-                    &mut out,
-                )
-                .map_err(|_| Error::invalid("PBKDF2-HMAC-SHA-512 key derivation failed"))?;
+                pbkdf2::<SimpleHmac<Sha512>>(password, salt, cost.pbkdf2_iterations, &mut out)
+                    .map_err(|_| Error::invalid("PBKDF2-HMAC-SHA-512 key derivation failed"))?;
             }
             Prf::Sha256 => {
-                pbkdf2::<SimpleHmac<Sha256>>(
-                    password,
-                    salt,
-                    self.pbkdf2_iterations(DEFAULT_PIM),
-                    &mut out,
-                )
-                .map_err(|_| Error::invalid("PBKDF2-HMAC-SHA-256 key derivation failed"))?;
+                pbkdf2::<SimpleHmac<Sha256>>(password, salt, cost.pbkdf2_iterations, &mut out)
+                    .map_err(|_| Error::invalid("PBKDF2-HMAC-SHA-256 key derivation failed"))?;
             }
             Prf::Blake2s => {
-                pbkdf2::<SimpleHmac<Blake2s256>>(
-                    password,
-                    salt,
-                    self.pbkdf2_iterations(DEFAULT_PIM),
-                    &mut out,
-                )
-                .map_err(|_| Error::invalid("PBKDF2-HMAC-BLAKE2s-256 key derivation failed"))?;
+                pbkdf2::<SimpleHmac<Blake2s256>>(password, salt, cost.pbkdf2_iterations, &mut out)
+                    .map_err(|_| Error::invalid("PBKDF2-HMAC-BLAKE2s-256 key derivation failed"))?;
             }
             Prf::Whirlpool => {
-                pbkdf2::<SimpleHmac<Whirlpool>>(
-                    password,
-                    salt,
-                    self.pbkdf2_iterations(DEFAULT_PIM),
-                    &mut out,
-                )
-                .map_err(|_| Error::invalid("PBKDF2-HMAC-Whirlpool key derivation failed"))?;
+                pbkdf2::<SimpleHmac<Whirlpool>>(password, salt, cost.pbkdf2_iterations, &mut out)
+                    .map_err(|_| Error::invalid("PBKDF2-HMAC-Whirlpool key derivation failed"))?;
             }
             Prf::Streebog => {
-                pbkdf2::<SimpleHmac<Streebog512>>(
-                    password,
-                    salt,
-                    self.pbkdf2_iterations(DEFAULT_PIM),
-                    &mut out,
-                )
-                .map_err(|_| Error::invalid("PBKDF2-HMAC-Streebog key derivation failed"))?;
+                pbkdf2::<SimpleHmac<Streebog512>>(password, salt, cost.pbkdf2_iterations, &mut out)
+                    .map_err(|_| Error::invalid("PBKDF2-HMAC-Streebog key derivation failed"))?;
             }
         }
         Ok(Zeroizing::new(out))
+    }
+}
+
+/// Cost parameters for the VeraCrypt header key-derivation functions.
+///
+/// Production unlocks always use [`KdfCost::production`]: 500,000 PBKDF2
+/// iterations and VeraCrypt's PIM-derived Argon2id parameters. Unit tests use
+/// [`KdfCost::fast_for_tests`] so the complete PRF/cascade/layout rejection
+/// path can run without spending tens of minutes on key stretching; the
+/// production parameters themselves are asserted by the `argon2_params_*` and
+/// `production_kdf_cost_matches_veracrypt_defaults` tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KdfCost {
+    pbkdf2_iterations: u32,
+    argon2_t_cost: u32,
+    argon2_m_kib: u32,
+}
+
+impl KdfCost {
+    fn production(pim: i32) -> Self {
+        let (argon2_t_cost, argon2_m_kib) = argon2_params(pim);
+        Self {
+            pbkdf2_iterations: 500_000,
+            argon2_t_cost,
+            argon2_m_kib,
+        }
+    }
+
+    #[cfg(test)]
+    fn fast_for_tests() -> Self {
+        Self {
+            pbkdf2_iterations: 2,
+            argon2_t_cost: 1,
+            argon2_m_kib: 8,
+        }
     }
 }
 
@@ -865,7 +872,7 @@ fn try_decrypt_header(
     source: &dyn ReadOnlySource,
     header_offset: u64,
     password: &[u8],
-    pim: i32,
+    cost: &KdfCost,
 ) -> Result<HeaderAttempt> {
     let host_size = source.len();
 
@@ -899,7 +906,7 @@ fn try_decrypt_header(
         Prf::Streebog,
         Prf::Argon2,
     ] {
-        let header_key = prf.derive_header_key(password, salt, pim)?;
+        let header_key = prf.derive_header_key(password, salt, cost)?;
         let header_key = header_key.as_slice();
 
         for cascade in CASCADES {
@@ -940,13 +947,13 @@ fn try_layouts(
     source: &dyn ReadOnlySource,
     volume_offset: u64,
     password: &[u8],
-    pim: i32,
+    cost: &KdfCost,
 ) -> Result<(Layout, HeaderAttempt)> {
     let host_size = source.len();
 
     // Helper: try a single header at an absolute offset.
     let try_at = |abs_offset: u64| -> Result<(Layout, HeaderAttempt)> {
-        let attempt = try_decrypt_header(source, abs_offset, password, pim)?;
+        let attempt = try_decrypt_header(source, abs_offset, password, cost)?;
         let fields = &attempt.fields;
         let layout = if fields.required_min_program_version < VERSION_NUM {
             // V1Normal reclassification: header is 512 bytes, data starts at 512.
@@ -1050,13 +1057,24 @@ pub fn unlock_veracrypt(
     volume_offset: u64,
     password: &[u8],
 ) -> Result<VeracryptUnlockResult> {
+    let cost = KdfCost::production(DEFAULT_PIM);
+    unlock_veracrypt_with_cost(source, volume_offset, password, &cost)
+}
+
+/// Unlock using explicit KDF cost parameters. Production callers always pass
+/// [`KdfCost::production`]; unit tests pass [`KdfCost::fast_for_tests`] so the
+/// full wrong-password rejection sweep completes in milliseconds.
+fn unlock_veracrypt_with_cost(
+    source: &dyn ReadOnlySource,
+    volume_offset: u64,
+    password: &[u8],
+    cost: &KdfCost,
+) -> Result<VeracryptUnlockResult> {
     if password.is_empty() {
         return Err(Error::invalid("VeraCrypt password is empty"));
     }
 
-    let pim = DEFAULT_PIM; // PIM not yet exposed via CLI; default 0 (effective 12)
-
-    let (layout, attempt) = try_layouts(source, volume_offset, password, pim)?;
+    let (layout, attempt) = try_layouts(source, volume_offset, password, cost)?;
     let fields = attempt.fields;
 
     // Validate data area bounds: data_offset + data_size must be inside host.
@@ -1487,12 +1505,124 @@ mod tests {
         assert_eq!(layout.data_end(), 393216);
     }
 
-    // --- Integration: wrong password fails closed ---
+    // --- Integration: header unlock, wrong password fails closed ---
+
+    /// Large enough that `try_layouts` reaches all four header offsets
+    /// (primary, backup, hidden primary, hidden backup).
+    const TEST_HOST_SIZE: usize = 262_144;
+    const TEST_DATA_OFFSET: u64 = 512;
+    const TEST_DATA_SIZE: u64 = 1024;
+
+    /// Encrypt `buf` in place with the same XTS construction (data unit 0)
+    /// used for header sectors, so tests can build a real VeraCrypt header
+    /// without external tools or fixtures.
+    fn xts_encrypt_header(cascade: &Cascade, primary_key: &[u8], tweak_key: &[u8], buf: &mut [u8]) {
+        for (index, layer) in cascade.layers.iter().enumerate() {
+            let key_range = index * 32..(index + 1) * 32;
+            let primary = (layer.create)(&primary_key[key_range.clone()]).unwrap();
+            let tweak = (layer.create)(&tweak_key[key_range]).unwrap();
+            let whitening = generate_whitening(&tweak, 0, buf.len() / XTS_BLOCK_SIZE);
+            for (chunk, w) in buf.chunks_exact_mut(XTS_BLOCK_SIZE).zip(whitening.iter()) {
+                let mut block = [0u8; XTS_BLOCK_SIZE];
+                block.copy_from_slice(chunk);
+                for (b, wb) in block.iter_mut().zip(w.iter()) {
+                    *b ^= wb;
+                }
+                primary.encrypt_block(&mut block);
+                for (b, wb) in block.iter_mut().zip(w.iter()) {
+                    *b ^= wb;
+                }
+                chunk.copy_from_slice(&block);
+            }
+        }
+    }
+
+    /// Build a valid V2-normal volume image whose primary header is encrypted
+    /// under `password` with `Prf::Sha256` + the AES cascade using `cost`.
+    fn build_v2_normal_test_volume(password: &[u8], cost: &KdfCost) -> Vec<u8> {
+        let mut plain = [0u8; ENCRYPTED_HEADER_DATA_SIZE];
+        plain[0..4].copy_from_slice(MAGIC_VERA);
+        plain[4..6].copy_from_slice(&CURRENT_HEADER_VERSION.to_be_bytes());
+        plain[6..8].copy_from_slice(&VERSION_NUM.to_be_bytes());
+        plain[36..44].copy_from_slice(&TEST_DATA_SIZE.to_be_bytes());
+        plain[44..52].copy_from_slice(&TEST_DATA_OFFSET.to_be_bytes());
+        plain[64..68].copy_from_slice(&SECTOR_SIZE_LEGACY.to_be_bytes());
+        let data_key = [0x42u8; DATA_KEY_AREA_MAX_SIZE];
+        let key_area =
+            &mut plain[DATA_AREA_KEY_OFFSET..DATA_AREA_KEY_OFFSET + DATA_KEY_AREA_MAX_SIZE];
+        key_area.copy_from_slice(&data_key);
+        let key_crc = crc32(key_area);
+        plain[8..12].copy_from_slice(&key_crc.to_be_bytes());
+        let header_crc = crc32(&plain[0..188]);
+        plain[188..192].copy_from_slice(&header_crc.to_be_bytes());
+
+        let salt = [0x11u8; SALT_SIZE];
+        let cascade = &CASCADES[0]; // AES
+        let header_key = Prf::Sha256
+            .derive_header_key(password, &salt, cost)
+            .unwrap();
+        let total = cascade.total_key_size();
+        let primary_key = &header_key[..total];
+        let tweak_key = &header_key[total..total * 2];
+        let mut encrypted = plain;
+        xts_encrypt_header(cascade, primary_key, tweak_key, &mut encrypted);
+
+        let mut volume = vec![0u8; TEST_HOST_SIZE];
+        volume[0..SALT_SIZE].copy_from_slice(&salt);
+        volume[SALT_SIZE..SALT_SIZE + ENCRYPTED_HEADER_DATA_SIZE].copy_from_slice(&encrypted);
+        volume
+    }
+
+    #[test]
+    fn production_kdf_cost_matches_veracrypt_defaults() {
+        let cost = KdfCost::production(DEFAULT_PIM);
+        assert_eq!(cost.pbkdf2_iterations, 500_000);
+        assert_eq!(cost.argon2_t_cost, 6);
+        assert_eq!(cost.argon2_m_kib, 416 * 1024);
+    }
+
+    #[test]
+    fn unlock_veracrypt_accepts_valid_header() {
+        let cost = KdfCost::fast_for_tests();
+        let volume = build_v2_normal_test_volume(b"correct-password", &cost);
+        let source = BufferSource::new(volume);
+        let result = unlock_veracrypt_with_cost(&source, 0, b"correct-password", &cost).unwrap();
+        assert_eq!(result.info.layout_type, "V2Normal");
+        assert_eq!(result.info.cascade, "AES");
+        assert_eq!(result.info.prf, "HMAC-SHA-256");
+        assert_eq!(result.info.sector_size, 512);
+        assert_eq!(result.info.data_offset, TEST_DATA_OFFSET);
+        assert_eq!(result.info.data_size, TEST_DATA_SIZE);
+        assert_eq!(result.info.volume_offset, 0);
+        assert_eq!(
+            result.master_key.as_slice(),
+            &[0x42u8; DATA_KEY_AREA_MAX_SIZE][..]
+        );
+    }
 
     #[test]
     fn unlock_veracrypt_rejects_wrong_password() {
-        let source = BufferSource::new(vec![0u8; 4096]);
-        let result = unlock_veracrypt(&source, 0, b"wrong-password");
+        // The header is encryptable only with "correct-password"; every other
+        // credential must fail after trying all PRF x cascade x layout
+        // combinations. The fast KDF cost keeps the sweep near-instant while
+        // still exercising the complete rejection path.
+        let cost = KdfCost::fast_for_tests();
+        let volume = build_v2_normal_test_volume(b"correct-password", &cost);
+        let source = BufferSource::new(volume);
+        let result = unlock_veracrypt_with_cost(&source, 0, b"wrong-password", &cost);
+        let Err(error) = result else {
+            panic!("wrong password must fail closed");
+        };
+        assert!(error
+            .to_string()
+            .contains("no valid VeraCrypt layout found"));
+    }
+
+    #[test]
+    fn unlock_veracrypt_rejects_non_veracrypt_data() {
+        let cost = KdfCost::fast_for_tests();
+        let source = BufferSource::new(vec![0u8; TEST_HOST_SIZE]);
+        let result = unlock_veracrypt_with_cost(&source, 0, b"wrong-password", &cost);
         assert!(result.is_err());
         assert!(!matches!(result, Err(Error::NotImplemented(_))));
     }
