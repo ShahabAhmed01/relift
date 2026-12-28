@@ -441,7 +441,10 @@ jobs:
           gui_patterns=(
             'Relift_*.AppImage'
             'Relift_*.deb'
-            'Relift_*.rpm'
+            # Tauri names the RPM with the RPM convention (hyphens:
+            # name-version-release.arch), e.g. Relift-1.1.0-1.x86_64.rpm,
+            # unlike the underscore name used for the deb/AppImage.
+            'Relift-*.rpm'
             'Relift_*.dmg'
             'Relift.app.tar.gz'
             'Relift_*-setup.exe'
