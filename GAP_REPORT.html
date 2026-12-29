@@ -226,6 +226,31 @@ doctor no longer open raw devices;
 exact-path raw probes require explicit confirmation. Other historical entries
 below describe research code and must not be read as
 normal-support claims.</p>
+<h2 id="recent-additions-2026-12-29"><a class="header" href="#recent-additions-2026-12-29">Recent additions (2026-12-29)</a></h2>
+<ul>
+<li><strong>Mobile backup inspection and export</strong> (<code>crates/relift-core/src/mobile_backup.rs</code>,
+<code>relift mobile</code>, MCP <code>relift_mobile</code>): scans host-directory iPhone/iPad
+backups by reading <code>Manifest.db</code> through the SQLite carver (live rows,
+freeblocks, unallocated space, freelist, and committed WAL/rollback-journal
+pages), maps 40-hex fileIDs to <code>&lt;xx&gt;/&lt;fileID&gt;</code> or legacy root blobs, reports
+missing blobs as name-only entries, and falls back to unresolved blobs with a
+warning when <code>Manifest.db</code> is absent or unreadable. Android
+<code>.trashed-&lt;timestamp&gt;-&lt;name&gt;</code> files are mapped back to original names/paths.
+CLI export is create-new, dry-run capable, refuses destinations inside or
+containing the source, and sanitizes output paths. Fixture-tested only; no
+real iPhone/Android backup media, live-device acquisition, or encrypted-backup
+decryption.</li>
+<li><strong>Drive-reported SSD/TRIM capability</strong> (<code>crates/relift-core/src/ssd_trim.rs</code>,
+integrated into <code>health.rs</code>): parses smartctl <code>trim</code> (<code>supported</code>,
+<code>deterministic</code>, <code>zeroed</code>) and <code>rotation_rate</code>, plus a standalone 512-byte
+ATA IDENTIFY parser (model/serial/firmware, word 169 Trim bit, word 69
+DRAT/RZAT, word 217 rotation rate, LBA48/LBA28 sectors). <code>relift health</code> and
+<code>relift_health</code> now expose <code>is_solid_state</code> and <code>trim</code> capability, and
+per-file hints add a TRIM-risk note when the drive advertises TRIM. This is
+capability only: OS TRIM enablement and per-block state are not probed, and
+<code>query_trim_state</code> remains explicitly unknown. Unit-tested with synthetic
+IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.</li>
+</ul>
 <h2 id="filesystem-parsing-gaps"><a class="header" href="#filesystem-parsing-gaps">Filesystem parsing gaps</a></h2>
 <h3 id="fat121632"><a class="header" href="#fat121632">FAT12/16/32</a></h3>
 <ul>
@@ -401,13 +426,17 @@ a separate destination. Partition repair plans are exportable via
 <code>relift partitions --repair-plan --out-dir DIR</code> as patch bytes plus a hashed
 <code>manifest.json</code> written create-new only into a separate destination directory;
 nothing is applied automatically. <code>relift fs-check --repair-plan</code> adds a
-read-only boot-sector repair <em>proposal</em>: when a FAT32/exFAT primary boot sector
-is destroyed but a validated redundant copy exists, it proposes the exact
-byte-copy restoration (target/source offsets, length, SHA-256) by recovering
-the sector geometry through trial over the standard sector sizes and backup
-locations, each candidate confirmed by the existing strict validators. The
-plan is never applied by Relift. Patch-bundle export, FAT32 FSInfo
-restoration, NTFS boot-sector rebuild, and FAT12/16 remain open.</li>
+read-only boot-sector/FSInfo repair <em>proposal</em>: when a FAT32/exFAT primary
+boot sector is destroyed but a validated redundant copy exists, it proposes
+the exact byte-copy restoration (target/source offsets, length, SHA-256) by
+recovering the sector geometry through trial over the standard sector sizes
+and backup locations, each candidate confirmed by the existing strict
+validators. For FAT32, a damaged primary FSInfo sector is additionally
+proposed for restoration from the validated backup FSInfo (a second action
+when the boot sector is also damaged, or the sole action when only FSInfo is
+damaged); targets overlapping a boot or backup location are refused. The plan
+is never applied by Relift. NTFS boot-sector rebuild, FAT12/16, and
+real-media conformance remain open.</li>
 </ul>
 <h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
 <ul>
@@ -777,12 +806,13 @@ source-opening tools gate raw devices behind <code>allow_raw_device</code>; auxi
 writes require <code>confirm: true</code>; pagination is advertised only on read-only
 tools.</li>
 </ul>
-<p><strong>Current MCP inventory (2026-12-23):</strong> the server exposes 42 tools. <code>relift_find</code>
+<p><strong>Current MCP inventory (2026-12-29):</strong> the server exposes 43 tools. <code>relift_find</code>
 searches exact known-file bytes or validator-approved files of selected formats
 using streamed source reads, supports pagination and cooperative cancellation,
 and keeps the same raw-device consent gate as other source-reading tools.
-<code>relift_photo_forensics</code> adds read-only image heuristics and <code>relift_dedup</code>
-adds a read-only duplicate-content report.</p>
+<code>relift_photo_forensics</code> adds read-only image heuristics, <code>relift_dedup</code>
+adds a read-only duplicate-content report, and <code>relift_mobile</code> adds read-only
+mobile-backup scanning.</p>
 <ul>
 <li>
 <p><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at

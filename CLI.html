@@ -715,19 +715,23 @@ to 250,000 so the histogram covers the whole volume rather than just the first
 <p>Inspect every documented redundant boot-sector / superblock copy read-only and
 report which are intact. Nothing is ever written to media; <code>partitions --repair-plan --out-dir DIR</code> can export an unapplied patch bundle for a
 separate copy.</p>
-<p>With <code>--repair-plan</code>, also compute a read-only boot-sector repair proposal:
-when the primary boot sector is destroyed but a validated redundant copy
-exists, propose the exact byte-copy restoration (target/source offsets, length,
-and SHA-256) without writing anything. This is the safe, reviewable equivalent
-of TestDisk's &quot;recover boot sector from backup&quot;. Because a destroyed primary's
-BPB (which declares the sector size and backup location) is unreadable, the
-planner recovers geometry by trial: for each standard sector size (512–4096) it
-reads the standard backup location — FAT32 sector 6, exFAT sector 12 — and
-accepts it only when the existing strict validators confirm it. A plan is
+<p>With <code>--repair-plan</code>, also compute a read-only boot-sector/FSInfo repair
+proposal: when the primary boot sector is destroyed but a validated redundant
+copy exists, propose the exact byte-copy restoration (target/source offsets,
+length, and SHA-256) without writing anything. This is the safe, reviewable
+equivalent of TestDisk's &quot;recover boot sector from backup&quot;. Because a
+destroyed primary's BPB (which declares the sector size and backup location) is
+unreadable, the planner recovers geometry by trial: for each standard sector
+size (512–4096) it reads the standard backup location — FAT32 sector 6, exFAT
+sector 12 — and accepts it only when the existing strict validators confirm it.
+For FAT32, a damaged primary FSInfo sector (located from the validated BPB) is
+additionally proposed for restoration from the validated backup FSInfo
+immediately after the backup boot sector; this is a second action when the boot
+sector is also destroyed, or the sole action when only the primary FSInfo is
+damaged. Targets overlapping a boot or backup location are refused. A plan is
 proposed only for FAT32/exFAT with a validated intact backup; an intact
 primary, a missing backup, or another filesystem yields an empty plan with an
-explanatory note. FAT32 FSInfo restoration, patch-bundle export, NTFS
-boot-sector <em>rebuild</em>, and FAT12/16 remain follow-ups.</p>
+explanatory note. NTFS boot-sector <em>rebuild</em> and FAT12/16 remain follow-ups.</p>
 <p>Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
@@ -741,7 +745,7 @@ checkpoint container superblocks in the checkpoint descriptor area.</p>
 <pre><code class="language-sh">relift fs-check image.dd
 relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
-relift fs-check image.dd --repair-plan          # propose a boot-sector restore
+relift fs-check image.dd --repair-plan          # propose boot-sector/FSInfo restores
 relift fs-check image.dd --repair-plan --json   # {check, repair_plan} JSON
 relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 </code></pre>
@@ -750,7 +754,7 @@ relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 <tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start the volume at this byte offset (requires <code>--length</code>)</td></tr>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--volume &lt;INDEX&gt;</code></td><td>Volume index to check (requires a partitioned source)</td></tr>
-<tr><td><code>--repair-plan</code></td><td>Also compute a read-only boot-sector repair plan (FAT32/exFAT restore-from-backup proposal with SHA-256); nothing is written to the source</td></tr>
+<tr><td><code>--repair-plan</code></td><td>Also compute a read-only boot-sector/FSInfo repair plan (FAT32/exFAT boot restore and FAT32 FSInfo restore-from-backup proposals with SHA-256); nothing is written to the source</td></tr>
 <tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>With <code>--repair-plan</code>, export the proposed bytes as hash-verified patch files plus <code>manifest.json</code> into a new or empty directory on a <strong>separate volume</strong> (create-new; the source is never modified). An operator reviews the manifest and applies patches with a validated external tool only to a separate copy</td></tr>
 </tbody></table>
 </div>
@@ -846,19 +850,52 @@ quarantined or unimplemented; convert a copy to raw with a validated external
 tool before scanning. Required QCOW2 backing files must open successfully;
 unsupported VHDX/VDI differencing layouts fail closed rather than substituting
 zeros for parent data.</p>
+<h3 id="relift-health"><a class="header" href="#relift-health"><code>relift health</code></a></h3>
+<p>Reads optional SMART/NVMe diagnostics through the separately installed
+<code>smartctl</code> binary when <code>--consent</code> is supplied, and emits per-file
+recoverability hints when a session is given. The JSON/health output includes
+drive-reported solid-state classification and TRIM capability (parsed from
+smartctl's <code>trim</code> object or ATA IDENTIFY data: TRIM support, DRAT, RZAT). This
+is capability only; Relift does not probe whether the OS issues TRIM or whether
+a specific block was trimmed, and <code>query_trim_state</code> remains explicitly unknown.
+Per-file hints add a TRIM-risk note when the drive advertises TRIM.</p>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image or raw device. Raw devices also require <code>--allow-raw-device</code> after human confirmation</td></tr>
+<tr><td><code>--consent</code></td><td>Allow running <code>smartctl</code> on the source</td></tr>
+<tr><td><code>--session &lt;DIR&gt;</code></td><td>Optional session whose candidates receive recoverability hints</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable output</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-mobile"><a class="header" href="#relift-mobile"><code>relift mobile</code></a></h3>
+<p>Scans a host-directory copy of an iPhone/iPad backup or Android storage tree
+read-only. For iOS backups, <code>Manifest.db</code> is read with Relift's SQLite carver
+(live rows, freeblocks, unallocated space, freelist, and committed WAL/journal
+pages) to map hashed backing blobs (<code>&lt;xx&gt;/&lt;fileID&gt;</code> or legacy root layout) to
+original domains and paths; missing blobs are reported as name-only deleted
+entries, and unresolved blobs are listed with a warning when <code>Manifest.db</code> is
+absent or unreadable. For Android storage, <code>.trashed-&lt;timestamp&gt;-&lt;original&gt;</code>
+files are mapped back to their original directory and name. This does not
+acquire a live phone or decrypt encrypted backups.</p>
+<p>With <code>--dest DIR</code>, existing backing files are copied create-new (never
+overwritten) after destination-separation checks refuse a destination equal to,
+inside, or containing the source. <code>--dry-run</code> reports the plan without writing.</p>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>iPhone/iPad backup directory or Android storage/DCIM directory</td></tr>
+<tr><td><code>--dest &lt;DIR&gt;</code></td><td>Copy existing backing files to this separate destination</td></tr>
+<tr><td><code>--dry-run</code></td><td>Plan the export without creating directories or files</td></tr>
+<tr><td><code>--limit &lt;N&gt;</code></td><td>Cap candidates listed and exported (a warning records truncation)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable output (<code>scan</code> report plus optional <code>export</code> summary)</td></tr>
+</tbody></table>
+</div>
+<p>Exit code <code>5</code> (<code>EXIT_PARTIAL</code>) indicates one or more export records failed; exit
+code <code>3</code> (<code>EXIT_UNSAFE</code>) indicates a destination-safety refusal.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
-<code>2025-06-18</code>, and exposes thirty-five tools: <code>relift_capabilities</code>,
-<code>relift_devices</code>, <code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>,
-<code>relift_list</code>, <code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>,
-<code>relift_partitions</code>, <code>relift_strings</code>, <code>relift_artifacts</code>, <code>relift_exif</code>,
-<code>relift_timeline</code>, <code>relift_hash</code>, <code>relift_identify</code>, <code>relift_triage</code>,
-<code>relift_fuzzy</code>, <code>relift_sqlite</code>, <code>relift_salvage</code>, <code>relift_entropy</code>,
-<code>relift_winartifacts</code>, <code>relift_verify</code>, <code>relift_fs_check</code>,
-<code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>, <code>relift_report</code>,
-<code>relift_preview</code>, <code>relift_case</code>, <code>relift_mapfile</code>, <code>relift_health</code>,
-<code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>, and <code>relift_engines</code>.
+<code>2025-06-18</code>, and exposes 43 tools, including <code>relift_health</code>, <code>relift_mobile</code>,
+<code>relift_verify</code>, <code>relift_case</code>, <code>relift_report</code>, <code>relift_partitions_scan</code>,
+<code>relift_partitions_repair</code>, <code>relift_browser</code>, <code>relift_email</code>, <code>relift_docmeta</code>,
+and <code>relift_registry</code>.
 See the <a href="mcp.html">MCP server documentation</a> for schemas and safety gates.</p>
 <pre><code class="language-json">{
   &quot;mcpServers&quot;: {

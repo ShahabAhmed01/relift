@@ -228,7 +228,8 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_preview</code></td><td><code>path</code>, <code>max_bytes</code></td><td>Bounded read-only preview of a recovered/host file (text, hex, metadata)</td></tr>
 <tr><td><code>relift_case</code></td><td><code>session</code>, <code>action</code>, <code>actor</code>, <code>limit</code>, <code>text</code>, <code>tag</code>, <code>remove</code>, <code>candidate_id</code>, <code>decision</code>, <code>rationale</code>, <code>out</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Read or append the hash-linked case journal (<code>show</code>/<code>verify</code> read-only; mutations and export require <code>confirm: true</code>)</td></tr>
 <tr><td><code>relift_mapfile</code></td><td><code>path</code>, <code>validate</code>, <code>size</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage</td></tr>
-<tr><td><code>relift_health</code></td><td><code>source</code>, <code>consent</code>, <code>session</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Drive health readout (smartctl only with <code>consent: true</code>) plus optional recoverability hints</td></tr>
+<tr><td><code>relift_health</code></td><td><code>source</code>, <code>consent</code>, <code>session</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Drive health readout (smartctl only with <code>consent: true</code>), drive-reported solid-state/TRIM capability (not OS enablement), plus optional recoverability hints</td></tr>
+<tr><td><code>relift_mobile</code></td><td><code>dir</code>, <code>limit</code>, <code>cursor</code>, <code>page_size</code></td><td>Read-only scan of an iPhone/iPad backup (<code>Manifest.db</code> live and carved SQLite rows plus WAL/journal, hashed blobs, missing-blob name-only entries) or Android <code>.trashed-*</code> storage tree; never exports or writes files</td></tr>
 <tr><td><code>relift_evtx</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse Windows EVTX records from a bounded window (max 64 MiB)</td></tr>
 <tr><td><code>relift_yara</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>rule_files</code>, <code>max_matches</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Scan a bounded window with embedded plus user YARA rules (max 64 MiB)</td></tr>
 <tr><td><code>relift_browser</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>max_hits</code>, <code>mode</code>, <code>deleted_only</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract browser history/visits/cookies/downloads/bookmarks/form history from SQLite or Chromium Bookmarks regions in a bounded window (max 64 MiB)</td></tr>
@@ -296,7 +297,9 @@ tools never require confirmation. <code>relift_partitions_scan</code> writes onl
 <code>session</code> is supplied, matching the session-write behavior of <code>relift_scan</code>.</li>
 <li><strong>External diagnostics need consent.</strong> <code>relift_health</code> never runs <code>smartctl</code>
 unless <code>consent: true</code>; <code>relift_engines</code> only reports whether external
-binaries exist on PATH and never executes them.</li>
+binaries exist on PATH and never executes them. <code>relift_mobile</code> reads only a
+host directory path (<code>dir</code>); it does not open live devices or export files
+(use the CLI <code>relift mobile --dest DIR</code> after reviewing the scan).</li>
 <li><strong>Work is bounded and cancellable.</strong> At most four tools run concurrently;
 excess calls receive a backpressure error. Scan, image, writing recovery,
 session-writing partition scans, partition repair bundle export, report
@@ -323,8 +326,9 @@ after human confirmation.</li>
 <li>Call <code>relift_verify</code> (optionally <code>all_zero_check: true</code>) to confirm recovered
 outputs against stored SHA-256 hashes and flag TRIM/zero-filled results.</li>
 <li>Use <code>relift_fs_check</code>, <code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>,
-<code>relift_mapfile</code>, <code>relift_health</code>, <code>relift_evtx</code>, <code>relift_yara</code>,
-<code>relift_browser</code>, and <code>relift_engines</code> for read-only diagnostics;
+<code>relift_mapfile</code>, <code>relift_health</code>, <code>relift_mobile</code>, <code>relift_evtx</code>,
+<code>relift_yara</code>, <code>relift_browser</code>, and <code>relift_engines</code> for read-only
+diagnostics;
 <code>relift_report</code>, confirm-gated repair-bundle export, and <code>relift_case</code>
 provide destination-validated reporting and chain-of-custody journaling.</li>
 <li>Ask the human before any write-capable call (<code>relift_report</code>,
@@ -343,6 +347,11 @@ hard 256 KiB response cap bound large collections, but applications should still
 use narrow filters for very large evidence sets.</li>
 <li>The same recovery limitations apply: SSD TRIM, overwritten sectors,
 encryption, physical damage, and fragmented files.</li>
+<li><code>relift_health</code> reports drive-advertised TRIM capability, not whether the OS
+issues TRIM/discard or whether a specific block was trimmed. <code>relift_mobile</code>
+scans host-directory backups only and does not perform live-device
+acquisition or encrypted-backup decryption; export is CLI-only so it remains
+destination-gated and dry-run reviewable.</li>
 </ul>
 
                     </main>

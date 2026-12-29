@@ -823,19 +823,23 @@ to 250,000 so the histogram covers the whole volume rather than just the first
 <p>Inspect every documented redundant boot-sector / superblock copy read-only and
 report which are intact. Nothing is ever written to media; <code>partitions --repair-plan --out-dir DIR</code> can export an unapplied patch bundle for a
 separate copy.</p>
-<p>With <code>--repair-plan</code>, also compute a read-only boot-sector repair proposal:
-when the primary boot sector is destroyed but a validated redundant copy
-exists, propose the exact byte-copy restoration (target/source offsets, length,
-and SHA-256) without writing anything. This is the safe, reviewable equivalent
-of TestDisk's &quot;recover boot sector from backup&quot;. Because a destroyed primary's
-BPB (which declares the sector size and backup location) is unreadable, the
-planner recovers geometry by trial: for each standard sector size (512–4096) it
-reads the standard backup location — FAT32 sector 6, exFAT sector 12 — and
-accepts it only when the existing strict validators confirm it. A plan is
+<p>With <code>--repair-plan</code>, also compute a read-only boot-sector/FSInfo repair
+proposal: when the primary boot sector is destroyed but a validated redundant
+copy exists, propose the exact byte-copy restoration (target/source offsets,
+length, and SHA-256) without writing anything. This is the safe, reviewable
+equivalent of TestDisk's &quot;recover boot sector from backup&quot;. Because a
+destroyed primary's BPB (which declares the sector size and backup location) is
+unreadable, the planner recovers geometry by trial: for each standard sector
+size (512–4096) it reads the standard backup location — FAT32 sector 6, exFAT
+sector 12 — and accepts it only when the existing strict validators confirm it.
+For FAT32, a damaged primary FSInfo sector (located from the validated BPB) is
+additionally proposed for restoration from the validated backup FSInfo
+immediately after the backup boot sector; this is a second action when the boot
+sector is also destroyed, or the sole action when only the primary FSInfo is
+damaged. Targets overlapping a boot or backup location are refused. A plan is
 proposed only for FAT32/exFAT with a validated intact backup; an intact
 primary, a missing backup, or another filesystem yields an empty plan with an
-explanatory note. FAT32 FSInfo restoration, patch-bundle export, NTFS
-boot-sector <em>rebuild</em>, and FAT12/16 remain follow-ups.</p>
+explanatory note. NTFS boot-sector <em>rebuild</em> and FAT12/16 remain follow-ups.</p>
 <p>Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
@@ -849,7 +853,7 @@ checkpoint container superblocks in the checkpoint descriptor area.</p>
 <pre><code class="language-sh">relift fs-check image.dd
 relift fs-check /dev/sdX1 --allow-raw-device --volume 2 --json
 relift fs-check image.dd --offset 0 --length 100M
-relift fs-check image.dd --repair-plan          # propose a boot-sector restore
+relift fs-check image.dd --repair-plan          # propose boot-sector/FSInfo restores
 relift fs-check image.dd --repair-plan --json   # {check, repair_plan} JSON
 relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 </code></pre>
@@ -858,7 +862,7 @@ relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 <tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start the volume at this byte offset (requires <code>--length</code>)</td></tr>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--volume &lt;INDEX&gt;</code></td><td>Volume index to check (requires a partitioned source)</td></tr>
-<tr><td><code>--repair-plan</code></td><td>Also compute a read-only boot-sector repair plan (FAT32/exFAT restore-from-backup proposal with SHA-256); nothing is written to the source</td></tr>
+<tr><td><code>--repair-plan</code></td><td>Also compute a read-only boot-sector/FSInfo repair plan (FAT32/exFAT boot restore and FAT32 FSInfo restore-from-backup proposals with SHA-256); nothing is written to the source</td></tr>
 <tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>With <code>--repair-plan</code>, export the proposed bytes as hash-verified patch files plus <code>manifest.json</code> into a new or empty directory on a <strong>separate volume</strong> (create-new; the source is never modified). An operator reviews the manifest and applies patches with a validated external tool only to a separate copy</td></tr>
 </tbody></table>
 </div>
@@ -954,19 +958,52 @@ quarantined or unimplemented; convert a copy to raw with a validated external
 tool before scanning. Required QCOW2 backing files must open successfully;
 unsupported VHDX/VDI differencing layouts fail closed rather than substituting
 zeros for parent data.</p>
+<h3 id="relift-health"><a class="header" href="#relift-health"><code>relift health</code></a></h3>
+<p>Reads optional SMART/NVMe diagnostics through the separately installed
+<code>smartctl</code> binary when <code>--consent</code> is supplied, and emits per-file
+recoverability hints when a session is given. The JSON/health output includes
+drive-reported solid-state classification and TRIM capability (parsed from
+smartctl's <code>trim</code> object or ATA IDENTIFY data: TRIM support, DRAT, RZAT). This
+is capability only; Relift does not probe whether the OS issues TRIM or whether
+a specific block was trimmed, and <code>query_trim_state</code> remains explicitly unknown.
+Per-file hints add a TRIM-risk note when the drive advertises TRIM.</p>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image or raw device. Raw devices also require <code>--allow-raw-device</code> after human confirmation</td></tr>
+<tr><td><code>--consent</code></td><td>Allow running <code>smartctl</code> on the source</td></tr>
+<tr><td><code>--session &lt;DIR&gt;</code></td><td>Optional session whose candidates receive recoverability hints</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable output</td></tr>
+</tbody></table>
+</div>
+<h3 id="relift-mobile"><a class="header" href="#relift-mobile"><code>relift mobile</code></a></h3>
+<p>Scans a host-directory copy of an iPhone/iPad backup or Android storage tree
+read-only. For iOS backups, <code>Manifest.db</code> is read with Relift's SQLite carver
+(live rows, freeblocks, unallocated space, freelist, and committed WAL/journal
+pages) to map hashed backing blobs (<code>&lt;xx&gt;/&lt;fileID&gt;</code> or legacy root layout) to
+original domains and paths; missing blobs are reported as name-only deleted
+entries, and unresolved blobs are listed with a warning when <code>Manifest.db</code> is
+absent or unreadable. For Android storage, <code>.trashed-&lt;timestamp&gt;-&lt;original&gt;</code>
+files are mapped back to their original directory and name. This does not
+acquire a live phone or decrypt encrypted backups.</p>
+<p>With <code>--dest DIR</code>, existing backing files are copied create-new (never
+overwritten) after destination-separation checks refuse a destination equal to,
+inside, or containing the source. <code>--dry-run</code> reports the plan without writing.</p>
+<div class="table-wrapper"><table><thead><tr><th>Option</th><th>Meaning</th></tr></thead><tbody>
+<tr><td><code>&lt;SOURCE&gt;</code></td><td>iPhone/iPad backup directory or Android storage/DCIM directory</td></tr>
+<tr><td><code>--dest &lt;DIR&gt;</code></td><td>Copy existing backing files to this separate destination</td></tr>
+<tr><td><code>--dry-run</code></td><td>Plan the export without creating directories or files</td></tr>
+<tr><td><code>--limit &lt;N&gt;</code></td><td>Cap candidates listed and exported (a warning records truncation)</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable output (<code>scan</code> report plus optional <code>export</code> summary)</td></tr>
+</tbody></table>
+</div>
+<p>Exit code <code>5</code> (<code>EXIT_PARTIAL</code>) indicates one or more export records failed; exit
+code <code>3</code> (<code>EXIT_UNSAFE</code>) indicates a destination-safety refusal.</p>
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
-<code>2025-06-18</code>, and exposes thirty-five tools: <code>relift_capabilities</code>,
-<code>relift_devices</code>, <code>relift_doctor</code>, <code>relift_formats</code>, <code>relift_scan</code>,
-<code>relift_list</code>, <code>relift_session_info</code>, <code>relift_recover</code>, <code>relift_image</code>,
-<code>relift_partitions</code>, <code>relift_strings</code>, <code>relift_artifacts</code>, <code>relift_exif</code>,
-<code>relift_timeline</code>, <code>relift_hash</code>, <code>relift_identify</code>, <code>relift_triage</code>,
-<code>relift_fuzzy</code>, <code>relift_sqlite</code>, <code>relift_salvage</code>, <code>relift_entropy</code>,
-<code>relift_winartifacts</code>, <code>relift_verify</code>, <code>relift_fs_check</code>,
-<code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>, <code>relift_report</code>,
-<code>relift_preview</code>, <code>relift_case</code>, <code>relift_mapfile</code>, <code>relift_health</code>,
-<code>relift_evtx</code>, <code>relift_yara</code>, <code>relift_browser</code>, and <code>relift_engines</code>.
+<code>2025-06-18</code>, and exposes 43 tools, including <code>relift_health</code>, <code>relift_mobile</code>,
+<code>relift_verify</code>, <code>relift_case</code>, <code>relift_report</code>, <code>relift_partitions_scan</code>,
+<code>relift_partitions_repair</code>, <code>relift_browser</code>, <code>relift_email</code>, <code>relift_docmeta</code>,
+and <code>relift_registry</code>.
 See the <a href="mcp.html">MCP server documentation</a> for schemas and safety gates.</p>
 <pre><code class="language-json">{
   &quot;mcpServers&quot;: {
@@ -1305,7 +1342,8 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_preview</code></td><td><code>path</code>, <code>max_bytes</code></td><td>Bounded read-only preview of a recovered/host file (text, hex, metadata)</td></tr>
 <tr><td><code>relift_case</code></td><td><code>session</code>, <code>action</code>, <code>actor</code>, <code>limit</code>, <code>text</code>, <code>tag</code>, <code>remove</code>, <code>candidate_id</code>, <code>decision</code>, <code>rationale</code>, <code>out</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Read or append the hash-linked case journal (<code>show</code>/<code>verify</code> read-only; mutations and export require <code>confirm: true</code>)</td></tr>
 <tr><td><code>relift_mapfile</code></td><td><code>path</code>, <code>validate</code>, <code>size</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage</td></tr>
-<tr><td><code>relift_health</code></td><td><code>source</code>, <code>consent</code>, <code>session</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Drive health readout (smartctl only with <code>consent: true</code>) plus optional recoverability hints</td></tr>
+<tr><td><code>relift_health</code></td><td><code>source</code>, <code>consent</code>, <code>session</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Drive health readout (smartctl only with <code>consent: true</code>), drive-reported solid-state/TRIM capability (not OS enablement), plus optional recoverability hints</td></tr>
+<tr><td><code>relift_mobile</code></td><td><code>dir</code>, <code>limit</code>, <code>cursor</code>, <code>page_size</code></td><td>Read-only scan of an iPhone/iPad backup (<code>Manifest.db</code> live and carved SQLite rows plus WAL/journal, hashed blobs, missing-blob name-only entries) or Android <code>.trashed-*</code> storage tree; never exports or writes files</td></tr>
 <tr><td><code>relift_evtx</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse Windows EVTX records from a bounded window (max 64 MiB)</td></tr>
 <tr><td><code>relift_yara</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>rule_files</code>, <code>max_matches</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Scan a bounded window with embedded plus user YARA rules (max 64 MiB)</td></tr>
 <tr><td><code>relift_browser</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>max_hits</code>, <code>mode</code>, <code>deleted_only</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract browser history/visits/cookies/downloads/bookmarks/form history from SQLite or Chromium Bookmarks regions in a bounded window (max 64 MiB)</td></tr>
@@ -1373,7 +1411,9 @@ tools never require confirmation. <code>relift_partitions_scan</code> writes onl
 <code>session</code> is supplied, matching the session-write behavior of <code>relift_scan</code>.</li>
 <li><strong>External diagnostics need consent.</strong> <code>relift_health</code> never runs <code>smartctl</code>
 unless <code>consent: true</code>; <code>relift_engines</code> only reports whether external
-binaries exist on PATH and never executes them.</li>
+binaries exist on PATH and never executes them. <code>relift_mobile</code> reads only a
+host directory path (<code>dir</code>); it does not open live devices or export files
+(use the CLI <code>relift mobile --dest DIR</code> after reviewing the scan).</li>
 <li><strong>Work is bounded and cancellable.</strong> At most four tools run concurrently;
 excess calls receive a backpressure error. Scan, image, writing recovery,
 session-writing partition scans, partition repair bundle export, report
@@ -1400,8 +1440,9 @@ after human confirmation.</li>
 <li>Call <code>relift_verify</code> (optionally <code>all_zero_check: true</code>) to confirm recovered
 outputs against stored SHA-256 hashes and flag TRIM/zero-filled results.</li>
 <li>Use <code>relift_fs_check</code>, <code>relift_partitions_scan</code>, <code>relift_partitions_repair</code>,
-<code>relift_mapfile</code>, <code>relift_health</code>, <code>relift_evtx</code>, <code>relift_yara</code>,
-<code>relift_browser</code>, and <code>relift_engines</code> for read-only diagnostics;
+<code>relift_mapfile</code>, <code>relift_health</code>, <code>relift_mobile</code>, <code>relift_evtx</code>,
+<code>relift_yara</code>, <code>relift_browser</code>, and <code>relift_engines</code> for read-only
+diagnostics;
 <code>relift_report</code>, confirm-gated repair-bundle export, and <code>relift_case</code>
 provide destination-validated reporting and chain-of-custody journaling.</li>
 <li>Ask the human before any write-capable call (<code>relift_report</code>,
@@ -1420,6 +1461,11 @@ hard 256 KiB response cap bound large collections, but applications should still
 use narrow filters for very large evidence sets.</li>
 <li>The same recovery limitations apply: SSD TRIM, overwritten sectors,
 encryption, physical damage, and fragmented files.</li>
+<li><code>relift_health</code> reports drive-advertised TRIM capability, not whether the OS
+issues TRIM/discard or whether a specific block was trimmed. <code>relift_mobile</code>
+scans host-directory backups only and does not perform live-device
+acquisition or encrypted-backup decryption; export is CLI-only so it remains
+destination-gated and dry-run reviewable.</li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><h1 id="desktop-gui"><a class="header" href="#desktop-gui">Desktop GUI</a></h1>
 <p>Relift's desktop interface uses Tauri 2 and Svelte 5. It calls the shared
@@ -1869,7 +1915,9 @@ the encrypted source.</p>
 <tr><td><code>relift verify</code> (SHA-256 audit of recovered files)</td><td>✓</td><td>✗</td><td>Re-reads outputs against stored hashes</td></tr>
 <tr><td><code>relift session</code> (session inspection)</td><td>✓</td><td>✗</td><td>Full session header and summary</td></tr>
 <tr><td><code>relift self-update</code> (update status)</td><td>✓</td><td>✗</td><td>Offline-by-default; <code>--check</code> only</td></tr>
-<tr><td><code>relift mcp</code> (MCP server, stdio)</td><td>✓</td><td>✗</td><td>42 tools including exact and format-aware known-content search (<code>relift_find</code>), dedup (<code>relift_dedup</code>), photo forensics (<code>relift_photo_forensics</code>), verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, email, docmeta, registry, exif, timeline, and engines; raw-device, confirm, destination-separation, and session-write gates enforced</td></tr>
+<tr><td><code>relift mcp</code> (MCP server, stdio)</td><td>✓</td><td>✗</td><td>43 tools including exact and format-aware known-content search (<code>relift_find</code>), dedup (<code>relift_dedup</code>), photo forensics (<code>relift_photo_forensics</code>), mobile backup scan (<code>relift_mobile</code>), verify, fs-check, partitions scan/repair bundle, report, preview, case journal, mapfile, health, EVTX, YARA, browser, email, docmeta, registry, exif, timeline, and engines; raw-device, confirm, destination-separation, and session-write gates enforced</td></tr>
+<tr><td>Mobile backup inspection/export (<code>relift mobile</code>, MCP <code>relift_mobile</code>)</td><td>Implemented</td><td>Fixture-tested</td><td>iOS <code>Manifest.db</code> live and carved SQLite rows (freeblocks/unallocated/freelist plus WAL/journal companions) resolved to blobs with missing-blob name-only entries and unresolved-blob fallback; Android <code>.trashed-*</code> name/path reconstruction; create-new dry-run export to a separate destination. Host-directory copies only; no live-device acquisition or encrypted-backup decryption; real backup media not yet validated</td></tr>
+<tr><td>Drive-reported SSD/TRIM capability (<code>relift health</code>, MCP <code>relift_health</code>)</td><td>Implemented</td><td>Fixture-tested</td><td>ATA IDENTIFY parser plus smartctl <code>trim</code>/<code>rotation_rate</code> parsing exposes <code>is_solid_state</code> and TRIM capability (support/DRAT/RZAT) and adds TRIM risk notes to hints; capability only, not OS enablement or per-block state; no physical-drive validation</td></tr>
 <tr><td>Known-content search</td><td>Implemented</td><td>✗</td><td>CLI <code>relift find</code> and MCP <code>relift_find</code>; exact bytes for a reference file capped at 16 MiB, or validator-approved files selected with <code>--format</code>; absolute match offsets; unit-tested</td></tr>
 <tr><td>Photo forensics (<code>relift photo-forensics</code>, MCP <code>relift_photo_forensics</code>)</td><td>✓</td><td>✗</td><td>Heuristic ELA, LSB chi-square, EXIF thumbnail mismatch, JPEG quantization/quality estimate, Benford DCT deviation, trailing-data sniff, optional ELA heatmap PNG through destination safety; unit-tested synthetic fixtures only; not proof of manipulation</td></tr>
 <tr><td>Content dedup (<code>relift dedup</code>, MCP <code>relift_dedup</code>)</td><td>✓</td><td>✗</td><td>SHA-256 duplicate grouping over files/directories with size prefilter, optional collision-safe move of extra copies outside scanned roots, JSON manifest; read-only MCP report; unit-tested</td></tr>
@@ -1881,7 +1929,7 @@ the encrypted source.</p>
 <tr><td><code>relift lvm</code> / <code>relift raid</code></td><td>LVM: detection only (assembly/scan quarantined); RAID: <code>detect</code>/<code>assemble</code>/<code>image</code> implemented</td><td>✗</td><td>RAID supports member images for linear/0/1/4/5/6/10-near with <code>--blind</code>, <code>--level</code>, <code>--layout</code>, <code>--chunk</code>, <code>--rebuild-parity</code>, and create-new <code>image --dest</code> with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet</td></tr>
 <tr><td>Signature DB import (<code>--signature-db</code>)</td><td>✓</td><td>✗</td><td>Foremost-style .conf parsing, custom carver compilation</td></tr>
 <tr><td>Signature DB export (<code>--signature-db-export</code>)</td><td>✓</td><td>✗</td><td>Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks</td></tr>
-<tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies. <code>--repair-plan</code> additionally proposes a read-only FAT32/exFAT boot-sector restore-from-validated-backup (geometry recovered by trial over standard sector sizes × standard backup locations, strict-validated, SHA-256 per action); <code>--out-dir</code> exports it as hash-verified patch files + manifest into a separate-volume create-new directory; nothing is written to the source</td></tr>
+<tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies. <code>--repair-plan</code> additionally proposes a read-only FAT32/exFAT boot-sector restore-from-validated-backup plus FAT32 FSInfo restoration from the validated backup FSInfo (geometry recovered by trial over standard sector sizes × standard backup locations, strict-validated, SHA-256 per action); <code>--out-dir</code> exports it as hash-verified patch files + manifest into a separate-volume create-new directory; nothing is written to the source</td></tr>
 <tr><td>Partition repair plan (<code>partitions --repair-plan</code>) and bundle export (<code>--out-dir</code>)</td><td>✓</td><td>✗</td><td>Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range and verified patch files + manifest written create-new only into a separate destination directory; nothing written to source or applied automatically</td></tr>
 <tr><td>Embedded web UI (<code>serve</code> at <code>GET /</code>)</td><td>✓</td><td>✗</td><td>Single-file offline UI; no network assets; no telemetry</td></tr>
 <tr><td>HTTP Range requests (<code>candidates/:id/content</code>, <code>raw?path=</code>)</td><td>✓</td><td>✗</td><td><code>Range: bytes=</code> header supported; <code>HEAD</code> on all routes</td></tr>
@@ -3287,6 +3335,31 @@ doctor no longer open raw devices;
 exact-path raw probes require explicit confirmation. Other historical entries
 below describe research code and must not be read as
 normal-support claims.</p>
+<h2 id="recent-additions-2026-12-29"><a class="header" href="#recent-additions-2026-12-29">Recent additions (2026-12-29)</a></h2>
+<ul>
+<li><strong>Mobile backup inspection and export</strong> (<code>crates/relift-core/src/mobile_backup.rs</code>,
+<code>relift mobile</code>, MCP <code>relift_mobile</code>): scans host-directory iPhone/iPad
+backups by reading <code>Manifest.db</code> through the SQLite carver (live rows,
+freeblocks, unallocated space, freelist, and committed WAL/rollback-journal
+pages), maps 40-hex fileIDs to <code>&lt;xx&gt;/&lt;fileID&gt;</code> or legacy root blobs, reports
+missing blobs as name-only entries, and falls back to unresolved blobs with a
+warning when <code>Manifest.db</code> is absent or unreadable. Android
+<code>.trashed-&lt;timestamp&gt;-&lt;name&gt;</code> files are mapped back to original names/paths.
+CLI export is create-new, dry-run capable, refuses destinations inside or
+containing the source, and sanitizes output paths. Fixture-tested only; no
+real iPhone/Android backup media, live-device acquisition, or encrypted-backup
+decryption.</li>
+<li><strong>Drive-reported SSD/TRIM capability</strong> (<code>crates/relift-core/src/ssd_trim.rs</code>,
+integrated into <code>health.rs</code>): parses smartctl <code>trim</code> (<code>supported</code>,
+<code>deterministic</code>, <code>zeroed</code>) and <code>rotation_rate</code>, plus a standalone 512-byte
+ATA IDENTIFY parser (model/serial/firmware, word 169 Trim bit, word 69
+DRAT/RZAT, word 217 rotation rate, LBA48/LBA28 sectors). <code>relift health</code> and
+<code>relift_health</code> now expose <code>is_solid_state</code> and <code>trim</code> capability, and
+per-file hints add a TRIM-risk note when the drive advertises TRIM. This is
+capability only: OS TRIM enablement and per-block state are not probed, and
+<code>query_trim_state</code> remains explicitly unknown. Unit-tested with synthetic
+IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.</li>
+</ul>
 <h2 id="filesystem-parsing-gaps"><a class="header" href="#filesystem-parsing-gaps">Filesystem parsing gaps</a></h2>
 <h3 id="fat121632-1"><a class="header" href="#fat121632-1">FAT12/16/32</a></h3>
 <ul>
@@ -3462,13 +3535,17 @@ a separate destination. Partition repair plans are exportable via
 <code>relift partitions --repair-plan --out-dir DIR</code> as patch bytes plus a hashed
 <code>manifest.json</code> written create-new only into a separate destination directory;
 nothing is applied automatically. <code>relift fs-check --repair-plan</code> adds a
-read-only boot-sector repair <em>proposal</em>: when a FAT32/exFAT primary boot sector
-is destroyed but a validated redundant copy exists, it proposes the exact
-byte-copy restoration (target/source offsets, length, SHA-256) by recovering
-the sector geometry through trial over the standard sector sizes and backup
-locations, each candidate confirmed by the existing strict validators. The
-plan is never applied by Relift. Patch-bundle export, FAT32 FSInfo
-restoration, NTFS boot-sector rebuild, and FAT12/16 remain open.</li>
+read-only boot-sector/FSInfo repair <em>proposal</em>: when a FAT32/exFAT primary
+boot sector is destroyed but a validated redundant copy exists, it proposes
+the exact byte-copy restoration (target/source offsets, length, SHA-256) by
+recovering the sector geometry through trial over the standard sector sizes
+and backup locations, each candidate confirmed by the existing strict
+validators. For FAT32, a damaged primary FSInfo sector is additionally
+proposed for restoration from the validated backup FSInfo (a second action
+when the boot sector is also damaged, or the sole action when only FSInfo is
+damaged); targets overlapping a boot or backup location are refused. The plan
+is never applied by Relift. NTFS boot-sector rebuild, FAT12/16, and
+real-media conformance remain open.</li>
 </ul>
 <h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
 <ul>
@@ -3838,12 +3915,13 @@ source-opening tools gate raw devices behind <code>allow_raw_device</code>; auxi
 writes require <code>confirm: true</code>; pagination is advertised only on read-only
 tools.</li>
 </ul>
-<p><strong>Current MCP inventory (2026-12-23):</strong> the server exposes 42 tools. <code>relift_find</code>
+<p><strong>Current MCP inventory (2026-12-29):</strong> the server exposes 43 tools. <code>relift_find</code>
 searches exact known-file bytes or validator-approved files of selected formats
 using streamed source reads, supports pagination and cooperative cancellation,
 and keeps the same raw-device consent gate as other source-reading tools.
-<code>relift_photo_forensics</code> adds read-only image heuristics and <code>relift_dedup</code>
-adds a read-only duplicate-content report.</p>
+<code>relift_photo_forensics</code> adds read-only image heuristics, <code>relift_dedup</code>
+adds a read-only duplicate-content report, and <code>relift_mobile</code> adds read-only
+mobile-backup scanning.</p>
 <ul>
 <li>
 <p><strong>Embedded web UI + HTTP Range</strong> (<code>relift serve</code>): single-file offline UI at
