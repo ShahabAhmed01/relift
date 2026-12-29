@@ -42,6 +42,7 @@ use relift_core::health::{
 };
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::mapfile::load_mapfile;
+use relift_core::mobile_backup;
 use relift_core::partitions::{read_partition_table, scan_lost_partitions};
 use relift_core::photo_forensics;
 use relift_core::preview;
@@ -224,6 +225,9 @@ enum Command {
     Entropy(EntropyArgs),
     /// Read device health (SMART/NVMe) and emit per-file recoverability hints.
     Health(HealthArgs),
+    /// Inspect an iPhone/iPad backup or Android storage directory for recoverable
+    /// media names and export existing backing files to a separate destination.
+    Mobile(MobileArgs),
     /// Carve Windows deletion artifacts ($Recycle.Bin $I, $UsnJrnl:$J).
     WinArtifacts(WinArtifactsArgs),
     /// Serve a local read-only HTTP API over a session directory.
@@ -1054,6 +1058,27 @@ struct HealthArgs {
     /// Session directory whose candidates should receive recoverability hints.
     #[arg(long, value_name = "DIR")]
     session: Option<PathBuf>,
+}
+
+/// Scan an iPhone/iPad backup or Android storage directory, and optionally
+/// export existing backing files to a separate destination.
+#[derive(Debug, Args)]
+struct MobileArgs {
+    /// iPhone/iPad backup directory or Android storage/DCIM directory.
+    source: PathBuf,
+
+    /// Copy existing backing files into this separate destination directory.
+    /// Use --dry-run first to review the plan without writing.
+    #[arg(long, value_name = "DIR")]
+    dest: Option<PathBuf>,
+
+    /// Plan the export without creating directories or writing files.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Maximum number of candidates to list and export (default: all).
+    #[arg(long, value_name = "N")]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -2000,6 +2025,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Repair(args) => cmd_repair(args, cli.json),
         Command::Entropy(args) => cmd_entropy(args, cli.json),
         Command::Health(args) => cmd_health(args, cli.json),
+        Command::Mobile(args) => cmd_mobile(args, cli.json),
         Command::FsCheck(args) => cmd_fs_check(args, cli.json),
         Command::WinArtifacts(args) => cmd_winartifacts(args, cli.json),
         Command::Serve(args) => cmd_serve(args, cli.json),
@@ -4847,6 +4873,117 @@ fn cmd_info(args: InfoArgs, json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
+fn cmd_mobile(args: MobileArgs, json: bool) -> anyhow::Result<u8> {
+    let mut report = mobile_backup::scan(&args.source)
+        .with_context(|| format!("could not scan mobile backup {}", args.source.display()))?;
+    let mut truncated_total = None;
+    if let Some(limit) = args.limit {
+        let limit = limit.max(1);
+        let total = report.candidates.len();
+        if total > limit {
+            truncated_total = Some(total);
+            report.candidates.truncate(limit);
+            report.warnings.push(format!(
+                "candidate list truncated to {limit} of {total} entries by --limit; export covers only the listed entries"
+            ));
+        }
+    }
+
+    let export_summary = if let Some(dest) = &args.dest {
+        Some(
+            mobile_backup::export(&report, &args.source, dest, args.dry_run)
+                .with_context(|| format!("could not export mobile backup to {}", dest.display()))?,
+        )
+    } else {
+        None
+    };
+
+    if json {
+        print_json(&serde_json::json!({
+            "scan": report,
+            "export": export_summary,
+            "limit": args.limit,
+            "truncated_total": truncated_total,
+        }))?;
+    } else {
+        println!("source: {}", report.root);
+        println!("candidates: {}", report.candidates.len());
+        println!(
+            "ios manifest: {} file rows ({} missing backing files; {} SQLite rows inspected)",
+            report.manifest_entries, report.missing_backing_files, report.manifest_rows_scanned
+        );
+        println!("android trash files: {}", report.android_trashed_files);
+        for warning in &report.warnings {
+            eprintln!("warning: {warning}");
+        }
+        if !report.candidates.is_empty() {
+            println!();
+            for candidate in &report.candidates {
+                let state = match (candidate.exists, candidate.deleted) {
+                    (true, true) => "deleted",
+                    (true, false) => "live",
+                    (false, _) => "name-only",
+                };
+                let size = candidate
+                    .size
+                    .map(|size| format!("{} ({})", size, human_bytes(size)))
+                    .unwrap_or_else(|| "-".into());
+                let method = candidate.manifest_method.as_deref().unwrap_or("-");
+                let trash = candidate
+                    .trashed_at_unix_ms
+                    .map(|timestamp| format!(" trashed_at_ms={timestamp}"))
+                    .unwrap_or_default();
+                println!(
+                    "[{}] {:<9} {:>20}  {:<16} {}{}",
+                    candidate.platform.as_str(),
+                    state,
+                    size,
+                    method,
+                    candidate.original_path,
+                    trash
+                );
+            }
+        }
+        match &export_summary {
+            Some(summary) => {
+                println!();
+                println!("export destination: {}", summary.destination);
+                println!(
+                    "export {}: considered={} exported={} bytes={} skipped_missing={} skipped_existing={} failed={}",
+                    if summary.dry_run { "dry-run" } else { "summary" },
+                    summary.considered,
+                    summary.exported,
+                    summary.bytes_written,
+                    summary.skipped_missing,
+                    summary.skipped_existing,
+                    summary.failed
+                );
+                if !summary.dry_run {
+                    for record in &summary.records {
+                        if record.status == "failed" {
+                            eprintln!(
+                                "error: {}: {}",
+                                record.original_path,
+                                record.error.as_deref().unwrap_or("unknown error")
+                            );
+                        }
+                    }
+                }
+            }
+            None => {
+                println!();
+                println!("no --dest supplied; pass --dest DIR to export existing backing files");
+            }
+        }
+    }
+
+    let failed = export_summary
+        .as_ref()
+        .map(|summary| summary.failed)
+        .unwrap_or(0);
+    Ok(if failed > 0 { EXIT_PARTIAL } else { EXIT_OK })
+}
+
 fn cmd_health(args: HealthArgs, json: bool) -> anyhow::Result<u8> {
     let src = open_source_cli(&args.source)
         .with_context(|| format!("could not open source {}", args.source.display()))?;
@@ -4904,6 +5041,15 @@ fn cmd_health(args: HealthArgs, json: bool) -> anyhow::Result<u8> {
         match health.overall_health {
             Some(h) => println!("overall:  {:?}", h),
             None => println!("overall:  not reported"),
+        }
+        if let Some(solid) = health.is_solid_state {
+            println!(
+                "media:    {}",
+                if solid { "solid-state" } else { "rotational" }
+            );
+        }
+        if let Some(trim) = &health.trim {
+            println!("trim:     {}", trim.summary);
         }
         if let Some(t) = health.temperature_celsius {
             println!("temp:     {t} °C");
@@ -6264,6 +6410,56 @@ mod tests {
         assert_eq!(recovery_exit_code(0, 0), EXIT_OK);
         assert_eq!(recovery_exit_code(1, 0), EXIT_PARTIAL);
         assert_eq!(recovery_exit_code(0, 1), EXIT_PARTIAL);
+    }
+
+    #[test]
+    fn mobile_command_dry_run_and_export_keep_source_unchanged() {
+        let base = std::env::temp_dir().join(format!("relift-mobile-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let source = base.join("sdcard");
+        std::fs::create_dir_all(source.join("DCIM")).unwrap();
+        let trashed = source
+            .join("DCIM")
+            .join(".trashed-1700000000000-IMG_0007.JPG");
+        std::fs::write(&trashed, b"recover me").unwrap();
+
+        let dest = base.join("export");
+        let args = |dest: Option<PathBuf>, dry_run: bool, limit: Option<usize>| MobileArgs {
+            source: source.clone(),
+            dest,
+            dry_run,
+            limit,
+        };
+
+        assert_eq!(
+            cmd_mobile(args(Some(dest.clone()), true, None), false).unwrap(),
+            EXIT_OK
+        );
+        assert!(!dest.exists(), "dry-run must not create the destination");
+
+        assert_eq!(
+            cmd_mobile(args(Some(dest.clone()), false, None), false).unwrap(),
+            EXIT_OK
+        );
+        let exported = dest.join("DCIM").join("IMG_0007.JPG");
+        assert_eq!(std::fs::read(&exported).unwrap(), b"recover me");
+        assert_eq!(std::fs::read(&trashed).unwrap(), b"recover me");
+
+        // A second export must not overwrite the existing file or fail.
+        assert_eq!(
+            cmd_mobile(args(Some(dest.clone()), false, None), false).unwrap(),
+            EXIT_OK
+        );
+
+        let err = cmd_mobile(args(Some(source.join("nested")), false, Some(1)), false)
+            .expect_err("destination inside source must be refused");
+        assert!(err.chain().any(|cause| matches!(
+            cause.downcast_ref::<Error>(),
+            Some(Error::UnsafeDestination(_))
+        )));
+        assert!(!source.join("nested").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

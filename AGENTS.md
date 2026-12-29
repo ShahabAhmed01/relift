@@ -236,6 +236,28 @@ The session-local journal is append-only and SHA-256-linked. It is tamper-eviden
 not a digital signature or certified chain of custody. Review decisions must
 reference an existing candidate. Export uses normal destination separation.
 
+### 12. Mobile backups and drive TRIM capability
+
+```bash
+# Read-only scan of a host-directory iPhone/iPad backup or Android storage tree
+relift mobile /path/to/iPhone-backup --json
+relift mobile /path/to/Android-storage --dest /mnt/recovery/mobile --dry-run
+relift mobile /path/to/Android-storage --dest /mnt/recovery/mobile
+
+# Drive-reported solid-state/TRIM capability (smartctl requires explicit consent)
+relift health /dev/sdX --allow-raw-device --consent --json
+```
+
+`relift mobile` reads `Manifest.db` with the SQLite carver (live rows plus
+freeblocks, unallocated space, freelist, and committed WAL/journal pages) and
+maps iPhone blobs, reports missing blobs as name-only entries, and reconstructs
+Android `.trashed-*` names. Export is create-new, never overwrites, and refuses
+destinations inside or containing the source; always dry-run first. It does not
+acquire a live phone or decrypt encrypted backups. `relift health` reports
+drive-advertised TRIM capability (support/DRAT/RZAT) and solid-state
+classification, which is not proof that the OS issues TRIM or that any block
+was trimmed.
+
 Default device enumeration and `relift doctor` do not open raw devices. Raw
 probing/doctor checks require an exact path plus `--allow-raw-device` after human
 confirmation.
@@ -395,7 +417,8 @@ Tools:
 | `relift_preview` | Bounded read-only preview of a recovered/host file (text, hex, metadata) |
 | `relift_case` | Read or append the hash-linked case journal (`show`/`verify` read-only; mutations and export require `confirm: true`) |
 | `relift_mapfile` | Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage |
-| `relift_health` | Drive health readout (smartctl only with `consent: true`) plus optional recoverability hints |
+| `relift_health` | Drive health readout (smartctl only with `consent: true`), drive-reported solid-state/TRIM capability, plus optional recoverability hints |
+| `relift_mobile` | Read-only scan of an iPhone/iPad backup directory or Android `.trashed-*` storage tree (never exports or writes files) |
 | `relift_evtx` | Parse Windows EVTX records from a bounded window (max 64 MiB) |
 | `relift_yara` | Scan a bounded window with embedded plus user YARA rules (max 64 MiB) |
 | `relift_browser` | Extract browser history/cookie/download records from SQLite-format regions in a bounded window (max 64 MiB) |
@@ -439,6 +462,13 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
 ## Limitations agents must communicate
 
 - **SSD TRIM:** Deleted data on TRIM-enabled SSDs is usually unrecoverable.
+  `relift health --consent` reports drive-advertised TRIM capability only; it
+  does not prove OS TRIM enablement or per-block state.
+- **Mobile backups:** `relift mobile` operates on host-directory copies of
+  iPhone/iPad backups and Android storage (`Manifest.db` + blobs and
+  `.trashed-*` files). It does not acquire a live phone, decrypt encrypted
+  backups, or bypass device security; export only copies backing files that
+  still exist in the backup directory.
 - **Full format/overwrite:** Zeroed sectors cannot be recovered.
 - **Encryption:** BitLocker, LUKS1/LUKS2, and VeraCrypt detection. LUKS1/LUKS2 (passphrase/keyfile), BitLocker (recovery key, user password, startup-key .BEK, clear key), and VeraCrypt (non-system file-based volumes: passphrase/keyfile, registered ciphers and cascades) unlock and decryption are implemented via `relift unlock --out` (create-new on a separate volume) and `scan --unlock` (scans the decrypted view; recovery must use the plaintext copy from `relift unlock --out`). APFS FileVault credential unlock fails closed. No cracking or bypass.
 - **RAID:** Linux MD RAID assembly is implemented for linear/0/1/4/5/6/10-near member images only. Raw members, DDF layouts, RAID10 far/offset layouts, and encrypted members are not supported. RAID 6 two-missing-disk reconstruction cannot be verified mathematically; validate output before trusting it. No mdadm-created or physical-array validation exists yet; LVM2 remains detection-only.

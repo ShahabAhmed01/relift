@@ -15,8 +15,8 @@
 | Encryption | LUKS1/LUKS2 and BitLocker unlock implemented (passphrase/keyfile; recovery key/password/BEK/clear key; `relift unlock --out`, `scan --unlock`) | No APFS FileVault/VeraCrypt; no OS-produced validation media yet |
 | RAID/Storage | MD RAID detect + read-only assembly/image of linear/0/1/4/5/6/10-near, one-missing parity rebuild, mirror fallback, blind geometry; LVM detect only | No DDF/Storage Spaces/VMFS/NAS; no mdadm/physical validation; no RAID10 far/offset; no encrypted members |
 | Imaging/rescue | ddrescue maps, rescue state machine, domain rescue | No reverse/fill/generate; no real-ddrescue interop validation; no bootable media |
-| Forensic triage | YARA, EVTX, WinArt, SQLite, browser, email, docmeta, registry, artifacts, exif, entropy | No VSS/shadow-copy browsing; no mobile backup; no case/PDF reporting |
-| UX/Automation | CLI, Tauri GUI, HTTP API, 42 MCP tools | No TUI; no live pause; GUI accessibility unmeasured; no bootable media |
+| Forensic triage | YARA, EVTX, WinArt, SQLite, browser, email, docmeta, registry, artifacts, exif, entropy, mobile backup host-directory scan/export (iOS Manifest.db + Android trash) | No VSS/shadow-copy browsing; no live-phone acquisition or encrypted-backup decryption; no case-journal/PDF-report integration |
+| UX/Automation | CLI, Tauri GUI, HTTP API, 43 MCP tools | No TUI; no live pause; GUI accessibility unmeasured; no bootable media |
 | Validation | Synthetic fixtures + 12-case loopback + 1 RELIC run + 1 SSD lab | No public-corpus scorecard; no independent reruns; unsigned releases |
 | Distribution | MSM/Deb/RPM/AppImage/MSI/NSIS + packaging dirs | Unsigned/notarized; no accepted package-manager submissions |
 
@@ -91,9 +91,9 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 
 | Item | Description |
 |---|---|
-| P1-11 | **Per-drive SSD/TRIM status** — SMART + TRIM support query; per-file intact/likely/partial/overwritten/zeroed/name-only with reasons |
+| P1-11 | **Per-drive SSD/TRIM status** — **PARTIAL (2026-12-29):** drive-reported capability from smartctl `trim`/`rotation_rate` and ATA IDENTIFY (`ssd_trim.rs`) now appears in `relift health`/`relift_health` as `is_solid_state` + `trim` (support/DRAT/RZAT), and hints note TRIM risk. Per-block TRIM/UNMAP probing (`query_trim_state`) remains explicitly unknown, and capability is not OS enablement or proof a block was trimmed |
 | P1-12 | **Local offline AI triage** — on-device candidate ranking, no uploads, user override |
-| P1-13 | **Mobile backup recovery** — iPhone backup parser, Android `.trashed-*` import, no device writes |
+| P1-13 | **Mobile backup recovery** — **DONE (2026-12-29):** `mobile_backup.rs` parses iPhone/iPad `Manifest.db` live + carved SQLite rows (with WAL/journal companions), maps blobs, reports missing-blob name-only entries, falls back to unresolved blobs, and maps Android `.trashed-*` files; `relift mobile` exports create-new after dry-run/destination checks and MCP `relift_mobile` scans read-only. Live-device acquisition and encrypted-backup decryption are out of scope |
 
 ### P2 — Ecosystem
 

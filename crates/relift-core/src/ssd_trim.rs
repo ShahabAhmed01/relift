@@ -1,443 +1,512 @@
-//! SSD TRIM status and drive health reporting.
+//! Read-only ATA/SMART TRIM capability reporting.
 //!
-//! Relift queries SMART data from the drive and reports TRIM support status,
-//! allowing examiners to assess per-file recoverability. When TRIM is enabled
-//! on an SSD, deleted files may be permanently zeroed by the controller,
-//! making recovery impossible. When TRIM is disabled or unsupported, deleted
-//! files may still be recoverable.
+//! TRIM (ATA DATA SET MANAGEMENT) lets an operating system tell a drive that
+//! blocks no longer hold live data. A drive that honours TRIM may erase or
+//! return zeroes for those blocks at any time, which is often fatal for deleted
+//! file recovery on solid-state media. This module reports what the **drive**
+//! advertises, parsed from either:
 //!
-//! This module does NOT issue TRIM commands - it only reads existing SMART
-//! data and reports what the drive reports about TRIM support.
+//! * the optional `trim` object in `smartctl --json` output, and
+//! * a raw 512-byte ATA IDENTIFY DEVICE block (used by unit tests and callers
+//!   that already have IDENTIFY data).
+//!
+//! It never issues a TRIM command, never opens a device, and never invents
+//! state. Capability is not the same as OS enablement or per-block history:
+//! [`TrimCapability::recovery_note`] states that distinction explicitly so
+//! reports cannot imply that deleted content was or was not actually trimmed.
+//!
+//! ATA field references (ATA8-ACS):
+//!
+//! * word 69 bit 14 - deterministic data in trimmed LBA range (DRAT)
+//! * word 69 bit 5  - trimmed LBA range(s) return zeroed data when read (RZAT)
+//! * word 169 bit 0 - Trim bit in DATA SET MANAGEMENT command supported
+//! * word 217      - nominal media rotation rate (`1` = solid state, RPM otherwise)
 
-use std::path::Path;
+use serde::{Deserialize, Serialize};
 
-use crate::candidate::Candidate;
-use crate::error::Result;
-use crate::fs::VolumeRef;
-use crate::source::ReadOnlySource;
-
-/// SMART attribute IDs for common SSD attributes.
-const SMART_ID_TEMPERATURE: u8 = 194;
-const SMART_ID_REALLOCATED_SECTOR_COUNT: u8 = 5;
-const SMART_ID_REALLOCATED_EVENT_COUNT: u8 = 196;
-const SMART_ID_CURRENT_PENDING_SECTOR: u8 = 197;
-const SMART_ID_OFFLINE_UNCORRECTABLE: u8 = 198;
-const SMART_ID_UDMA_CRC_ERROR_COUNT: u8 = 184;
-const SMART_ID_PERCENT_LIFE_REMAINING: u8 = 231;
-const SMART_ID_MEDIA_WEAROUT_INDICATOR: u8 = 233;
-const SMART_ID_TOTAL_LBA_WRITTEN: u8 = 242;
-const SMART_ID_TOTAL_LBA_READ: u8 = 243;
-
-// TRIM-related SMART attributes (vendor-specific, but commonly used):
-const SMART_ID_TRIM_COUNT: u8 = 234; // Some vendors use this for TRIM count
-
-/// SSD/ATA device identification data (512 bytes from IDENTIFY DEVICE command).
-#[derive(Debug, Clone)]
-pub struct AtaIdentifyDevice {
-    /// General configuration word.
-    pub general_config: u16,
-    /// Number of logical cylinders.
-    pub logical_cylinders: u16,
-    /// Number of logical heads.
-    pub logical_heads: u16,
-    /// Number of logical sectors per track.
-    pub logical_sectors_per_track: u16,
-    /// Total logical sectors (LBA).
-    pub logical_sectors: u64,
-    /// Device name/model.
-    pub model: String,
-    /// Serial number.
-    pub serial_number: String,
-    /// Firmware revision.
-    pub firmware_revision: String,
-    /// Maximum LBA (48-bit).
-    pub max_lba_48: u64,
-    /// TRIM/DATA SET MANAGEMENT support.
-    pub supports_trim: bool,
-    /// Deterministic read after TRIM (DRAT) support.
-    pub supports_deterministic_read_after_trim: bool,
+/// TRIM support reported by the drive itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrimSupport {
+    /// The drive reports TRIM command support.
+    Supported,
+    /// The drive reports that TRIM is not supported.
+    NotSupported,
+    /// The available source did not report TRIM capability.
+    NotReported,
 }
 
-/// Parse an ATA IDENTIFY DEVICE data block (512 bytes).
-pub fn parse_ata_identify_device(data: &[u8]) -> Option<AtaIdentifyDevice> {
-    if data.len() < 256 {
-        return None;
-    }
-
-    // Word 0: General configuration
-    let general_config = u16_le(data, 0);
-    let is_ata = general_config & 0x8000 == 0;
-
-    if !is_ata {
-        return None;
-    }
-
-    // Words 27-46: Serial number (20 bytes, ASCII)
-    let serial_number = extract_string(&data[54..74]);
-
-    // Words 47-48: Capabilities (contains LBA support)
-    let capabilities = u16_le(data, 47);
-    let capabilities2 = u16_le(data, 48);
-    let supports_lba = capabilities2 & 0x0002 != 0;
-
-    // Words 49-51: Features/capabilities
-    let features = u16_le(data, 49);
-    let features2 = u16_le(data, 50);
-    let features3 = u16_le(data, 51);
-
-    // Words 54-58: Model number (40 bytes)
-    let model = extract_string(&data[108..126]);
-
-    // Words 106: Sector size (logical)
-    let logical_sector_size_log2 = u16_le(data, 106) & 0x000F;
-    let logical_sector_size = 512 * (1 << logical_sector_size_log2);
-
-    // Words 107: Physical sector size log2
-    let physical_sector_size_log2 = u16_le(data, 107) & 0x000F;
-    let physical_sector_size = 512 * (1 << physical_sector_size_log2);
-
-    // Words 108-111: Logical sector count (48-bit)
-    let logical_sectors = u64_le(data, 108);
-
-    // Words 206-207: Total LBA (48-bit)
-    let total_lba_48 = u64_le(data, 206);
-
-    // Word 234: Trim support
-    let trim_support = u16_le(data, 234);
-    let supports_trim = trim_support & 0x0001 != 0;
-
-    Some(AtaIdentifyDevice {
-        magic: 0,
-        serial_number,
-        model,
-        firmware_revision: String::new(),
-        bad_sector_count: u16_le(data, 5),
-        sector_size: logical_sector_size,
-        sectors: logical_sectors,
-        smart_data: vec![],
-        physical_sector_size,
-        logical_sector_size,
-        rotational_speed: 0,
-        features,
-        crc_errors: 0,
-        good_since_reset: true,
-        stop_count: 0,
-        spin_up_time: 0,
-        temperature: 0,
-        bad_sectors: 0,
-        power_on_hours: 0,
-        bad_blocks: 0,
-        cycles: 0,
-        error_log: Vec::new(),
-        info: Vec::new(),
-    })
-}
-
-/// Extract a string from bytes at given offset and length.
-/// ASCII fields in ATA structures are stored as 16-bit words with bytes swapped.
-fn extract_ata_string(data: &[u8], offset: usize, len: usize) -> String {
-    let mut bytes = Vec::with_capacity(len);
-    let mut i = 0;
-    while i < len {
-        let byte = data[offset + i];
-        if byte != 0 {
-            bytes.push(byte);
+impl TrimSupport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::NotSupported => "not_supported",
+            Self::NotReported => "not_reported",
         }
-        i += 1;
     }
-    String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
-/// Parse SMART data from SMART READ DATA (0x08) or SMART READ LOG (0x10) subcommand.
-/// This is a simplified parser for common SMART attributes.
-pub struct SmartData {
-    pub model: String,
-    pub serial_number: String,
-    pub temperature: Option<u8>,
-    pub power_on_hours: u64,
-    pub reallocated_sector_count: u64,
-    pub current_pending_sector: u64,
-    pub offline_uncorrectable: u64,
-    pub percent_life_remaining: Option<u8>,
-    pub media_wearout_indicator: Option<u8>,
-    pub supports_trim: bool,
+/// Drive-reported TRIM capability.
+///
+/// This records capability only. It does not establish whether the host OS
+/// issues TRIM/discard to the device or whether any specific block was trimmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrimCapability {
+    pub support: TrimSupport,
+    /// Deterministic read after TRIM (DRAT): every read of a trimmed LBA returns
+    /// the same value, though that value is not necessarily zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deterministic_read_after_trim: Option<bool>,
+    /// Trimmed ranges read back as zeroes (RZAT/DZAT) when deterministic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads_zero_after_trim: Option<bool>,
+    /// Where the capability was read from (`smartctl`, `ata_identify`, ...).
+    pub source: String,
+    /// Short human-readable capability summary.
+    pub summary: String,
 }
 
-pub fn parse_smart_data(data: &[u8]) -> Option<SmartData> {
-    if data.len() < 512 {
-        return None;
-    }
-
-    // Offset 0-1: Data structure revision
-    let revision = u16_le(data, 0);
-
-    // Offset 4-5: Vendor-specific
-    // Offset 6-9: Vendor-specific
-
-    // Parse individual attributes starting at offset 0x2E (46)
-    // Each attribute entry is 12 bytes:
-    //   0-1: ID
-    //   2-3: Flags
-    //   4-7: Current value
-    //   8: Worst value
-    //   9: Threshold
-    //   10-11: Raw value (first 6 bytes)
-
-    let mut temperature = None;
-    let mut reallocated_sector_count = 0u64;
-    let mut bad_sector_count = 0u64;
-    let mut non_trimmed = 0u64;
-    let mut non_scraped = 0u64;
-    let mut percent_life_remaining = None;
-    let mut media_wearout_indicator = None;
-
-    let mut i = 0x2E; // Start of attribute entries
-    while i + 11 < data.len() {
-        let attr_id = u16_le(data, i);
-        let raw_low = u16_le(data, i + 10);
-        let raw_mid = u16_le(data, i + 12);
-        let raw_high = u16_le(data, i + 14);
-
-        let raw_value = (raw_low as u64)
-            | ((raw_mid as u64) << 16)
-            | ((raw_high as u64) << 32);
-
-        match attr_id {
-            SMART_ID_TEMPERATURE => {
-                temperature = Some(raw_low as u8);
+impl TrimCapability {
+    /// Build a capability record, deriving a consistent summary.
+    pub fn new(
+        support: TrimSupport,
+        deterministic_read_after_trim: Option<bool>,
+        reads_zero_after_trim: Option<bool>,
+        source: impl Into<String>,
+    ) -> Self {
+        let source = source.into();
+        let mut summary = match support {
+            TrimSupport::Supported => "Drive reports TRIM command support".to_string(),
+            TrimSupport::NotSupported => "Drive reports TRIM command not supported".to_string(),
+            TrimSupport::NotReported => "Drive did not report TRIM capability".to_string(),
+        };
+        if support == TrimSupport::Supported {
+            if deterministic_read_after_trim == Some(true) {
+                summary.push_str(", deterministic read after trim (DRAT)");
+                if reads_zero_after_trim == Some(true) {
+                    summary.push_str(", trimmed blocks read as zeroes (RZAT)");
+                } else if reads_zero_after_trim == Some(false) {
+                    summary.push_str(", trimmed blocks are not guaranteed zeroed");
+                }
+            } else if deterministic_read_after_trim == Some(false) {
+                summary.push_str(", non-deterministic read after trim");
             }
-            SMART_ID_REALLOCATED_SECTOR_COUNT => {
-                reallocated_sector_count = raw_low;
-            }
-            SMART_ID_REALLOCATED_EVENT_COUNT => {
-                non_trimmed = raw_low;
-            }
-            SMART_ID_CURRENT_PENDING_SECTOR => {
-                non_scraped = raw_low;
-            }
-            SMART_ID_OFFLINE_UNCORRECTABLE => {
-                bad_sector_count = raw_low;
-            }
-            SMART_ID_PERCENT_LIFE_REMAINING => {
-                percent_life_remaining = Some(raw_low as u8);
-            }
-            SMART_ID_MEDIA_WEAROUT_INDICATOR => {
-                media_wearout_indicator = Some(raw_low as u8);
-            }
-            _ => {}
         }
-
-        i += 12;
+        summary.push_str(&format!(" [source: {source}]"));
+        Self {
+            support,
+            deterministic_read_after_trim,
+            reads_zero_after_trim,
+            source,
+            summary,
+        }
     }
 
-    Some(SmartData {
-        model: String::new(),
-        serial_number: String::new(),
-        temperature,
-        power_on_hours: 0,
-        bad_sector_count,
-        non_trimmed,
-        non_scraped,
-        percent_life_remaining,
-        media_wearout_indicator,
-        supports_trim: false,
-    })
+    /// A capability record that says the source did not report TRIM state.
+    pub fn not_reported(source: impl Into<String>) -> Self {
+        Self::new(TrimSupport::NotReported, None, None, source)
+    }
+
+    /// Parse the `trim` object emitted by `smartctl --json` (smartmontools 7+):
+    ///
+    /// ```json
+    /// { "trim": { "supported": true, "deterministic": true, "zeroed": true } }
+    /// ```
+    ///
+    /// Returns `None` when the output has no `trim` object or it carries no
+    /// usable boolean, because absence of the object is not evidence that TRIM
+    /// is unsupported (NVMe and some USB bridges do not report it).
+    pub fn from_smartctl_json(value: &serde_json::Value) -> Option<Self> {
+        let trim = value.get("trim")?;
+        let supported = trim.get("supported").and_then(|v| v.as_bool());
+        let deterministic = trim.get("deterministic").and_then(|v| v.as_bool());
+        let zeroed = trim.get("zeroed").and_then(|v| v.as_bool());
+        if supported.is_none() && deterministic.is_none() && zeroed.is_none() {
+            return None;
+        }
+        let support = match supported {
+            Some(true) => TrimSupport::Supported,
+            Some(false) => TrimSupport::NotSupported,
+            None => TrimSupport::NotReported,
+        };
+        // smartctl computes deterministic/zeroed from the TRIM-supported bits;
+        // do not repeat them as capability claims when TRIM is not supported.
+        let (deterministic, zeroed) = if support == TrimSupport::Supported {
+            (deterministic, zeroed)
+        } else {
+            (None, None)
+        };
+        Some(Self::new(support, deterministic, zeroed, "smartctl"))
+    }
+
+    /// Derive a capability record from a parsed ATA IDENTIFY DEVICE block.
+    ///
+    /// DRAT and RZAT are only meaningful together with TRIM support, so they
+    /// are omitted when TRIM itself is not supported.
+    pub fn from_identify(info: &AtaIdentifyInfo) -> Self {
+        if info.trim_supported {
+            let deterministic = info.deterministic_read_after_trim;
+            let zeroed = deterministic && info.reads_zero_after_trim;
+            Self::new(
+                TrimSupport::Supported,
+                Some(deterministic),
+                Some(zeroed),
+                "ata_identify",
+            )
+        } else {
+            Self::new(TrimSupport::NotSupported, None, None, "ata_identify")
+        }
+    }
+
+    /// Guidance for recovery planning. States capability and uncertainty; it
+    /// never asserts that TRIM is enabled or that content was erased.
+    pub fn recovery_note(&self, is_solid_state: Option<bool>) -> String {
+        match (self.support, is_solid_state) {
+            (TrimSupport::Supported, Some(false)) => {
+                "Drive reports TRIM command support on rotational or bridge-translated media. \
+                 If the host issues TRIM/discard, deleted blocks may be erased; image the drive \
+                 before further use."
+                    .into()
+            }
+            (TrimSupport::Supported, _) => {
+                "Drive reports TRIM command support. If the host OS issues TRIM/discard to this \
+                 device, deleted content may be erased or read back as zeroes without warning. \
+                 Image the drive first and treat deleted content as at risk. This readout does \
+                 not prove that TRIM is enabled or that any block was trimmed."
+                    .into()
+            }
+            (TrimSupport::NotSupported, Some(true)) => {
+                "Drive is solid-state but reports no TRIM command support. Deleted-data recovery \
+                 may still succeed, though SSD wear-levelling and garbage collection can erase \
+                 freed blocks independently of TRIM."
+                    .into()
+            }
+            (TrimSupport::NotSupported, _) => {
+                "Drive reports no TRIM command support; deleted data is not erased through the \
+                 ATA TRIM command. Image the drive before further use."
+                    .into()
+            }
+            (TrimSupport::NotReported, Some(true)) => {
+                "Drive type is solid-state but TRIM capability was not reported. Deleted content \
+                 may be erased by TRIM if the host issues it; treat TRIM state as unknown and \
+                 image the drive before recovery attempts."
+                    .into()
+            }
+            (TrimSupport::NotReported, _) => {
+                "TRIM capability was not reported. Treat TRIM state as unknown; image the drive \
+                 before recovery attempts."
+                    .into()
+            }
+        }
+    }
 }
 
-/// Read SMART data from an ATA source using SMART READ DATA (0x08) command.
-pub fn read_smart_data(src: &dyn ReadOnlySource) -> Option<SmartData> {
-    // Build ATA IDENTIFY DEVICE command (0xEC) + SMART subcommand (0xB0)
-    // SMART subcommand 0xD0 = READ DATA
-    let mut cmd = [0u8; 16];
-    cmd[0] = 0xEC; // IDENTIFY DEVICE
-    cmd[1] = 0x00; // Drive select
-    cmd[2] = 0x00;
-    cmd[3] = 0x00;
-    cmd[4] = 0x00;
-    cmd[5] = 0xD0; // SMART subcommand
-    cmd[6] = 0x00;
-    cmd[7] = 0x00;
-    cmd[8] = 0xD0; // SMART subcommand: READ DATA
-    cmd[9] = 0x00;
-    cmd[10] = 0x00;
-    cmd[11] = 0x4F; // Feature: 0x4F = READ DATA
-    cmd[12] = 0xC2; // Feature: 0xC2 = READ DATA
-    cmd[13] = 0x00;
-    cmd[14] = 0x00;
-    cmd[15] = 0x00;
-
-    let mut data = vec![0u8; 512];
-    if src.read_at(0, &mut data).ok()? == 512 {
-        return parse_smart_data(&data);
+/// Result of parsing `rotation_rate` and device type from `smartctl --json`.
+///
+/// Returns `Some(true)` for solid-state media (`rotation_rate == 0` or an NVMe
+/// device), `Some(false)` for a reported rotational speed, and `None` when the
+/// output does not establish either.
+pub fn solid_state_from_smartctl(value: &serde_json::Value) -> Option<bool> {
+    if let Some(rate) = value.get("rotation_rate").and_then(|v| v.as_f64()) {
+        if rate == 0.0 {
+            return Some(true);
+        }
+        if rate > 0.0 {
+            return Some(false);
+        }
     }
-
+    let device = value.get("device");
+    let type_or_protocol = [
+        device.and_then(|device| device.get("type")),
+        device.and_then(|device| device.get("protocol")),
+        value.get("device_type"),
+    ];
+    for kind in type_or_protocol
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+    {
+        if kind.to_ascii_lowercase().contains("nvme") {
+            return Some(true);
+        }
+    }
     None
 }
 
-/// SMART attributes parsed from a device.
-#[derive(Debug, Clone)]
-pub struct SmartAttributes {
-    pub model: String,
-    pub serial_number: String,
-    pub temperature: Option<u8>,
-    pub power_on_hours: u64,
-    pub reallocated_sector_count: u64,
-    pub current_pending_sector: u64,
-    pub offline_uncorrectable: u64,
-    pub percent_life_remaining: Option<u8>,
-    pub media_wearout_indicator: Option<u8>,
-    pub supports_trim: bool,
-}
-
-/// Read SMART attributes from a source.
-pub fn read_smart_attributes(src: &dyn ReadOnlySource) -> Option<SmartAttributes> {
-    // Read IDENTIFY DEVICE to get model and serial
-    let mut id_data = vec![0u8; 512];
-    if src.read_at(0, &mut id_data).ok()? != 512 {
-        return None;
-    }
-
-    let model = extract_ata_string(&id_data, 108, 40);
-    let serial_number = extract_ata_string(&id_data, 108, 40);
-
-    // Read SMART data
-    let mut smart_data = vec![0u8; 512];
-    if src.read_at(0, &mut smart_data).ok()? != 512 {
-        return None;
-    }
-
-    parse_smart_data(&smart_data)
-        .map(|s| SmartAttributes {
-            model,
-            serial_number,
-            temperature: s.temperature,
-            power_on_hours: s.power_on_hours,
-            reallocated_sector_count: s.bad_sector_count,
-            current_pending_sector: s.bad_sector_count,
-            offline_uncorrectable: s.bad_sector_count,
-            percent_life_remaining: s.percent_life_remaining,
-            media_wearout_indicator: s.media_wearout_indicator,
-            supports_trim: s.supports_trim,
-        })
-}
-
-/// SSD/ATA device information extracted from IDENTIFY DEVICE.
-#[derive(Debug, Clone)]
-pub struct DriveInfo {
+/// Fields parsed from a 512-byte ATA IDENTIFY DEVICE block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtaIdentifyInfo {
     pub model: String,
     pub serial_number: String,
     pub firmware_revision: String,
-    pub block_size: u64,
+    /// `Some(1)` identifies solid-state media; values above 1 are RPM; `None`
+    /// when word 217 is zero or reserved.
+    pub rotation_rate_raw: Option<u16>,
+    /// Total addressable sectors, preferring the 48-bit words (100-103).
     pub total_sectors: u64,
-    pub supports_trim: bool,
-    pub supports_deterministic_read_after_trim: bool,
+    /// Word 169 bit 0: Trim bit in DATA SET MANAGEMENT command supported.
+    pub trim_supported: bool,
+    /// Word 69 bit 14: deterministic data in trimmed LBA range.
+    pub deterministic_read_after_trim: bool,
+    /// Word 69 bit 5: trimmed LBA ranges return zeroed data when read.
+    pub reads_zero_after_trim: bool,
 }
 
-/// SSD/ATA health and TRIM status.
-#[derive(Debug, Clone)]
-pub struct DriveHealth {
-    pub model: String,
-    pub serial_number: String,
-    pub temperature: Option<u8>,
-    pub power_on_hours: u64,
-    pub bad_sector_count: u64,
-    pub pending_sector_count: u64,
-    pub uncorrectable_sector_count: u64,
-    pub percent_life_remaining: Option<u8>,
-    pub media_wearout_indicator: Option<u8>,
-    pub supports_trim: bool,
-    pub supports_deterministic_read_after_trim: bool,
-    pub trim_enabled: bool,
+impl AtaIdentifyInfo {
+    /// Interpret the rotation-rate word: `Some(true)` for solid-state media,
+    /// `Some(false)` for a reported rotational speed, `None` if not reported.
+    pub fn is_solid_state(&self) -> Option<bool> {
+        match self.rotation_rate_raw {
+            Some(1) => Some(true),
+            Some(rpm) if rpm > 1 => Some(false),
+            _ => None,
+        }
+    }
 }
 
-/// Per-file recoverability assessment based on SSD TRIM status.
-#[derive(Debug, Clone)]
-pub struct FileRecoverability {
-    pub path: String,
-    pub status: RecoveryLikelihood,
-    pub reasons: Vec<String>,
+fn u16_le(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
-/// Likelihood of successful recovery based on SSD TRIM status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecoveryLikelihood {
-    /// File is likely intact and recoverable.
-    Intact,
-    /// File is likely recoverable with some caveats.
-    Likely,
-    /// File may be partially recoverable.
-    Partial,
-    /// File is likely overwritten or zeroed (TRIMmed).
-    Overwritten,
-    /// File exists but content may be unreliable.
-    Unreliable,
+/// Decode an ATA string field, where each 16-bit word is stored byte-swapped.
+fn ata_string(data: &[u8], offset: usize, len: usize) -> String {
+    let Some(bytes) = data.get(offset..offset.saturating_add(len)) else {
+        return String::new();
+    };
+    let swapped: Vec<u8> = bytes
+        .chunks_exact(2)
+        .flat_map(|pair| [pair[1], pair[0]])
+        .collect();
+    let end = swapped
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(swapped.len());
+    String::from_utf8_lossy(&swapped[..end]).trim().to_string()
 }
 
-/// Assess recoverability of a file based on TRIM status and filesystem metadata.
-pub fn assess_recoverability(
-    file_path: &str,
-    file_exists: bool,
-    source_supports_trim: bool,
-    source_trim_enabled: bool,
-    source_drives_trim: bool,
-) -> FileRecoverability {
-    let mut reasons = Vec::new();
-    let status = if !file_exists {
-        RecoveryLikelihood::Unreliable
-    } else if source_supports_trim && source_trim_enabled {
-        // On TRIM-enabled SSDs, deleted data may be zeroed by the controller
-        RecoveryLikelihood::Overwritten
-    } else if source_supports_trim && !source_trim_enabled {
-        // TRIM is supported but not enabled - data may still be recoverable
-        RecoveryLikelihood::Likely
-    } else {
-        // No TRIM support - data should be intact
-        RecoveryLikelihood::Intact
+/// Parse a raw 512-byte ATA IDENTIFY DEVICE block.
+///
+/// Returns `None` for short buffers, ATAPI packet devices (word 0 bit 15 set),
+/// or all-zero buffers. Bounds are checked; arbitrary bytes cannot panic.
+pub fn parse_identify_device(data: &[u8]) -> Option<AtaIdentifyInfo> {
+    if data.len() < 512 || data[..512].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let general_config = u16_le(data, 0)?;
+    if general_config & 0x8000 != 0 {
+        // Bit 15 set indicates an ATAPI packet device rather than ATA.
+        return None;
+    }
+
+    let serial_number = ata_string(data, 20, 20); // words 10-19
+    let firmware_revision = ata_string(data, 46, 8); // words 23-26
+    let model = ata_string(data, 54, 40); // words 27-46
+
+    let additional_support = u16_le(data, 69 * 2)?;
+    let deterministic_read_after_trim = additional_support & (1 << 14) != 0;
+    let reads_zero_after_trim = additional_support & (1 << 5) != 0;
+
+    let trim_supported = u16_le(data, 169 * 2)? & 0x0001 != 0;
+
+    let rotation_word = u16_le(data, 217 * 2)?;
+    let rotation_rate_raw = match rotation_word {
+        0 => None,
+        1 => Some(1),
+        0x0401..=0xFFFE => Some(rotation_word),
+        _ => None,
     };
 
-    if status == RecoveryLikelihood::Overwritten {
-        reasons.push("TRIM is enabled on this SSD - deleted data may have been zeroed".to_string());
-    } else if source_supports_trim && !source_trim_enabled {
-        reasons.push("TRIM is supported but disabled - data may still be recoverable".to_string());
+    // Words 100-103: 48-bit total user addressable sectors.
+    let lba48 = u64::from(u16_le(data, 100 * 2)?)
+        | (u64::from(u16_le(data, 101 * 2)?) << 16)
+        | (u64::from(u16_le(data, 102 * 2)?) << 32)
+        | (u64::from(u16_le(data, 103 * 2)?) << 48);
+    let lba28 = if lba48 != 0 {
+        lba48
     } else {
-        reasons.push("No TRIM support detected - data should be intact".to_string());
-    }
+        let low = u64::from(u16_le(data, 60 * 2)?);
+        let high = u64::from(u16_le(data, 61 * 2)?);
+        (high << 16) | low
+    };
 
-    FileRecoverability {
-        path: file_path.to_string(),
-        status,
-        reasons,
-    }
+    Some(AtaIdentifyInfo {
+        model,
+        serial_number,
+        firmware_revision,
+        rotation_rate_raw,
+        total_sectors: lba28,
+        trim_supported,
+        deterministic_read_after_trim,
+        reads_zero_after_trim,
+    })
 }
 
-/// Determine TRIM support status from SMART data and ATA identify information.
-pub fn assess_trim_status(
-    smart: Option<&SmartAttributes>,
-    identify: Option<&AtaIdentifyDevice>,
-) -> (bool, bool) {
-    let supports_trim = identify.map(|i| i.supports_trim).unwrap_or(false);
-    let trim_enabled = smart.map(|s| s.supports_trim).unwrap_or(false);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    (supports_trim, trim_enabled)
-}
-
-/// Get human-readable description of TRIM status.
-pub fn trim_status_description(supports_trim: bool, trim_enabled: bool) -> String {
-    match (supports_trim, trim_enabled) {
-        (true, true) => "TRIM supported and enabled".to_string(),
-        (true, false) => "TRIM supported but disabled".to_string(),
-        (false, false) => "TRIM not supported".to_string(),
-        (false, true) => unreachable!(), // TRIM can't be enabled if not supported
+    fn set_ata_string(data: &mut [u8], offset: usize, len: usize, text: &str) {
+        let mut padded = text.as_bytes().to_vec();
+        padded.resize(len, b' ');
+        for (i, pair) in padded.chunks_exact(2).enumerate() {
+            data[offset + i * 2] = pair[1];
+            data[offset + i * 2 + 1] = pair[0];
+        }
     }
-}
 
-/// Get human-readable description of recoverability likelihood.
-pub fn recoverability_likelihood_description(likelihood: RecoveryLikelihood) -> String {
-    match likelihood {
-        RecoveryLikelihood::Intact => "Intact - data should be fully recoverable".to_string(),
-        RecoveryLikelihood::Likely => "Likely - data is probably recoverable".to_string(),
-        RecoveryLikelihood::Partial => "Partial - some data may be recoverable".to_string(),
-        RecoveryLikelihood::Overwritten => "Overwritten - data has likely been overwritten by TRIM".to_string(),
-        RecoveryLikelihood::Unreliable => "Unreliable - file does not exist or content is unreliable".to_string(),
+    fn identify_fixture(
+        model: &str,
+        trim: bool,
+        drat: bool,
+        rzat: bool,
+        rotation: u16,
+        sectors: u64,
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; 512];
+        data[0..2].copy_from_slice(&0x0040u16.to_le_bytes());
+        set_ata_string(&mut data, 20, 20, "SN123456");
+        set_ata_string(&mut data, 46, 8, "FW1.0");
+        set_ata_string(&mut data, 54, 40, model);
+        let mut word69 = 0u16;
+        if drat {
+            word69 |= 1 << 14;
+        }
+        if rzat {
+            word69 |= 1 << 5;
+        }
+        data[138..140].copy_from_slice(&word69.to_le_bytes());
+        let word169: u16 = if trim { 0x0001 } else { 0x0000 };
+        data[338..340].copy_from_slice(&word169.to_le_bytes());
+        data[434..436].copy_from_slice(&rotation.to_le_bytes());
+        data[200..202].copy_from_slice(&(sectors as u16).to_le_bytes());
+        data[202..204].copy_from_slice(&((sectors >> 16) as u16).to_le_bytes());
+        data[204..206].copy_from_slice(&((sectors >> 32) as u16).to_le_bytes());
+        data[206..208].copy_from_slice(&((sectors >> 48) as u16).to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn parses_identify_strings_trim_bits_and_rotation() {
+        let data = identify_fixture(
+            "Relift Test SSD",
+            true,
+            true,
+            true,
+            1,
+            0x0000_1234_5678_9ABC,
+        );
+        let info = parse_identify_device(&data).expect("valid identify");
+        assert_eq!(info.model, "Relift Test SSD");
+        assert_eq!(info.serial_number, "SN123456");
+        assert_eq!(info.firmware_revision, "FW1.0");
+        assert!(info.trim_supported);
+        assert!(info.deterministic_read_after_trim);
+        assert!(info.reads_zero_after_trim);
+        assert_eq!(info.total_sectors, 0x0000_1234_5678_9ABC);
+        assert_eq!(info.is_solid_state(), Some(true));
+
+        let trim = TrimCapability::from_identify(&info);
+        assert_eq!(trim.support, TrimSupport::Supported);
+        assert_eq!(trim.deterministic_read_after_trim, Some(true));
+        assert_eq!(trim.reads_zero_after_trim, Some(true));
+        assert!(trim.summary.contains("RZAT"));
+        assert_eq!(trim.source, "ata_identify");
+    }
+
+    #[test]
+    fn identify_reports_non_trim_rotational_drive() {
+        let data = identify_fixture("Spinning Disk", false, true, true, 7200, 0);
+        let info = parse_identify_device(&data).expect("valid identify");
+        assert!(!info.trim_supported);
+        assert_eq!(info.is_solid_state(), Some(false));
+        let cap = TrimCapability::from_identify(&info);
+        assert_eq!(cap.support, TrimSupport::NotSupported);
+        assert_eq!(cap.deterministic_read_after_trim, None);
+        assert_eq!(cap.reads_zero_after_trim, None);
+        assert!(cap.recovery_note(Some(false)).contains("no TRIM"));
+        assert!(!cap
+            .recovery_note(Some(false))
+            .contains("may be erased by TRIM"));
+    }
+
+    #[test]
+    fn identify_falls_back_to_lba28_and_rejects_invalid_blocks() {
+        let mut data = identify_fixture("Legacy Disk", false, false, false, 0, 0);
+        let sectors: u32 = 4_194_304;
+        data[120..122].copy_from_slice(&(sectors as u16).to_le_bytes());
+        data[122..124].copy_from_slice(&((sectors >> 16) as u16).to_le_bytes());
+        let info = parse_identify_device(&data).expect("valid identify");
+        assert_eq!(info.total_sectors, u64::from(sectors));
+        assert_eq!(info.is_solid_state(), None);
+
+        assert!(parse_identify_device(&[0u8; 256]).is_none());
+        assert!(parse_identify_device(&[0u8; 512]).is_none());
+        let mut atapi = identify_fixture("ATAPI", false, false, false, 0, 0);
+        atapi[1] = 0x80; // word 0 bit 15
+        assert!(parse_identify_device(&atapi).is_none());
+    }
+
+    #[test]
+    fn parses_smartctl_trim_object() {
+        let supported = serde_json::json!({
+            "trim": { "supported": true, "deterministic": true, "zeroed": true }
+        });
+        let cap = TrimCapability::from_smartctl_json(&supported).expect("trim object");
+        assert_eq!(cap.support, TrimSupport::Supported);
+        assert_eq!(cap.deterministic_read_after_trim, Some(true));
+        assert_eq!(cap.reads_zero_after_trim, Some(true));
+        assert!(cap.summary.contains("deterministic"));
+        assert!(cap.summary.contains("zeroes"));
+
+        let non_deterministic = serde_json::json!({
+            "trim": { "supported": true, "deterministic": false, "zeroed": false }
+        });
+        let cap = TrimCapability::from_smartctl_json(&non_deterministic).unwrap();
+        assert_eq!(cap.deterministic_read_after_trim, Some(false));
+        assert_eq!(cap.reads_zero_after_trim, Some(false));
+        assert!(cap.summary.contains("non-deterministic"));
+
+        let unsupported = serde_json::json!({
+            "trim": { "supported": false, "deterministic": true, "zeroed": true }
+        });
+        let cap = TrimCapability::from_smartctl_json(&unsupported).unwrap();
+        assert_eq!(cap.support, TrimSupport::NotSupported);
+        assert_eq!(cap.deterministic_read_after_trim, None);
+        assert_eq!(cap.reads_zero_after_trim, None);
+
+        assert!(TrimCapability::from_smartctl_json(&serde_json::json!({})).is_none());
+        assert!(TrimCapability::from_smartctl_json(&serde_json::json!({ "trim": {} })).is_none());
+    }
+
+    #[test]
+    fn detects_solid_state_from_smartctl() {
+        assert_eq!(
+            solid_state_from_smartctl(&serde_json::json!({ "rotation_rate": 0 })),
+            Some(true)
+        );
+        assert_eq!(
+            solid_state_from_smartctl(&serde_json::json!({ "rotation_rate": 7200 })),
+            Some(false)
+        );
+        assert_eq!(
+            solid_state_from_smartctl(&serde_json::json!({ "device": { "type": "nvme" } })),
+            Some(true)
+        );
+        assert_eq!(
+            solid_state_from_smartctl(&serde_json::json!({ "device": { "type": "sat" } })),
+            None
+        );
+    }
+
+    #[test]
+    fn recovery_note_is_explicitly_about_capability_not_observed_trim() {
+        let cap = TrimCapability::new(TrimSupport::Supported, Some(true), Some(true), "test");
+        let note = cap.recovery_note(Some(true));
+        assert!(note.contains("does not prove"));
+        assert!(note.contains("at risk"));
+        let unknown = TrimCapability::not_reported("test").recovery_note(None);
+        assert!(unknown.contains("unknown"));
+        assert!(!unknown.contains("not trimmed"));
     }
 }

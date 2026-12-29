@@ -3,9 +3,12 @@
 //!
 //! Relift never fabricates recovery probabilities. With explicit consent these
 //! helpers can gather SMART attributes through smartctl and combine them with
-//! filesystem reuse observations. Device TRIM/UNMAP probing is not implemented:
-//! [`query_trim_state`] always returns unknown and performs neither storage
-//! commands nor content readback.
+//! filesystem reuse observations. Device TRIM/UNMAP state probing is not
+//! implemented: [`query_trim_state`] always returns unknown and performs
+//! neither storage commands nor content readback. Separately, a consented
+//! smartctl readout reports drive-advertised TRIM *capability* (see
+//! [`crate::ssd_trim`]), which is never presented as proof that TRIM is enabled
+//! or that any block was trimmed.
 //!
 //! # Safety
 //!
@@ -18,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::ssd_trim::{solid_state_from_smartctl, TrimCapability, TrimSupport};
 
 /// Storage command associated with TRIM/UNMAP evidence. The built-in query is
 /// unimplemented and therefore always reports [`TrimQueryMethod::None`].
@@ -89,6 +94,12 @@ pub struct HealthReadout {
     pub serial: Option<String>,
     pub firmware: Option<String>,
     pub device_type: Option<String>,
+    /// Drive-reported solid-state/rotational classification from smartctl.
+    #[serde(default)]
+    pub is_solid_state: Option<bool>,
+    /// Drive-reported TRIM capability (not OS enablement or per-block state).
+    #[serde(default)]
+    pub trim: Option<TrimCapability>,
     pub overall_health: Option<OverallHealth>,
     pub temperature_celsius: Option<i32>,
     pub power_on_hours: Option<u64>,
@@ -276,6 +287,8 @@ pub fn read_device_health(path: &Path, consent: bool) -> HealthReadout {
         .get("device_type")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let is_solid_state = solid_state_from_smartctl(&value);
+    let trim = TrimCapability::from_smartctl_json(&value);
 
     let overall_health = value
         .get("smart_status")
@@ -372,21 +385,31 @@ pub fn read_device_health(path: &Path, consent: bool) -> HealthReadout {
         || reallocated_sectors.map(|v| v > 0).unwrap_or(false)
         || pending_sectors.map(|v| v > 0).unwrap_or(false);
 
-    let summary = if degraded {
+    let mut summary = if degraded {
         "Device health degraded: reallocated or pending sectors, or SMART overall status failed"
-            .into()
+            .to_string()
     } else if matches!(overall_health, OverallHealth::Unknown) {
         "SMART overall health was not reported; available attributes do not establish device health"
-            .into()
+            .to_string()
     } else {
-        "Device health readout available; no obvious reallocated/pending sectors reported".into()
+        "Device health readout available; no obvious reallocated/pending sectors reported"
+            .to_string()
     };
+    if let Some(capability) = &trim {
+        summary.push_str(". ");
+        summary.push_str(&capability.summary);
+        if capability.support == TrimSupport::Supported {
+            summary.push_str("; if the OS issues TRIM/discard, deleted content may be erased");
+        }
+    }
 
     HealthReadout {
         model,
         serial,
         firmware,
         device_type,
+        is_solid_state,
+        trim,
         overall_health: Some(overall_health),
         temperature_celsius,
         power_on_hours,
@@ -411,6 +434,8 @@ impl Default for HealthReadout {
             serial: None,
             firmware: None,
             device_type: None,
+            is_solid_state: None,
+            trim: None,
             overall_health: None,
             temperature_celsius: None,
             power_on_hours: None,
@@ -504,6 +529,15 @@ pub fn hint_for_candidate(
             zeroed_fraction * 100.0
         ));
     }
+    if health
+        .trim
+        .as_ref()
+        .is_some_and(|trim| trim.support == TrimSupport::Supported)
+    {
+        summary.push_str(
+            ". Drive reports TRIM capability; if the OS issues TRIM, deleted content may be erased",
+        );
+    }
 
     RecoverabilityHint {
         candidate_id,
@@ -578,6 +612,43 @@ mod tests {
         assert!(state.summary.contains("unknown"));
         assert!(state.summary.contains("not implemented"));
         assert!(!state.summary.to_ascii_lowercase().contains("not trimmed"));
+    }
+
+    #[test]
+    fn trim_capability_is_reported_on_hints_only_when_drive_supports_trim() {
+        let mut health = HealthReadout::default();
+        health.trim = Some(TrimCapability::new(
+            TrimSupport::Supported,
+            Some(true),
+            Some(true),
+            "test",
+        ));
+        let hint = hint_for_candidate(
+            4,
+            RecoveryLikelihood::Intact,
+            AssessmentConfidence::High,
+            0.0,
+            &health,
+        );
+        assert!(hint.summary.contains("TRIM capability"));
+        assert!(hint.summary.contains("may be erased"));
+        assert_eq!(hint.priority, RecoveryPriority::High);
+
+        let mut no_trim = HealthReadout::default();
+        no_trim.trim = Some(TrimCapability::new(
+            TrimSupport::NotSupported,
+            None,
+            None,
+            "test",
+        ));
+        let safe = hint_for_candidate(
+            5,
+            RecoveryLikelihood::Intact,
+            AssessmentConfidence::High,
+            0.0,
+            &no_trim,
+        );
+        assert!(!safe.summary.contains("TRIM capability"));
     }
 
     #[test]

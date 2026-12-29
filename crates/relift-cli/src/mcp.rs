@@ -44,6 +44,7 @@ use relift_core::health::{
 };
 use relift_core::imaging::{create_image, ImageOptions};
 use relift_core::mapfile;
+use relift_core::mobile_backup;
 use relift_core::partitions::{
     export_partition_repair_bundle, plan_partition_repair, read_partition_table,
     scan_lost_partitions, PartitionScheme, PartitionTable,
@@ -819,6 +820,7 @@ fn result_pagination_supported(name: &str) -> bool {
             | "relift_fs_check"
             | "relift_mapfile"
             | "relift_health"
+            | "relift_mobile"
             | "relift_evtx"
             | "relift_yara"
             | "relift_browser"
@@ -1122,6 +1124,7 @@ fn dispatch_tool_with_cancellation(
         "relift_case" => tool_case(args),
         "relift_mapfile" => tool_mapfile(args),
         "relift_health" => tool_health(args),
+        "relift_mobile" => tool_mobile(args),
         "relift_evtx" => tool_evtx(args),
         "relift_yara" => tool_yara(args),
         "relift_browser" => tool_browser(args),
@@ -2681,6 +2684,39 @@ fn tool_health(args: &Value) -> anyhow::Result<Value> {
     }))
 }
 
+/// Scan an iPhone/iPad backup or Android storage directory for recoverable
+/// names. Read-only: backing files are never copied by this tool.
+fn tool_mobile(args: &Value) -> anyhow::Result<Value> {
+    let dir = required_str(args, "dir")?;
+    let mut report = mobile_backup::scan(Path::new(dir))?;
+    let total = report.candidates.len();
+    let mut truncated = false;
+    if let Some(limit) = optional_u64(args, "limit") {
+        let limit = (limit as usize).max(1);
+        if report.candidates.len() > limit {
+            truncated = true;
+            report.candidates.truncate(limit);
+            report.warnings.push(format!(
+                "candidate list truncated to {limit} of {total} entries by limit; raise limit or page the candidates array"
+            ));
+        }
+    }
+    Ok(json!({
+        "root": report.root,
+        "summary": {
+            "candidate_count": total,
+            "shown": report.candidates.len(),
+            "truncated": truncated,
+            "manifest_entries": report.manifest_entries,
+            "manifest_rows_scanned": report.manifest_rows_scanned,
+            "missing_backing_files": report.missing_backing_files,
+            "android_trashed_files": report.android_trashed_files,
+        },
+        "candidates": report.candidates,
+        "warnings": report.warnings,
+    }))
+}
+
 /// Parse EVTX records from a bounded read-only source window.
 fn tool_evtx(args: &Value) -> anyhow::Result<Value> {
     let source = required_str(args, "source")?;
@@ -3899,6 +3935,19 @@ fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
+            "relift_mobile",
+            "Scan an iPhone/iPad backup directory (Manifest.db SQLite including deleted rows, committed WAL/journal pages, and backing blobs) or an Android storage directory (.trashed-* files) for recoverable names. Read-only; does not export files.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "iPhone/iPad backup root or Android storage/DCIM directory." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "Optional cap on returned candidates before pagination." }
+                },
+                "required": ["dir"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "relift_evtx",
             "Parse Windows Event Log (EVTX) records from a bounded read-only source window (default and maximum 64 MiB). Read-only.",
             json!({
@@ -4307,6 +4356,7 @@ mod tests {
             "relift_case",
             "relift_mapfile",
             "relift_health",
+            "relift_mobile",
             "relift_evtx",
             "relift_yara",
             "relift_browser",
@@ -4946,6 +4996,7 @@ mod tests {
             "relift_fs_check",
             "relift_mapfile",
             "relift_health",
+            "relift_mobile",
             "relift_evtx",
             "relift_yara",
             "relift_browser",
@@ -5609,6 +5660,33 @@ mod tests {
         // relift_find requires either known_file or formats.
         let response = tool_call_response("relift_find", json!({ "source": photo_path }));
         assert_eq!(response["result"]["isError"], true);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mobile_tool_scans_android_trash_read_only() {
+        let base = unique_mcp_temp_path("mobile");
+        let root = base.join("sdcard");
+        std::fs::create_dir_all(root.join("DCIM").join("Camera")).unwrap();
+        std::fs::write(
+            root.join("DCIM")
+                .join("Camera")
+                .join(".trashed-1700000000000-IMG_0002.JPG"),
+            b"trashed bytes",
+        )
+        .unwrap();
+
+        let response = tool_call_response("relift_mobile", json!({ "dir": root }));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let structured = &response["result"]["structuredContent"];
+        assert_eq!(structured["summary"]["candidate_count"], 1);
+        assert_eq!(structured["summary"]["android_trashed_files"], 1);
+        assert_eq!(
+            structured["candidates"][0]["original_path"],
+            "DCIM/Camera/IMG_0002.JPG"
+        );
+        assert_eq!(structured["candidates"][0]["platform"], "android");
+        assert_eq!(structured["candidates"][0]["deleted"], true);
         let _ = std::fs::remove_dir_all(&base);
     }
 

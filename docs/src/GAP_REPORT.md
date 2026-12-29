@@ -59,6 +59,31 @@ exact-path raw probes require explicit confirmation. Other historical entries
 below describe research code and must not be read as
 normal-support claims.
 
+## Recent additions (2026-12-29)
+
+- **Mobile backup inspection and export** (`crates/relift-core/src/mobile_backup.rs`,
+  `relift mobile`, MCP `relift_mobile`): scans host-directory iPhone/iPad
+  backups by reading `Manifest.db` through the SQLite carver (live rows,
+  freeblocks, unallocated space, freelist, and committed WAL/rollback-journal
+  pages), maps 40-hex fileIDs to `<xx>/<fileID>` or legacy root blobs, reports
+  missing blobs as name-only entries, and falls back to unresolved blobs with a
+  warning when `Manifest.db` is absent or unreadable. Android
+  `.trashed-<timestamp>-<name>` files are mapped back to original names/paths.
+  CLI export is create-new, dry-run capable, refuses destinations inside or
+  containing the source, and sanitizes output paths. Fixture-tested only; no
+  real iPhone/Android backup media, live-device acquisition, or encrypted-backup
+  decryption.
+- **Drive-reported SSD/TRIM capability** (`crates/relift-core/src/ssd_trim.rs`,
+  integrated into `health.rs`): parses smartctl `trim` (`supported`,
+  `deterministic`, `zeroed`) and `rotation_rate`, plus a standalone 512-byte
+  ATA IDENTIFY parser (model/serial/firmware, word 169 Trim bit, word 69
+  DRAT/RZAT, word 217 rotation rate, LBA48/LBA28 sectors). `relift health` and
+  `relift_health` now expose `is_solid_state` and `trim` capability, and
+  per-file hints add a TRIM-risk note when the drive advertises TRIM. This is
+  capability only: OS TRIM enablement and per-block state are not probed, and
+  `query_trim_state` remains explicitly unknown. Unit-tested with synthetic
+  IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.
+
 ## Filesystem parsing gaps
 
 ### FAT12/16/32
@@ -611,12 +636,13 @@ unit/fixture tested:
   writes require `confirm: true`; pagination is advertised only on read-only
   tools.
 
-**Current MCP inventory (2026-12-23):** the server exposes 42 tools. `relift_find`
+**Current MCP inventory (2026-12-29):** the server exposes 43 tools. `relift_find`
 searches exact known-file bytes or validator-approved files of selected formats
 using streamed source reads, supports pagination and cooperative cancellation,
 and keeps the same raw-device consent gate as other source-reading tools.
-`relift_photo_forensics` adds read-only image heuristics and `relift_dedup`
-adds a read-only duplicate-content report.
+`relift_photo_forensics` adds read-only image heuristics, `relift_dedup`
+adds a read-only duplicate-content report, and `relift_mobile` adds read-only
+mobile-backup scanning.
 - **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
   `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
   threading, safe content types.

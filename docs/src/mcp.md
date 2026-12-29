@@ -66,7 +66,8 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_preview` | `path`, `max_bytes` | Bounded read-only preview of a recovered/host file (text, hex, metadata) |
 | `relift_case` | `session`, `action`, `actor`, `limit`, `text`, `tag`, `remove`, `candidate_id`, `decision`, `rationale`, `out`, `confirm`, `allow_raw_device` | Read or append the hash-linked case journal (`show`/`verify` read-only; mutations and export require `confirm: true`) |
 | `relift_mapfile` | `path`, `validate`, `size`, `cursor`, `page_size` | Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage |
-| `relift_health` | `source`, `consent`, `session`, `allow_raw_device`, `cursor`, `page_size` | Drive health readout (smartctl only with `consent: true`) plus optional recoverability hints |
+| `relift_health` | `source`, `consent`, `session`, `allow_raw_device`, `cursor`, `page_size` | Drive health readout (smartctl only with `consent: true`), drive-reported solid-state/TRIM capability (not OS enablement), plus optional recoverability hints |
+| `relift_mobile` | `dir`, `limit`, `cursor`, `page_size` | Read-only scan of an iPhone/iPad backup (`Manifest.db` live and carved SQLite rows plus WAL/journal, hashed blobs, missing-blob name-only entries) or Android `.trashed-*` storage tree; never exports or writes files |
 | `relift_evtx` | `source`, `offset`, `length`, `allow_raw_device`, `cursor`, `page_size` | Parse Windows EVTX records from a bounded window (max 64 MiB) |
 | `relift_yara` | `source`, `offset`, `length`, `rule_files`, `max_matches`, `allow_raw_device`, `cursor`, `page_size` | Scan a bounded window with embedded plus user YARA rules (max 64 MiB) |
 | `relift_browser` | `source`, `offset`, `length`, `max_hits`, `mode`, `deleted_only`, `allow_raw_device`, `cursor`, `page_size` | Extract browser history/visits/cookies/downloads/bookmarks/form history from SQLite or Chromium Bookmarks regions in a bounded window (max 64 MiB) |
@@ -136,7 +137,9 @@ agents:
    `session` is supplied, matching the session-write behavior of `relift_scan`.
 8. **External diagnostics need consent.** `relift_health` never runs `smartctl`
    unless `consent: true`; `relift_engines` only reports whether external
-   binaries exist on PATH and never executes them.
+   binaries exist on PATH and never executes them. `relift_mobile` reads only a
+   host directory path (`dir`); it does not open live devices or export files
+   (use the CLI `relift mobile --dest DIR` after reviewing the scan).
 9. **Work is bounded and cancellable.** At most four tools run concurrently;
    excess calls receive a backpressure error. Scan, image, writing recovery,
    session-writing partition scans, partition repair bundle export, report
@@ -163,8 +166,9 @@ agents:
 7. Call `relift_verify` (optionally `all_zero_check: true`) to confirm recovered
    outputs against stored SHA-256 hashes and flag TRIM/zero-filled results.
 8. Use `relift_fs_check`, `relift_partitions_scan`, `relift_partitions_repair`,
-   `relift_mapfile`, `relift_health`, `relift_evtx`, `relift_yara`,
-   `relift_browser`, and `relift_engines` for read-only diagnostics;
+   `relift_mapfile`, `relift_health`, `relift_mobile`, `relift_evtx`,
+   `relift_yara`, `relift_browser`, and `relift_engines` for read-only
+   diagnostics;
    `relift_report`, confirm-gated repair-bundle export, and `relift_case`
    provide destination-validated reporting and chain-of-custody journaling.
 9. Ask the human before any write-capable call (`relift_report`,
@@ -183,3 +187,8 @@ agents:
   use narrow filters for very large evidence sets.
 - The same recovery limitations apply: SSD TRIM, overwritten sectors,
   encryption, physical damage, and fragmented files.
+- `relift_health` reports drive-advertised TRIM capability, not whether the OS
+  issues TRIM/discard or whether a specific block was trimmed. `relift_mobile`
+  scans host-directory backups only and does not perform live-device
+  acquisition or encrypted-backup decryption; export is CLI-only so it remains
+  destination-gated and dry-run reviewable.

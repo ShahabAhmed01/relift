@@ -831,20 +831,59 @@ tool before scanning. Required QCOW2 backing files must open successfully;
 unsupported VHDX/VDI differencing layouts fail closed rather than substituting
 zeros for parent data.
 
+### `relift health`
+
+Reads optional SMART/NVMe diagnostics through the separately installed
+`smartctl` binary when `--consent` is supplied, and emits per-file
+recoverability hints when a session is given. The JSON/health output includes
+drive-reported solid-state classification and TRIM capability (parsed from
+smartctl's `trim` object or ATA IDENTIFY data: TRIM support, DRAT, RZAT). This
+is capability only; Relift does not probe whether the OS issues TRIM or whether
+a specific block was trimmed, and `query_trim_state` remains explicitly unknown.
+Per-file hints add a TRIM-risk note when the drive advertises TRIM.
+
+| Option | Meaning |
+|---|---|
+| `<SOURCE>` | Disk image or raw device. Raw devices also require `--allow-raw-device` after human confirmation |
+| `--consent` | Allow running `smartctl` on the source |
+| `--session <DIR>` | Optional session whose candidates receive recoverability hints |
+| `--json` | Machine-readable output |
+
+### `relift mobile`
+
+Scans a host-directory copy of an iPhone/iPad backup or Android storage tree
+read-only. For iOS backups, `Manifest.db` is read with Relift's SQLite carver
+(live rows, freeblocks, unallocated space, freelist, and committed WAL/journal
+pages) to map hashed backing blobs (`<xx>/<fileID>` or legacy root layout) to
+original domains and paths; missing blobs are reported as name-only deleted
+entries, and unresolved blobs are listed with a warning when `Manifest.db` is
+absent or unreadable. For Android storage, `.trashed-<timestamp>-<original>`
+files are mapped back to their original directory and name. This does not
+acquire a live phone or decrypt encrypted backups.
+
+With `--dest DIR`, existing backing files are copied create-new (never
+overwritten) after destination-separation checks refuse a destination equal to,
+inside, or containing the source. `--dry-run` reports the plan without writing.
+
+| Option | Meaning |
+|---|---|
+| `<SOURCE>` | iPhone/iPad backup directory or Android storage/DCIM directory |
+| `--dest <DIR>` | Copy existing backing files to this separate destination |
+| `--dry-run` | Plan the export without creating directories or files |
+| `--limit <N>` | Cap candidates listed and exported (a warning records truncation) |
+| `--json` | Machine-readable output (`scan` report plus optional `export` summary) |
+
+Exit code `5` (`EXIT_PARTIAL`) indicates one or more export records failed; exit
+code `3` (`EXIT_UNSAFE`) indicates a destination-safety refusal.
+
 ### `relift mcp`
 
 Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions `2024-11-05`, `2025-03-26`, and
-`2025-06-18`, and exposes thirty-five tools: `relift_capabilities`,
-`relift_devices`, `relift_doctor`, `relift_formats`, `relift_scan`,
-`relift_list`, `relift_session_info`, `relift_recover`, `relift_image`,
-`relift_partitions`, `relift_strings`, `relift_artifacts`, `relift_exif`,
-`relift_timeline`, `relift_hash`, `relift_identify`, `relift_triage`,
-`relift_fuzzy`, `relift_sqlite`, `relift_salvage`, `relift_entropy`,
-`relift_winartifacts`, `relift_verify`, `relift_fs_check`,
-`relift_partitions_scan`, `relift_partitions_repair`, `relift_report`,
-`relift_preview`, `relift_case`, `relift_mapfile`, `relift_health`,
-`relift_evtx`, `relift_yara`, `relift_browser`, and `relift_engines`.
+`2025-06-18`, and exposes 43 tools, including `relift_health`, `relift_mobile`,
+`relift_verify`, `relift_case`, `relift_report`, `relift_partitions_scan`,
+`relift_partitions_repair`, `relift_browser`, `relift_email`, `relift_docmeta`,
+and `relift_registry`.
 See the [MCP server documentation](mcp.md) for schemas and safety gates.
 
 ```json
