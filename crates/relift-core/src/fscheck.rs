@@ -114,8 +114,9 @@ pub fn check_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<FsCh
 }
 
 /// One proposed byte-copy repair action in a [`BootRepairPlan`]. The action
-/// describes copying validated backup bytes over a damaged primary location;
-/// Relift never performs the copy itself.
+/// describes copying validated backup bytes over a damaged primary location
+/// (the boot sector/region or, for FAT32, the FSInfo sector); Relift never
+/// performs the copy itself.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BootRepairAction {
     /// Human-readable description of what would be restored and from where.
@@ -164,8 +165,8 @@ const FAT32_BACKUP_SECTOR: u64 = 6;
 /// The exFAT specification mandates the backup boot region at sector 12.
 const EXFAT_BACKUP_SECTOR: u64 = 12;
 
-/// Propose a read-only boot-sector repair for `volume` from a validated
-/// redundant copy.
+/// Propose a read-only boot-sector/FSInfo repair for `volume` from validated
+/// redundant copies.
 ///
 /// This is the safe, reviewable equivalent of TestDisk's "recover boot sector
 /// from backup": Relift never writes to the source. The planner is driven by
@@ -174,15 +175,19 @@ const EXFAT_BACKUP_SECTOR: u64 = 12;
 /// sector itself — so it recovers geometry by trial: for each standard sector
 /// size it reads the standard backup location (FAT32 sector 6, exFAT sector
 /// 12) and accepts it only when the existing strict validators
-/// (`check_fat32_boot_at` / `check_exfat_boot_region`) confirm it. A plan
-/// is proposed only when the primary is unrecognizable and a validated backup
-/// exists; an intact primary, a missing backup, or a filesystem without a
-/// backup-copy repair yields an empty action list with an explanatory warning.
+/// (`check_fat32_boot_at` / `check_exfat_boot_region`) confirm it. For FAT32,
+/// a damaged primary FSInfo sector (whose location is read from the validated
+/// BPB) is additionally proposed for restoration from the validated backup
+/// FSInfo immediately after the backup boot sector. This works both when the
+/// primary boot sector is destroyed (FSInfo is the second action) and when
+/// only the primary FSInfo is damaged (FSInfo is the only action). A plan is
+/// proposed only when the relevant primary structure is damaged and a
+/// validated backup exists; otherwise the action list is empty with an
+/// explanatory warning.
 ///
-/// FAT32 FSInfo restoration, exFAT/FAT12/16 variants, NTFS boot-sector
-/// *rebuild* (which reconstructs from `$MFTMirr` rather than copying a
-/// backup), and patch-bundle export are deliberate follow-ups; see
-/// `docs/research/COMPETITOR_UPDATE_2026-12-26.md`.
+/// exFAT/FAT12/16 variants and NTFS boot-sector *rebuild* (which reconstructs
+/// from `$MFTMirr` rather than copying a backup) remain deliberate follow-ups;
+/// see `docs/research/COMPETITOR_UPDATE_2026-12-26.md`.
 pub fn plan_boot_repair(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<BootRepairPlan> {
     let report = check_volume(src, volume)?;
     let plan = |kind: &str, actions: Vec<BootRepairAction>, warnings: Vec<String>| BootRepairPlan {
@@ -195,11 +200,47 @@ pub fn plan_boot_repair(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<
     };
 
     match report.kind.as_str() {
-        // The primary signature is intact; fs-check's primary probe is
-        // signature-level, so a recognized FAT32/FAT12/16/exFAT primary is
-        // not "destroyed" and gets no backup-copy proposal. Deep BPB
-        // validation is a separate concern.
-        "fat12" | "fat16" | "fat32" | "exfat" => Ok(plan(
+        // The primary signature is intact. FAT32 can still have a damaged
+        // FSInfo sector, which has its own validated backup after the backup
+        // boot sector; no other primary structure is proposed for repair here.
+        "fat32" => {
+            let mut warnings =
+                vec!["the primary boot sector is intact; no boot-sector repair is proposed".into()];
+            let mut actions = Vec::new();
+            if let Ok(boot) = read_volume_bytes(src, volume, 0, 512) {
+                let bps = u16_le(&boot, 11).unwrap_or(0) as u64;
+                if (512..=4096).contains(&bps) && bps.is_power_of_two() {
+                    let fsinfo_sector = u16_le(&boot, 48).unwrap_or(0) as u64;
+                    let backup_sector = u16_le(&boot, 50).unwrap_or(0) as u64;
+                    match plan_fat32_fsinfo_restore(
+                        src,
+                        volume,
+                        bps,
+                        fsinfo_sector,
+                        backup_sector,
+                    ) {
+                        FsInfoPlan::Intact => {}
+                        FsInfoPlan::Restore {
+                            action,
+                            mut warning,
+                        } => {
+                            actions.push(action);
+                            warning.push_str("; the primary boot sector is intact, only the FSInfo sector is proposed");
+                            warnings.push(warning);
+                        }
+                        FsInfoPlan::Unavailable(warning) => warnings.push(warning),
+                    }
+                }
+            }
+            Ok(plan(
+                if actions.is_empty() { "none" } else { "fat32" },
+                actions,
+                warnings,
+            ))
+        }
+        // A recognized non-FAT32 primary is intact; fs-check's primary probe
+        // is signature-level, so no backup-copy proposal is made.
+        "fat12" | "fat16" | "exfat" => Ok(plan(
             "none",
             Vec::new(),
             vec![
@@ -265,7 +306,7 @@ fn try_fat32_backup_repair(
         if boot_bps != bps {
             continue;
         }
-        let action = BootRepairAction {
+        let boot_action = BootRepairAction {
             description: format!(
                 "Restore the FAT32 boot sector ({bps} bytes) from the validated backup at sector {FAT32_BACKUP_SECTOR}"
             ),
@@ -274,18 +315,159 @@ fn try_fat32_backup_repair(
             bytes_len: bps,
             proposed_sha256: boot_repair_sha256(&boot),
         };
+        let mut actions = vec![boot_action];
+        let mut warnings = vec![format!(
+            "geometry recovered by trial: a validated FAT32 backup boot sector was found at sector {FAT32_BACKUP_SECTOR} with {bps}-byte sectors; its BPB is authoritative for the restored copy"
+        )];
+        // The primary BPB is unreadable, so the FSInfo location comes from the
+        // validated backup boot sector's own BPB. The backup FSInfo immediately
+        // follows the backup boot sector.
+        let fsinfo_sector = u16_le(&boot, 48).unwrap_or(0) as u64;
+        match plan_fat32_fsinfo_restore(src, volume, bps, fsinfo_sector, FAT32_BACKUP_SECTOR) {
+            FsInfoPlan::Intact => {}
+            FsInfoPlan::Restore { action, warning } => {
+                actions.push(action);
+                warnings.push(warning);
+            }
+            FsInfoPlan::Unavailable(warning) => warnings.push(warning),
+        }
         return Ok(Some(BootRepairPlan {
             kind: "fat32".to_string(),
             volume_offset: volume.offset,
             source_bytes: src.len(),
             read_only: true,
-            actions: vec![action],
-            warnings: vec![format!(
-                "geometry recovered by trial: a validated FAT32 backup boot sector was found at sector {FAT32_BACKUP_SECTOR} with {bps}-byte sectors; its BPB is authoritative for the restored copy"
-            )],
+            actions,
+            warnings,
         }));
     }
     Ok(None)
+}
+
+/// Outcome of evaluating whether a FAT32 primary FSInfo sector can be restored
+/// from its validated backup.
+enum FsInfoPlan {
+    /// No FSInfo sector is declared (`0` or `0xFFFF`), or the primary copy is
+    /// already valid.
+    Intact,
+    /// A validated backup FSInfo exists and the primary copy is damaged.
+    Restore {
+        action: BootRepairAction,
+        warning: String,
+    },
+    /// The primary FSInfo is damaged but no safe validated backup is available.
+    Unavailable(String),
+}
+
+fn ranges_overlap(first_start: u64, first_len: u64, second_start: u64, second_len: u64) -> bool {
+    let first_end = first_start.saturating_add(first_len);
+    let second_end = second_start.saturating_add(second_len);
+    first_start < second_end && second_start < first_end
+}
+
+/// Check a FAT32 primary FSInfo sector against its backup. The primary FSInfo
+/// location comes from the BPB (`BPB_FSInfo`); the backup FSInfo is the sector
+/// immediately following the backup boot sector.
+fn plan_fat32_fsinfo_restore(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+    bytes_per_sector: u64,
+    fsinfo_sector: u64,
+    backup_boot_sector: u64,
+) -> FsInfoPlan {
+    // 0 and 0xFFFF both mean the BPB does not declare an FSInfo sector.
+    if fsinfo_sector == 0 || fsinfo_sector == u16::MAX as u64 {
+        return FsInfoPlan::Intact;
+    }
+    let Some(target_rel) = fsinfo_sector.checked_mul(bytes_per_sector) else {
+        return FsInfoPlan::Unavailable(format!(
+            "the FAT32 FSInfo sector {fsinfo_sector} offset overflows; FSInfo was not assessed"
+        ));
+    };
+    if target_rel.saturating_add(bytes_per_sector) > volume.length {
+        return FsInfoPlan::Unavailable(format!(
+            "the FAT32 FSInfo sector {fsinfo_sector} lies outside the volume; FSInfo was not assessed"
+        ));
+    }
+
+    let primary_ok = read_volume_bytes(src, volume, target_rel, bytes_per_sector)
+        .ok()
+        .filter(|bytes| bytes.len() as u64 == bytes_per_sector)
+        .is_some_and(|bytes| check_fat32_fsinfo(&bytes).is_ok());
+    if primary_ok {
+        return FsInfoPlan::Intact;
+    }
+
+    if backup_boot_sector == 0 {
+        return FsInfoPlan::Unavailable(format!(
+            "the primary FAT32 FSInfo sector (sector {fsinfo_sector}) is damaged but the BPB declares no backup boot sector; no FSInfo repair is proposed"
+        ));
+    }
+    let Some(backup_fsinfo_sector) = backup_boot_sector.checked_add(1) else {
+        return FsInfoPlan::Unavailable(
+            "the FAT32 backup boot sector number overflows; no FSInfo repair is proposed".into(),
+        );
+    };
+    let Some(backup_boot_rel) = backup_boot_sector.checked_mul(bytes_per_sector) else {
+        return FsInfoPlan::Unavailable(format!(
+            "the FAT32 backup boot sector {backup_boot_sector} offset overflows; no FSInfo repair is proposed"
+        ));
+    };
+    let Some(backup_rel) = backup_fsinfo_sector.checked_mul(bytes_per_sector) else {
+        return FsInfoPlan::Unavailable(format!(
+            "the FAT32 backup FSInfo sector {backup_fsinfo_sector} offset overflows; no FSInfo repair is proposed"
+        ));
+    };
+    if backup_rel.saturating_add(bytes_per_sector) > volume.length {
+        return FsInfoPlan::Unavailable(format!(
+            "the FAT32 backup FSInfo sector {backup_fsinfo_sector} lies outside the volume; no FSInfo repair is proposed"
+        ));
+    }
+
+    // Never propose overwriting the primary boot sector, the backup boot
+    // sector, or the backup FSInfo source with FSInfo bytes, even if a
+    // corrupted BPB points at them.
+    if ranges_overlap(target_rel, bytes_per_sector, 0, bytes_per_sector)
+        || ranges_overlap(
+            target_rel,
+            bytes_per_sector,
+            backup_boot_rel,
+            bytes_per_sector,
+        )
+        || ranges_overlap(target_rel, bytes_per_sector, backup_rel, bytes_per_sector)
+    {
+        return FsInfoPlan::Unavailable(format!(
+            "the primary FAT32 FSInfo sector (sector {fsinfo_sector}) overlaps a boot or backup location and was refused; FSInfo was not proposed"
+        ));
+    }
+
+    let backup = match read_volume_bytes(src, volume, backup_rel, bytes_per_sector) {
+        Ok(bytes) if bytes.len() as u64 == bytes_per_sector => bytes,
+        _ => {
+            return FsInfoPlan::Unavailable(format!(
+                "the primary FAT32 FSInfo sector (sector {fsinfo_sector}) is damaged and the backup FSInfo at sector {backup_fsinfo_sector} could not be read; only other validated repair actions, if any, are proposed"
+            ))
+        }
+    };
+    if let Err(failure) = check_fat32_fsinfo(&backup) {
+        return FsInfoPlan::Unavailable(format!(
+            "the primary FAT32 FSInfo sector (sector {fsinfo_sector}) is damaged but the backup FSInfo at sector {backup_fsinfo_sector} is not valid ({failure}); no FSInfo repair is proposed"
+        ));
+    }
+
+    FsInfoPlan::Restore {
+        action: BootRepairAction {
+            description: format!(
+                "Restore the FAT32 FSInfo sector (sector {fsinfo_sector}, {bytes_per_sector} bytes) from the validated backup FSInfo at sector {backup_fsinfo_sector}"
+            ),
+            target_offset: volume.offset.saturating_add(target_rel),
+            source_offset: volume.offset.saturating_add(backup_rel),
+            bytes_len: bytes_per_sector,
+            proposed_sha256: boot_repair_sha256(&backup),
+        },
+        warning: format!(
+            "the primary FAT32 FSInfo sector (sector {fsinfo_sector}) is damaged; a validated backup FSInfo at sector {backup_fsinfo_sector} is proposed for restoration"
+        ),
+    }
 }
 
 fn try_exfat_backup_repair(
@@ -1928,6 +2110,133 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("geometry recovered by trial")));
+    }
+
+    #[test]
+    fn fat32_damaged_primary_and_fsinfo_propose_boot_then_fsinfo_restore() {
+        let original = fat32_image();
+        let mut bytes = original.image().to_vec();
+        // Destroy both the primary boot sector and primary FSInfo sector; the
+        // sector 6 backup boot and sector 7 backup FSInfo stay intact.
+        for b in bytes.iter_mut().take(1024) {
+            *b = 0;
+        }
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "fat32");
+        assert!(plan.read_only);
+        assert_eq!(plan.actions.len(), 2);
+        assert_eq!(plan.actions[0].target_offset, 0);
+        assert_eq!(plan.actions[0].source_offset, 6 * 512);
+        assert_eq!(plan.actions[1].target_offset, 512);
+        assert_eq!(plan.actions[1].source_offset, 7 * 512);
+        assert_eq!(plan.actions[1].bytes_len, 512);
+        assert!(plan.actions[1].description.contains("FSInfo"));
+        let expected_fsinfo = &original.image()[7 * 512..8 * 512];
+        assert_eq!(
+            plan.actions[1].proposed_sha256,
+            boot_repair_sha256(expected_fsinfo)
+        );
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("primary FAT32 FSInfo sector (sector 1) is damaged")));
+    }
+
+    #[test]
+    fn fat32_intact_boot_with_damaged_fsinfo_proposes_fsinfo_only() {
+        let original = fat32_image();
+        let mut bytes = original.image().to_vec();
+        // Destroy only the primary FSInfo signatures; the boot sector stays
+        // intact, so the volume is still recognized as FAT32.
+        for b in bytes.iter_mut().skip(512).take(512) {
+            *b = 0;
+        }
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "fat32");
+        assert_eq!(plan.actions.len(), 1);
+        let action = &plan.actions[0];
+        assert_eq!(action.target_offset, 512);
+        assert_eq!(action.source_offset, 7 * 512);
+        assert_eq!(action.bytes_len, 512);
+        assert!(action
+            .description
+            .contains("Restore the FAT32 FSInfo sector"));
+        let expected_fsinfo = &original.image()[7 * 512..8 * 512];
+        assert_eq!(action.proposed_sha256, boot_repair_sha256(expected_fsinfo));
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("primary boot sector is intact") && w.contains("only the FSInfo")));
+    }
+
+    #[test]
+    fn fat32_damaged_fsinfo_without_valid_backup_keeps_boot_restore_and_warns() {
+        let mut bytes = fat32_image().image().to_vec();
+        for b in bytes.iter_mut().take(1024) {
+            *b = 0;
+        }
+        // Also destroy the backup FSInfo at sector 7.
+        for b in bytes.iter_mut().skip(7 * 512).take(512) {
+            *b = 0;
+        }
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "fat32");
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].target_offset, 0);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("backup FSInfo") && w.contains("not valid")));
+    }
+
+    #[test]
+    fn fat32_fsinfo_target_overlapping_backup_region_is_refused() {
+        let mut bytes = fat32_image().image().to_vec();
+        for b in bytes.iter_mut().take(1024) {
+            *b = 0;
+        }
+        // Tamper the backup boot sector's BPB_FSInfo so it points at the
+        // backup boot sector itself. The planner must refuse to overwrite it.
+        bytes[6 * 512 + 48..6 * 512 + 50].copy_from_slice(&6u16.to_le_bytes());
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "fat32");
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].target_offset, 0);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("overlaps a boot or backup location")));
+    }
+
+    #[test]
+    fn boot_repair_bundle_export_includes_fsinfo_patch() {
+        let original = fat32_image();
+        let mut bytes = original.image().to_vec();
+        for b in bytes.iter_mut().take(1024) {
+            *b = 0;
+        }
+        let (_dir, path) = temp_image(&bytes);
+        let src = crate::source::SyntheticVolumeSource::new(FileSource::open(&path).unwrap());
+        let plan = plan_boot_repair(&src, &VolumeRef::new(0, src.len())).unwrap();
+        assert_eq!(plan.actions.len(), 2);
+        let out = tempfile::tempdir().unwrap();
+        let bundle = export_boot_repair_bundle(&src, &plan, out.path()).unwrap();
+        assert_eq!(bundle.bundle.patches.len(), 2);
+        assert_eq!(bundle.bundle.patches[0].patch_file, "patch-01-fat32.bin");
+        assert_eq!(bundle.bundle.patches[1].patch_file, "patch-02-fat32.bin");
+        assert_eq!(
+            std::fs::read(out.path().join("patch-01-fat32.bin")).unwrap(),
+            &original.image()[6 * 512..7 * 512]
+        );
+        assert_eq!(
+            std::fs::read(out.path().join("patch-02-fat32.bin")).unwrap(),
+            &original.image()[7 * 512..8 * 512]
+        );
+        let manifest: BootRepairManifest =
+            serde_json::from_slice(&std::fs::read(&bundle.manifest).unwrap()).unwrap();
+        assert_eq!(manifest.plan.actions.len(), 2);
+        assert_eq!(manifest.patches[1].target_offset, 512);
+        assert_eq!(manifest.patches[1].source_offset, 7 * 512);
     }
 
     #[test]

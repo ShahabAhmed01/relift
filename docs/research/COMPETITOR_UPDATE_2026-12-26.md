@@ -233,7 +233,12 @@ manifest carries the source identity, plan, patch list, and apply instructions.
   is validated synthetically only. A real-media fixture should land before the
   feature is advertised for production repair (same step pending for the ext
   journal paths).
-- **FAT32 FSInfo restoration** (backup FSInfo at backup+1) as a second action.
+- **DONE (2026-12-29): FAT32 FSInfo restoration** (backup FSInfo at backup+1)
+  is now a second action when the boot sector is also destroyed, or the sole
+  action when only the primary FSInfo is damaged. Targets overlapping a boot or
+  backup location are refused. Unit tests cover the two-action restore, sole
+  FSInfo restore, invalid-backup warning, overlap refusal, and a two-patch
+  bundle export.
 - **NTFS boot-sector rebuild** (reconstruct from `$MFTMirr` + geometry, not a
   backup copy) and **FAT12/16** — separate, larger efforts.
 
@@ -241,11 +246,14 @@ manifest carries the source identity, plan, patch list, and apply instructions.
 
 1. VSS/shadow-copy browsing (needs OS-produced fixtures).
 2. APFS/FileVault credentialed unlock (last major encryption gap).
-3. Boot-sector repair **bundle export** (patch files + manifest), FAT32 FSInfo
-   restoration as a second action, NTFS boot-sector *rebuild*, and FAT12/16 —
+3. NTFS boot-sector *rebuild* and FAT12/16 repair (bundle export and FAT32
+   FSInfo restoration shipped 2026-12-29). Real-media conformance remains for —
    the read-only FAT32/exFAT restore-from-backup *plan* shipped this session;
    it still needs real-media conformance before production-repair advertising.
-4. Mobile backup parsers (iPhone Manifest.db, Android `.trashed-*`).
+4. **DONE (2026-12-29):** Mobile backup parsers (iPhone `Manifest.db`, Android
+   `.trashed-*`) via `relift mobile` / MCP `relift_mobile`; host-directory
+   scans and create-new exports only, no live-device acquisition or encrypted
+   backup decryption.
 5. Chain-of-custody case report — PDF evidence report and case-journal
    integration shipped; the read-back manifest remains.
 6. Real-media conformance corpus (mkfs.fat/mkfs.exfat/mke2fs/cryptsetup/
