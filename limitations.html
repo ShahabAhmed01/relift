@@ -365,10 +365,11 @@ underlying image identity is unchanged.</li>
 <ul>
 <li><code>fs-check</code> only inspects documented redundant copies: FAT32 backup boot
 sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
-(sector 12), NTFS <code>$MFTMirr</code>, ext2/3/4 backup superblocks, Btrfs mirrors, the
-HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB
-copies. It is read-only and never repairs media. Filesystems without a
-documented redundant copy report only the primary.</li>
+(sector 12), NTFS last-sector backup boot sector and <code>$MFTMirr</code>, ext2/3/4
+backup superblocks, Btrfs mirrors, the HFS+ alternate header, bounded XFS AG
+superblocks, and APFS checkpoint NXSB copies. It is read-only and never
+repairs media. Filesystems without a documented redundant copy report only
+the primary.</li>
 <li>An &quot;intact&quot; copy means the signature and structural markers are present; it
 does not guarantee the filesystem is fully consistent or recoverable.</li>
 </ul>

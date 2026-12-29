@@ -831,20 +831,25 @@ equivalent of TestDisk's &quot;recover boot sector from backup&quot;. Because a
 destroyed primary's BPB (which declares the sector size and backup location) is
 unreadable, the planner recovers geometry by trial: for each standard sector
 size (512–4096) it reads the standard backup location — FAT32 sector 6, exFAT
-sector 12 — and accepts it only when the existing strict validators confirm it.
-For FAT32, a damaged primary FSInfo sector (located from the validated BPB) is
-additionally proposed for restoration from the validated backup FSInfo
-immediately after the backup boot sector; this is a second action when the boot
-sector is also destroyed, or the sole action when only the primary FSInfo is
-damaged. Targets overlapping a boot or backup location are refused. A plan is
-proposed only for FAT32/exFAT with a validated intact backup; an intact
-primary, a missing backup, or another filesystem yields an empty plan with an
-explanatory note. NTFS boot-sector <em>rebuild</em> and FAT12/16 remain follow-ups.</p>
+sector 12, or the NTFS volume's last sector — and accepts it only when the
+existing strict validators confirm it. An NTFS trial candidate must also
+describe exactly the opened volume and carry in-bounds <code>$MFT</code>/<code>$MFTMirr</code>
+locations, so a stale or foreign last-sector copy is refused. For FAT32, a
+damaged primary FSInfo sector (located from the validated BPB) is additionally
+proposed for restoration from the validated backup FSInfo immediately after the
+backup boot sector; this is a second action when the boot sector is also
+destroyed, or the sole action when only the primary FSInfo is damaged. Targets
+overlapping a boot or backup location are refused. A plan is proposed only for
+FAT32/exFAT/NTFS with a validated intact backup; an intact primary, a missing
+backup, or another filesystem yields an empty plan with an explanatory note.
+NTFS boot-sector <em>rebuild</em> and FAT12/16 remain follow-ups.</p>
 <p>Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
-<code>$MFTMirr</code> resolved from its declared LCN using the BPB cluster geometry and
-validated with its update-sequence fixup; ext2/3/4 backup superblocks selected
+last-sector backup boot sector compared with the primary's OEM/0x55AA
+signature, BPB geometry, and serial, plus <code>$MFTMirr</code> resolved from its declared
+LCN using the BPB cluster geometry and validated with its update-sequence
+fixup; ext2/3/4 backup superblocks selected
 from <code>sparse_super</code> group numbers or <code>sparse_super2</code> backup block groups, with
 UUID/geometry and metadata_csum CRC32C checks; Btrfs superblock mirrors at
 64 KiB, 64 MiB, and 256 GiB; the HFS+ alternate volume header; XFS per-AG
@@ -862,7 +867,7 @@ relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 <tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start the volume at this byte offset (requires <code>--length</code>)</td></tr>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--volume &lt;INDEX&gt;</code></td><td>Volume index to check (requires a partitioned source)</td></tr>
-<tr><td><code>--repair-plan</code></td><td>Also compute a read-only boot-sector/FSInfo repair plan (FAT32/exFAT boot restore and FAT32 FSInfo restore-from-backup proposals with SHA-256); nothing is written to the source</td></tr>
+<tr><td><code>--repair-plan</code></td><td>Also compute a read-only boot-sector/FSInfo repair plan (FAT32/exFAT/NTFS boot restore and FAT32 FSInfo restore-from-backup proposals with SHA-256); nothing is written to the source</td></tr>
 <tr><td><code>--out-dir &lt;DIR&gt;</code></td><td>With <code>--repair-plan</code>, export the proposed bytes as hash-verified patch files plus <code>manifest.json</code> into a new or empty directory on a <strong>separate volume</strong> (create-new; the source is never modified). An operator reviews the manifest and applies patches with a validated external tool only to a separate copy</td></tr>
 </tbody></table>
 </div>
@@ -1335,7 +1340,7 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_photo_forensics</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>ela_quality</code>, <code>max_input</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Analyze a JPEG/PNG for ELA, LSB chi-square, EXIF thumbnail mismatch, quantization quality, Benford DCT deviation, and trailing data (heuristics)</td></tr>
 <tr><td><code>relift_winartifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve Windows artifacts ($Recycle.Bin, USN journal)</td></tr>
 <tr><td><code>relift_verify</code></td><td><code>session</code>, <code>all_zero_check</code>, <code>cursor</code>, <code>page_size</code></td><td>Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files</td></tr>
-<tr><td><code>relift_fs_check</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>volume</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS)</td></tr>
+<tr><td><code>relift_fs_check</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>volume</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS including the last-sector backup boot copy, ext2/3/4, Btrfs, HFS+, XFS, APFS)</td></tr>
 <tr><td><code>relift_partitions_scan</code></td><td><code>source</code>, <code>max_bytes</code>, <code>session</code>, <code>deep</code>, <code>carve</code>, <code>carve_formats</code>, <code>allow_raw_device</code></td><td>Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions (writes sessions)</td></tr>
 <tr><td><code>relift_partitions_repair</code></td><td><code>source</code>, <code>out_dir</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (<code>out_dir</code>)</td></tr>
 <tr><td><code>relift_report</code></td><td><code>session</code>, <code>dest</code>, <code>format</code>, <code>limit</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Write a JSON, HTML, CSV or DFXML session report; requires <code>confirm: true</code></td></tr>
@@ -1929,7 +1934,7 @@ the encrypted source.</p>
 <tr><td><code>relift lvm</code> / <code>relift raid</code></td><td>LVM: detection only (assembly/scan quarantined); RAID: <code>detect</code>/<code>assemble</code>/<code>image</code> implemented</td><td>✗</td><td>RAID supports member images for linear/0/1/4/5/6/10-near with <code>--blind</code>, <code>--level</code>, <code>--layout</code>, <code>--chunk</code>, <code>--rebuild-parity</code>, and create-new <code>image --dest</code> with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet</td></tr>
 <tr><td>Signature DB import (<code>--signature-db</code>)</td><td>✓</td><td>✗</td><td>Foremost-style .conf parsing, custom carver compilation</td></tr>
 <tr><td>Signature DB export (<code>--signature-db-export</code>)</td><td>✓</td><td>✗</td><td>Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks</td></tr>
-<tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies. <code>--repair-plan</code> additionally proposes a read-only FAT32/exFAT boot-sector restore-from-validated-backup plus FAT32 FSInfo restoration from the validated backup FSInfo (geometry recovered by trial over standard sector sizes × standard backup locations, strict-validated, SHA-256 per action); <code>--out-dir</code> exports it as hash-verified patch files + manifest into a separate-volume create-new directory; nothing is written to the source</td></tr>
+<tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS last-sector backup boot + <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies. <code>--repair-plan</code> additionally proposes a read-only FAT32/exFAT/NTFS boot-sector restore-from-validated-backup plus FAT32 FSInfo restoration from the validated backup FSInfo (geometry recovered by trial over standard sector sizes × standard backup locations, strict-validated, SHA-256 per action); <code>--out-dir</code> exports it as hash-verified patch files + manifest into a separate-volume create-new directory; nothing is written to the source</td></tr>
 <tr><td>Partition repair plan (<code>partitions --repair-plan</code>) and bundle export (<code>--out-dir</code>)</td><td>✓</td><td>✗</td><td>Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range and verified patch files + manifest written create-new only into a separate destination directory; nothing written to source or applied automatically</td></tr>
 <tr><td>Embedded web UI (<code>serve</code> at <code>GET /</code>)</td><td>✓</td><td>✗</td><td>Single-file offline UI; no network assets; no telemetry</td></tr>
 <tr><td>HTTP Range requests (<code>candidates/:id/content</code>, <code>raw?path=</code>)</td><td>✓</td><td>✗</td><td><code>Range: bytes=</code> header supported; <code>HEAD</code> on all routes</td></tr>
@@ -2630,10 +2635,11 @@ underlying image identity is unchanged.</li>
 <ul>
 <li><code>fs-check</code> only inspects documented redundant copies: FAT32 backup boot
 sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
-(sector 12), NTFS <code>$MFTMirr</code>, ext2/3/4 backup superblocks, Btrfs mirrors, the
-HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB
-copies. It is read-only and never repairs media. Filesystems without a
-documented redundant copy report only the primary.</li>
+(sector 12), NTFS last-sector backup boot sector and <code>$MFTMirr</code>, ext2/3/4
+backup superblocks, Btrfs mirrors, the HFS+ alternate header, bounded XFS AG
+superblocks, and APFS checkpoint NXSB copies. It is read-only and never
+repairs media. Filesystems without a documented redundant copy report only
+the primary.</li>
 <li>An &quot;intact&quot; copy means the signature and structural markers are present; it
 does not guarantee the filesystem is fully consistent or recoverable.</li>
 </ul>
@@ -2696,6 +2702,7 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>R17</td><td>NTFS &quot;extra found&quot; pass emits only structurally validated FILE records found outside the live $MFT extents, deduplicates orphan copies, rejects false-positive magic, and finds records straddling a 4 MiB scan-chunk boundary exactly once</td><td>Unit tests: <code>extra_found_emits_orphan_record_outside_the_live_mft</code>, <code>extra_found_rejects_false_positive_file_magic</code>, <code>extra_found_deduplicates_copies_of_the_same_record</code>, <code>extra_found_emits_nothing_on_an_undamaged_volume</code>, <code>extra_found_finds_orphans_straddling_chunk_boundary</code>; CLI end-to-end on the synthetic fixture emitted exactly the planted orphan; 2026-12-27 physical run on a 119 GB NTFS USB volume emitted zero candidates (correct for a healthy volume)</td><td>unit-tested, fixture-validated</td><td><code>crates/relift-core/src/fs/ntfs.rs</code> (<code>scan_extra_found</code>)</td><td>Yes</td></tr>
 <tr><td>R18</td><td>ext4magic-style jbd2 journal time window rejects copies changed after the upper bound and stops the copy search at deletions older than the lower bound; active windows are disclosed in warnings and provenance notes</td><td>Fixture tests: <code>journal_window_before_accepts_copies_within_window</code>, <code>journal_window_before_rejects_newer_copies</code>, <code>journal_window_after_stops_search_at_older_deletion</code> (two-transaction fixture). Directory-name recovery is not time-filtered; no default window</td><td>fixture-validated</td><td><code>crates/relift-core/src/fs/ext.rs</code> (<code>journal_inode_segments</code>)</td><td>Yes</td></tr>
 <tr><td>R19</td><td>FAT scan reports when the two allocation-table copies disagree, and <code>--fat-table fat1\|fat2\|both</code> forces a single copy; the default <code>both</code> preserves the historical FAT1-primary/FAT2-fallback behaviour</td><td>Fixture tests: <code>fat_copy_disagreement_is_reported</code>, <code>fat_table_fat1_ignores_secondary_copy</code>; existing <code>deleted_chain_is_recovered_from_the_secondary_fat</code> confirms the default is unchanged</td><td>fixture-validated</td><td><code>crates/relift-core/src/fs/fat.rs</code> (<code>scan</code>, <code>chain_for</code>, <code>fat_copy_disagreement</code>)</td><td>Yes</td></tr>
+<tr><td>R20</td><td><code>fs-check</code> compares the NTFS last-sector backup boot sector with the primary, and <code>--repair-plan</code> proposes an NTFS restore only from a strict candidate that describes exactly the opened volume</td><td>Unit tests cover intact/damaged/stale backups, exact-geometry and wrong-sector-size rejection, tiny-volume refusal, and verified patch export; CLI contract checks JSON report and repair plan. No physical damaged-NTFS media evidence</td><td>fixture-validated</td><td><code>crates/relift-core/src/fscheck.rs</code>, <code>crates/relift-cli/tests/contract.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="carving-claims"><a class="header" href="#carving-claims">Carving claims</a></h2>
@@ -3080,10 +3087,13 @@ report. <code>RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --locke
 licenses, and sources while reporting duplicate-version and one unused-license-
 allowance warnings.</p>
 <p>The new boot-sector tests cover all FAT32 FSInfo signatures, damaged backups,
-exFAT main/backup region checksums and repeated checksum entries, NTFS mirror
-cluster geometry and update-sequence fixups, and out-of-bounds ranges. Actual
-CLI <code>fs-check --json</code> runs against freshly generated FAT32 and exFAT corpus
-images reported every primary and redundant copy intact. Older intentionally
+exFAT main/backup region checksums and repeated checksum entries, NTFS
+last-sector backup comparison and stale-serial rejection, NTFS mirror cluster
+geometry and update-sequence fixups, strict NTFS trial-geometry rejection, and
+out-of-bounds ranges. Actual CLI <code>fs-check --json</code> runs against freshly
+generated FAT32 and exFAT corpus images reported every primary and redundant
+copy intact; the NTFS contract test reports an intact last-sector backup and a
+hashed NTFS repair plan after the primary is damaged. Older intentionally
 invalid images were rejected rather than reported healthy. GUI tests cover
 strict volume/range selection, raw-device confirmation defaults, report request
 defaults, and resume DTO compatibility. Four recovery-list tests cover valid
@@ -3526,8 +3536,9 @@ fuzzy similarity search.</li>
 <li><code>relift fs-check</code> inspects every documented redundant boot-sector / superblock
 copy read-only and reports which are intact: FAT32 backup boot sector (sector
 6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), NTFS
-<code>$MFTMirr</code> (from the boot sector's declared LCN with cluster geometry and
-update-sequence fixup), ext2/3/4 backup superblocks (<code>sparse_super</code> /
+last-sector backup boot sector and <code>$MFTMirr</code> (from the boot sector's
+declared LCN with cluster geometry and update-sequence fixup), ext2/3/4
+backup superblocks (<code>sparse_super</code> /
 <code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs superblock
 mirrors, the HFS+ alternate volume header, bounded XFS per-AG superblocks, and
 APFS checkpoint NXSB copies. No media is ever written; Relift recovers only to
@@ -3535,17 +3546,18 @@ a separate destination. Partition repair plans are exportable via
 <code>relift partitions --repair-plan --out-dir DIR</code> as patch bytes plus a hashed
 <code>manifest.json</code> written create-new only into a separate destination directory;
 nothing is applied automatically. <code>relift fs-check --repair-plan</code> adds a
-read-only boot-sector/FSInfo repair <em>proposal</em>: when a FAT32/exFAT primary
-boot sector is destroyed but a validated redundant copy exists, it proposes
-the exact byte-copy restoration (target/source offsets, length, SHA-256) by
-recovering the sector geometry through trial over the standard sector sizes
-and backup locations, each candidate confirmed by the existing strict
-validators. For FAT32, a damaged primary FSInfo sector is additionally
-proposed for restoration from the validated backup FSInfo (a second action
-when the boot sector is also damaged, or the sole action when only FSInfo is
-damaged); targets overlapping a boot or backup location are refused. The plan
-is never applied by Relift. NTFS boot-sector rebuild, FAT12/16, and
-real-media conformance remain open.</li>
+read-only boot-sector/FSInfo repair <em>proposal</em>: when a FAT32/exFAT/NTFS
+primary boot sector is destroyed but a validated redundant copy exists, it
+proposes the exact byte-copy restoration (target/source offsets, length,
+SHA-256) by recovering the sector geometry through trial over the standard
+sector sizes and backup locations, each candidate confirmed by the existing
+strict validators. NTFS trial candidates must describe exactly the opened
+volume and have in-bounds <code>$MFT</code>/<code>$MFTMirr</code> locations. For FAT32, a damaged
+primary FSInfo sector is additionally proposed for restoration from the
+validated backup FSInfo (a second action when the boot sector is also damaged,
+or the sole action when only FSInfo is damaged); targets overlapping a boot or
+backup location are refused. The plan is never applied by Relift. NTFS
+boot-sector rebuild, FAT12/16, and real-media conformance remain open.</li>
 </ul>
 <h2 id="lost-partition-deep-scan-extended"><a class="header" href="#lost-partition-deep-scan-extended">Lost-partition deep scan (extended)</a></h2>
 <ul>
@@ -3901,8 +3913,8 @@ fixture and unit tests; wired into read/map/candidate.</li>
 superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum
 CRC32C), Btrfs superblock mirrors, the HFS+ alternate volume header, bounded
 XFS per-AG superblocks, and APFS checkpoint NXSB copies — alongside FAT32
-backup boot + FSInfo, exFAT backup boot region, and NTFS <code>$MFTMirr</code>. Nothing
-is ever written to media.</li>
+backup boot + FSInfo, exFAT backup boot region, NTFS last-sector backup boot,
+and NTFS <code>$MFTMirr</code>. Nothing is ever written to media.</li>
 <li><strong>MCP tool expansion (historical checkpoint):</strong> <code>relift mcp</code> exposed 35 tools
 at that checkpoint (up from 22). New
 read-only tools: <code>relift_verify</code>, <code>relift_fs_check</code>, <code>relift_mapfile</code>,
