@@ -369,7 +369,9 @@ image volume and fails closed if it cannot identify either volume.</p>
 <tr><td><code>--selection-file &lt;FILE&gt;</code></td><td>Recover IDs from <code>list --selection-out</code>; revalidates session ID, source identity, and every candidate's metadata. Conflicts with <code>--id</code></td></tr>
 <tr><td><code>--mapfile &lt;FILE&gt;</code></td><td>Enforce a ddrescue map for this exact source. Bad and untried/unfinished ranges are never read; affected candidates are skipped by default</td></tr>
 <tr><td><code>--allow-map-partial</code></td><td>With <code>--mapfile</code>, write rescued portions and zero-fill bad/untried gaps. Output is always <code>partial</code> and <code>verified=false</code>; requires <code>--mapfile</code></td></tr>
-<tr><td><code>--json</code></td><td>Machine-readable JSON output, including per-file <code>source_coverage</code> and summary <code>map_incomplete</code> when a map is used</td></tr>
+<tr><td><code>--readback-manifest &lt;PATH&gt;</code></td><td>After recovery, re-read every written output from disk, hash it, and write a JSON read-back manifest (session, source identity, per-file size/SHA-256 match, <code>all_matched</code> verdict). Create-new; never overwrites; must be on a volume separate from the evidence. Ignored for <code>--dry-run</code></td></tr>
+<tr><td><code>--name-from-metadata</code></td><td>Rename <strong>carved</strong> outputs from metadata embedded in their bytes: Office <code>dc:title</code>, MP3 ID3v2 <code>TIT2</code>, PDF Info <code>/Title</code>, and JPEG EXIF capture date (e.g. <code>2024-06-15_14-30-22.jpg</code>) — replacing the opaque <code>carved_&lt;offset&gt;</code> name. Best effort; never overwrites (collisions get a <code>-1</code>, <code>-2</code>, ... suffix); files over 8 MiB are skipped; metadata-recovered files keep their real name</td></tr>
+<tr><td><code>--json</code></td><td>Machine-readable JSON output, including per-file <code>source_coverage</code> and summary <code>map_incomplete</code> when a map is used, and <code>readback_manifest</code> when one is written</td></tr>
 </tbody></table>
 </div>
 <p><strong>Examples:</strong></p>
@@ -395,6 +397,13 @@ relift recover ./session --dest /mnt/recovery \
 
 # Without post-write hash verification
 relift recover ./session --dest /mnt/recovery --no-verify
+
+# Produce a post-recovery read-back manifest (custody evidence) on a separate volume
+relift recover ./session --dest /mnt/recovery \
+  --readback-manifest /mnt/case-output/readback.json
+
+# Name carved Office/MP3 outputs from their embedded titles
+relift recover ./session --dest /mnt/recovery --name-from-metadata
 </code></pre>
 <p>A recovery map must contain contiguous, non-overlapping runs covering exactly
 the opened source size; gaps, overlaps, and wrong-sized maps are refused.
