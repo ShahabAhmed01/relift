@@ -3,7 +3,7 @@
 //! Two host-directory layouts are understood, both read-only:
 //!
 //! * **iPhone/iPad backups** (iTunes/Finder, iOS 10+ `<xx>/<fileID>` layout and
-//!   older root-level `<fileID>` layout). [`Manifest.db`] is a SQLite database
+//!   older root-level `<fileID>` layout). `Manifest.db` is a SQLite database
 //!   whose `Files` table maps the SHA-1 `fileID` hash to the original
 //!   `domain` and `relativePath`. Relift reads live rows plus carved rows from
 //!   SQLite freeblocks/freelist and committed WAL/journal companions using
