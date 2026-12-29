@@ -234,7 +234,9 @@ relift recover <SESSION> --dest <DIR> [OPTIONS]
 | `--selection-file <FILE>` | Recover IDs from `list --selection-out`; revalidates session ID, source identity, and every candidate's metadata. Conflicts with `--id` |
 | `--mapfile <FILE>` | Enforce a ddrescue map for this exact source. Bad and untried/unfinished ranges are never read; affected candidates are skipped by default |
 | `--allow-map-partial` | With `--mapfile`, write rescued portions and zero-fill bad/untried gaps. Output is always `partial` and `verified=false`; requires `--mapfile` |
-| `--json` | Machine-readable JSON output, including per-file `source_coverage` and summary `map_incomplete` when a map is used |
+| `--readback-manifest <PATH>` | After recovery, re-read every written output from disk, hash it, and write a JSON read-back manifest (session, source identity, per-file size/SHA-256 match, `all_matched` verdict). Create-new; never overwrites; must be on a volume separate from the evidence. Ignored for `--dry-run` |
+| `--name-from-metadata` | Rename **carved** outputs from metadata embedded in their bytes: Office `dc:title`, MP3 ID3v2 `TIT2`, PDF Info `/Title`, and JPEG EXIF capture date (e.g. `2024-06-15_14-30-22.jpg`) — replacing the opaque `carved_<offset>` name. Best effort; never overwrites (collisions get a `-1`, `-2`, ... suffix); files over 8 MiB are skipped; metadata-recovered files keep their real name |
+| `--json` | Machine-readable JSON output, including per-file `source_coverage` and summary `map_incomplete` when a map is used, and `readback_manifest` when one is written |
 
 **Examples:**
 
@@ -261,6 +263,13 @@ relift recover ./session --dest /mnt/recovery \
 
 # Without post-write hash verification
 relift recover ./session --dest /mnt/recovery --no-verify
+
+# Produce a post-recovery read-back manifest (custody evidence) on a separate volume
+relift recover ./session --dest /mnt/recovery \
+  --readback-manifest /mnt/case-output/readback.json
+
+# Name carved Office/MP3 outputs from their embedded titles
+relift recover ./session --dest /mnt/recovery --name-from-metadata
 ```
 
 A recovery map must contain contiguous, non-overlapping runs covering exactly

@@ -84,7 +84,7 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 | Item | Description |
 |---|---|
 | P1-8 | **VSS / Shadow Copy browsing** — via libvshadow adapter; Previous Versions as separate read-only source |
-| P1-9 | **Chain-of-custody case report** — PDF + HTML evidence inventory, source hashes, tool version, timestamps, operator notes, read-back manifest. **PDF evidence report DONE (2026-12-26: `relift report --format pdf`, dependency-free PDF 1.4 writer, PyPDF2-validated); case-journal operator-note integration and read-back manifest remain** |
+| P1-9 | **Chain-of-custody case report** — PDF + HTML evidence inventory, source hashes, tool version, timestamps, operator notes, read-back manifest. **PDF evidence report DONE (2026-12-26: `relift report --format pdf`, dependency-free PDF 1.4 writer, PyPDF2-validated); read-back manifest DONE (2026-12-29: `relift recover --readback-manifest`, `relift-core::readback` re-reads every output and records size/SHA-256 match); case-journal operator-note integration remains** |
 | P1-10 | **Read-only partition-table export + virtual mount** — export MBR/GPT/APM map; mount reconstructed volumes read-only (FUSE) |
 
 ### P1 — Triage & Intelligence

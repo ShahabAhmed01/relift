@@ -274,7 +274,9 @@ real-media damaged-NTFS evidence.
    scans and create-new exports only, no live-device acquisition or encrypted
    backup decryption.
 5. Chain-of-custody case report — PDF evidence report and case-journal
-   integration shipped; the read-back manifest remains.
+   integration shipped; the read-back manifest shipped 2026-12-29
+   (`relift recover --readback-manifest`, see COMPETITOR_UPDATE_2026-12-29.md);
+   case-journal operator-note integration remains.
 6. Real-media conformance corpus (mkfs.fat/mkfs.exfat/mke2fs/cryptsetup/
    vssadmin-produced images) for every fixture-validated parser.
 7. Optional Magika external-engine integration for AI file identification.

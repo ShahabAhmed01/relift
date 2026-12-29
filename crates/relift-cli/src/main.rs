@@ -551,6 +551,18 @@ struct RecoverArgs {
     /// These outputs are always partial and never marked verified.
     #[arg(long, requires = "mapfile")]
     allow_map_partial: bool,
+
+    /// After recovery, re-read every written output from disk, hash it, and
+    /// write a read-back manifest (JSON) to this path. Create-new; never
+    /// overwrites. The manifest must be on a volume separate from the evidence.
+    #[arg(long, value_name = "PATH")]
+    readback_manifest: Option<PathBuf>,
+
+    /// Rename carved outputs whose bytes embed a human title (Office `dc:title`,
+    /// MP3 ID3v2 `TIT2`) from the opaque `carved_<offset>` name. Best effort and
+    /// never overwrites; metadata-recovered files keep their real name.
+    #[arg(long)]
+    name_from_metadata: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2429,14 +2441,87 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
     options.recovery_map = recovery_map;
     options.allow_map_partial = args.allow_map_partial;
 
+    // Fail fast when a requested read-back manifest would land on the evidence
+    // volume, so a full recovery is never run only to have the manifest write
+    // refused at the very end.
+    if let Some(manifest_path) = &args.readback_manifest {
+        if !args.dry_run {
+            let parent = manifest_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            relift_core::safety::validate_destination_path(&src.identity(), parent).with_context(
+                || {
+                    format!(
+                        "--readback-manifest destination {} is not safe for this source",
+                        manifest_path.display()
+                    )
+                },
+            )?;
+        }
+    }
+
     let mut printer = Progress::new(!json);
-    let summary = {
+    let mut summary = {
         let mut progress = |p: relift_core::recover::RecoveryProgress| {
             printer.update("recover", p.index, p.total.max(1));
         };
         run_recovery(&args.session, src.as_ref(), &options, &mut progress)?
     };
     printer.finish();
+
+    // Opt-in: rename carved outputs that embed a human title before any manifest
+    // is built, so the read-back manifest records the final paths.
+    if args.name_from_metadata && !summary.dry_run {
+        for result in summary.results.iter_mut() {
+            if result.method != "carved" {
+                continue;
+            }
+            if !matches!(
+                result.status,
+                RecoveryStatus::Recovered | RecoveryStatus::Partial
+            ) {
+                continue;
+            }
+            let Some(path) = result.output_path.as_deref() else {
+                continue;
+            };
+            match relift_core::metadata_naming::rename_output_by_metadata(std::path::Path::new(
+                path,
+            )) {
+                Ok(outcome) if outcome.renamed => {
+                    let source = outcome.source.unwrap_or("metadata");
+                    let note = format!("renamed from embedded metadata ({source})");
+                    let existing = result.note.take();
+                    result.note = Some(match existing {
+                        Some(existing) => format!("{existing}; {note}"),
+                        None => note,
+                    });
+                    result.output_path = Some(outcome.path.to_string_lossy().to_string());
+                }
+                Ok(_) => {}
+                Err(error) => summary.warnings.push(format!(
+                    "could not apply --name-from-metadata to {path}: {error}"
+                )),
+            }
+        }
+    }
+
+    if let Some(manifest_path) = &args.readback_manifest {
+        if summary.dry_run {
+            eprintln!("--readback-manifest ignored: a dry run wrote no outputs to read back");
+        } else {
+            let identity = src.identity();
+            let manifest =
+                relift_core::readback::build_readback_manifest(&args.session, &identity, &summary)?;
+            let written = relift_core::readback::write_readback_manifest(
+                &identity,
+                manifest_path,
+                &manifest,
+            )?;
+            summary.readback_manifest = Some(written.to_string_lossy().to_string());
+        }
+    }
 
     if json {
         print_json(&summary)?;
@@ -6189,6 +6274,9 @@ fn print_recovery_summary(summary: &RecoverySummary) {
                 .considered
                 .saturating_sub(summary.results.len() as u64)
         );
+    }
+    if let Some(manifest) = &summary.readback_manifest {
+        println!("read-back manifest: {manifest}");
     }
     for warning in &summary.warnings {
         println!("warning:     {warning}");

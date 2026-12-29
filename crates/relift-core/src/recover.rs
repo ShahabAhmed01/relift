@@ -140,6 +140,10 @@ pub struct RecoverySummary {
     pub map_incomplete: u64,
     /// Whether non-rescued ranges may be replaced with zeroes in partial output.
     pub allow_map_partial: bool,
+    /// Path to a read-back manifest written after this run when one was
+    /// requested. `None` unless the operator asked for post-recovery read-back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readback_manifest: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -249,6 +253,7 @@ pub fn run_recovery(
         }),
         map_incomplete: 0,
         allow_map_partial: options.allow_map_partial,
+        readback_manifest: None,
     };
     let mut index = 0u64;
 

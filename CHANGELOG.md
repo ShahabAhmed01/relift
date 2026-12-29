@@ -22,6 +22,47 @@ Notable changes to Relift are recorded here.
   verified patch-bundle export. Real damaged-media conformance remains pending;
   NTFS boot-sector *rebuild* from `$MFTMirr` is still a separate follow-up.
 
+- **Post-recovery read-back manifest (`relift recover --readback-manifest PATH`)**:
+  a new `relift-core::readback` module re-reads every written recovery output
+  from disk in a fresh pass, hashes it, and compares size and SHA-256 against
+  what the recovery run recorded. The JSON manifest records the session, source
+  identity, destination, per-file read-back results, and an `all_matched`
+  verdict, closing the read-back half of the chain-of-custody work plan
+  (roadmap P1-9). The manifest is written through the same destination-separation
+  and create-new rules as every other output (never overwrites, never on the
+  evidence volume) and is reported in the recovery summary (`readback_manifest`
+  field, JSON) and console output. Partial and zero-filled outputs are reported
+  honestly and are never counted as matched; a matching hash proves only that
+  the destination copy equals the bytes Relift wrote, never identity with an
+  unknown original. Nine unit tests cover matched/tampered/truncated/deleted
+  outputs, partial honesty, failed/planned exclusion, create-new semantics, and
+  serialization round-trip.
+
+- **Metadata-derived naming for carved files
+  (`relift recover --name-from-metadata`)**: a new `relift-core::metadata_naming`
+  module renews opaque `carved_<offset>` names from titles embedded in the file
+  bytes — Office `dc:title` (via the existing `docmeta` parser, OOXML/ODF/legacy
+  OLE), MP3 ID3v2 `TIT2` (a new compact parser handling ID3v2.2/2.3/2.4 and the
+  ISO-8859-1 / UTF-16-with-BOM / UTF-16BE / UTF-8 text encodings), and PDF
+  `/Title` (a conservative extractor that resolves the trailer `/Info N G R`
+  reference and reads `/Title` only from within that object, so bookmark titles
+  are never mistaken for the document title; literal, hex, octal-escaped, and
+  UTF-16 strings decode, and anything ambiguous yields no name rather than a
+  guess), and JPEG photos (EXIF carries no title, so the capture timestamp names
+  them — `2024-06-15_14-30-22.jpg` — via the existing `exif` parser, which is far
+  more useful and sortable than the carved offset). The rename is opt-in, applies
+  only to *carved* outputs (metadata-recovered files keep their real name),
+  sanitizes titles into safe filename stems (hostile characters, control
+  characters, reserved device names, and length are handled), never overwrites
+  (collisions get a `-1`, `-2`, ... suffix), and skips files over 8 MiB. It runs
+  before the read-back manifest so the manifest records the final paths.
+  Thirty-four unit tests cover sanitization, ID3 frame parsing across encodings
+  and versions, PDF title extraction (literal/hex/UTF-16/octal,
+  Info-over-bookmark precedence, and no-Info rejection), JPEG EXIF capture-date
+  naming (plus malformed-EXIF rejection), Office title extraction from a
+  hand-built minimal docx, rename/no-overwrite/suffix, and oversized-file
+  skipping.
+
 ### Fixed
 
 - **CI and local test time**: `veracrypt::tests::unlock_veracrypt_rejects_wrong_password`
