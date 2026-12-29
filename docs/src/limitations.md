@@ -183,10 +183,11 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
 
 - `fs-check` only inspects documented redundant copies: FAT32 backup boot
   sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
-  (sector 12), NTFS `$MFTMirr`, ext2/3/4 backup superblocks, Btrfs mirrors, the
-  HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB
-  copies. It is read-only and never repairs media. Filesystems without a
-  documented redundant copy report only the primary.
+  (sector 12), NTFS last-sector backup boot sector and `$MFTMirr`, ext2/3/4
+  backup superblocks, Btrfs mirrors, the HFS+ alternate header, bounded XFS AG
+  superblocks, and APFS checkpoint NXSB copies. It is read-only and never
+  repairs media. Filesystems without a documented redundant copy report only
+  the primary.
 - An "intact" copy means the signature and structural markers are present; it
   does not guarantee the filesystem is fully consistent or recoverable.
 

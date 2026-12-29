@@ -226,19 +226,37 @@ manifest carries the source identity, plan, patch list, and apply instructions.
   physical NTFS drive E: (healthy → correct "not defined for ntfs" plan). The
   exported FAT32 patch's SHA-256 matched the pristine backup sector exactly.
 
+### NTFS last-sector follow-up (2026-12-29)
+
+`fs-check` now compares the NTFS last-sector backup boot sector with the
+primary's OEM/0x55AA signature, BPB geometry, `$MFT`/`$MFTMirr` locations, and
+volume serial. `plan_boot_repair` adds an NTFS trial over the same standard
+sector sizes, reading the volume's last sector and requiring the candidate to
+declare exactly the opened volume with in-bounds metadata LCNs. A zeroed primary
+with an intact last-sector backup therefore produces a hashed byte-copy plan;
+an intact primary produces an explanatory empty plan. The historical "not
+defined for ntfs" result above came from the earlier planner; the current
+intact-primary plan says the primary NTFS boot sector is intact. The new unit
+tests cover intact backup comparison, damaged/stale backup rejection, exact
+geometry enforcement, wrong sector-size rejection, tiny-volume overlap refusal,
+and verified NTFS patch-bundle export. These are deterministic fixtures, not
+real-media damaged-NTFS evidence.
+
 ### Remaining follow-ups (not shipped)
 
-- **Real-media conformance**: this host has no mkfs.fat/mkfs.exfat to produce
-  real FAT32/exFAT media with a controlled damaged primary, so the repair path
-  is validated synthetically only. A real-media fixture should land before the
-  feature is advertised for production repair (same step pending for the ext
-  journal paths).
+- **Real-media conformance**: this host has no mkfs.fat/mkfs.exfat/mkntfs to
+  produce real FAT32/exFAT/NTFS media with a controlled damaged primary, so the
+  repair path is validated synthetically only. A real-media fixture should land
+  before the feature is advertised for production repair (same step pending for
+  the ext journal paths).
 - **DONE (2026-12-29): FAT32 FSInfo restoration** (backup FSInfo at backup+1)
   is now a second action when the boot sector is also destroyed, or the sole
   action when only the primary FSInfo is damaged. Targets overlapping a boot or
   backup location are refused. Unit tests cover the two-action restore, sole
   FSInfo restore, invalid-backup warning, overlap refusal, and a two-patch
   bundle export.
+- **DONE (2026-12-29): NTFS last-sector backup restore-from-backup planning**
+  shipped as described above.
 - **NTFS boot-sector rebuild** (reconstruct from `$MFTMirr` + geometry, not a
   backup copy) and **FAT12/16** — separate, larger efforts.
 
@@ -246,10 +264,11 @@ manifest carries the source identity, plan, patch list, and apply instructions.
 
 1. VSS/shadow-copy browsing (needs OS-produced fixtures).
 2. APFS/FileVault credentialed unlock (last major encryption gap).
-3. NTFS boot-sector *rebuild* and FAT12/16 repair (bundle export and FAT32
-   FSInfo restoration shipped 2026-12-29). Real-media conformance remains for —
-   the read-only FAT32/exFAT restore-from-backup *plan* shipped this session;
-   it still needs real-media conformance before production-repair advertising.
+3. NTFS boot-sector *rebuild* and FAT12/16 repair (bundle export, FAT32 FSInfo
+   restoration, and NTFS last-sector restore-from-backup planning shipped
+   2026-12-29). Real-media conformance remains for the read-only
+   FAT32/exFAT/NTFS restore-from-backup *plans*; they still need real-media
+   conformance before production-repair advertising.
 4. **DONE (2026-12-29):** Mobile backup parsers (iPhone `Manifest.db`, Android
    `.trashed-*`) via `relift mobile` / MCP `relift_mobile`; host-directory
    scans and create-new exports only, no live-device acquisition or encrypted

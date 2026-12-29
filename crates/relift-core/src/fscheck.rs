@@ -121,7 +121,6 @@ pub fn check_volume(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<FsCh
 pub struct BootRepairAction {
     /// Human-readable description of what would be restored and from where.
     pub description: String,
-    /// Filesystem being repaired: `fat32` or `exfat`.
     /// Absolute source offset of the damaged primary location to overwrite.
     pub target_offset: u64,
     /// Absolute source offset of the validated intact backup.
@@ -140,7 +139,7 @@ pub struct BootRepairAction {
 /// validated backup exists, or the filesystem has no backup-copy repair).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BootRepairPlan {
-    /// Filesystem the plan would repair (`fat32`, `exfat`), or `none`.
+    /// Filesystem the plan would repair (`fat32`, `exfat`, or `ntfs`), or `none`.
     pub kind: String,
     /// Absolute byte offset of the volume.
     pub volume_offset: u64,
@@ -154,8 +153,8 @@ pub struct BootRepairPlan {
     pub warnings: Vec<String>,
 }
 
-/// Standard FAT32/exFAT sector sizes to try when the primary boot sector is
-/// destroyed and its BPB (which declares `bytes_per_sector`) is unreadable.
+/// Standard FAT32/exFAT/NTFS sector sizes to try when the primary boot sector
+/// is destroyed and its BPB (which declares `bytes_per_sector`) is unreadable.
 /// Each candidate backup is validated by its own internal structure, so a
 /// wrong size simply fails validation; only the real size finds a backup.
 const BOOT_REPAIR_SECTOR_SIZES: [u64; 4] = [512, 1024, 2048, 4096];
@@ -174,8 +173,11 @@ const EXFAT_BACKUP_SECTOR: u64 = 12;
 /// declares the sector size and backup location lives in the primary boot
 /// sector itself — so it recovers geometry by trial: for each standard sector
 /// size it reads the standard backup location (FAT32 sector 6, exFAT sector
-/// 12) and accepts it only when the existing strict validators
-/// (`check_fat32_boot_at` / `check_exfat_boot_region`) confirm it. For FAT32,
+/// 12, NTFS last sector) and accepts it only when strict validators
+/// (`check_fat32_boot_at`, `check_exfat_boot_region`, or the NTFS boot-geometry
+/// validator) confirm it. For NTFS, the trial candidate must also describe
+/// exactly the opened volume length and carry in-bounds `$MFT`/`$MFTMirr`
+/// locations, so a stale or foreign last-sector copy is refused. For FAT32,
 /// a damaged primary FSInfo sector (whose location is read from the validated
 /// BPB) is additionally proposed for restoration from the validated backup
 /// FSInfo immediately after the backup boot sector. This works both when the
@@ -185,8 +187,8 @@ const EXFAT_BACKUP_SECTOR: u64 = 12;
 /// validated backup exists; otherwise the action list is empty with an
 /// explanatory warning.
 ///
-/// exFAT/FAT12/16 variants and NTFS boot-sector *rebuild* (which reconstructs
-/// from `$MFTMirr` rather than copying a backup) remain deliberate follow-ups;
+/// FAT12/16 variants and NTFS boot-sector *rebuild* (which reconstructs from
+/// `$MFTMirr` rather than copying a backup) remain deliberate follow-ups;
 /// see `docs/research/COMPETITOR_UPDATE_2026-12-26.md`.
 pub fn plan_boot_repair(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<BootRepairPlan> {
     let report = check_volume(src, volume)?;
@@ -247,6 +249,11 @@ pub fn plan_boot_repair(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<
                 "the primary boot sector is intact; no backup-based repair is proposed".into(),
             ],
         )),
+        "ntfs" => Ok(plan(
+            "none",
+            Vec::new(),
+            vec!["the primary NTFS boot sector is intact; no backup-based repair is proposed".into()],
+        )),
         // The primary is destroyed or unrecognizable. Recover geometry by
         // trial over the standard backup locations and sector sizes.
         "unknown" => {
@@ -256,11 +263,14 @@ pub fn plan_boot_repair(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<
             if let Some(found) = try_exfat_backup_repair(src, volume)? {
                 return Ok(found);
             }
+            if let Some(found) = try_ntfs_backup_repair(src, volume)? {
+                return Ok(found);
+            }
             Ok(plan(
                 "none",
                 Vec::new(),
                 vec![
-                    "the primary boot sector is damaged and no validated FAT32/exFAT backup was found at the standard locations; carving is the only path"
+                    "the primary boot sector is damaged and no validated FAT32/exFAT backup was found at the standard locations, nor a validated NTFS backup in the volume's last sector; carving is the only path"
                         .into(),
                 ],
             ))
@@ -269,7 +279,7 @@ pub fn plan_boot_repair(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<
             "none",
             Vec::new(),
             vec![format!(
-                "backup-based boot repair is not defined for {other}; NTFS/ext repair requires reconstruction or a superblock copy, not a boot-sector backup copy"
+                "backup-based boot repair is not defined for {other}; only FAT32, exFAT, and NTFS backup boot-sector restores are implemented"
             )],
         )),
     }
@@ -512,6 +522,59 @@ fn try_exfat_backup_repair(
             actions: vec![action],
             warnings: vec![format!(
                 "geometry recovered by trial: a validated exFAT backup boot region was found at sector {EXFAT_BACKUP_SECTOR} with {bps}-byte sectors; its checksum verifies the restored copy"
+            )],
+        }));
+    }
+    Ok(None)
+}
+
+fn try_ntfs_backup_repair(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Result<Option<BootRepairPlan>> {
+    for &bps in &BOOT_REPAIR_SECTOR_SIZES {
+        // The primary occupies [0, bps) and the backup occupies the last
+        // sector. A volume shorter than two sectors cannot hold a distinct
+        // backup, and a candidate must describe exactly the opened volume.
+        if volume.length < bps.saturating_mul(2) {
+            continue;
+        }
+        let backup_rel = volume.length - bps;
+        if ranges_overlap(0, bps, backup_rel, bps) {
+            continue;
+        }
+        let backup = match read_volume_bytes(src, volume, backup_rel, bps) {
+            Ok(bytes) if bytes.len() as u64 == bps => bytes,
+            _ => continue,
+        };
+        let geometry = match parse_ntfs_boot_geometry(&backup) {
+            Ok(geometry) => geometry,
+            Err(_) => continue,
+        };
+        // The sector size that located the backup must agree with the
+        // backup's own BPB, and the geometry must describe exactly this
+        // volume rather than a truncated or foreign last-sector remnant.
+        if geometry.bytes_per_sector != bps || geometry.volume_bytes != volume.length {
+            continue;
+        }
+        let action = BootRepairAction {
+            description: format!(
+                "Restore the NTFS boot sector ({bps} bytes) from the validated backup in the volume's last sector"
+            ),
+            target_offset: volume.offset,
+            source_offset: volume.offset.saturating_add(backup_rel),
+            bytes_len: bps,
+            proposed_sha256: boot_repair_sha256(&backup),
+        };
+        return Ok(Some(BootRepairPlan {
+            kind: "ntfs".to_string(),
+            volume_offset: volume.offset,
+            source_bytes: src.len(),
+            read_only: true,
+            actions: vec![action],
+            warnings: vec![format!(
+                "geometry recovered by trial: a validated NTFS backup boot sector was found in the volume's last sector with {bps}-byte sectors and {} total sectors; its BPB is authoritative for the restored copy",
+                geometry.total_sectors
             )],
         }));
     }
@@ -967,6 +1030,14 @@ fn probe_copies(src: &dyn ReadOnlySource, volume: &VolumeRef) -> ProbeResult {
     }
 
     if boot.get(3..11) == Some(b"NTFS    ") {
+        let (primary, primary_failure) = match parse_ntfs_boot_geometry(&boot) {
+            Ok(geometry) => (Some(geometry), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        probes.push(Box::new(NtfsBackupBootProbe {
+            primary,
+            primary_failure,
+        }));
         probes.push(Box::new(NtfsMirrorProbe));
     }
     Ok((probes, warnings))
@@ -1094,6 +1165,145 @@ impl BootCopyProbe for ExfatBootRegionCopy {
             },
         }
     }
+}
+
+struct NtfsBackupBootProbe {
+    primary: Option<NtfsBootGeometry>,
+    primary_failure: Option<String>,
+}
+
+impl BootCopyProbe for NtfsBackupBootProbe {
+    fn label(&self) -> &str {
+        "NTFS backup boot sector (last sector)"
+    }
+
+    fn check(&self, src: &dyn ReadOnlySource, volume: &VolumeRef) -> BootCopy {
+        let Some(primary) = self.primary.as_ref() else {
+            let reason = self
+                .primary_failure
+                .clone()
+                .unwrap_or_else(|| "primary NTFS boot sector geometry is unavailable".into());
+            return BootCopy {
+                offset: volume.offset,
+                label: self.label().into(),
+                intact: false,
+                failure: Some(reason.clone()),
+                summary: format!("NTFS backup boot sector location unknown: {reason}"),
+            };
+        };
+        let bps = primary.bytes_per_sector;
+        // The backup lives in the last sector of the NTFS volume declared by
+        // the primary BPB, not necessarily at the end of a larger containing
+        // range. If the BPB declares a single sector there is no distinct
+        // backup location.
+        let relative = primary.volume_bytes.checked_sub(bps);
+        let offset = relative
+            .map(|value| absolute_offset(volume, value))
+            .unwrap_or(u64::MAX);
+        let result = (|| -> Result<String> {
+            let relative = relative.ok_or_else(|| {
+                Error::invalid("NTFS boot sector declares no room for a backup sector")
+            })?;
+            if primary.volume_bytes < bps.saturating_mul(2) || ranges_overlap(0, bps, relative, bps)
+            {
+                return Err(Error::invalid(
+                    "NTFS volume is too small for a distinct backup boot sector",
+                ));
+            }
+            if primary.volume_bytes > volume.length {
+                return Err(Error::invalid(format!(
+                    "NTFS boot sector declares {} bytes but the opened volume has only {}; the backup lies outside the volume",
+                    primary.volume_bytes, volume.length
+                )));
+            }
+            let backup = read_volume_bytes(src, volume, relative, bps)?;
+            let backup_geometry = parse_ntfs_boot_geometry(&backup)?;
+            if backup_geometry.bytes_per_sector != bps {
+                return Err(Error::invalid(format!(
+                    "backup declares {}-byte sectors but was located using {bps}-byte sectors from the primary",
+                    backup_geometry.bytes_per_sector
+                )));
+            }
+            if let Some(difference) = describe_ntfs_geometry_difference(primary, &backup_geometry) {
+                return Err(Error::invalid(difference));
+            }
+            Ok(format!(
+                "NTFS backup boot sector in the last sector matches primary OEM/0x55AA signature, geometry, and serial {:016X} ({bps}-byte sectors, {} total sectors)",
+                backup_geometry.serial, backup_geometry.total_sectors
+            ))
+        })();
+        match result {
+            Ok(summary) => BootCopy {
+                offset,
+                label: self.label().into(),
+                intact: true,
+                failure: None,
+                summary,
+            },
+            Err(failure) => BootCopy {
+                offset,
+                label: self.label().into(),
+                intact: false,
+                failure: Some(failure.to_string()),
+                summary: format!("NTFS backup boot sector damaged: {failure}"),
+            },
+        }
+    }
+}
+
+fn describe_ntfs_geometry_difference(
+    primary: &NtfsBootGeometry,
+    backup: &NtfsBootGeometry,
+) -> Option<String> {
+    if backup.bytes_per_sector != primary.bytes_per_sector {
+        return Some(format!(
+            "bytes per sector {} differs from primary {}",
+            backup.bytes_per_sector, primary.bytes_per_sector
+        ));
+    }
+    if backup.sectors_per_cluster != primary.sectors_per_cluster {
+        return Some(format!(
+            "sectors per cluster {} differs from primary {}",
+            backup.sectors_per_cluster, primary.sectors_per_cluster
+        ));
+    }
+    if backup.total_sectors != primary.total_sectors {
+        return Some(format!(
+            "total sectors {} differs from primary {} (stale or foreign copy)",
+            backup.total_sectors, primary.total_sectors
+        ));
+    }
+    if backup.mft_lcn != primary.mft_lcn {
+        return Some(format!(
+            "$MFT LCN {} differs from primary {}",
+            backup.mft_lcn, primary.mft_lcn
+        ));
+    }
+    if backup.mft_mirror_lcn != primary.mft_mirror_lcn {
+        return Some(format!(
+            "$MFTMirr LCN {} differs from primary {}",
+            backup.mft_mirror_lcn, primary.mft_mirror_lcn
+        ));
+    }
+    if backup.record_size != primary.record_size {
+        return Some(format!(
+            "MFT record size {} differs from primary {}",
+            backup.record_size, primary.record_size
+        ));
+    }
+    if backup.index_record_size != primary.index_record_size {
+        return Some(format!(
+            "index record size {} differs from primary {}",
+            backup.index_record_size, primary.index_record_size
+        ));
+    }
+    if backup.serial != primary.serial {
+        return Some(format!(
+            "volume serial {:016X} differs from primary {:016X} (stale or foreign copy)",
+            backup.serial, primary.serial
+        ));
+    }
+    None
 }
 
 struct NtfsMirrorProbe;
@@ -1930,6 +2140,93 @@ fn check_exfat_boot_region(bytes: &[u8], bytes_per_sector: usize) -> Result<Stri
     ))
 }
 
+/// Strict NTFS boot-sector geometry used to compare backup copies and to
+/// validate a trial-recovered repair candidate. It mirrors the structural
+/// rules of `fs::ntfs::NtfsBoot::parse` while also requiring the 0x55AA boot
+/// signature and in-bounds, nonzero `$MFT`/`$MFTMirr` locations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NtfsBootGeometry {
+    bytes_per_sector: u64,
+    sectors_per_cluster: u64,
+    cluster_size: u64,
+    total_sectors: u64,
+    volume_bytes: u64,
+    mft_lcn: u64,
+    mft_mirror_lcn: u64,
+    record_size: u64,
+    index_record_size: u64,
+    serial: u64,
+}
+
+fn parse_ntfs_boot_geometry(boot: &[u8]) -> Result<NtfsBootGeometry> {
+    if boot.len() < 512 {
+        return Err(Error::invalid("truncated NTFS boot sector"));
+    }
+    if boot.get(3..11) != Some(b"NTFS    ") {
+        return Err(Error::invalid("missing NTFS OEM signature"));
+    }
+    if boot.get(510..512) != Some(&[0x55, 0xAA]) {
+        return Err(Error::invalid("NTFS boot signature 0x55AA missing"));
+    }
+    let bytes_per_sector = u16_le(boot, 11).unwrap_or(0) as u64;
+    let sectors_per_cluster = boot[13] as u64;
+    if !(512..=4096).contains(&bytes_per_sector)
+        || !bytes_per_sector.is_power_of_two()
+        || sectors_per_cluster == 0
+        || sectors_per_cluster > 128
+        || !sectors_per_cluster.is_power_of_two()
+    {
+        return Err(Error::invalid(
+            "NTFS BPB has invalid sector or cluster geometry",
+        ));
+    }
+    let cluster_size = bytes_per_sector
+        .checked_mul(sectors_per_cluster)
+        .ok_or_else(|| Error::Corrupt("NTFS cluster size overflow".into()))?;
+    if cluster_size > 2 * 1024 * 1024 {
+        return Err(Error::invalid("NTFS cluster size is unreasonably large"));
+    }
+    let total_sectors = u64_le(boot, 40).unwrap_or(0);
+    if total_sectors == 0 {
+        return Err(Error::invalid("NTFS BPB declares zero sectors"));
+    }
+    let volume_bytes = total_sectors
+        .checked_mul(bytes_per_sector)
+        .ok_or_else(|| Error::Corrupt("NTFS volume size overflow".into()))?;
+    let cluster_count = volume_bytes / cluster_size;
+    let mft_lcn = u64_le(boot, 48).unwrap_or(0);
+    let mft_mirror_lcn = u64_le(boot, 56).unwrap_or(0);
+    if mft_lcn == 0 {
+        return Err(Error::invalid("NTFS boot sector declares zero $MFT LCN"));
+    }
+    if mft_mirror_lcn == 0 {
+        return Err(Error::invalid(
+            "NTFS boot sector declares zero $MFTMirr LCN",
+        ));
+    }
+    if mft_lcn >= cluster_count {
+        return Err(Error::invalid("NTFS $MFT LCN is outside the volume"));
+    }
+    if mft_mirror_lcn >= cluster_count {
+        return Err(Error::invalid("NTFS $MFTMirr LCN is outside the volume"));
+    }
+    let record_size = ntfs_record_size(boot, cluster_size)?;
+    let index_record_size = ntfs_index_record_size(boot, cluster_size)?;
+    let serial = u64_le(boot, 72).unwrap_or(0);
+    Ok(NtfsBootGeometry {
+        bytes_per_sector,
+        sectors_per_cluster,
+        cluster_size,
+        total_sectors,
+        volume_bytes,
+        mft_lcn,
+        mft_mirror_lcn,
+        record_size,
+        index_record_size,
+        serial,
+    })
+}
+
 fn check_ntfs_mirror(
     src: &dyn ReadOnlySource,
     volume: &VolumeRef,
@@ -2000,6 +2297,27 @@ fn ntfs_record_size(boot: &[u8], cluster_size: u64) -> Result<u64> {
     };
     if !(512..=64 * 1024).contains(&size) || !size.is_power_of_two() {
         return Err(Error::invalid("NTFS MFT record size is out of range"));
+    }
+    Ok(size)
+}
+
+fn ntfs_index_record_size(boot: &[u8], cluster_size: u64) -> Result<u64> {
+    let encoded = boot[68] as i8;
+    let size = if encoded < 0 {
+        let shift = (-(encoded as i32)) as u32;
+        if shift == 0 || shift > 24 {
+            return Err(Error::invalid("NTFS index record-size shift is invalid"));
+        }
+        1u64 << shift
+    } else if encoded > 0 {
+        (encoded as u64)
+            .checked_mul(cluster_size)
+            .ok_or_else(|| Error::Corrupt("NTFS index record size overflow".into()))?
+    } else {
+        return Err(Error::invalid("NTFS index record-size field is zero"));
+    };
+    if !(512..=64 * 1024).contains(&size) || !size.is_power_of_two() {
+        return Err(Error::invalid("NTFS index record size is out of range"));
     }
     Ok(size)
 }
@@ -2292,14 +2610,233 @@ mod tests {
     }
 
     #[test]
-    fn ntfs_gets_not_defined_warning() {
+    fn ntfs_intact_primary_proposes_no_repair() {
         let plan = plan(ntfs_image().image());
+        assert_eq!(plan.kind, "none");
+        assert!(plan.actions.is_empty());
+        assert!(plan.read_only);
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("primary NTFS boot sector is intact")));
+    }
+
+    #[test]
+    fn ntfs_primary_backup_and_mirror_are_intact() {
+        let report = check(&ntfs_with_mirror());
+        assert_eq!(report.kind, "ntfs");
+        let primary = &report.copies[0];
+        assert_eq!(primary.label, "primary");
+        assert!(primary.intact, "{:?}", primary.failure);
+
+        let backup = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.starts_with("NTFS backup boot sector"))
+            .expect("the last-sector backup boot copy must be enumerated");
+        assert!(backup.intact, "{:?}", backup.failure);
+        let last_sector = ntfs_image().image().len() as u64 - 512;
+        assert_eq!(backup.offset, last_sector);
+        assert!(backup.summary.contains("matches primary"));
+
+        let mirror = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.starts_with("NTFS $MFTMirr"))
+            .expect("the declared $MFTMirr copy must be enumerated");
+        assert!(mirror.intact, "{:?}", mirror.failure);
+        assert!(report.copies.iter().all(|copy| copy.intact));
+    }
+
+    #[test]
+    fn ntfs_damaged_backup_boot_sector_is_flagged() {
+        let mut bytes = ntfs_with_mirror();
+        // The backup is the primary's last sector; clear its boot signature.
+        let last_sector = bytes.len() - 512;
+        bytes[last_sector + 510] = 0;
+        bytes[last_sector + 511] = 0;
+        let report = check(&bytes);
+        let backup = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.starts_with("NTFS backup boot sector"))
+            .unwrap();
+        assert!(!backup.intact);
+        assert!(backup.failure.as_deref().unwrap().contains("0x55AA"));
+        assert!(report.copies[0].intact);
+    }
+
+    #[test]
+    fn ntfs_backup_boot_sector_with_stale_serial_is_flagged() {
+        let mut bytes = ntfs_with_mirror();
+        let last_sector = bytes.len() - 512;
+        bytes[last_sector + 72] ^= 0xFF;
+        let report = check(&bytes);
+        let backup = report
+            .copies
+            .iter()
+            .find(|copy| copy.label.starts_with("NTFS backup boot sector"))
+            .unwrap();
+        assert!(!backup.intact);
+        assert!(backup.failure.as_deref().unwrap().contains("volume serial"));
+        assert!(report.copies[0].intact);
+    }
+
+    #[test]
+    fn ntfs_damaged_primary_proposes_last_sector_backup_restore() {
+        let original = ntfs_image();
+        let mut bytes = original.image().to_vec();
+        for b in bytes.iter_mut().take(512) {
+            *b = 0;
+        }
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "ntfs");
+        assert!(plan.read_only);
+        assert_eq!(plan.actions.len(), 1);
+        let action = &plan.actions[0];
+        let last_sector = original.image().len() as u64 - 512;
+        assert_eq!(action.target_offset, 0);
+        assert_eq!(action.source_offset, last_sector);
+        assert_eq!(action.bytes_len, 512);
+        assert_eq!(
+            action.proposed_sha256,
+            boot_repair_sha256(&original.image()[last_sector as usize..])
+        );
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("geometry recovered by trial")
+                && w.contains("NTFS backup boot sector")));
+    }
+
+    #[test]
+    fn ntfs_damaged_primary_without_valid_backup_proposes_no_repair() {
+        let mut bytes = ntfs_image().image().to_vec();
+        let last_sector = bytes.len() - 512;
+        for b in bytes.iter_mut().take(512) {
+            *b = 0;
+        }
+        for b in bytes.iter_mut().skip(last_sector).take(512) {
+            *b = 0;
+        }
+        let plan = plan(&bytes);
         assert_eq!(plan.kind, "none");
         assert!(plan.actions.is_empty());
         assert!(plan
             .warnings
             .iter()
-            .any(|w| w.contains("not defined for ntfs")));
+            .any(|w| w.contains("no validated FAT32/exFAT backup")
+                && w.contains("NTFS backup in the volume's last sector")));
+    }
+
+    #[test]
+    fn ntfs_repair_trial_rejects_geometry_that_describes_another_size() {
+        let mut bytes = ntfs_image().image().to_vec();
+        let last_sector = bytes.len() - 512;
+        for b in bytes.iter_mut().take(512) {
+            *b = 0;
+        }
+        // The backup remains structurally valid NTFS, but now declares one
+        // fewer sector than the opened volume. Restoring it would be wrong,
+        // so the trial must reject it and propose nothing.
+        let sector_count = bytes.len() / 512 - 1;
+        bytes[last_sector + 40..last_sector + 48]
+            .copy_from_slice(&(sector_count as u64).to_le_bytes());
+        let rejected = plan(&bytes);
+        assert_eq!(rejected.kind, "none");
+        assert!(rejected.actions.is_empty());
+        assert!(rejected
+            .warnings
+            .iter()
+            .any(|w| w.contains("NTFS backup in the volume's last sector")));
+    }
+
+    #[test]
+    fn ntfs_repair_trial_rejects_out_of_bounds_and_wrong_sector_size() {
+        let base = ntfs_image().image().to_vec();
+        let last_sector = base.len() - 512;
+
+        // An out-of-bounds $MFT LCN is not a safely restorable geometry.
+        let mut out_of_bounds = base.clone();
+        for b in out_of_bounds.iter_mut().take(512) {
+            *b = 0;
+        }
+        out_of_bounds[last_sector + 48..last_sector + 56]
+            .copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        let rejected = plan(&out_of_bounds);
+        assert_eq!(rejected.kind, "none");
+        assert!(rejected.actions.is_empty());
+
+        // A backup whose BPB declares 1024-byte sectors cannot describe the
+        // 512-byte sector that located it.
+        let mut wrong_sector_size = base;
+        for b in wrong_sector_size.iter_mut().take(512) {
+            *b = 0;
+        }
+        wrong_sector_size[last_sector + 11..last_sector + 13]
+            .copy_from_slice(&1024u16.to_le_bytes());
+        let rejected = plan(&wrong_sector_size);
+        assert_eq!(rejected.kind, "none");
+        assert!(rejected.actions.is_empty());
+    }
+
+    #[test]
+    fn ntfs_repair_trial_refuses_a_tiny_volume_without_distinct_backup_sector() {
+        // One 512-byte sector cannot hold both a primary and a last-sector
+        // backup. The trial helper must refuse the overlapping candidate even
+        // though its bytes are a structurally valid NTFS boot sector.
+        let bytes = ntfs_image().image()[..512].to_vec();
+        let source = crate::source::BufferSource::new(bytes.clone());
+        let volume = VolumeRef::new(0, 512);
+        let found = try_ntfs_backup_repair(&source, &volume).unwrap();
+        assert!(found.is_none());
+
+        // At full size the same bytes are an intact primary, so the repair
+        // planner still proposes no action.
+        let plan = plan(&bytes);
+        assert_eq!(plan.kind, "none");
+        assert!(plan.actions.is_empty());
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("primary NTFS boot sector is intact")));
+    }
+
+    #[test]
+    fn ntfs_boot_repair_bundle_export_writes_verified_patch() {
+        let original = ntfs_image();
+        let mut bytes = original.image().to_vec();
+        for b in bytes.iter_mut().take(512) {
+            *b = 0;
+        }
+        let original = bytes.clone();
+        let (_dir, path) = temp_image(&bytes);
+        let src = crate::source::SyntheticVolumeSource::new(FileSource::open(&path).unwrap());
+        let plan = plan_boot_repair(&src, &VolumeRef::new(0, src.len())).unwrap();
+        assert_eq!(plan.kind, "ntfs");
+        assert_eq!(plan.actions.len(), 1);
+
+        let out = tempfile::tempdir().unwrap();
+        let bundle = export_boot_repair_bundle(&src, &plan, out.path()).unwrap();
+        assert_eq!(bundle.bundle.schema, BOOT_REPAIR_BUNDLE_SCHEMA);
+        assert_eq!(bundle.bundle.patches.len(), 1);
+        assert_eq!(bundle.bundle.patches[0].patch_file, "patch-01-ntfs.bin");
+
+        let patch = &bundle.bundle.patches[0];
+        let patch_bytes = std::fs::read(out.path().join(&patch.patch_file)).unwrap();
+        assert_eq!(patch_bytes.len() as u64, patch.bytes_len);
+        let actual = crate::hash::hash_bytes_with(crate::hash::HashAlgorithm::Sha256, &patch_bytes);
+        assert_eq!(actual, patch.sha256);
+        assert_eq!(actual, plan.actions[0].proposed_sha256);
+        let last_sector = original.len() - 512;
+        assert_eq!(patch_bytes, &original[last_sector..]);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let manifest: BootRepairManifest =
+            serde_json::from_slice(&std::fs::read(&bundle.manifest).unwrap()).unwrap();
+        assert_eq!(manifest.plan.kind, "ntfs");
+        assert_eq!(manifest.plan.actions.len(), 1);
+        assert_eq!(manifest.schema, BOOT_REPAIR_BUNDLE_SCHEMA);
     }
 
     #[test]

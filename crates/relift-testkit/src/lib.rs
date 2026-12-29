@@ -1499,6 +1499,12 @@ impl NtfsBuilder {
         let total = total_sectors as usize * NTFS_BYTES_PER_SECTOR as usize;
         let mut bytes = vec![0u8; total];
         write_ntfs_boot_sized(&mut bytes, total_sectors);
+        // NTFS keeps a backup copy of the boot sector in the volume's last
+        // sector. The metadata/data layout below never touches that sector.
+        if total_sectors >= 2 {
+            let bps = NTFS_BYTES_PER_SECTOR as usize;
+            bytes.copy_within(0..bps, total - bps);
+        }
         Self { bytes }
     }
 

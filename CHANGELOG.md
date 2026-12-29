@@ -4,6 +4,24 @@ Notable changes to Relift are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- **NTFS backup boot-sector diagnostics and repair planning
+  (`relift fs-check`)**: `fs-check` now compares the NTFS last-sector backup
+  boot sector with the primary's OEM/0x55AA signature, BPB geometry,
+  `$MFT`/`$MFTMirr` locations, and volume serial, alongside the existing
+  `$MFTMirr` check. `fs-check --repair-plan` adds an NTFS trial over the same
+  standard sector sizes used for FAT32/exFAT, reading the volume's last sector
+  and requiring the candidate to declare exactly the opened volume with
+  in-bounds metadata LCNs before proposing a SHA-256-hashed byte-copy restore.
+  Intact NTFS primaries and stale, malformed, wrong-size, or overlapping
+  candidates fail closed with explanatory warnings. The deterministic NTFS
+  test fixture now writes its last-sector backup copy. Ten NTFS unit tests now
+  cover intact comparison, damaged/stale backup rejection, exact-geometry
+  enforcement, wrong-sector-size refusal, tiny-volume overlap refusal, and
+  verified patch-bundle export. Real damaged-media conformance remains pending;
+  NTFS boot-sector *rebuild* from `$MFTMirr` is still a separate follow-up.
+
 ### Fixed
 
 - **CI and local test time**: `veracrypt::tests::unlock_veracrypt_rejects_wrong_password`

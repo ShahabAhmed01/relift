@@ -1185,6 +1185,61 @@ fn fs_check_help_and_unknown_volume() {
 }
 
 #[test]
+fn fs_check_reports_ntfs_backup_boot_and_repair_plan() {
+    let output = run_cli(&["fs-check", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("NTFS last sector"),
+        "fs-check help was:\n{help}"
+    );
+
+    let temp = TestDirectory::new();
+    let source = temp.path().join("ntfs.img");
+    let original = relift_testkit::ntfs_image();
+    fs::write(&source, original.image()).unwrap();
+
+    let output = run_cli(&["--json", "fs-check", source.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&output.stdout).expect("fs-check JSON");
+    assert_eq!(report["kind"], "ntfs");
+    let last_sector = report["volume_length"].as_u64().unwrap() - 512;
+    let backup = report["copies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|copy| {
+            copy["label"]
+                .as_str()
+                .is_some_and(|label| label.starts_with("NTFS backup boot sector"))
+        })
+        .expect("NTFS last-sector backup copy");
+    assert_eq!(backup["intact"], true, "{backup}");
+    assert_eq!(backup["offset"].as_u64().unwrap(), last_sector);
+
+    let mut damaged = original.image().to_vec();
+    for byte in damaged.iter_mut().take(512) {
+        *byte = 0;
+    }
+    fs::write(&source, &damaged).unwrap();
+    let output = run_cli(&[
+        "--json",
+        "fs-check",
+        source.to_str().unwrap(),
+        "--repair-plan",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("repair-plan JSON");
+    assert_eq!(value["check"]["kind"], "unknown");
+    assert_eq!(value["repair_plan"]["kind"], "ntfs");
+    let action = &value["repair_plan"]["actions"][0];
+    assert_eq!(action["target_offset"], 0);
+    assert_eq!(action["source_offset"], last_sector);
+    assert_eq!(action["bytes_len"], 512);
+    assert!(action["proposed_sha256"].as_str().is_some());
+}
+
+#[test]
 fn artifacts_help_exposes_histogram_and_wordlist() {
     let output = run_cli(&["artifacts", "--help"]);
     assert_eq!(output.status.code(), Some(0));

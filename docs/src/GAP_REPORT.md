@@ -248,8 +248,9 @@ normal-support claims.
 - `relift fs-check` inspects every documented redundant boot-sector / superblock
   copy read-only and reports which are intact: FAT32 backup boot sector (sector
   6) + backup FSInfo (sector 7), exFAT backup boot region (sector 12), NTFS
-  `$MFTMirr` (from the boot sector's declared LCN with cluster geometry and
-  update-sequence fixup), ext2/3/4 backup superblocks (`sparse_super` /
+  last-sector backup boot sector and `$MFTMirr` (from the boot sector's
+  declared LCN with cluster geometry and update-sequence fixup), ext2/3/4
+  backup superblocks (`sparse_super` /
   `sparse_super2`, UUID/geometry, metadata_csum CRC32C), Btrfs superblock
   mirrors, the HFS+ alternate volume header, bounded XFS per-AG superblocks, and
   APFS checkpoint NXSB copies. No media is ever written; Relift recovers only to
@@ -257,17 +258,18 @@ normal-support claims.
   `relift partitions --repair-plan --out-dir DIR` as patch bytes plus a hashed
   `manifest.json` written create-new only into a separate destination directory;
   nothing is applied automatically. `relift fs-check --repair-plan` adds a
-  read-only boot-sector/FSInfo repair *proposal*: when a FAT32/exFAT primary
-  boot sector is destroyed but a validated redundant copy exists, it proposes
-  the exact byte-copy restoration (target/source offsets, length, SHA-256) by
-  recovering the sector geometry through trial over the standard sector sizes
-  and backup locations, each candidate confirmed by the existing strict
-  validators. For FAT32, a damaged primary FSInfo sector is additionally
-  proposed for restoration from the validated backup FSInfo (a second action
-  when the boot sector is also damaged, or the sole action when only FSInfo is
-  damaged); targets overlapping a boot or backup location are refused. The plan
-  is never applied by Relift. NTFS boot-sector rebuild, FAT12/16, and
-  real-media conformance remain open.
+  read-only boot-sector/FSInfo repair *proposal*: when a FAT32/exFAT/NTFS
+  primary boot sector is destroyed but a validated redundant copy exists, it
+  proposes the exact byte-copy restoration (target/source offsets, length,
+  SHA-256) by recovering the sector geometry through trial over the standard
+  sector sizes and backup locations, each candidate confirmed by the existing
+  strict validators. NTFS trial candidates must describe exactly the opened
+  volume and have in-bounds `$MFT`/`$MFTMirr` locations. For FAT32, a damaged
+  primary FSInfo sector is additionally proposed for restoration from the
+  validated backup FSInfo (a second action when the boot sector is also damaged,
+  or the sole action when only FSInfo is damaged); targets overlapping a boot or
+  backup location are refused. The plan is never applied by Relift. NTFS
+  boot-sector rebuild, FAT12/16, and real-media conformance remain open.
 
 ## Lost-partition deep scan (extended)
 
@@ -626,8 +628,8 @@ unit/fixture tested:
   superblocks (`sparse_super`/`sparse_super2`, UUID/geometry, metadata_csum
   CRC32C), Btrfs superblock mirrors, the HFS+ alternate volume header, bounded
   XFS per-AG superblocks, and APFS checkpoint NXSB copies — alongside FAT32
-  backup boot + FSInfo, exFAT backup boot region, and NTFS `$MFTMirr`. Nothing
-  is ever written to media.
+  backup boot + FSInfo, exFAT backup boot region, NTFS last-sector backup boot,
+  and NTFS `$MFTMirr`. Nothing is ever written to media.
 - **MCP tool expansion (historical checkpoint):** `relift mcp` exposed 35 tools
   at that checkpoint (up from 22). New
   read-only tools: `relift_verify`, `relift_fs_check`, `relift_mapfile`,

@@ -678,21 +678,26 @@ equivalent of TestDisk's "recover boot sector from backup". Because a
 destroyed primary's BPB (which declares the sector size and backup location) is
 unreadable, the planner recovers geometry by trial: for each standard sector
 size (512–4096) it reads the standard backup location — FAT32 sector 6, exFAT
-sector 12 — and accepts it only when the existing strict validators confirm it.
-For FAT32, a damaged primary FSInfo sector (located from the validated BPB) is
-additionally proposed for restoration from the validated backup FSInfo
-immediately after the backup boot sector; this is a second action when the boot
-sector is also destroyed, or the sole action when only the primary FSInfo is
-damaged. Targets overlapping a boot or backup location are refused. A plan is
-proposed only for FAT32/exFAT with a validated intact backup; an intact
-primary, a missing backup, or another filesystem yields an empty plan with an
-explanatory note. NTFS boot-sector *rebuild* and FAT12/16 remain follow-ups.
+sector 12, or the NTFS volume's last sector — and accepts it only when the
+existing strict validators confirm it. An NTFS trial candidate must also
+describe exactly the opened volume and carry in-bounds `$MFT`/`$MFTMirr`
+locations, so a stale or foreign last-sector copy is refused. For FAT32, a
+damaged primary FSInfo sector (located from the validated BPB) is additionally
+proposed for restoration from the validated backup FSInfo immediately after the
+backup boot sector; this is a second action when the boot sector is also
+destroyed, or the sole action when only the primary FSInfo is damaged. Targets
+overlapping a boot or backup location are refused. A plan is proposed only for
+FAT32/exFAT/NTFS with a validated intact backup; an intact primary, a missing
+backup, or another filesystem yields an empty plan with an explanatory note.
+NTFS boot-sector *rebuild* and FAT12/16 remain follow-ups.
 
 Currently checked: FAT32 primary/backup FSInfo lead, structure, and trail
 signatures plus the BPB-selected backup boot sector (normally sector 6); exFAT
 primary + backup 12-sector boot regions with repeated-checksum validation; NTFS
-`$MFTMirr` resolved from its declared LCN using the BPB cluster geometry and
-validated with its update-sequence fixup; ext2/3/4 backup superblocks selected
+last-sector backup boot sector compared with the primary's OEM/0x55AA
+signature, BPB geometry, and serial, plus `$MFTMirr` resolved from its declared
+LCN using the BPB cluster geometry and validated with its update-sequence
+fixup; ext2/3/4 backup superblocks selected
 from `sparse_super` group numbers or `sparse_super2` backup block groups, with
 UUID/geometry and metadata_csum CRC32C checks; Btrfs superblock mirrors at
 64 KiB, 64 MiB, and 256 GiB; the HFS+ alternate volume header; XFS per-AG
@@ -714,7 +719,7 @@ relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 | `--offset <BYTES>` | Start the volume at this byte offset (requires `--length`) |
 | `--length <BYTES>` | Volume length in bytes (requires `--offset`) |
 | `--volume <INDEX>` | Volume index to check (requires a partitioned source) |
-| `--repair-plan` | Also compute a read-only boot-sector/FSInfo repair plan (FAT32/exFAT boot restore and FAT32 FSInfo restore-from-backup proposals with SHA-256); nothing is written to the source |
+| `--repair-plan` | Also compute a read-only boot-sector/FSInfo repair plan (FAT32/exFAT/NTFS boot restore and FAT32 FSInfo restore-from-backup proposals with SHA-256); nothing is written to the source |
 | `--out-dir <DIR>` | With `--repair-plan`, export the proposed bytes as hash-verified patch files plus `manifest.json` into a new or empty directory on a **separate volume** (create-new; the source is never modified). An operator reviews the manifest and applies patches with a validated external tool only to a separate copy |
 
 ### `relift hex`

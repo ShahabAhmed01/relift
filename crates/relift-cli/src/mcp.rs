@@ -3800,7 +3800,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "relift_fs_check",
-            "Inspect primary and redundant boot-sector/superblock copies of a volume (FAT32/exFAT/NTFS/ext/Btrfs/HFS+/XFS/APFS) and report which copies are intact. Read-only.",
+            "Inspect primary and redundant boot-sector/superblock copies of a volume (FAT32/exFAT/NTFS/ext/Btrfs/HFS+/XFS/APFS), including the NTFS last-sector backup boot copy, and report which copies are intact. Read-only.",
             json!({
                 "type": "object",
                 "properties": {

@@ -258,7 +258,9 @@ recovery rate is claimed from these checks.
 - **Raw NTFS redundancy check:** `fs-check` on the explicitly authorized raw
   TESTS volume succeeded read-only. It validated the NTFS primary boot sector
   and `$MFTMirr` FILE record/update-sequence fixup. No files were scanned or
-  recovered by this command.
+  recovered by this command. This run predates the 2026-12-29 last-sector
+  backup boot-sector probe and repair plan; those are covered by deterministic
+  fixtures and a CLI contract test, not by physical damaged-media evidence.
 - **Same-disk refusal:** a Quick scan of that raw volume with its session also
   on TESTS was refused with destination-safety exit 3 before a session directory
   was created. This directly exercised physical-disk output separation on the

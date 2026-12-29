@@ -1101,9 +1101,9 @@ struct FsCheckArgs {
 
     /// Also compute a read-only boot-sector repair plan: when the primary boot
     /// sector is destroyed but a validated redundant copy exists (FAT32 sector
-    /// 6, exFAT sector 12), propose the exact byte-copy restoration with a
-    /// SHA-256. Nothing is ever written to the source; this is the safe,
-    /// reviewable equivalent of an in-place boot-sector repair.
+    /// 6, exFAT sector 12, NTFS last sector), propose the exact byte-copy
+    /// restoration with a SHA-256. Nothing is ever written to the source; this
+    /// is the safe, reviewable equivalent of an in-place boot-sector repair.
     #[arg(long)]
     repair_plan: bool,
 

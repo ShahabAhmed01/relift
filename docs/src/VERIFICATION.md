@@ -137,10 +137,13 @@ licenses, and sources while reporting duplicate-version and one unused-license-
 allowance warnings.
 
 The new boot-sector tests cover all FAT32 FSInfo signatures, damaged backups,
-exFAT main/backup region checksums and repeated checksum entries, NTFS mirror
-cluster geometry and update-sequence fixups, and out-of-bounds ranges. Actual
-CLI `fs-check --json` runs against freshly generated FAT32 and exFAT corpus
-images reported every primary and redundant copy intact. Older intentionally
+exFAT main/backup region checksums and repeated checksum entries, NTFS
+last-sector backup comparison and stale-serial rejection, NTFS mirror cluster
+geometry and update-sequence fixups, strict NTFS trial-geometry rejection, and
+out-of-bounds ranges. Actual CLI `fs-check --json` runs against freshly
+generated FAT32 and exFAT corpus images reported every primary and redundant
+copy intact; the NTFS contract test reports an intact last-sector backup and a
+hashed NTFS repair plan after the primary is damaged. Older intentionally
 invalid images were rejected rather than reported healthy. GUI tests cover
 strict volume/range selection, raw-device confirmation defaults, report request
 defaults, and resume DTO compatibility. Four recovery-list tests cover valid
