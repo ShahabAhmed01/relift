@@ -66,39 +66,57 @@ misleading metrics. They must not be cited.
 ### Independent fragment corpus — 2026-12-16
 
 `cargo run -p relift-benchmark --locked -- fragments --output DIR --jobs N`
-materializes nine byte-built cases and ten expected files, each with an
+materializes twelve byte-built cases and thirteen expected files, each with an
 independent image and original SHA-256. Exact recovery requires complete
 byte equality; partial prefixes, duplicates, unexpected outputs, and unusable
 (zero/sparse-only) outputs are counted separately. Reports retain every
 output's hash, size, physical source runs, and classification.
 
 The run was executed with `--jobs 1` and `--jobs 2` into separate new
-directories. Both produced the same deterministic corpus manifest
-(SHA-256 `AF9EFB0CA949B618F5A4364AD7D3E3FD3AA9BC2858951E4D45B36F4D5B9553EE`)
-and the same scores:
+directories, first on 2026-12-16 and re-executed on 2026-12-30 after adding
+PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/
+serial-sequence, and gzip streaming-deflate/CRC-32/ISIZE reassembly. Both runs
+produced the same deterministic corpus manifest (SHA-256
+`924EC7E10AA6C73D78FC9FCFCE1C222E45975C9D27942BC76891B66E60669AE2`) and the
+same scores:
 
 | Case | Expected | Exact | Missed | Duplicate | Unexpected |
 |---|---:|---:|---:|---:|---:|
 | png-contiguous | 1 | 1 | 0 | 0 | 0 |
 | png-non-aligned | 1 | 1 | 0 | 0 | 0 |
-| png-sequential-two-fragments | 1 | 0 | 1 | 0 | 0 |
+| png-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
+| zip-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
+| ogg-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
+| gzip-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
 | jpeg-contiguous | 1 | 1 | 0 | 0 | 0 |
 | jpeg-non-aligned | 1 | 1 | 0 | 0 | 0 |
 | jpeg-sequential-two-fragments | 1 | 1 | 0 | 0 | 1 |
 | jpeg-braided-two-files | 2 | 0 | 2 | 0 | 1 |
 | jpeg-missing-restart-fragment | 1 | 0 | 1 | 0 | 2 |
 | jpeg-duplicate-content-decoy | 1 | 1 | 0 | 1 | 0 |
-| **Total** | **10** | **6** | **4** | **1** | **4** |
+| **Total** | **13** | **10** | **3** | **1** | **4** |
 
-There were 11 candidates; every case classified all candidates, with no
+There were 15 candidates; every case classified all candidates, with no
 unusable outputs. The braided pair is deliberately ambiguous at the
 restart-marker layer: both files' continuations begin with the same expected
 RST number and each yields a complete, validator-approved chain, so Relift
-emits neither rather than guessing. PNG fragmentation is not reconstructed,
-and the missing-fragment case must not complete. The duplicate decoy's second
-copy is classified as a duplicate, not exact or unexpected output. These
-counts are from one small synthetic corpus and do not establish a general
-recovery rate or a competitor ranking.
+emits neither rather than guessing. The sequential two-fragment PNG is
+reassembled byte-exactly by verifying the cut IDAT chunk's CRC-32 across the
+join (and IEND after it); it is emitted as `likely` with two source segments,
+never `verified`. The sequential two-fragment ZIP is likewise reassembled
+byte-exactly by verifying the cut entry's CRC-32 and uncompressed size,
+central-directory agreement, and EOCD offsets across the join; it is emitted
+as `likely` with two source segments. The sequential two-fragment Ogg stream
+is reassembled byte-exactly by verifying the cut page's CRC-32 across the
+join, one serial number, consecutive page sequence numbers, and an EOS page;
+it is emitted as `likely` with two source segments. The sequential
+two-fragment gzip member is reassembled byte-exactly by continuing one
+raw-deflate inflater state across the join and matching the trailer CRC-32 and
+ISIZE; it is emitted as `likely` with two source segments. The missing-fragment
+case still cannot complete. The duplicate decoy's second copy is classified as
+a duplicate, not exact or unexpected output. These counts are from one small
+synthetic corpus and do not establish a general recovery rate or a competitor
+ranking.
 
 ## Operating-system recovery lab
 

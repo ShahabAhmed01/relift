@@ -343,11 +343,18 @@ struct ScanArgs {
     unallocated: bool,
 
     /// Also run conservative fragmented-carving validation after signature
-    /// carving. Emits complete contiguous JPEG/MP4 extents, plus JPEGs whose
-    /// fragments are ordered by a continuous restart-marker (RSTn) sequence
-    /// across free-space ranges and re-validate as one complete JPEG. Such
-    /// reconstructions are labeled "likely": fragment order is proven, but
-    /// bytes lost inside gaps are absent and byte-exactness is not guaranteed.
+    /// carving. Emits complete contiguous JPEG/PNG/ZIP/Ogg/GZIP/MP4 extents,
+    /// plus JPEGs whose fragments are ordered by a continuous restart-marker
+    /// (RSTn) sequence across free-space ranges, PNGs whose chunk CRC-32s
+    /// verify across free-space joins and re-validate as one complete PNG,
+    /// non-ZIP64 archives whose entry CRC-32s, decompressed sizes, and
+    /// central-directory/EOCD records verify across joins, Ogg streams whose
+    /// page CRC-32s, one serial number, and consecutive page sequence numbers
+    /// verify across joins up to an EOS page, and gzip members whose
+    /// raw-deflate stream continues across joins to a matching CRC-32/ISIZE
+    /// trailer. Such reconstructions are labeled "likely": fragment order is
+    /// proven, but bytes lost inside gaps are absent and byte-exactness is not
+    /// guaranteed.
     #[arg(long)]
     fragmented: bool,
 
@@ -555,12 +562,16 @@ struct RecoverArgs {
     /// After recovery, re-read every written output from disk, hash it, and
     /// write a read-back manifest (JSON) to this path. Create-new; never
     /// overwrites. The manifest must be on a volume separate from the evidence.
+    /// `all_matched` is true only when every output is complete and its read-back
+    /// still matches the recorded size and SHA-256.
     #[arg(long, value_name = "PATH")]
     readback_manifest: Option<PathBuf>,
 
     /// Rename carved outputs whose bytes embed a human title (Office `dc:title`,
-    /// MP3 ID3v2 `TIT2`) from the opaque `carved_<offset>` name. Best effort and
-    /// never overwrites; metadata-recovered files keep their real name.
+    /// MP3 ID3v2 `TIT2`, PDF `/Title`, FLAC/Ogg Vorbis Comments `TITLE`, PNG text
+    /// chunks) or JPEG EXIF capture date from the opaque `carved_<offset>` name.
+    /// Best effort and never overwrites; metadata-recovered files keep their real
+    /// name.
     #[arg(long)]
     name_from_metadata: bool,
 }
@@ -7803,6 +7814,13 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                         header.filesystems.len()
                     );
                 }
+            }
+
+            if lv_source.zero_filled() {
+                eprintln!(
+                    "warning: lvm: assembled LV {}/{} contains zero-filled regions not backed by a readable PV; data overlapping them may be synthetic zeros",
+                    vg_name, lv_name
+                );
             }
 
             Ok(EXIT_OK)

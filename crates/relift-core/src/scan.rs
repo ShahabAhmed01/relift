@@ -40,10 +40,14 @@ pub struct ScanRequest {
     pub unallocated: bool,
     /// Skip carved candidates whose content SHA-256 was already emitted.
     pub dedup: bool,
-    /// Also run the conservative fragmented-carving pass for JPEG and MP4
-    /// after signature carving. Opt-in; only reconstructions with independent
-    /// structural evidence (complete contiguous extent, or continuous JPEG
-    /// restart-marker sequence across free-space fragments) are emitted.
+    /// Also run the conservative fragmented-carving pass for JPEG, PNG, ZIP,
+    /// Ogg, GZIP, and MP4 after signature carving. Opt-in; only
+    /// reconstructions with independent structural evidence (complete
+    /// contiguous extent, a continuous JPEG restart-marker sequence, PNG
+    /// chunk CRC-32s, ZIP entry CRC-32s and central-directory structure, Ogg
+    /// page CRC-32s with one serial and consecutive page sequence numbers, or
+    /// a gzip raw-deflate stream continued to a matching CRC-32/ISIZE trailer)
+    /// are emitted.
     pub fragmented: bool,
     /// Worker threads used for the signature scan; `0` and `1` are sequential.
     pub jobs: usize,
@@ -608,10 +612,13 @@ fn resolve_volumes(
 ///
 /// Collects the JPEG/MP4 headers carved during signature carving, derives the
 /// unallocated (free) byte ranges from the filesystem allocation bitmap, and
-/// asks the fragmented carver for evidence-based reconstructions. The current
-/// carver only emits a candidate when a complete contiguous extent validates;
-/// it never stitches unrelated free-space markers into a file. New candidates
-/// are emitted directly into the session.
+/// asks the fragmented carver for evidence-based reconstructions. JPEG, PNG,
+/// ZIP, Ogg, and GZIP fragments are also seeded directly from free space so
+/// restart-marker, chunk-CRC, entry-CRC/central-directory, page-CRC/serial,
+/// and streaming-deflate/CRC-32/ISIZE chains that never produce a contiguous
+/// candidate are found. Work is bounded and fails closed: it never stitches
+/// unrelated free-space markers into a file. New candidates are emitted
+/// directly into the session.
 fn run_fragmented_carving(
     src: &dyn ReadOnlySource,
     vol_ref: &VolumeRef,
@@ -669,6 +676,35 @@ fn run_fragmented_carving(
     // so seed the restart-marker reassembler directly from free space. Only
     // EOI-terminated, RST-proven reconstructions come back.
     results.extend(carver.carve_fragmented_jpegs(
+        src,
+        &unallocated_ranges,
+        crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+    )?);
+    // PNG headers are cut mid-chunk by fragmentation and fail the contiguous
+    // validator, so seed the chunk-CRC reassembler directly from free space.
+    results.extend(carver.carve_fragmented_pngs(
+        src,
+        &unallocated_ranges,
+        crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+    )?);
+    // ZIP entries fragmented across free ranges cannot pass the contiguous
+    // validator, so seed the entry-CRC/central-directory reassembler directly.
+    results.extend(carver.carve_fragmented_zips(
+        src,
+        &unallocated_ranges,
+        crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+    )?);
+    // Ogg streams split across free ranges fail the contiguous validator, so
+    // seed the page-CRC/serial/sequence reassembler directly from free space.
+    results.extend(carver.carve_fragmented_oggs(
+        src,
+        &unallocated_ranges,
+        crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+    )?);
+    // Gzip members split across free ranges fail the contiguous validator, so
+    // seed the streaming-deflate/CRC-32/ISIZE reassembler directly from free
+    // space.
+    results.extend(carver.carve_fragmented_gzips(
         src,
         &unallocated_ranges,
         crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
@@ -1309,6 +1345,480 @@ mod tests {
             }
             other => panic!("expected segments, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a structurally valid PNG and split it mid-IDAT payload into two
+    /// fragments, returned with the original bytes.
+    fn png_two_fragments() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        fn chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            let mut checked = kind.to_vec();
+            checked.extend_from_slice(payload);
+            out.extend_from_slice(&crc32fast::hash(&checked).to_be_bytes());
+            out
+        }
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let idat: Vec<u8> = (0..600).map(|i| (i % 251) as u8).collect();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&chunk(b"IDAT", &idat));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+        let split = 8 + 25 + 8 + 200;
+        let frag1 = png[..split].to_vec();
+        let frag2 = png[split..].to_vec();
+        (png, frag1, frag2)
+    }
+
+    #[test]
+    fn fragmented_pass_emits_png_chunk_crc_candidate_in_free_ranges() {
+        let dir = std::env::temp_dir().join(format!("relift-scan-frag-png-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = fat32_image();
+        let mut image = fixture.image().to_vec();
+        let len = image.len() as u64;
+        let image_path = dir.join("fat32.img");
+        std::fs::write(&image_path, &image).unwrap();
+        let src = open_test_source(&image_path);
+        let vol = VolumeRef::new(0, len);
+        let (bitmap, block_size, block_offset) =
+            crate::fs::allocation_bitmap(&src, &vol, crate::fs::FsKind::Fat32)
+                .unwrap()
+                .expect("fat32 fixture must expose an allocation bitmap");
+        let ranges = bitmap_free_ranges(&bitmap, block_size, block_offset, 0, len);
+        let usable: Vec<(u64, u64)> = ranges.into_iter().filter(|&(s, e)| e - s >= 1400).collect();
+        assert!(
+            usable.len() >= 2,
+            "fixture needs two free ranges of >=1400 bytes for this test"
+        );
+        let (png, frag1, frag2) = png_two_fragments();
+        // The reassembler treats the prefix fragment as running to the end of
+        // its free range, so place fragment 1 flush with the range end and
+        // fragment 2 at the start of the next range.
+        let (a_start, a_end) = usable[0];
+        let (b_start, b_end) = usable[1];
+        assert!(a_end - a_start >= frag1.len() as u64);
+        assert!(b_end - b_start >= frag2.len() as u64);
+        image[a_start as usize..a_end as usize].fill(0);
+        image[b_start as usize..b_end as usize].fill(0);
+        let frag1_start = (a_end - frag1.len() as u64) as usize;
+        image[frag1_start..a_end as usize].copy_from_slice(&frag1);
+        image[b_start as usize..b_start as usize + frag2.len()].copy_from_slice(&frag2);
+        std::fs::write(&image_path, &image).unwrap();
+
+        let src = open_test_source(&image_path);
+        let session_dir = dir.join("session");
+        let mut request = ScanRequest::new(&session_dir);
+        request.carve = true;
+        request.fragmented = true;
+        let mut progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut progress).unwrap();
+        assert_eq!(header.status, SessionStatus::Complete);
+        let candidates = crate::session::load_candidates(&session_dir).unwrap();
+        let frag = candidates
+            .iter()
+            .find(|c| c.name.starts_with("fragmented_png_"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a fragmented_png_* candidate; got {:?}",
+                    candidates
+                        .iter()
+                        .map(|c| (&c.name, &c.format))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(frag.format, "png");
+        assert_eq!(
+            frag.confidence.label,
+            crate::candidate::ConfidenceLabel::Likely
+        );
+        let DataLocation::Segments { segments } = &frag.data else {
+            panic!("expected segments, got {:?}", frag.data);
+        };
+        assert!(
+            segments.len() >= 2,
+            "expected multiple segments: {segments:?}"
+        );
+        let mut recovered = Vec::new();
+        for segment in segments {
+            match segment {
+                crate::candidate::Segment::Data { offset, length } => {
+                    recovered.extend_from_slice(&src.read_vec(*offset, *length).unwrap());
+                }
+                crate::candidate::Segment::Zero { .. } => panic!("no zero segments expected"),
+            }
+        }
+        assert_eq!(recovered, png, "reconstructed PNG must match the original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a structurally valid stored ZIP and split it mid-data into two
+    /// fragments, returned with the original bytes.
+    fn zip_two_fragments() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let name = b"notes.txt";
+        let data: Vec<u8> = (0..1500).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let crc = crc32fast::hash(&data);
+        let mut zip = b"PK\x03\x04".to_vec();
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&data);
+        let cd_start = zip.len() as u32;
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_start;
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_start.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        let split = zip.len() / 2;
+        let frag1 = zip[..split].to_vec();
+        let frag2 = zip[split..].to_vec();
+        (zip, frag1, frag2)
+    }
+
+    #[test]
+    fn fragmented_pass_emits_zip_entry_crc_candidate_in_free_ranges() {
+        let dir = std::env::temp_dir().join(format!("relift-scan-frag-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = fat32_image();
+        let mut image = fixture.image().to_vec();
+        let len = image.len() as u64;
+        let image_path = dir.join("fat32.img");
+        std::fs::write(&image_path, &image).unwrap();
+        let src = open_test_source(&image_path);
+        let vol = VolumeRef::new(0, len);
+        let (bitmap, block_size, block_offset) =
+            crate::fs::allocation_bitmap(&src, &vol, crate::fs::FsKind::Fat32)
+                .unwrap()
+                .expect("fat32 fixture must expose an allocation bitmap");
+        let ranges = bitmap_free_ranges(&bitmap, block_size, block_offset, 0, len);
+        let usable: Vec<(u64, u64)> = ranges.into_iter().filter(|&(s, e)| e - s >= 1000).collect();
+        assert!(
+            usable.len() >= 2,
+            "fixture needs two free ranges of >=1000 bytes for this test"
+        );
+        let (zip, frag1, frag2) = zip_two_fragments();
+        let (a_start, a_end) = usable[0];
+        let (b_start, b_end) = usable[1];
+        assert!(a_end - a_start >= frag1.len() as u64);
+        assert!(b_end - b_start >= frag2.len() as u64);
+        image[a_start as usize..a_end as usize].fill(0);
+        image[b_start as usize..b_end as usize].fill(0);
+        let frag1_start = (a_end - frag1.len() as u64) as usize;
+        image[frag1_start..a_end as usize].copy_from_slice(&frag1);
+        image[b_start as usize..b_start as usize + frag2.len()].copy_from_slice(&frag2);
+        std::fs::write(&image_path, &image).unwrap();
+
+        let src = open_test_source(&image_path);
+        let session_dir = dir.join("session");
+        let mut request = ScanRequest::new(&session_dir);
+        request.carve = true;
+        request.fragmented = true;
+        let mut progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut progress).unwrap();
+        assert_eq!(header.status, SessionStatus::Complete);
+        let candidates = crate::session::load_candidates(&session_dir).unwrap();
+        let frag = candidates
+            .iter()
+            .find(|c| c.name.starts_with("fragmented_zip_"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a fragmented_zip_* candidate; got {:?}",
+                    candidates
+                        .iter()
+                        .map(|c| (&c.name, &c.format))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(frag.format, "zip");
+        assert_eq!(
+            frag.confidence.label,
+            crate::candidate::ConfidenceLabel::Likely
+        );
+        let DataLocation::Segments { segments } = &frag.data else {
+            panic!("expected segments, got {:?}", frag.data);
+        };
+        assert!(
+            segments.len() >= 2,
+            "expected multiple segments: {segments:?}"
+        );
+        let mut recovered = Vec::new();
+        for segment in segments {
+            match segment {
+                crate::candidate::Segment::Data { offset, length } => {
+                    recovered.extend_from_slice(&src.read_vec(*offset, *length).unwrap());
+                }
+                crate::candidate::Segment::Zero { .. } => panic!("no zero segments expected"),
+            }
+        }
+        assert_eq!(recovered, zip, "reconstructed ZIP must match the original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a CRC-valid Ogg stream and split it mid-page into two fragments,
+    /// returned with the original bytes.
+    fn ogg_two_fragments() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        fn page(serial: u32, seq: u32, htype: u8, body: &[u8]) -> Vec<u8> {
+            let mut lacing = Vec::new();
+            let mut remaining = body.len();
+            loop {
+                if remaining >= 255 {
+                    lacing.push(255u8);
+                    remaining -= 255;
+                } else {
+                    lacing.push(remaining as u8);
+                    break;
+                }
+            }
+            let mut out = b"OggS".to_vec();
+            out.push(0);
+            out.push(htype);
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&serial.to_le_bytes());
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.push(lacing.len() as u8);
+            out.extend_from_slice(&lacing);
+            out.extend_from_slice(body);
+            let crc = crate::carve::ogg_crc(&out);
+            out[22..26].copy_from_slice(&crc.to_le_bytes());
+            out
+        }
+        let serial = 0x51A7_0001;
+        let bodies = [vec![0x11u8; 380], vec![0x22u8; 420], vec![0x33u8; 300]];
+        let mut ogg = Vec::new();
+        for (index, body) in bodies.iter().enumerate() {
+            let mut htype = 0u8;
+            if index == 0 {
+                htype |= 0x02;
+            }
+            if index + 1 == bodies.len() {
+                htype |= 0x04;
+            }
+            ogg.extend_from_slice(&page(serial, index as u32, htype, body));
+        }
+        let page1_len = page(serial, 0, 0x02, &bodies[0]).len();
+        let split = page1_len + 150; // inside page 2's body
+        let frag1 = ogg[..split].to_vec();
+        let frag2 = ogg[split..].to_vec();
+        (ogg, frag1, frag2)
+    }
+
+    #[test]
+    fn fragmented_pass_emits_ogg_page_crc_candidate_in_free_ranges() {
+        let dir = std::env::temp_dir().join(format!("relift-scan-frag-ogg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = fat32_image();
+        let mut image = fixture.image().to_vec();
+        let len = image.len() as u64;
+        let image_path = dir.join("fat32.img");
+        std::fs::write(&image_path, &image).unwrap();
+        let src = open_test_source(&image_path);
+        let vol = VolumeRef::new(0, len);
+        let (bitmap, block_size, block_offset) =
+            crate::fs::allocation_bitmap(&src, &vol, crate::fs::FsKind::Fat32)
+                .unwrap()
+                .expect("fat32 fixture must expose an allocation bitmap");
+        let ranges = bitmap_free_ranges(&bitmap, block_size, block_offset, 0, len);
+        let usable: Vec<(u64, u64)> = ranges.into_iter().filter(|&(s, e)| e - s >= 1000).collect();
+        assert!(
+            usable.len() >= 2,
+            "fixture needs two free ranges of >=1000 bytes for this test"
+        );
+        let (ogg, frag1, frag2) = ogg_two_fragments();
+        let (a_start, a_end) = usable[0];
+        let (b_start, b_end) = usable[1];
+        assert!(a_end - a_start >= frag1.len() as u64);
+        assert!(b_end - b_start >= frag2.len() as u64);
+        image[a_start as usize..a_end as usize].fill(0);
+        image[b_start as usize..b_end as usize].fill(0);
+        let frag1_start = (a_end - frag1.len() as u64) as usize;
+        image[frag1_start..a_end as usize].copy_from_slice(&frag1);
+        image[b_start as usize..b_start as usize + frag2.len()].copy_from_slice(&frag2);
+        std::fs::write(&image_path, &image).unwrap();
+
+        let src = open_test_source(&image_path);
+        let session_dir = dir.join("session");
+        let mut request = ScanRequest::new(&session_dir);
+        request.carve = true;
+        request.fragmented = true;
+        let mut progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut progress).unwrap();
+        assert_eq!(header.status, SessionStatus::Complete);
+        let candidates = crate::session::load_candidates(&session_dir).unwrap();
+        let frag = candidates
+            .iter()
+            .find(|c| c.name.starts_with("fragmented_ogg_"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a fragmented_ogg_* candidate; got {:?}",
+                    candidates
+                        .iter()
+                        .map(|c| (&c.name, &c.format))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(frag.format, "ogg");
+        assert_eq!(
+            frag.confidence.label,
+            crate::candidate::ConfidenceLabel::Likely
+        );
+        let DataLocation::Segments { segments } = &frag.data else {
+            panic!("expected segments, got {:?}", frag.data);
+        };
+        assert!(
+            segments.len() >= 2,
+            "expected multiple segments: {segments:?}"
+        );
+        let mut recovered = Vec::new();
+        for segment in segments {
+            match segment {
+                crate::candidate::Segment::Data { offset, length } => {
+                    recovered.extend_from_slice(&src.read_vec(*offset, *length).unwrap());
+                }
+                crate::candidate::Segment::Zero { .. } => panic!("no zero segments expected"),
+            }
+        }
+        assert_eq!(recovered, ogg, "reconstructed Ogg must match the original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a stored-deflate gzip member and split it mid-stream into two
+    /// fragments, returned with the original bytes.
+    fn gzip_two_fragments() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let data: Vec<u8> = (0..1800u32)
+            .map(|index| ((index.wrapping_mul(37) + 11) % 251) as u8)
+            .collect();
+        let mut gzip = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF];
+        gzip.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        gzip.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        gzip.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+        gzip.extend_from_slice(&data);
+        gzip.extend_from_slice(&crc32fast::hash(&data).to_le_bytes());
+        gzip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let split = gzip.len() / 2;
+        let frag1 = gzip[..split].to_vec();
+        let frag2 = gzip[split..].to_vec();
+        (gzip, frag1, frag2)
+    }
+
+    #[test]
+    fn fragmented_pass_emits_gzip_stream_crc_candidate_in_free_ranges() {
+        let dir = std::env::temp_dir().join(format!("relift-scan-frag-gz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = fat32_image();
+        let mut image = fixture.image().to_vec();
+        let len = image.len() as u64;
+        let image_path = dir.join("fat32.img");
+        std::fs::write(&image_path, &image).unwrap();
+        let src = open_test_source(&image_path);
+        let vol = VolumeRef::new(0, len);
+        let (bitmap, block_size, block_offset) =
+            crate::fs::allocation_bitmap(&src, &vol, crate::fs::FsKind::Fat32)
+                .unwrap()
+                .expect("fat32 fixture must expose an allocation bitmap");
+        let ranges = bitmap_free_ranges(&bitmap, block_size, block_offset, 0, len);
+        let usable: Vec<(u64, u64)> = ranges.into_iter().filter(|&(s, e)| e - s >= 1000).collect();
+        assert!(
+            usable.len() >= 2,
+            "fixture needs two free ranges of >=1000 bytes for this test"
+        );
+        let (gzip, frag1, frag2) = gzip_two_fragments();
+        let (a_start, a_end) = usable[0];
+        let (b_start, b_end) = usable[1];
+        assert!(a_end - a_start >= frag1.len() as u64);
+        assert!(b_end - b_start >= frag2.len() as u64);
+        image[a_start as usize..a_end as usize].fill(0);
+        image[b_start as usize..b_end as usize].fill(0);
+        let frag1_start = (a_end - frag1.len() as u64) as usize;
+        image[frag1_start..a_end as usize].copy_from_slice(&frag1);
+        image[b_start as usize..b_start as usize + frag2.len()].copy_from_slice(&frag2);
+        std::fs::write(&image_path, &image).unwrap();
+
+        let src = open_test_source(&image_path);
+        let session_dir = dir.join("session");
+        let mut request = ScanRequest::new(&session_dir);
+        request.carve = true;
+        request.fragmented = true;
+        let mut progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut progress).unwrap();
+        assert_eq!(header.status, SessionStatus::Complete);
+        let candidates = crate::session::load_candidates(&session_dir).unwrap();
+        let frag = candidates
+            .iter()
+            .find(|c| c.name.starts_with("fragmented_gz_"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a fragmented_gz_* candidate; got {:?}",
+                    candidates
+                        .iter()
+                        .map(|c| (&c.name, &c.format))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(frag.format, "gz");
+        assert_eq!(
+            frag.confidence.label,
+            crate::candidate::ConfidenceLabel::Likely
+        );
+        let DataLocation::Segments { segments } = &frag.data else {
+            panic!("expected segments, got {:?}", frag.data);
+        };
+        assert!(
+            segments.len() >= 2,
+            "expected multiple segments: {segments:?}"
+        );
+        let mut recovered = Vec::new();
+        for segment in segments {
+            match segment {
+                crate::candidate::Segment::Data { offset, length } => {
+                    recovered.extend_from_slice(&src.read_vec(*offset, *length).unwrap());
+                }
+                crate::candidate::Segment::Zero { .. } => panic!("no zero segments expected"),
+            }
+        }
+        assert_eq!(
+            recovered, gzip,
+            "reconstructed gzip must match the original"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -25,8 +25,9 @@ rescue routes.
 
 New coverage includes enforced normal-parser quarantine, NTFS `$I30` and split
 attribute/MFT reconstruction, GPT CRC validation, ext/confidence consistency,
-adjusted-signature boundaries, bounded RST-JPEG reassembly with ambiguity
-fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
+adjusted-signature boundaries, bounded RST-JPEG, chunk-CRC PNG, entry-CRC ZIP,
+page-CRC/serial-sequence Ogg reassembly, and streaming-deflate/CRC-32/ISIZE
+gzip reassembly with ambiguity fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
 compressed-chunk Adler checks, native domain-restricted identity and acquisition
 reads, checkpoint-matched mapfile resume, ordered rescue-plan execution and
 plan-bound resume with cumulative read-once phases, reverse phase traversal
@@ -40,9 +41,12 @@ imaging/recovery/rescue plans, benchmark process timeouts, and
 release-secret/publication ordering. The full engineering review is
 [`../research/HARDENING_2026-12-16.md`](../research/HARDENING_2026-12-16.md).
 
-An independent nine-case fragment corpus over 10 expected files measured 6 exact,
-0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs. It is a small
-synthetic regression corpus, not a general recovery rate.
+An independent twelve-case fragment corpus over 13 expected files measured 10
+exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 15
+candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory,
+Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE
+reassembly were added. It is a small synthetic regression corpus, not a
+general recovery rate.
 
 An operator-authorized TESTS-volume run additionally verified a byte-exact native
 priority-domain image, raw NTFS primary/`$MFTMirr` checks, and same-disk session
@@ -198,8 +202,9 @@ At commit `b18a1a2`, [OS-created recovery-lab run 47679537983](https://github.co
 completed all 12 cases with source hashes unchanged and a complete raw JSON
 artifact. Relift quick scans recovered 10/10 baseline files on every filesystem
 and 11/11 fragmented-case files on ext4, exFAT, and NTFS; FAT32 fragmented was
-10/11, missing only the large fragmented PNG. FAT32, exFAT, and NTFS preserved
-all original paths. PhotoRec recovered 4–6 exact files per non-empty case with
+10/11, missing only the large fragmented PNG (that run predates the later
+synthetic PNG chunk-CRC, ZIP entry-CRC, Ogg page-CRC, and GZIP reassembly, and
+the OS-created case has not been re-run). FAT32, exFAT, and NTFS preserved all original paths. PhotoRec recovered 4–6 exact files per non-empty case with
 hundreds to thousands of separately counted unexpected outputs. Deep-scan
 precision and the FAT32 fragmented miss remain open. These are disposable
 loopback images, not physical-media or statistical accuracy evidence.
@@ -311,7 +316,7 @@ unverified.
 |---|---|---|---|
 | G1 | Linux, macOS, and Windows CI | FAIL ON COMMITTED MAIN; FIX AWAITS CI | [Run 47729869660](https://github.com/ShahabAhmed01/relift/actions/runs/47729869660) was the last fully green run at `9367332`. Current [run 47990217697](https://github.com/ShahabAhmed01/relift/actions/runs/47990217697) fails non-Windows Clippy/tests on an unused `ensure_raw_path_confirmed` import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred. |
 | G2 | Metadata recall and precision targets | PARTIAL | Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. [Current-code OS-created run 47973692384](https://github.com/ShahabAhmed01/relift/actions/runs/47973692384) completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. One physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records; TRIM erased the deleted content. No representative real-media corpus or comparative accuracy study exists. |
-| G3 | Carving recall and precision targets | PARTIAL | 480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A nine-case independent fragment corpus (10 expected files) measured 6 exact, 0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs; contiguous and non-aligned JPEG/PNG, the RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists. |
+| G3 | Carving recall and precision targets | PARTIAL | 480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A twelve-case independent fragment corpus (13 expected files) measured 10 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 15 candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE reassembly were added; contiguous and non-aligned JPEG/PNG, the sequential two-fragment PNG/ZIP/Ogg/GZIP and RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists. |
 | G4 | No source writes | PARTIAL | Read-only source abstraction and synthetic image hash checks, plus read-only physical scans/recoveries from a raw NTFS volume. A full-device before/after hash was not performed, so this is not proof against every firmware or platform write path. |
 | G5 | Refuse destination on source device | PARTIAL | Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes. One physical cross-device recovery (raw `\\.\E:` source to internal `D:` destination) succeeded; physical same-device rejection was not exercised. |
 | G6 | Throughput targets | PARTIAL | Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet. |

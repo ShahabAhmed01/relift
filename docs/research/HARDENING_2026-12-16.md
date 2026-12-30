@@ -154,6 +154,45 @@ not reconstructed; the missing-fragment case correctly failed; and the braided
 pair failed closed because both continuations form complete validator-approved
 chains. This is small synthetic regression evidence, not a recovery rate.
 
+**Update (2026-12-30):** PNG chunk-CRC-32 reassembly was added after this
+report. The same nine-case corpus yielded 7 exact, 0 partial, 3 missed,
+0 unusable, 1 duplicate, and 4 unexpected outputs from 12 candidates: the
+sequential two-fragment PNG is reconstructed byte-exactly (labeled `likely`,
+with both source segments and verified chunks). Braided JPEG ambiguity and
+missing fragments still fail closed. Re-runs under `--jobs 1` and `--jobs 2`
+matched.
+
+**Update (2026-12-30, ZIP):** ZIP entry-CRC/central-directory reassembly was
+then added and a two-fragment stored ZIP case was added to the corpus (at that
+point ten cases / 11 expected files; manifest SHA-256
+`089E6D95B672700C0FFF3D65198CFEDEB182BFDB9888151E89EE7DFBC665F6E8`). Scores
+at that point were 8 exact, 0 partial, 3 missed, 0 unusable, 1 duplicate, and 4
+unexpected outputs from 13 candidates under both `--jobs 1` and `--jobs 2`:
+the sequential two-fragment ZIP is reconstructed byte-exactly (labeled
+`likely`, with both source segments and verified entry CRC-32s), while braided
+JPEG ambiguity and missing fragments still fail closed.
+
+**Update (2026-12-30, Ogg):** Ogg page-CRC/serial-sequence reassembly was then
+added and a two-fragment Ogg case was added to the corpus (eleven cases /
+12 expected files; manifest SHA-256
+`50E146941896DA40E0AAD5625FE9D2FE7FE4B12834D9B876991F926F4C29A576`). Scores
+at that point were 9 exact, 0 partial, 3 missed, 0 unusable, 1 duplicate, and 4
+unexpected outputs from 14 candidates under both `--jobs 1` and `--jobs 2`:
+the sequential two-fragment Ogg stream was reconstructed byte-exactly (labeled
+`likely`, with both source segments and verified page CRC-32s, serial, and
+sequence numbers), while braided JPEG ambiguity and missing fragments still
+failed closed.
+
+**Update (2026-12-30, GZIP):** GZIP streaming-deflate/CRC-32/ISIZE reassembly
+was then added and a two-fragment gzip case was added to the corpus (twelve
+cases / 13 expected files; manifest SHA-256
+`924EC7E10AA6C73D78FC9FCFCE1C222E45975C9D27942BC76891B66E60669AE2`). Current
+scores are 10 exact, 0 partial, 3 missed, 0 unusable, 1 duplicate, and 4
+unexpected outputs from 15 candidates under both `--jobs 1` and `--jobs 2`:
+the sequential two-fragment gzip member is reconstructed byte-exactly (labeled
+`likely`, with both source segments and a trailer-verified CRC-32/ISIZE), while
+braided JPEG ambiguity and missing fragments still fail closed.
+
 ## Competitor lessons applied
 
 - **PhotoRec/TestDisk:** signature counts and detection are not enough. Relift
@@ -246,14 +285,32 @@ bypass or alternate disk was attempted.
 Two runs of the byte-built fragment corpus (`--jobs 1` and `--jobs 2`) produced
 identical deterministic manifests (SHA-256
 `AF9EFB0CA949B618F5A4364AD7D3E3FD3AA9BC2858951E4D45B36F4D5B9553EE`) and
-identical scores: 6 exact, 0 partial, 4 missed, 1 duplicate, 4 unexpected from
-11 candidates over 10 expected files. Contiguous and non-aligned PNG/JPEG cases
-and the restart-sequenced JPEG and duplicate-decoy first copy were byte-exact.
-The sequential PNG was not reassembled, the missing-fragment case correctly
-failed, and the braided pair failed closed because both candidate continuations
-form complete validator-approved chains. The JSON report retains every output
-hash and source run; unexpected output was not credited. This is a small
-synthetic corpus, not a recovery-rate estimate.
+identical scores on 2026-12-16: 6 exact, 0 partial, 4 missed, 1 duplicate,
+4 unexpected from 11 candidates over 9 cases and 10 expected files. After PNG
+chunk-CRC-32 reassembly was added, the 2026-12-30 re-run kept that nine-case
+manifest and scored 7 exact, 0 partial, 3 missed, 1 duplicate, 4 unexpected
+from 12 candidates. After ZIP entry-CRC/central-directory reassembly was added
+and a two-fragment ZIP case was added, the 2026-12-30 re-runs under `--jobs 1`
+and `--jobs 2` produced a deterministic manifest (SHA-256
+`089E6D95B672700C0FFF3D65198CFEDEB182BFDB9888151E89EE7DFBC665F6E8`) over 10
+cases and 11 expected files, scoring 8 exact, 0 partial, 3 missed, 1 duplicate,
+4 unexpected from 13 candidates. After Ogg page-CRC/serial-sequence reassembly
+was added and a two-fragment Ogg case was added, the 2026-12-30 re-runs under
+`--jobs 1` and `--jobs 2` produced a deterministic manifest (SHA-256
+`50E146941896DA40E0AAD5625FE9D2FE7FE4B12834D9B876991F926F4C29A576`) over 11
+cases and 12 expected files, scoring 9 exact, 0 partial, 3 missed, 1 duplicate,
+4 unexpected from 14 candidates. After GZIP streaming-deflate/CRC-32/ISIZE
+reassembly was added and a two-fragment gzip case was added, the 2026-12-30
+re-runs under `--jobs 1` and `--jobs 2` produced a new deterministic manifest
+(SHA-256 `924EC7E10AA6C73D78FC9FCFCE1C222E45975C9D27942BC76891B66E60669AE2`)
+over 12 cases and 13 expected files, scoring 10 exact, 0 partial, 3 missed,
+1 duplicate, 4 unexpected from 15 candidates. Contiguous and non-aligned
+PNG/JPEG cases, the restart-sequenced JPEG, the sequential two-fragment PNG,
+ZIP, Ogg, and gzip, and the duplicate-decoy first copy are byte-exact. The
+missing-fragment case still fails, and the braided pair fails closed because
+both candidate continuations form complete validator-approved chains. The JSON
+report retains every output hash and source run; unexpected output was not
+credited. This is a small synthetic corpus, not a recovery-rate estimate.
 
 ## Remaining high-priority work
 
@@ -262,9 +319,11 @@ synthetic corpus, not a recovery-rate estimate.
    cases with durable raw JSON, precision/recall, duplicates, unexpected output,
    runtime, memory, and tool versions.
 2. **Prove fragmented reconstruction per format.** Keep the conservative
-   RST-JPEG path; the independent corpus now covers contiguous, non-aligned,
-   sequential, braided, missing, and duplicate cases. Add more formats, nested
-   and interleaved layouts, and larger OS-created images before generalizing.
+   RST-JPEG, chunk-CRC PNG, entry-CRC/central-directory ZIP,
+   page-CRC/serial-sequence Ogg, and streaming-deflate/CRC-32/ISIZE gzip paths;
+   the independent corpus covers contiguous, non-aligned, sequential, braided,
+   missing, and duplicate cases. Add more formats, nested and interleaved
+   layouts, and larger OS-created images before generalizing.
 3. **Earn filesystem support.** APFS/HFS+/XFS/Btrfs and other quarantined parsers
    need independently produced real-format images, extent/path tests, sparse and
    compressed cases, and exact-byte recovery before re-enabling.

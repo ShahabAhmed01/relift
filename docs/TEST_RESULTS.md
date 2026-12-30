@@ -51,16 +51,18 @@ imaging and rescue routes.
 
 New regressions cover enforced parser quarantine, NTFS `$I30` and multi-record
 reconstruction, GPT CRCs, QCOW ancestry/cycles, adjusted carving boundaries,
-bounded restart-marker JPEG reassembly with ambiguity fail-closed, DFXML logical
+bounded restart-marker JPEG, chunk-CRC-32 PNG, entry-CRC/central-directory ZIP, page-CRC/serial-sequence Ogg, and streaming-deflate/CRC-32/ISIZE gzip reassembly with ambiguity fail-closed, DFXML logical
 offsets, native priority-domain reads, mapped-image resume, case-journal chain
 verification, MCP paging/worker cancellation, confidence invariants, HTTP
 contracts, GUI imaging/recovery/rescue plans, benchmark timeouts, and
 release-secret/publication safety. The authorized TESTS-volume run verified a
 byte-exact native domain image, raw NTFS `fs-check`, and same-disk session
 refusal with exit 3; it is safety evidence, not a recovery-rate study. A separate
-nine-case fragment corpus over 10 expected files measured 6 exact, 0 partial,
-4 missed, 1 duplicate, and 4 unexpected outputs; that is small synthetic
-regression evidence, not a general recovery rate.
+twelve-case fragment corpus over 13 expected files measured 10 exact, 0
+partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 15 candidates
+after GZIP streaming-deflate/CRC-32/ISIZE, Ogg page-CRC/serial-sequence, ZIP
+entry-CRC/central-directory, and PNG chunk-CRC-32 reassembly were added; that
+is small synthetic regression evidence, not a general recovery rate.
 See [`research/HARDENING_2026-12-16.md`](research/HARDENING_2026-12-16.md),
 [`VERIFICATION.md`](src/VERIFICATION.md), and
 [`VALIDATION/README.md`](VALIDATION/README.md).

@@ -33,30 +33,60 @@ bypass encryption.
 
 ---
 
-## 2. Fragmented carving: narrow RST-JPEG exception, general stitching absent
+## 2. Fragmented carving: narrow JPEG/PNG/ZIP/Ogg/GZIP exceptions, general stitching absent
 
 **Gap:** General IntelliRAW-style fragment stitching (reassembling arbitrary
-non-contiguous fragments of JPEG/MP4/ZIP) is NOT implemented. Since 2026-12-11,
-Relift does reassemble JPEGs spread across separate free-space ranges when a
-DRI segment and a continuous RST0–RST7 restart-marker sequence prove fragment
-order, each range is claimed once, and a real EOI plus full-stream validation
-close the file. Those multi-fragment results are labeled `likely`, never
-`verified`; bytes missing from gaps are not restored. MP4, ZIP, and JPEGs
-without restart markers remain contiguous-only, and ambiguous associations fail
-closed.
+non-contiguous fragments of JPEG/PNG/PDF/ZIP/Ogg/GZIP/MP4) is NOT implemented. Relift
+reassembles JPEGs across separate free-space ranges when a DRI segment and a
+continuous RST0–RST7 restart-marker sequence prove fragment order, each range
+is claimed once, and a real EOI plus full-stream validation close the file. It
+reassembles PNGs when every chunk CRC-32 verifies across free-space joins up to
+a real IEND and the assembled bytes re-validate through the primary PNG
+validator, non-ZIP64 ZIPs when local entry CRC-32s/decompressed sizes,
+central-directory records, and EOCD offsets verify across joins (stored/deflate
+only; encryption and data descriptors fail closed), Ogg streams when a
+CRC-verified BOS anchor is followed by pages that keep one serial number,
+advance the page sequence by one, verify each stored page CRC-32 across joins,
+and end at an EOS page before primary Ogg re-validation, and gzip members when
+one raw-deflate stream continues across joins to its final block and the
+trailing CRC-32/ISIZE matches the decoded output before primary gzip
+re-validation. Those multi-fragment results are labeled `likely`, never
+`verified`; bytes missing from gaps are not restored. PDF, MP4, JPEGs without
+restart markers, and other fragmented formats remain contiguous-only, and
+ambiguous associations or budget exhaustion fail closed.
 
-**Status:** Narrow multi-fragment JPEG support; general stitching unsupported
-(deliberate, conservative fail-closed).
+**Status:** Narrow multi-fragment JPEG/PNG/ZIP/Ogg/GZIP support; general
+stitching unsupported (deliberate, conservative fail-closed).
 
 **Evidence:** `crates/relift-core/src/fragmented_carve.rs` —
 `reassemble_fragmented_jpeg` requires DRI+SOF, RST sequence continuity, unique
-range claims, EOI, and a final `jpeg_file_extent` validation; `to_candidates`
-still rejects any other multi-fragment guess. Tests:
-`rst_reassembly_reconstructs_a_fragmented_jpeg_byte_exactly`,
-`rst_reassembly_fails_closed_on_broken_sequence_or_missing_eoi`, and the FAT32
-integration test `fragmented_pass_emits_rst_proven_jpeg_in_free_ranges`.
+range claims, EOI, and a final `jpeg_file_extent` validation;
+`reassemble_fragmented_png` requires a complete CRC-verified IHDR and chunk
+CRC-32 continuity to a zero-length IEND with primary PNG validation;
+`reassemble_fragmented_zip` requires verified entry CRC-32s/sizes,
+central-directory agreement, EOCD offsets, and primary ZIP validation;
+`reassemble_fragmented_ogg` requires a complete CRC-verified BOS page, one
+serial number, consecutive page sequence numbers, per-page CRC-32 verification
+across joins to an EOS page, and primary Ogg validation;
+`reassemble_fragmented_gzip` requires a complete gzip header, a continued
+raw-deflate stream, a trailer CRC-32/ISIZE matching decoded output, and primary
+gzip validation; `to_candidates` still rejects any other multi-fragment guess.
+Tests: `rst_reassembly_reconstructs_a_fragmented_jpeg_byte_exactly`,
+`rst_reassembly_fails_closed_on_broken_sequence_or_missing_eoi`,
+`png_reassembly_reconstructs_mid_chunk_cut_byte_exactly`,
+`zip_reassembly_reconstructs_mid_data_cut_byte_exactly`,
+`ogg_reassembly_reconstructs_boundary_mid_page_and_crc_cuts_byte_exactly`,
+`gzip_reassembly_reconstructs_mid_stream_and_trailer_cuts_byte_exactly`, the
+FAT32 integration tests
+`fragmented_pass_emits_rst_proven_jpeg_in_free_ranges`,
+`fragmented_pass_emits_png_chunk_crc_candidate_in_free_ranges`,
+`fragmented_pass_emits_zip_entry_crc_candidate_in_free_ranges`,
+`fragmented_pass_emits_ogg_page_crc_candidate_in_free_ranges`, and
+`fragmented_pass_emits_gzip_stream_crc_candidate_in_free_ranges`, and the
+two-fragment independent corpus cases.
 
-**Impact:** Recall improves for deleted JPEGs written with restart markers;
+**Impact:** Recall improves for deleted JPEGs written with restart markers and
+for deleted PNG/ZIP/Ogg/GZIP files whose checksums complete across fragments;
 other fragmented formats still recover only when contiguous. Evidence is
 synthetic/loopback, not real fragmented camera media.
 
@@ -237,7 +267,7 @@ terminal rendering; CLI, GUI, and MCP are the primary supported interfaces.
 | Area | Gap | Status |
 |------|-----|--------|
 | Encryption | No unlock/decryption; detection only | Unsupported (by design) |
-| Fragmented files | No stitching; single extent only | Unsupported (by design) |
+| Fragmented files | General stitching absent; narrow JPEG RST, PNG chunk-CRC, ZIP entry-CRC, Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE reassembly (`likely`, fail-closed) | Narrow support; general stitching unsupported |
 | Real-media precision/recall | Not published; fixtures only | Unverified |
 | Filesystems | HFS+/APFS/Btrfs/XFS probe-only; others missing | Insufficiently tested |
 | `safety.rs` | At baseline; unhardened | Unverified-for-hardening |

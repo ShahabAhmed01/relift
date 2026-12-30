@@ -30,7 +30,7 @@ use crate::source::SourceIdentity;
 use crate::VERSION;
 
 /// Schema version of the read-back manifest.
-pub const READBACK_SCHEMA_VERSION: u32 = 1;
+pub const READBACK_SCHEMA_VERSION: u32 = 2;
 
 /// One re-read output file and its comparison against the recovery record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +44,10 @@ pub struct ReadbackEntry {
     pub expected_size: u64,
     /// Bytes the recovery run reported writing.
     pub bytes_written: u64,
+    /// True when recovery reported a complete output and wrote the expected
+    /// number of bytes. A partial recovery can still pass the disk read-back
+    /// hash check, but it is never a fully matched recovery.
+    pub recovery_complete: bool,
     /// Size observed by a fresh `stat` of the output at read-back time.
     pub bytes_on_disk: Option<u64>,
     /// SHA-256 recorded by the recovery run over the bytes it wrote.
@@ -57,10 +61,14 @@ pub struct ReadbackEntry {
 }
 
 impl ReadbackEntry {
-    /// A read-back matches when the file could be re-read and both its size and
-    /// its hash equal what the recovery run recorded.
-    pub fn matched(&self) -> bool {
+    /// Whether the on-disk file still equals the bytes recovery recorded.
+    pub fn copy_matches_recorded(&self) -> bool {
         self.bytes_on_disk.is_some() && self.size_match && self.hash_match
+    }
+
+    /// A full match requires a complete recovery and an exact disk read-back.
+    pub fn matched(&self) -> bool {
+        self.recovery_complete && self.copy_matches_recorded()
     }
 }
 
@@ -80,7 +88,11 @@ pub struct ReadbackManifest {
     pub recovery_finished: String,
     pub entries: Vec<ReadbackEntry>,
     pub total: usize,
+    /// Complete outputs whose disk read-back matched the recorded size and hash.
     pub matched: usize,
+    /// Outputs whose written bytes still match on disk, but whose recovery was
+    /// partial or shorter than the expected source size.
+    pub incomplete: usize,
     pub mismatched: usize,
     /// Outputs that could not be re-read (deleted, moved, or I/O error).
     pub unreadable: usize,
@@ -101,6 +113,7 @@ pub fn build_readback_manifest(
 ) -> Result<ReadbackManifest> {
     let mut entries = Vec::new();
     let mut matched = 0usize;
+    let mut incomplete = 0usize;
     let mut mismatched = 0usize;
     let mut unreadable = 0usize;
 
@@ -121,6 +134,8 @@ pub fn build_readback_manifest(
             unreadable += 1;
         } else if entry.matched() {
             matched += 1;
+        } else if entry.copy_matches_recorded() {
+            incomplete += 1;
         } else {
             mismatched += 1;
         }
@@ -133,11 +148,11 @@ pub fn build_readback_manifest(
         "no written outputs to read back (dry run, nothing recovered, or all results failed/skipped)".to_string()
     } else if all_matched {
         format!(
-            "all {total} written outputs re-read from disk matched their recorded size and SHA-256"
+            "all {total} complete outputs re-read from disk matched their expected size and recorded SHA-256"
         )
     } else {
         format!(
-            "{matched} of {total} outputs matched; {mismatched} mismatched; {unreadable} unreadable"
+            "{matched} of {total} outputs were complete and matched; {incomplete} were incomplete but their written bytes matched; {mismatched} mismatched; {unreadable} unreadable"
         )
     };
 
@@ -154,6 +169,7 @@ pub fn build_readback_manifest(
         entries,
         total,
         matched,
+        incomplete,
         mismatched,
         unreadable,
         all_matched,
@@ -186,6 +202,8 @@ fn readback_entry(result: &RecoveredFile, output_path: &str) -> ReadbackEntry {
         status: status_str(result.status),
         expected_size: result.expected_size,
         bytes_written: result.bytes_written,
+        recovery_complete: result.status == RecoveryStatus::Recovered
+            && result.expected_size == result.bytes_written,
         bytes_on_disk,
         sha256_recorded: result.sha256.clone(),
         sha256_readback,
@@ -448,7 +466,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_output_is_never_counted_as_fully_matched() {
+    fn partial_output_can_match_written_bytes_but_is_not_a_full_match() {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("a.bin");
         // Recovery wrote only 4 of the 10 expected bytes.
@@ -471,11 +489,44 @@ mod tests {
         assert_eq!(manifest.total, 1);
         // The read-back of the partial copy matches what was written, but the
         // entry is honest about expected vs written size.
-        assert_eq!(manifest.matched, 1);
+        assert_eq!(manifest.matched, 0);
+        assert_eq!(manifest.incomplete, 1);
+        assert!(!manifest.all_matched);
         assert!(manifest.entries[0].size_match);
+        assert!(manifest.entries[0].copy_matches_recorded());
+        assert!(!manifest.entries[0].matched());
+        assert!(!manifest.entries[0].recovery_complete);
         assert_eq!(manifest.entries[0].expected_size, 10);
         assert_eq!(manifest.entries[0].bytes_written, 4);
         assert_eq!(manifest.entries[0].bytes_on_disk, Some(4));
+    }
+
+    #[test]
+    fn zero_filled_partial_is_not_a_complete_match_when_sizes_are_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("zero-filled.bin");
+        let bytes = vec![0; 8];
+        write_file(&output, &bytes);
+
+        let results = vec![recovered(
+            1,
+            "zero-filled.bin",
+            output.to_str().unwrap(),
+            bytes.len() as u64,
+            bytes.len() as u64,
+            Some(crate::hash::hash_bytes(&bytes)),
+            RecoveryStatus::Partial,
+        )];
+
+        let manifest =
+            build_readback_manifest(dir.path(), &source_identity(), &summary(results)).unwrap();
+        assert_eq!(manifest.matched, 0);
+        assert_eq!(manifest.incomplete, 1);
+        assert!(!manifest.all_matched);
+        assert!(manifest.entries[0].size_match);
+        assert!(manifest.entries[0].hash_match);
+        assert!(manifest.entries[0].copy_matches_recorded());
+        assert!(!manifest.entries[0].recovery_complete);
     }
 
     #[test]
@@ -535,6 +586,7 @@ mod tests {
             entries: Vec::new(),
             total: 0,
             matched: 0,
+            incomplete: 0,
             mismatched: 0,
             unreadable: 0,
             all_matched: false,
@@ -581,6 +633,7 @@ mod tests {
         let back: ReadbackManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.total, manifest.total);
         assert_eq!(back.matched, manifest.matched);
+        assert_eq!(back.incomplete, manifest.incomplete);
         assert_eq!(back.entries.len(), manifest.entries.len());
     }
 }

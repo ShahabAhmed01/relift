@@ -102,8 +102,10 @@ pub struct SessionOptions {
     /// Which FAT copy chain recovery was allowed to use (FAT12/16/32).
     #[serde(default)]
     pub fat_table: crate::fs::FatTableChoice,
-    /// Whether the fragmented-carving pass ran (contiguous JPEG/MP4 extents
-    /// plus RST-sequenced JPEG reassembly across free-space ranges).
+    /// Whether the fragmented-carving pass ran (contiguous JPEG/PNG/ZIP/Ogg/MP4
+    /// extents plus RST-sequenced JPEG, chunk-CRC PNG, entry-CRC/
+    /// central-directory ZIP, and page-CRC/serial-sequence Ogg reassembly
+    /// across free-space ranges).
     #[serde(default)]
     pub fragmented: bool,
     /// Custom carver definitions required to reproduce the scan on resume.

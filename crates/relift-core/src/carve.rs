@@ -6032,6 +6032,39 @@ pub(crate) fn jpeg_file_extent(src: &dyn ReadOnlySource, start: u64, limit: u64)
         .and_then(|validated| validated.complete.then_some(validated.length))
 }
 
+/// Exact PNG extent for the conservative fragmented-carving coordinator.
+/// `validate_png` only returns after the IEND chunk, so its length is the
+/// complete logical extent; keeping this wrapper on the primary validator means
+/// the normal carver and the reassembler cannot disagree about PNG structure.
+pub(crate) fn png_file_extent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
+    validate_png(src, start, limit).map(|validated| validated.length)
+}
+
+/// Exact ZIP extent for the conservative fragmented-carving coordinator.
+/// `validate_zip` returns only after the matching EOCD (with central-directory
+/// offsets relative to the archive start), so the length is the complete
+/// logical extent. ZIP64 archives use a different validator and are not
+/// reassembled by this path.
+pub(crate) fn zip_file_extent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
+    validate_zip(src, start, limit).map(|validated| validated.length)
+}
+
+/// Exact Ogg extent for the conservative fragmented-carving coordinator.
+/// `validate_ogg` returns only after an EOS page with matching serial number,
+/// contiguous page sequence numbers, and CRC-32 on every page, so the length is
+/// the complete logical stream extent.
+pub(crate) fn ogg_file_extent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
+    validate_ogg(src, start, limit).map(|validated| validated.length)
+}
+
+/// Exact single-member gzip extent for the conservative fragmented-carving
+/// coordinator. `validate_gzip` returns only after the raw deflate stream,
+/// CRC-32, and ISIZE trailer validate, so its length is the complete logical
+/// member extent.
+pub(crate) fn gzip_file_extent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
+    validate_gzip(src, start, limit).map(|validated| validated.length)
+}
+
 fn validate_jpeg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
     let soi = read_bounded(src, start, 2, limit)?;
     if soi != [0xFF, 0xD8] {
@@ -7188,7 +7221,7 @@ fn validate_ogg(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     None
 }
 
-fn ogg_crc(data: &[u8]) -> u32 {
+pub(crate) fn ogg_crc(data: &[u8]) -> u32 {
     const POLY: u32 = 0x04C1_1DB7;
     let mut crc = 0u32;
     for b in data {
@@ -7231,7 +7264,12 @@ impl Read for SliceReader<'_> {
     }
 }
 
-fn validate_gzip(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+/// Parse a gzip member header and return the first compressed byte offset.
+///
+/// Shared by the ordinary validator and fragmented reassembly so both accept
+/// the exact same optional-header layouts. The caller decides whether the
+/// header must be followed by compressed bytes inside the same range.
+pub(crate) fn gzip_data_start(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
     let mut pos = start;
     let head = read_bounded(src, pos, 10, limit)?;
     if head[0] != 0x1F || head[1] != 0x8B || head[2] != 8 {
@@ -7279,7 +7317,11 @@ fn validate_gzip(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Val
     if flags & 0x02 != 0 {
         pos = pos.checked_add(2)?;
     }
-    let data_start = pos;
+    Some(pos)
+}
+
+fn validate_gzip(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
+    let data_start = gzip_data_start(src, start, limit)?;
     if data_start >= limit || data_start - start > MAX_GZIP {
         return None;
     }
@@ -13824,6 +13866,7 @@ fn validate_textnote(
 /// Declarative length strategy for a custom carver.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "snake_case", tag = "strategy")]
+#[serde(deny_unknown_fields)]
 pub enum LengthStrategy {
     /// Exact fixed size in bytes.
     Fixed { size: u64 },
@@ -13841,6 +13884,7 @@ pub enum LengthStrategy {
 
 /// Optional secondary disambiguation bytes for formats sharing a magic.
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecondaryCheck {
     pub offset: u64,
     pub bytes: String,
@@ -13848,6 +13892,7 @@ pub struct SecondaryCheck {
 
 /// User-supplied custom carver specification (deserialized from JSON).
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomCarverConfig {
     pub name: String,
     pub ext: String,
@@ -13904,6 +13949,12 @@ impl CustomCarverConfig {
     /// Compile the declarative config into a runtime carver. Returns an error
     /// for invalid specs (e.g. bad hex, unsupported endian, zero max_size).
     pub fn compile(self) -> std::result::Result<CustomCarver, String> {
+        if self.name.trim().is_empty() || self.name.chars().count() > 128 {
+            return Err("name must contain 1-128 characters".into());
+        }
+        if self.magic.len() > 8192 {
+            return Err("magic must not exceed 4096 bytes".into());
+        }
         let magic =
             parse_hex(&self.magic).ok_or_else(|| format!("invalid magic hex: {}", self.magic))?;
         if magic.is_empty() {
@@ -13911,6 +13962,13 @@ impl CustomCarverConfig {
         }
         if self.max_size == 0 || self.max_size > 1024 * 1024 * 1024 * 1024 {
             return Err("max_size must be between 1 and 1 TiB".into());
+        }
+        if self
+            .magic_offset
+            .checked_add(magic.len() as u64)
+            .is_none_or(|end| end > self.max_size)
+        {
+            return Err("magic_offset and magic length must fit within max_size".into());
         }
         let ext = sanitize_ext(&self.ext)?;
         let length = match self.length {
@@ -13930,7 +13988,11 @@ impl CustomCarverConfig {
                 if width != 8 && width != 16 && width != 32 && width != 64 {
                     return Err("width must be 8, 16, 32, or 64".into());
                 }
-                let le = endian.to_ascii_lowercase() == "le";
+                let le = match endian.to_ascii_lowercase().as_str() {
+                    "le" => true,
+                    "be" => false,
+                    _ => return Err("endian must be \"le\" or \"be\"".into()),
+                };
                 CompiledLengthStrategy::SizeField {
                     offset,
                     width,
@@ -13940,6 +14002,9 @@ impl CustomCarverConfig {
                 }
             }
             LengthStrategy::Footer { marker, trailing } => {
+                if marker.len() > 8192 {
+                    return Err("footer marker must not exceed 4096 bytes".into());
+                }
                 let marker_bytes = parse_hex(&marker)
                     .ok_or_else(|| format!("invalid footer marker hex: {marker}"))?;
                 if marker_bytes.is_empty() {
@@ -13954,6 +14019,9 @@ impl CustomCarverConfig {
         let secondary = self
             .secondary
             .map(|s| {
+                if s.bytes.len() > 8192 {
+                    return Err("secondary check must not exceed 4096 bytes".to_string());
+                }
                 let bytes = parse_hex(&s.bytes)
                     .ok_or_else(|| format!("invalid secondary hex: {}", s.bytes))?;
                 if bytes.is_empty() {
@@ -16007,6 +16075,33 @@ mod tests {
             }),
         };
         assert!(config.compile().is_err());
+    }
+
+    #[test]
+    fn custom_carver_rejects_unknown_endianness_and_out_of_bounds_magic() {
+        let base = CustomCarverConfig {
+            name: "test".into(),
+            ext: "tst".into(),
+            magic: "4d 41 47 49 43".into(),
+            magic_offset: 0,
+            max_size: 1024,
+            length: LengthStrategy::SizeField {
+                offset: 8,
+                width: 32,
+                endian: "sideways".into(),
+                mul: 1,
+                add: 0,
+            },
+            secondary: None,
+        };
+        assert!(base.clone().compile().unwrap_err().contains("endian"));
+
+        let mut invalid_bounds = base;
+        invalid_bounds.magic_offset = 1022;
+        assert!(invalid_bounds
+            .compile()
+            .unwrap_err()
+            .contains("magic_offset"));
     }
 
     // ===== 2026-12 expansion: recovered validator tests =====

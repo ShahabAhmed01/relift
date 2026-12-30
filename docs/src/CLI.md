@@ -98,13 +98,13 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 | `--length <BYTES>` | Manual volume length in bytes (requires `--offset`) |
 | `--max-candidates <N>` | Stop after this many candidates (default: config value or 1,000,000) |
 | `--carve-format <FORMAT>` | Restrict carving to this format (repeatable); see `relift formats`. Overrides config `scan.carve_formats`. Default: all registered formats |
-| `--custom-carver <JSON>` | Add a user-defined custom carver from a JSON spec (repeatable) |
+| `--custom-carver <JSON>` | Add a user-defined custom carver from a JSON spec (repeatable). Uses the same `name`, `ext`, `magic`, `max_size`, and `length` strategy shape as MCP `relift_scan.custom_carvers` |
 | `--signature-db <PATH>` | Import a foremost-style signature database (.conf) and carve with its formats (repeatable). Invalid lines are reported as warnings |
 | `--signature-db-export <PATH>` | Export all registered carve formats as a foremost-style signature database (.conf) and exit. The source is opened read-only for identity checks; output is create-new, alias-rejecting, and destination-validated |
 | `--jobs <N>` | Worker threads for the signature scan (`1` is sequential). Default: config `scan.jobs` or `1`. |
 | `--recursive-depth <N>` | Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. `0` disables. Default: config `scan.recursive_depth` or `0`. |
 | `--unallocated` | Only carve unallocated (free) space, skipping blocks the filesystem's allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext. |
-| `--fragmented` | Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/MP4 extents plus RST-sequence JPEG reassembly, labeled `likely`). |
+| `--fragmented` | Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/PNG/ZIP/Ogg/GZIP/MP4 extents plus RST-sequence JPEG, chunk-CRC PNG, entry-CRC/central-directory ZIP, page-CRC/serial-sequence Ogg, and streaming-deflate/CRC-32/ISIZE gzip reassembly across free-space ranges, labeled `likely`). |
 | `--dedup` | Skip carved candidates whose content SHA-256 was already emitted. |
 | `--no-journal` | Disable jbd2 journal recovery for ext3/ext4. By default the journal is scanned: journaled inode-table copies rebuild deleted inodes whose extent tree was zeroed on deletion, and journaled directory blocks restore names and parent paths of deleted inodes whose directory entries were cleared (reported as `likely` with transaction provenance). |
 | `--journal-after <EPOCH>` | ext4magic-style journal time window (lower bound, Unix epoch seconds). The newest-first search of journaled inode copies stops at a journaled deletion older than this, skipping inode-reuse cycles from before the window. Opt-in. |
@@ -234,8 +234,8 @@ relift recover <SESSION> --dest <DIR> [OPTIONS]
 | `--selection-file <FILE>` | Recover IDs from `list --selection-out`; revalidates session ID, source identity, and every candidate's metadata. Conflicts with `--id` |
 | `--mapfile <FILE>` | Enforce a ddrescue map for this exact source. Bad and untried/unfinished ranges are never read; affected candidates are skipped by default |
 | `--allow-map-partial` | With `--mapfile`, write rescued portions and zero-fill bad/untried gaps. Output is always `partial` and `verified=false`; requires `--mapfile` |
-| `--readback-manifest <PATH>` | After recovery, re-read every written output from disk, hash it, and write a JSON read-back manifest (session, source identity, per-file size/SHA-256 match, `all_matched` verdict). Create-new; never overwrites; must be on a volume separate from the evidence. Ignored for `--dry-run` |
-| `--name-from-metadata` | Rename **carved** outputs from metadata embedded in their bytes: Office `dc:title`, MP3 ID3v2 `TIT2`, PDF Info `/Title`, and JPEG EXIF capture date (e.g. `2024-06-15_14-30-22.jpg`) — replacing the opaque `carved_<offset>` name. Best effort; never overwrites (collisions get a `-1`, `-2`, ... suffix); files over 8 MiB are skipped; metadata-recovered files keep their real name |
+| `--readback-manifest <PATH>` | After recovery, re-read every written output from disk, hash it, and write a JSON read-back manifest (session, source identity, per-file size/SHA-256 match, and `matched`/`incomplete`/`mismatched`/`unreadable` counts). `all_matched` is true only when every output is complete and still matches its recorded size and SHA-256; a partial output can match the bytes written while remaining incomplete. Create-new; never overwrites; must be on a volume separate from the evidence. Ignored for `--dry-run` |
+| `--name-from-metadata` | Rename **carved** outputs from metadata embedded in their bytes: Office `dc:title`, MP3 ID3v2 `TIT2`, PDF Info `/Title`, FLAC/Ogg-Vorbis Comments `TITLE`, PNG `tEXt`/`iTXt`/`zTXt` Title/Description, and JPEG EXIF capture date (e.g. `2024-06-15_14-30-22.jpg`) — replacing the opaque `carved_<offset>` name. Best effort; never overwrites (collisions get a `-1`, `-2`, ... suffix); files over 8 MiB are skipped; metadata-recovered files keep their real name |
 | `--json` | Machine-readable JSON output, including per-file `source_coverage` and summary `map_incomplete` when a map is used, and `readback_manifest` when one is written |
 
 **Examples:**

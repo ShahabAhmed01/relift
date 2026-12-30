@@ -389,7 +389,7 @@ Tools:
 | `relift_devices` | Metadata-only enumeration; exact-path raw probe requires consent |
 | `relift_doctor` | Self-tests without raw access by default; exact-path raw check requires consent |
 | `relift_formats` | Registered carve formats and count (usable with `relift scan --carve-format`) |
-| `relift_scan` | Read-only scan into a session |
+| `relift_scan` | Read-only scan into a session; accepts up to 32 declarative `custom_carvers` in MCP arguments, which enable carving and are stored for scan resume |
 | `relift_list` | Filter and page candidates |
 | `relift_session_info` | Session header and candidate count |
 | `relift_recover` | Dry run by default; writing needs `dry_run:false` + `confirm:true` |

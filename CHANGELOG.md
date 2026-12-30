@@ -6,6 +6,99 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **GZIP streaming-deflate / CRC-32 / ISIZE fragment reassembly
+  (`scan --fragmented`)**: fragmented gzip members are now reconstructed
+  conservatively alongside JPEG, PNG, ZIP, and Ogg reassembly. A seed requires
+  the `1F 8B 08` magic/method bytes and a complete gzip header (including any
+  optional fields) in the header's free range; a bounded backtracking search
+  then continues a cloned raw-deflate inflater state across a unique chain of
+  later free ranges until the final deflate block, and verifies the trailing
+  8-byte CRC-32/ISIZE against the decoded output (the trailer may itself be
+  split across range bounds). The assembled bytes must re-validate through the
+  primary gzip validator. Complete contiguous members (already emitted by the
+  primary carver), cuts inside the gzip header, corrupt streams or trailer
+  fields, truncation, competing complete chains, decoded output above 64 MiB,
+  and a 256 MiB search/work budget exhaustion produce no output. Reconstructed
+  members are labeled `likely` (never `verified`) with segment provenance and
+  `GzipStreamCrcIsize` evidence. The independent fragment corpus now has twelve
+  cases / 13 expected files (a two-fragment gzip case was added) and scores 10
+  exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 15
+  candidates under `--jobs 1` and `--jobs 2` with manifest SHA-256
+  `924EC7E10AA6C73D78FC9FCFCE1C222E45975C9D27942BC76891B66E60669AE2`.
+  Unit tests cover mid-stream, header-boundary, and trailer cuts, optional
+  header fields, trailing garbage after the trailer, corrupt CRC/ISIZE/deflate
+  streams, truncation, ambiguity, contiguous/unsorted/zero-budget ranges, and
+  candidate conversion; a FAT32 scan integration test and a benchmark exactness
+  test cover the wiring.
+
+- **Ogg page-CRC / serial-sequence fragment reassembly (`scan --fragmented`)**:
+  fragmented Ogg streams are now reconstructed conservatively alongside JPEG,
+  PNG, and ZIP reassembly. A seed requires `OggS` in its free range and a
+  complete, CRC-verified BOS page; a bounded backtracking search then finds a
+  unique chain of later free ranges whose pages keep one serial number, advance
+  the page sequence by one, and verify each stored Ogg page CRC-32 (including a
+  page cut at a fragment boundary, which must be completed within the next
+  range) until an EOS page. The assembled bytes must re-validate through the
+  primary Ogg validator. Zero or multiple complete chains, corrupt CRC/serial/
+  sequence continuations, missing EOS, cuts inside fixed 27-byte page headers
+  or lacing tables, pages spanning more than one boundary, and budget exhaustion
+  produce no output. Reconstructed streams are labeled `likely` (never
+  `verified`) with segment provenance and `OggPageCrcSequence` evidence. At
+  that point the independent fragment corpus had eleven cases / 12 expected
+  files (a two-fragment Ogg case was added) and scored 9 exact, 0 partial,
+  3 missed, 1 duplicate, and 4 unexpected outputs from 14 candidates under
+  `--jobs 1` and `--jobs 2` with manifest SHA-256
+  `50E146941896DA40E0AAD5625FE9D2FE7FE4B12834D9B876991F926F4C29A576`.
+  Unit tests cover page-boundary, mid-page, and mid-CRC cuts, trailing garbage
+  after EOS, corrupt CRC/serial/sequence continuations, missing EOS,
+  header/lacing/multi-boundary cuts, ambiguity, unsorted/zero-budget ranges,
+  and candidate conversion; a FAT32 scan integration test and a benchmark
+  exactness test cover the wiring.
+
+- **ZIP entry-CRC / central-directory fragment reassembly (`scan --fragmented`)**:
+  fragmented ZIP archives are now reconstructed conservatively alongside JPEG
+  and PNG reassembly. A seed requires a local file header in its free range; a
+  bounded backtracking search then finds a unique chain of later free ranges
+  completing local entries, central-directory records, and EOCD (stored and
+  deflate entries only; encryption, data descriptors, unsupported flags,
+  methods, and ZIP64 placeholders fail closed). Every local entry must
+  decompress/stored-match its declared size and CRC-32 within a 64 MiB total
+  verification cap, central-directory records must agree with local entries,
+  EOCD offsets must be relative to the assembled stream start, and the
+  assembled bytes must re-validate through the primary ZIP validator. Zero or
+  multiple complete chains, corrupt/missing continuations, cuts inside fixed
+  headers, records spanning more than one boundary, and budget exhaustion
+  produce no output. Reconstructed archives are labeled `likely` (never
+  `verified`) with segment provenance and `ZipCrcSequence` evidence. At that
+  point the independent fragment corpus had ten cases / 11 expected files (a
+  two-fragment stored ZIP case was added) and scored 8 exact, 0 partial,
+  3 missed, 1 duplicate, and 4 unexpected outputs from 13 candidates under
+  `--jobs 1` and `--jobs 2` with manifest SHA-256
+  `089E6D95B672700C0FFF3D65198CFEDEB182BFDB9888151E89EE7DFBC665F6E8`.
+  Unit tests cover mid-data, deflate, central-directory, multi-entry
+  record/comment cuts, corrupt CRCs, unsupported flags, central/local
+  mismatches, ambiguity, unsorted ranges, and budget limits; a FAT32 scan
+  integration test and a benchmark exactness test cover the wiring.
+
+- **PNG chunk-CRC-32 fragment reassembly (`scan --fragmented`)**: fragmented
+  PNGs are now reconstructed conservatively alongside JPEG restart-marker
+  reassembly. A seed requires the PNG signature and a complete, CRC-verified
+  IHDR in its free range; a bounded backtracking search then finds a unique
+  chain of later free ranges where every complete chunk verifies its stored
+  CRC-32 and any chunk cut at a fragment boundary verifies its CRC-32 across
+  the join, ending at a zero-length IEND. The assembled stream must re-validate
+  through the primary PNG validator. Zero or multiple complete chains,
+  corrupt/missing continuations, cuts inside chunk headers, chunks spanning
+  more than one boundary, and budget exhaustion fail closed with no output.
+  Reconstructed PNGs are labeled `likely` (never `verified`) with segment
+  provenance and `ChunkCrcSequence` evidence. At that point the independent
+  nine-case fragment corpus over 10 expected files scored 7 exact (up from
+  6; sequential two-fragment PNG was byte-exact under `--jobs 1` and
+  `--jobs 2`), with 12 candidates and unchanged fail-closed braided/missing
+  cases. Unit, FAT32 scan-integration, and adversarial tests cover mid-chunk
+  and chunk-boundary cuts, join CRC rejection, trailing data, ambiguity,
+  unsorted ranges, and budget limits.
+
 - **NTFS backup boot-sector diagnostics and repair planning
   (`relift fs-check`)**: `fs-check` now compares the NTFS last-sector backup
   boot sector with the primary's OEM/0x55AA signature, BPB geometry,
@@ -50,18 +143,31 @@ Notable changes to Relift are recorded here.
   UTF-16 strings decode, and anything ambiguous yields no name rather than a
   guess), and JPEG photos (EXIF carries no title, so the capture timestamp names
   them — `2024-06-15_14-30-22.jpg` — via the existing `exif` parser, which is far
-  more useful and sortable than the carved offset). The rename is opt-in, applies
+  more useful and sortable than the carved offset), plus FLAC and Ogg-Vorbis
+  `TITLE` from Vorbis Comments and PNG `Title`/`Description` from `tEXt`,
+  `iTXt`, and `zTXt` chunks (bounded inflate, fail-closed on corrupt or
+  truncated input). The rename is opt-in, applies
   only to *carved* outputs (metadata-recovered files keep their real name),
   sanitizes titles into safe filename stems (hostile characters, control
   characters, reserved device names, and length are handled), never overwrites
   (collisions get a `-1`, `-2`, ... suffix), and skips files over 8 MiB. It runs
   before the read-back manifest so the manifest records the final paths.
-  Thirty-four unit tests cover sanitization, ID3 frame parsing across encodings
+  Forty-seven unit tests cover sanitization, ID3 frame parsing across encodings
   and versions, PDF title extraction (literal/hex/UTF-16/octal,
   Info-over-bookmark precedence, and no-Info rejection), JPEG EXIF capture-date
-  naming (plus malformed-EXIF rejection), Office title extraction from a
-  hand-built minimal docx, rename/no-overwrite/suffix, and oversized-file
-  skipping.
+  naming (plus malformed-EXIF rejection), FLAC/Ogg Vorbis-comment and PNG text
+  title extraction, Office title extraction from a hand-built minimal docx,
+  rename/no-overwrite/suffix, and oversized-file skipping.
+
+- **LVM2 assembly zero-fill is now observable**: `LvSource::zero_filled()` latches
+  whenever a read serves synthesized zero bytes for a coverage gap between
+  segments, a segment referencing a missing PV, or a short/empty member read.
+  `relift lvm assemble/scan` emits a stderr warning when the latch fired (the
+  JSON stdout stays valid), so assembled LV data with unbacked holes can never be
+  mistaken for fully sourced evidence. Five new `lvm2` unit tests cover linear
+  PV-offset mapping, gap detection, missing-PV detection, short-read detection,
+  and fewer-sources-than-PVs rejection; LVM2 assembly/scanning remains
+  quarantined at the CLI.
 
 ### Fixed
 
@@ -77,6 +183,13 @@ Notable changes to Relift are recorded here.
   a minute (~25 seconds locally) instead of 40+ minutes.
 
 ### Changed
+
+- **Removed dead encryption drafts**: deleted the orphaned
+  `crates/relift-core/src/encryption/` directory (~2,205 lines of stale
+  `luks.rs`, `bitlocker.rs`, `veracrypt.rs`, and an abandoned `apfs_fv.rs`) that
+  was never compiled — `lib.rs` resolves those modules to the larger live
+  root-level files and nothing referenced `encryption::<submodule>`. No behavior
+  change; the full test suite passes unchanged.
 
 - **CI coverage and caching**: added `Swatinem/rust-cache` to the test matrix,
   raised tarpaulin's per-test response timeout to 300 seconds, and restored the

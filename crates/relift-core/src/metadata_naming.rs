@@ -2,9 +2,12 @@
 //! metadata.
 //!
 //! Carved files are named `carved_<offset>.<ext>` because the filesystem
-//! metadata that carried the real name is gone. But some formats still embed a
+//! metadata that carried the real name is gone. But many formats still embed a
 //! human title inside the file bytes: Office documents store `dc:title` in
-//! `docProps/core.xml`, and MP3s store an ID3v2 `TIT2` title frame. When the
+//! `docProps/core.xml`, PDFs an Info-dictionary `/Title`, MP3s an ID3v2 `TIT2`
+//! frame, FLAC and Ogg-Vorbis a Vorbis Comments `TITLE`, and PNG a `tEXt`/`iTXt`/
+//! `zTXt` `Title`/`Description` keyword. JPEG photos carry no title, but their
+//! EXIF capture timestamp makes a far more useful, sortable name. When the
 //! operator opts in (`relift recover --name-from-metadata`), Relift can rename a
 //! carved output to that title instead of the opaque offset name.
 //!
@@ -43,6 +46,9 @@ const MAX_STEM_CHARS: usize = 100;
 /// so sniffing does not depend on that module's internals.
 const OLE_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 
+/// PNG file signature (8 bytes).
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1A\n";
+
 /// A metadata-derived name candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SuggestedName {
@@ -54,8 +60,11 @@ pub struct SuggestedName {
 
 /// Sniff a file buffer and return a metadata-derived title, if one is present.
 ///
-/// Recognizes ID3v2-tagged MP3s and OOXML/ODF/legacy-Office documents. Returns
-/// `None` for everything else (including PDF — see the module docs).
+/// Recognizes ID3v2-tagged MP3s, PDF Info `/Title`, JPEG EXIF capture
+/// timestamps, FLAC and Ogg-Vorbis Vorbis Comments `TITLE`, PNG `tEXt`/`iTXt`/
+/// `zTXt` title keywords, and OOXML/ODF/legacy-Office `dc:title`. Returns `None`
+/// for anything else, and never guesses: a missing, empty, or unsafe title
+/// yields no name.
 pub fn suggest_name(bytes: &[u8]) -> Option<SuggestedName> {
     if bytes.starts_with(b"ID3") {
         if let Some(title) = id3_title(bytes) {
@@ -83,6 +92,30 @@ pub fn suggest_name(bytes: &[u8]) -> Option<SuggestedName> {
                     source: "exif_datetime",
                 });
             }
+        }
+    }
+    if bytes.starts_with(b"fLaC") {
+        if let Some(title) = flac_title(bytes) {
+            return Some(SuggestedName {
+                title,
+                source: "flac_title",
+            });
+        }
+    }
+    if bytes.starts_with(b"OggS") {
+        if let Some(title) = ogg_title(bytes) {
+            return Some(SuggestedName {
+                title,
+                source: "ogg_title",
+            });
+        }
+    }
+    if bytes.starts_with(&PNG_SIGNATURE[..]) {
+        if let Some(title) = png_title(bytes) {
+            return Some(SuggestedName {
+                title,
+                source: "png_text",
+            });
         }
     }
     if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(OLE_MAGIC) {
@@ -666,6 +699,288 @@ fn parse_gen_then_obj(s: &[u8]) -> Option<usize> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Vorbis Comments (FLAC and Ogg-Vorbis) title extraction
+// ---------------------------------------------------------------------------
+
+/// Read a little-endian u32 at `*pos`, advancing `pos` by 4. `None` when the
+/// input is too short.
+fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    if *pos + 4 > bytes.len() {
+        return None;
+    }
+    let value = u32::from_le_bytes([
+        bytes[*pos],
+        bytes[*pos + 1],
+        bytes[*pos + 2],
+        bytes[*pos + 3],
+    ]);
+    *pos += 4;
+    Some(value)
+}
+
+/// Parse a Vorbis Comments block payload and return its `TITLE` value.
+///
+/// Layout: `vendor_length` (u32 LE), vendor string, `comment_count` (u32 LE),
+/// then `comment_count` entries each `length` (u32 LE) + `FIELD=value` (UTF-8).
+/// Field names are matched case-insensitively per the Vorbis spec. The first
+/// non-empty `TITLE` wins; a missing or empty title yields `None`. Every length
+/// is bounds-checked so a corrupt or truncated block fails closed instead of
+/// allocating or reading out of bounds.
+fn vorbis_comments_title(payload: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    let vendor_len = read_u32_le(payload, &mut pos)? as usize;
+    if vendor_len > 4096 || pos + vendor_len > payload.len() {
+        return None;
+    }
+    pos += vendor_len;
+    let count = read_u32_le(payload, &mut pos)? as usize;
+    // A corrupt count must not drive an unbounded loop.
+    if count > 100_000 {
+        return None;
+    }
+    for _ in 0..count {
+        let len = read_u32_le(payload, &mut pos)? as usize;
+        if len > 256 * 1024 || pos + len > payload.len() {
+            return None;
+        }
+        let comment = &payload[pos..pos + len];
+        pos += len;
+        if let Some(eq) = comment.iter().position(|&b| b == b'=') {
+            let field = &comment[..eq];
+            let value = &comment[eq + 1..];
+            if field.eq_ignore_ascii_case(b"TITLE") {
+                let text = String::from_utf8_lossy(value);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract the title from a FLAC file's VORBIS_COMMENT metadata block (type 4).
+///
+/// FLAC layout: `fLaC` magic, then a sequence of metadata blocks, each a
+/// 1-byte header (bit 7 = last-block flag, bits 0-6 = type), a 3-byte
+/// big-endian length, and the payload. Only the single VORBIS_COMMENT block is
+/// read; the stream is otherwise ignored.
+fn flac_title(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"fLaC") {
+        return None;
+    }
+    let mut pos = 4usize;
+    let mut blocks = 0u32;
+    loop {
+        if pos + 4 > bytes.len() {
+            return None;
+        }
+        let header = bytes[pos];
+        let last = header & 0x80 != 0;
+        let block_type = header & 0x7F;
+        let len = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        let payload_start = pos + 4;
+        let payload_end = payload_start.checked_add(len)?;
+        if payload_end > bytes.len() {
+            return None;
+        }
+        if block_type == 4 {
+            // VORBIS_COMMENT: this is the only comment block; its result (even
+            // `None` when there is no title) is final.
+            return vorbis_comments_title(&bytes[payload_start..payload_end]);
+        }
+        pos = payload_end;
+        blocks += 1;
+        if blocks > 10_000 {
+            return None;
+        }
+        if last {
+            return None;
+        }
+    }
+}
+
+/// Bound on a single reassembled Ogg packet while hunting for the comment
+/// header. Comfortably above any real Vorbis comment packet.
+const MAX_OGG_PACKET: usize = 16 * 1024 * 1024;
+
+/// Return the title when `packet` is an Ogg-Vorbis comment header
+/// (`0x03 "vorbis"` followed by a Vorbis Comments structure), else `None`.
+fn maybe_vorbis_comment_title(packet: &[u8]) -> Option<String> {
+    if packet.len() > 7 && packet[0] == 0x03 && &packet[1..7] == b"vorbis" {
+        return vorbis_comments_title(&packet[7..]);
+    }
+    None
+}
+
+/// Extract the title from an Ogg-Vorbis stream by reassembling packets from the
+/// Ogg page stream and parsing the comment header packet.
+///
+/// Ogg pages are walked with a bounded segment-table decode; packets are
+/// reassembled across pages (a lacing value < 255 ends a packet). CRC checksums
+/// are not verified — this is a naming hint, and any structural anomaly yields
+/// `None` rather than a guess.
+fn ogg_title(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"OggS") {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut current: Vec<u8> = Vec::new();
+    let mut pages = 0u32;
+    while pos + 27 <= bytes.len() {
+        if pages >= 10_000 {
+            return None;
+        }
+        if &bytes[pos..pos + 4] != b"OggS" {
+            return None;
+        }
+        let seg_count = bytes[pos + 26] as usize;
+        let header_end = pos + 27 + seg_count;
+        if header_end > bytes.len() {
+            return None;
+        }
+        let segment_table = &bytes[pos + 27..header_end];
+        let body_start = header_end;
+        // segment_table is at most 255 entries of at most 255 bytes, so this
+        // sum cannot overflow.
+        let body_len: usize = segment_table.iter().map(|&l| l as usize).sum();
+        if body_start + body_len > bytes.len() {
+            return None;
+        }
+        let body = &bytes[body_start..body_start + body_len];
+        let mut off = 0usize;
+        for &lacing in segment_table {
+            let n = lacing as usize;
+            if off + n > body.len() {
+                return None;
+            }
+            current.extend_from_slice(&body[off..off + n]);
+            off += n;
+            if current.len() > MAX_OGG_PACKET {
+                return None;
+            }
+            if n < 255 {
+                // A complete packet: check it for the Vorbis comment header.
+                if let Some(title) = maybe_vorbis_comment_title(&current) {
+                    return Some(title);
+                }
+                current.clear();
+            }
+        }
+        pos = body_start + body_len;
+        pages += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// PNG text-chunk title extraction
+// ---------------------------------------------------------------------------
+
+/// Bound on decompressed text-chunk output (deflate-bomb guard).
+const MAX_INFLATED_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Decompress a zlib stream, bounded by [`MAX_INFLATED_BYTES`].
+fn inflate_limited(compressed: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let decoder = flate2::read::ZlibDecoder::new(compressed);
+    if decoder
+        .take(MAX_INFLATED_BYTES)
+        .read_to_end(&mut out)
+        .is_err()
+    {
+        return None;
+    }
+    Some(out)
+}
+
+/// Decode one PNG text chunk (`tEXt`, `iTXt`, or `zTXt`) into its keyword and
+/// text. Returns `None` for a malformed chunk.
+fn png_text_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Option<(String, String)> {
+    let nul = data.iter().position(|&b| b == 0)?;
+    let keyword = String::from_utf8_lossy(&data[..nul]).into_owned();
+    let rest = &data[nul + 1..];
+    let text = if chunk_type == b"tEXt" {
+        // tEXt text is ISO 8859-1: each byte is one code point.
+        rest.iter()
+            .map(|&b| char::from_u32(b as u32).unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect::<String>()
+    } else if chunk_type == b"iTXt" {
+        // iTXt: compression_flag(1) compression_method(1) language\0
+        //       translated_keyword\0 text(UTF-8). Compressed text is not named.
+        if rest.len() < 2 || rest[0] != 0 {
+            return None;
+        }
+        let mut p = 2usize;
+        let lang_end = rest[p..].iter().position(|&b| b == 0)? + p;
+        p = lang_end + 1;
+        let tr_end = rest[p..].iter().position(|&b| b == 0)? + p;
+        p = tr_end + 1;
+        String::from_utf8_lossy(&rest[p..]).into_owned()
+    } else {
+        // zTXt: compression_method(1) then a zlib-deflate stream.
+        if rest.len() < 2 {
+            return None;
+        }
+        let inflated = inflate_limited(&rest[1..])?;
+        String::from_utf8_lossy(&inflated).into_owned()
+    };
+    Some((keyword, text))
+}
+
+/// Extract a title from a PNG's text chunks.
+///
+/// Scans the chunk chain for `tEXt`/`iTXt`/`zTXt` chunks whose keyword is
+/// `Title` (preferred) or `Description` (fallback), matched case-insensitively.
+/// Chunk lengths are bounds-checked and the walk stops at the first `Title`;
+/// a truncated or malformed chain yields `None`. CRC fields are not verified.
+fn png_title(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(&PNG_SIGNATURE[..]) {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut chunks = 0u32;
+    let mut description: Option<String> = None;
+    while pos + 8 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let chunk_type = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        // A chunk is length(4) + type(4) + data + CRC(4).
+        if data_end + 4 > bytes.len() {
+            return None;
+        }
+        let data = &bytes[data_start..data_end];
+        if let Ok(chunk_type) = <&[u8; 4]>::try_from(chunk_type) {
+            if chunk_type == b"tEXt" || chunk_type == b"iTXt" || chunk_type == b"zTXt" {
+                if let Some((keyword, text)) = png_text_chunk(chunk_type, data) {
+                    let keyword = keyword.trim();
+                    let text = text.trim();
+                    if text.is_empty() {
+                        // Ignore; keep scanning for a non-empty title.
+                    } else if keyword.eq_ignore_ascii_case("title") {
+                        return Some(text.to_string());
+                    } else if keyword.eq_ignore_ascii_case("description") && description.is_none() {
+                        description = Some(text.to_string());
+                    }
+                }
+            }
+        }
+        pos = data_end + 4;
+        chunks += 1;
+        if chunks > 1_000_000 {
+            return None;
+        }
+    }
+    description
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,5 +1470,249 @@ mod tests {
             }
         }
         !crc
+    }
+
+    // -- FLAC / Ogg Vorbis Comments -----------------------------------------
+
+    /// Build a minimal FLAC file: `fLaC` magic, a STREAMINFO block, then a
+    /// VORBIS_COMMENT block carrying (or omitting) a `TITLE` field.
+    fn flac_test_file(comment_title: Option<&str>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        // STREAMINFO (type 0), 34-byte payload, not the last block.
+        out.push(0x00);
+        out.extend_from_slice(&[0x00, 0x00, 34]);
+        out.extend_from_slice(&[0u8; 34]);
+        // VORBIS_COMMENT (type 4), marked as the last block.
+        let mut vc = Vec::new();
+        let vendor = b"relift";
+        vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes()); // vendor length
+        vc.extend_from_slice(vendor);
+        vc.extend_from_slice(&1u32.to_le_bytes()); // comment count
+        let comment = match comment_title {
+            Some(title) => format!("TITLE={title}"),
+            None => "ARTIST=Someone".to_string(),
+        };
+        vc.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+        vc.extend_from_slice(comment.as_bytes());
+        vc.push(0x01); // framing bit
+        vc.push(0x00); // padding
+        out.push(0x84); // header: last=1 (0x80), type=4 (0x04)
+        let len = vc.len();
+        out.extend_from_slice(&[
+            ((len >> 16) & 0xff) as u8,
+            ((len >> 8) & 0xff) as u8,
+            (len & 0xff) as u8,
+        ]);
+        out.extend_from_slice(&vc);
+        out
+    }
+
+    #[test]
+    fn flac_reads_vorbis_comment_title() {
+        assert_eq!(
+            flac_title(&flac_test_file(Some("My Song"))).as_deref(),
+            Some("My Song")
+        );
+    }
+
+    #[test]
+    fn flac_without_title_returns_none() {
+        assert_eq!(flac_title(&flac_test_file(None)), None);
+    }
+
+    #[test]
+    fn flac_rejects_non_flac_and_truncated() {
+        assert_eq!(flac_title(b"not a flac file at all!!"), None);
+        assert_eq!(flac_title(b"fLaC"), None); // magic only, no blocks
+                                               // A block header claiming more payload than present.
+        let mut truncated = b"fLaC".to_vec();
+        truncated.push(0x00); // type 0, not last
+        truncated.extend_from_slice(&[0x00, 0x01, 0x00]); // length 256
+        truncated.extend_from_slice(&[0u8; 10]); // far less than 256
+        assert_eq!(flac_title(&truncated), None);
+    }
+
+    /// Build one single-packet Ogg page (CRC not verified by the parser).
+    fn ogg_test_page(payload: &[u8], seq: u32) -> Vec<u8> {
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0); // version
+        page.push(0x00); // header type
+        page.extend_from_slice(&[0u8; 8]); // granule position
+        page.extend_from_slice(&1u32.to_le_bytes()); // bitstream serial
+        page.extend_from_slice(&seq.to_le_bytes()); // page sequence
+        page.extend_from_slice(&[0u8; 4]); // CRC checksum
+        assert!(payload.len() < 255, "test packets must be single-segment");
+        page.push(1); // segment count
+        page.push(payload.len() as u8); // lacing value
+        page.extend_from_slice(payload);
+        page
+    }
+
+    /// Build a two-page Ogg-Vorbis stream: an identification packet, then a
+    /// comment-header packet carrying `TITLE=Ogg Song`.
+    fn ogg_test_file() -> Vec<u8> {
+        let mut ident = vec![0x01u8];
+        ident.extend_from_slice(b"vorbis");
+        ident.extend_from_slice(&[0u8; 22]);
+        let mut comment = vec![0x03u8];
+        comment.extend_from_slice(b"vorbis");
+        let vendor = b"relift";
+        comment.extend_from_slice(&(vendor.len() as u32).to_le_bytes()); // vendor length
+        comment.extend_from_slice(vendor);
+        comment.extend_from_slice(&1u32.to_le_bytes()); // comment count
+        let c = b"TITLE=Ogg Song";
+        comment.extend_from_slice(&(c.len() as u32).to_le_bytes());
+        comment.extend_from_slice(c);
+        comment.push(0x01); // framing bit
+        comment.push(0x00); // padding
+        let mut ogg = ogg_test_page(&ident, 0);
+        ogg.extend_from_slice(&ogg_test_page(&comment, 1));
+        ogg
+    }
+
+    #[test]
+    fn ogg_reads_vorbis_comment_title() {
+        assert_eq!(ogg_title(&ogg_test_file()).as_deref(), Some("Ogg Song"));
+    }
+
+    #[test]
+    fn ogg_rejects_non_ogg_and_truncated() {
+        assert_eq!(ogg_title(b"RIFF....WAVEfmt "), None);
+        assert_eq!(ogg_title(b"OggS"), None); // truncated page header
+    }
+
+    // -- PNG text chunks ------------------------------------------------------
+
+    /// Build a PNG text chunk with the given type, keyword, and raw text bytes.
+    fn png_text_chunk_bytes(chunk_type: &[u8; 4], keyword: &str, text: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(keyword.as_bytes());
+        data.push(0);
+        data.extend_from_slice(text);
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(chunk_type);
+        chunk.extend_from_slice(&data);
+        chunk.extend_from_slice(&[0u8; 4]); // CRC (not verified by the parser)
+        chunk
+    }
+
+    /// Assemble a PNG file from the signature plus the given chunks.
+    fn png_test_file(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PNG_SIGNATURE[..]);
+        for chunk in chunks {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn png_reads_text_title() {
+        let png = png_test_file(&[png_text_chunk_bytes(b"tEXt", "Title", b"My Picture")]);
+        assert_eq!(png_title(&png).as_deref(), Some("My Picture"));
+    }
+
+    #[test]
+    fn png_reads_itxt_title() {
+        // iTXt data = keyword\0 compression_flag compression_method lang\0
+        //            translated_keyword\0 text(UTF-8).
+        let mut data = Vec::new();
+        data.extend_from_slice(b"Title");
+        data.push(0);
+        data.push(0); // compression flag (uncompressed)
+        data.push(0); // compression method
+        data.extend_from_slice(b"en\0"); // language tag
+        data.extend_from_slice(b"\0"); // translated keyword (empty)
+        data.extend_from_slice(b"iTXt Title");
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"iTXt");
+        chunk.extend_from_slice(&data);
+        chunk.extend_from_slice(&[0u8; 4]);
+        let png = png_test_file(&[chunk]);
+        assert_eq!(png_title(&png).as_deref(), Some("iTXt Title"));
+    }
+
+    #[test]
+    fn png_reads_ztxt_title() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"Compressed Title").unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut data = Vec::new();
+        data.extend_from_slice(b"Title");
+        data.push(0);
+        data.push(0); // compression method
+        data.extend_from_slice(&compressed);
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"zTXt");
+        chunk.extend_from_slice(&data);
+        chunk.extend_from_slice(&[0u8; 4]);
+        let png = png_test_file(&[chunk]);
+        assert_eq!(png_title(&png).as_deref(), Some("Compressed Title"));
+    }
+
+    #[test]
+    fn png_prefers_title_over_description() {
+        let png = png_test_file(&[
+            png_text_chunk_bytes(b"tEXt", "Description", b"A description"),
+            png_text_chunk_bytes(b"tEXt", "Title", b"The Title"),
+        ]);
+        assert_eq!(png_title(&png).as_deref(), Some("The Title"));
+    }
+
+    #[test]
+    fn png_falls_back_to_description() {
+        let png = png_test_file(&[png_text_chunk_bytes(
+            b"tEXt",
+            "Description",
+            b"Just a description",
+        )]);
+        assert_eq!(png_title(&png).as_deref(), Some("Just a description"));
+    }
+
+    #[test]
+    fn png_without_title_returns_none() {
+        let png = png_test_file(&[png_text_chunk_bytes(b"tEXt", "Author", b"Someone")]);
+        assert_eq!(png_title(&png), None);
+        // Truncated chunk chain: signature present, then garbage.
+        assert_eq!(png_title(b"\x89PNG\r\n\x1A\ntruncated"), None);
+    }
+
+    #[test]
+    fn suggest_recognizes_flac_ogg_and_png() {
+        let flac = suggest_name(&flac_test_file(Some("FLAC Song"))).unwrap();
+        assert_eq!(flac.title, "FLAC Song");
+        assert_eq!(flac.source, "flac_title");
+
+        let ogg = suggest_name(&ogg_test_file()).unwrap();
+        assert_eq!(ogg.title, "Ogg Song");
+        assert_eq!(ogg.source, "ogg_title");
+
+        let png = suggest_name(&png_test_file(&[png_text_chunk_bytes(
+            b"tEXt",
+            "Title",
+            b"PNG Shot",
+        )]))
+        .unwrap();
+        assert_eq!(png.title, "PNG Shot");
+        assert_eq!(png.source, "png_text");
+    }
+
+    #[test]
+    fn rename_uses_flac_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("carved_000000000abc.flac");
+        std::fs::write(&path, flac_test_file(Some("Recovered Track"))).unwrap();
+        let outcome = rename_output_by_metadata(&path).unwrap();
+        assert!(outcome.renamed);
+        assert_eq!(outcome.path, dir.path().join("Recovered Track.flac"));
+        assert_eq!(outcome.source, Some("flac_title"));
     }
 }

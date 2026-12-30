@@ -27,6 +27,7 @@ image.workspace = true
 kuznyechik.workspace = true
 md-5.workspace = true
 memchr.workspace = true
+miniz_oxide.workspace = true
 pbkdf2.workspace = true
 regex.workspace = true
 serde.workspace = true

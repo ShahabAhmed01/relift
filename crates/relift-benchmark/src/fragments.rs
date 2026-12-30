@@ -249,6 +249,143 @@ pub fn png_pixel() -> Vec<u8> {
     png
 }
 
+/// A one-entry stored ZIP archive with real CRC-32 and EOCD/central-directory
+/// offsets, comfortably larger than the default 512-byte carving floor.
+pub fn zip_document() -> Vec<u8> {
+    let name = b"notes.txt";
+    let data: Vec<u8> = (0..1500).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+    let crc = crc32(&data);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PK\x03\x04");
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(name);
+    out.extend_from_slice(&data);
+    let cd_start = out.len() as u32;
+    out.extend_from_slice(b"PK\x01\x02");
+    out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&0u16.to_le_bytes()); // method
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+    out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+    out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+    out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+    out.extend_from_slice(name);
+    let cd_size = (out.len() as u32) - cd_start;
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes()); // this disk
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+    out.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+    out.extend_from_slice(&1u16.to_le_bytes()); // total entries
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_start.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
+fn ogg_crc(bytes: &[u8]) -> u32 {
+    const POLY: u32 = 0x04C1_1DB7;
+    let mut crc = 0u32;
+    for byte in bytes {
+        crc ^= (*byte as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ POLY
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn ogg_page(serial: u32, seq: u32, htype: u8, body: &[u8]) -> Vec<u8> {
+    let mut lacing = Vec::new();
+    let mut remaining = body.len();
+    loop {
+        if remaining >= 255 {
+            lacing.push(255u8);
+            remaining -= 255;
+        } else {
+            lacing.push(remaining as u8);
+            break;
+        }
+    }
+    let mut out = b"OggS".to_vec();
+    out.push(0);
+    out.push(htype);
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.push(lacing.len() as u8);
+    out.extend_from_slice(&lacing);
+    out.extend_from_slice(body);
+    let crc = ogg_crc(&out);
+    out[22..26].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// A four-page Ogg stream with CRC-32 per page, one serial number, consecutive
+/// page sequence numbers, BOS on the first page, and EOS on the last page.
+/// Comfortably larger than the default 512-byte carving floor.
+pub fn ogg_document() -> Vec<u8> {
+    let serial = 0x5245_4C49;
+    let bodies: Vec<Vec<u8>> = (0..4)
+        .map(|page| {
+            (0..(420 + page * 137))
+                .map(|index| ((index * 17 + page * 53) % 251) as u8)
+                .collect()
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
+        let mut htype = 0u8;
+        if index == 0 {
+            htype |= 0x02;
+        }
+        if index + 1 == bodies.len() {
+            htype |= 0x04;
+        }
+        out.extend_from_slice(&ogg_page(serial, index as u32, htype, body));
+    }
+    out
+}
+
+/// A stored-deflate gzip member with real CRC-32/ISIZE trailer and a fixed
+/// header. The stored block keeps the fixture fully deterministic and
+/// comfortably larger than the default 512-byte carving floor.
+pub fn gzip_document() -> Vec<u8> {
+    let data: Vec<u8> = (0..1800u32)
+        .map(|index| ((index.wrapping_mul(37) + 11) % 251) as u8)
+        .collect();
+    let mut out = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF];
+    out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&crc32(&data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
 fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = vec![0xFF, marker];
     out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
@@ -507,6 +644,45 @@ pub fn build_corpus() -> Vec<FragmentCase> {
                 free_ranges: ranges,
             }
         },
+        {
+            let original = zip_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "zip-sequential-two-fragments".into(),
+                format: "zip".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.zip", "zip", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        {
+            let original = ogg_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "ogg-sequential-two-fragments".into(),
+                format: "ogg".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.ogg", "ogg", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        {
+            let original = gzip_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "gzip-sequential-two-fragments".into(),
+                format: "gz".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.gz", "gz", original, extents)],
+                free_ranges: ranges,
+            }
+        },
         contiguous_case(
             "jpeg-contiguous",
             "jpg",
@@ -599,10 +775,26 @@ pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseRep
     scan_volume(&source, &volume, &options, &mut sink, &mut |_, _| {})?;
     let mut candidates = sink.items;
 
-    if case.format == "jpg" {
+    if matches!(case.format.as_str(), "jpg" | "png" | "zip" | "ogg" | "gz") {
         let carver = FragmentedCarver::new();
-        let results =
-            carver.carve_fragmented_jpegs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?;
+        let results = match case.format.as_str() {
+            "jpg" => {
+                carver.carve_fragmented_jpegs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+            }
+            "png" => {
+                carver.carve_fragmented_pngs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+            }
+            "zip" => {
+                carver.carve_fragmented_zips(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+            }
+            "ogg" => {
+                carver.carve_fragmented_oggs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+            }
+            "gz" => {
+                carver.carve_fragmented_gzips(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+            }
+            _ => unreachable!(),
+        };
         let mut next_id = candidates
             .iter()
             .map(|candidate| candidate.id)
@@ -858,7 +1050,79 @@ mod tests {
     }
 
     #[test]
-    fn png_fragmentation_is_reported_not_silently_called_exact() {
+    fn zip_two_fragment_reassembly_is_byte_exact() {
+        let original = zip_document();
+        let (image, ranges, extents) = fragmented_image(&original, original.len() / 2, 509);
+        let case = FragmentCase {
+            id: "zip-fragment-test".into(),
+            format: "zip".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.zip", "zip", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(report.score.exact_matches, 1, "jobs={jobs}: {report:?}");
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn ogg_builder_validates_and_two_fragment_reassembly_is_byte_exact() {
+        for layout in [FragmentLayout::Contiguous, FragmentLayout::NonAligned] {
+            let case = contiguous_case("ogg-test", "ogg", layout, ogg_document());
+            let report = evaluate_case(&case, 1).unwrap();
+            assert_eq!(report.score.exact_matches, 1, "{layout:?}: {report:?}");
+            assert_eq!(report.score.missed_files, 0);
+        }
+        let original = ogg_document();
+        let (image, ranges, extents) = fragmented_image(&original, original.len() / 2, 509);
+        let case = FragmentCase {
+            id: "ogg-fragment-test".into(),
+            format: "ogg".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.ogg", "ogg", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(report.score.exact_matches, 1, "jobs={jobs}: {report:?}");
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn gzip_builder_validates_and_two_fragment_reassembly_is_byte_exact() {
+        for layout in [FragmentLayout::Contiguous, FragmentLayout::NonAligned] {
+            let case = contiguous_case("gzip-test", "gz", layout, gzip_document());
+            let report = evaluate_case(&case, 1).unwrap();
+            assert_eq!(report.score.exact_matches, 1, "{layout:?}: {report:?}");
+            assert_eq!(report.score.missed_files, 0);
+        }
+        let original = gzip_document();
+        let (image, ranges, extents) = fragmented_image(&original, original.len() / 2, 509);
+        let case = FragmentCase {
+            id: "gzip-fragment-test".into(),
+            format: "gz".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.gz", "gz", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(report.score.exact_matches, 1, "jobs={jobs}: {report:?}");
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn png_two_fragment_reassembly_is_byte_exact() {
         let original = png_pixel();
         let (image, ranges, extents) = fragmented_image(&original, original.len() / 2, 509);
         let case = FragmentCase {
@@ -869,9 +1133,12 @@ mod tests {
             expected: vec![ExpectedFile::new("original.png", "png", original, extents)],
             free_ranges: ranges,
         };
-        let report = evaluate_case(&case, 1).unwrap();
-        assert_eq!(report.score.exact_matches, 0);
-        assert_eq!(report.score.missed_files, 1);
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(report.score.exact_matches, 1, "jobs={jobs}: {report:?}");
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
     }
 
     #[test]

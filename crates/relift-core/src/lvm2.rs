@@ -15,8 +15,10 @@
 //!   - Segment mappings map LV logical sectors -> PV physical sectors.
 //!
 //! Supported segment types: linear, striped.
-//! All reads are bounds-checked; a bad/unreadable member is treated as
-//! zeros and the resulting candidate carries a confidence note.
+//! All reads are bounds-checked. A coverage gap, a segment pointing at a
+//! missing PV, or a short/empty member read is served as zero bytes, and
+//! [`LvSource::zero_filled`] latches true so callers can warn that the
+//! assembled view contains synthesized zeros rather than source bytes.
 //!
 //! CLI entry points: `relift lvm detect` (scan disks for PV labels) and
 //! `relift lvm assemble --vg ... --lv ...` (build a virtual source).
@@ -543,6 +545,13 @@ pub struct LvSource {
     /// PV data offsets (bytes within each member image where PV data starts).
     pub pv_data_offsets: Vec<u64>,
     pub cancelled: Arc<AtomicBool>,
+    /// Set to true the first time a read serves zero-filled bytes because a
+    /// region could not be backed by a readable PV — a coverage gap between
+    /// segments, a segment whose `pv_idx` references a missing PV, or a short
+    /// read from a member. Callers can consult [`LvSource::zero_filled`] to
+    /// surface that assembled data may contain zeros the source never provided,
+    /// rather than the zero-fill passing silently.
+    pub zero_filled: AtomicBool,
 }
 
 impl std::fmt::Debug for LvSource {
@@ -553,7 +562,21 @@ impl std::fmt::Debug for LvSource {
             .field("members", &self.members.len())
             .field("pv_data_offsets", &self.pv_data_offsets)
             .field("cancelled", &self.cancelled)
+            .field("zero_filled", &self.zero_filled.load(Ordering::Relaxed))
             .finish()
+    }
+}
+
+impl LvSource {
+    /// Whether any read from this assembled LV has served zero-filled bytes
+    /// because a region could not be backed by a readable PV.
+    ///
+    /// Until this returns `false`, every byte returned by [`ReadOnlySource::read_at`]
+    /// came from a PV image. Once it returns `true`, the assembled view has
+    /// holes that were synthesized as zeros; callers should warn and avoid
+    /// treating data overlapping those holes as verified.
+    pub fn zero_filled(&self) -> bool {
+        self.zero_filled.load(Ordering::Relaxed)
     }
 }
 
@@ -596,6 +619,7 @@ impl ReadOnlySource for LvSource {
                         .min()
                         .unwrap_or(self.lv.size);
                     let gap_len = (gap_end - abs_offset).min(remaining as u64) as usize;
+                    self.zero_filled.store(true, Ordering::Relaxed);
                     buf[filled..filled + gap_len].fill(0);
                     filled += gap_len;
                     continue;
@@ -605,6 +629,7 @@ impl ReadOnlySource for LvSource {
             if seg.pv_idx >= self.members.len() {
                 let seg_remaining = (seg.lv_start + seg.lv_len - abs_offset) as usize;
                 let zero_len = remaining.min(seg_remaining);
+                self.zero_filled.store(true, Ordering::Relaxed);
                 buf[filled..filled + zero_len].fill(0);
                 filled += zero_len;
                 continue;
@@ -616,6 +641,7 @@ impl ReadOnlySource for LvSource {
             let chunk = remaining.min((seg.lv_start + seg.lv_len - abs_offset) as usize);
             let n = pv.read_at(pv_abs, &mut buf[filled..filled + chunk])?;
             if n == 0 {
+                self.zero_filled.store(true, Ordering::Relaxed);
                 buf[filled..filled + remaining].fill(0);
                 filled += remaining;
             } else {
@@ -691,5 +717,153 @@ pub fn assemble_lv(
         members,
         pv_data_offsets,
         cancelled,
+        zero_filled: AtomicBool::new(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::BufferSource;
+
+    fn pv(device: &str, data_offset: u64) -> LvmPv {
+        LvmPv {
+            pv_uuid: format!("uuid-{device}"),
+            device: device.to_string(),
+            data_offset,
+            data_size: 0,
+            metadata_offsets: Vec::new(),
+            metadata_size: 0,
+            source_idx: 0,
+        }
+    }
+
+    fn linear(lv_start: u64, lv_len: u64, pv_start: u64, pv_idx: usize) -> LvSegment {
+        LvSegment {
+            seg_type: LvSegmentType::Linear,
+            lv_start,
+            lv_len,
+            pv_start,
+            pv_idx,
+            stripe_size: 0,
+            stripe_count: 0,
+        }
+    }
+
+    fn assemble(
+        lv_size: u64,
+        segments: Vec<LvSegment>,
+        pvs: Vec<LvmPv>,
+        sources: Vec<Vec<u8>>,
+    ) -> LvSource {
+        let lv = LvLogicalVolume {
+            name: "lv".to_string(),
+            lv_uuid: "lv-uuid".to_string(),
+            size: lv_size,
+            segments,
+        };
+        let vg = LvmVolumeGroup {
+            name: "vg".to_string(),
+            vg_uuid: "vg-uuid".to_string(),
+            pvs,
+            lvs: vec![lv.clone()],
+        };
+        let boxed: Vec<Box<dyn ReadOnlySource>> = sources
+            .into_iter()
+            .map(|bytes| Box::new(BufferSource::new(bytes)) as Box<dyn ReadOnlySource>)
+            .collect();
+        assemble_lv(&lv, "vg", &vg, boxed, Arc::new(AtomicBool::new(false))).expect("assemble")
+    }
+
+    #[test]
+    fn linear_read_maps_pv_data_offset_without_zero_fill() {
+        // PV data area starts at byte 512 inside the member; LV starts at 0.
+        let mut member = vec![0xAAu8; 512 + 1024];
+        for (i, b) in member[512..1024].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let expected = member[512..1024].to_vec();
+        let src = assemble(
+            512,
+            vec![linear(0, 512, 0, 0)],
+            vec![pv("/dev/sda", 512)],
+            vec![member],
+        );
+        let buf = src.read_vec(0, 512).expect("read");
+        assert_eq!(buf.len(), 512);
+        assert_eq!(buf, expected);
+        assert!(!src.zero_filled(), "a fully backed read must not latch");
+    }
+
+    #[test]
+    fn gap_between_segments_is_zero_filled_and_observable() {
+        // Segment covers [0, 512); [512, 1024) is a coverage gap; [1024, 1536)
+        // is backed by the PV. Total LV size 1536.
+        let mut pv_bytes = vec![0u8; 1024];
+        pv_bytes[..512].fill(0x11);
+        // pv_start for the second segment is 512 (after the first 512-byte range).
+        pv_bytes[512..1024].fill(0x22);
+        let src = assemble(
+            1536,
+            vec![linear(0, 512, 0, 0), linear(1024, 512, 512, 0)],
+            vec![pv("/dev/sda", 0)],
+            vec![pv_bytes],
+        );
+        assert!(!src.zero_filled());
+        let mut buf = vec![0xFFu8; 1536];
+        let n = src.read_at(0, &mut buf).expect("read");
+        assert_eq!(n, 1536);
+        assert!(buf[..512].iter().all(|&b| b == 0x11));
+        assert!(buf[512..1024].iter().all(|&b| b == 0), "gap must be zeros");
+        assert!(buf[1024..].iter().all(|&b| b == 0x22));
+        assert!(src.zero_filled(), "gap zero-fill must latch zero_filled");
+    }
+
+    #[test]
+    fn segment_referencing_missing_pv_is_zero_filled_and_observable() {
+        let src = assemble(
+            512,
+            vec![linear(0, 512, 0, 3)],
+            vec![pv("/dev/sda", 0)],
+            vec![vec![0x55u8; 512]],
+        );
+        let buf = src.read_vec(0, 512).expect("read");
+        assert_eq!(buf, vec![0u8; 512]);
+        assert!(src.zero_filled());
+    }
+
+    #[test]
+    fn short_member_read_is_zero_filled_and_observable() {
+        // LV claims 1024 bytes on the PV, but the member only has 256.
+        let src = assemble(
+            1024,
+            vec![linear(0, 1024, 0, 0)],
+            vec![pv("/dev/sda", 0)],
+            vec![vec![0x77u8; 256]],
+        );
+        let buf = src.read_vec(0, 1024).expect("read");
+        assert_eq!(buf.len(), 1024);
+        assert!(buf[..256].iter().all(|&b| b == 0x77));
+        assert!(buf[256..].iter().all(|&b| b == 0));
+        assert!(src.zero_filled());
+    }
+
+    #[test]
+    fn assemble_rejects_fewer_sources_than_pvs() {
+        let lv = LvLogicalVolume {
+            name: "lv".to_string(),
+            lv_uuid: "u".to_string(),
+            size: 512,
+            segments: vec![linear(0, 512, 0, 0)],
+        };
+        let vg = LvmVolumeGroup {
+            name: "vg".to_string(),
+            vg_uuid: "v".to_string(),
+            pvs: vec![pv("/dev/sda", 0), pv("/dev/sdb", 0)],
+            lvs: vec![lv.clone()],
+        };
+        let err =
+            assemble_lv(&lv, "vg", &vg, Vec::new(), Arc::new(AtomicBool::new(false))).unwrap_err();
+        assert!(err.to_string().contains("only 0 sources for 2 PVs"));
+    }
 }

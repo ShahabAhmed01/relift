@@ -1,17 +1,53 @@
-//! Conservative validation for fragment candidates and a narrow JPEG
-//! restart-marker reassembler.
+//! Conservative validation for fragment candidates plus narrow, evidence-based
+//! reassemblers for JPEG (restart markers), PNG (chunk CRC-32s), ZIP
+//! (entry CRC-32s plus EOCD/central-directory structure), Ogg (page CRC-32s
+//! plus serial/sequence continuity), and GZIP (streaming raw deflate state
+//! continued across joins plus trailer CRC-32/ISIZE).
 //!
-//! JPEG and MP4 candidates are bounded with the same structural validators used
-//! by normal signature carving. Offsets are absolute bytes in the opened source.
+//! JPEG, PNG, ZIP, Ogg, GZIP, and MP4 candidates are bounded with the same
+//! structural validators used by normal signature carving. Offsets are absolute
+//! bytes in the opened source.
 //!
 //! JPEG reassembly is deliberately narrow: it requires a DRI restart interval,
 //! an SOF, a contiguous non-EOI prefix, and a unique chain of later ranges
-//! whose restart numbers continue the sequence and end at a real EOI. Every
-//! plausible chain is explored; zero complete chains or multiple complete valid
-//! chains produce no reconstruction. No fragment association is invented merely
-//! to increase candidate counts. A successful reconstruction is still labeled
-//! `likely`, never `verified`, because missing bytes inside a gap cannot be
-//! proven absent from the original file.
+//! whose restart numbers continue the sequence and end at a real EOI.
+//!
+//! PNG reassembly is likewise narrow: it requires the PNG signature with a
+//! complete, CRC-verified IHDR in the header's free range, then a unique chain
+//! of later free ranges in which every complete chunk passes its stored CRC-32
+//! and any chunk cut at a fragment boundary passes its CRC-32 across the join,
+//! ending at a zero-length IEND. The assembled bytes must re-validate through
+//! the ordinary PNG validator.
+//!
+//! ZIP reassembly requires a local file header in the header's free range and
+//! a unique chain of later ranges completing the local headers, central
+//! directory, and EOCD (only stored or deflate entries are considered; data
+//! descriptors, encryption, unsupported methods, and ZIP64 placeholders fail
+//! closed). Every local entry's CRC-32 and uncompressed size are verified, the
+//! central-directory records must agree with the local entries, and the
+//! assembled bytes must re-validate through the ordinary ZIP validator.
+//!
+//! Ogg reassembly requires a complete CRC-verified BOS page in the header's
+//! free range and a unique chain of later free ranges whose pages keep the same
+//! serial number, advance the page sequence by one, and pass each stored CRC-32
+//! (including a page cut across a join, which must be completed within the next
+//! range) until an EOS page. The assembled bytes must re-validate through the
+//! ordinary Ogg validator.
+//!
+//! GZIP reassembly requires a complete gzip header in the header's free range,
+//! then continues a cloned raw-deflate inflater state across a unique chain of
+//! later free ranges. The deflate stream must reach its final block and the
+//! trailing CRC-32 and ISIZE must match the decoded output (the 8-byte trailer
+//! may itself be split across bounds). The assembled bytes must re-validate
+//! through the ordinary GZIP validator. Complete streams inside one range are
+//! declined (the primary carver emits them), and ambiguity, corrupt streams,
+//! expansion caps, or search-budget exhaustion fail closed.
+//!
+//! Every plausible chain is explored; zero complete chains or multiple complete
+//! valid chains produce no reconstruction. No fragment association is invented
+//! merely to increase candidate counts. A successful reconstruction is still
+//! labeled `likely`, never `verified`, because missing bytes inside a gap
+//! cannot be proven absent from the original file.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +83,32 @@ pub enum FragmentEvidence {
     /// bytes re-validate as a complete JPEG. Not a byte-exactness guarantee:
     /// data lost inside a gap is simply absent from the output.
     RestartSequence,
+    /// Multi-fragment reconstruction whose fragment order is proven by a
+    /// continuous PNG chunk stream: every complete chunk passes its stored
+    /// CRC-32, any chunk cut at a fragment boundary passes its CRC-32 across
+    /// the join, and the assembled bytes re-validate as a complete PNG
+    /// through the ordinary validator. Not a byte-exactness guarantee: data
+    /// lost inside a gap is simply absent from the output.
+    ChunkCrcSequence,
+    /// Multi-fragment reconstruction of a non-ZIP64 archive whose fragment
+    /// order is proven by local-entry CRC-32s and uncompressed sizes, matching
+    /// central-directory records, and a validated EOCD relative to the
+    /// assembled stream start. Not a byte-exactness guarantee: data lost
+    /// inside a gap is simply absent from the output.
+    ZipCrcSequence,
+    /// Multi-fragment reconstruction of an Ogg stream whose fragment order is
+    /// proven by a CRC-verified BOS page anchor followed by pages that keep one
+    /// serial number, increment the page sequence by one, and pass their stored
+    /// page CRC-32s (including across joins) through a real EOS page. Not a
+    /// byte-exactness guarantee: data lost inside a gap is simply absent from
+    /// the output.
+    OggPageCrcSequence,
+    /// Multi-fragment reconstruction of a single gzip member whose fragment
+    /// order is proven by continuing one raw-deflate inflater state across
+    /// joins until the final block and matching the trailing CRC-32 and ISIZE
+    /// against the decoded output. Not a byte-exactness guarantee: data lost
+    /// inside a gap is simply absent from the output.
+    GzipStreamCrcIsize,
 }
 
 /// Result of fragmented carving for a single file.
@@ -172,6 +234,134 @@ impl FragmentedFormat for Mp4Format {
     }
 }
 
+/// PNG structural probing shared with the normal carver.
+#[derive(Debug, Clone)]
+pub struct PngFormat;
+
+impl FragmentedFormat for PngFormat {
+    fn name(&self) -> &'static str {
+        "png"
+    }
+
+    fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
+        let head = source.read_vec(offset, 8)?;
+        if head.as_slice() == PNG_SIGNATURE {
+            return Ok(Some(8));
+        }
+        Ok(None)
+    }
+
+    fn find_end(
+        &self,
+        source: &dyn ReadOnlySource,
+        start: u64,
+        max_len: u64,
+    ) -> Result<Option<u64>> {
+        let limit = start.saturating_add(max_len).min(source.len());
+        Ok(crate::carve::png_file_extent(source, start, limit))
+    }
+
+    fn max_size(&self) -> u64 {
+        1024 * 1024 * 1024
+    }
+}
+
+/// Ogg structural probing shared with the normal carver.
+#[derive(Debug, Clone)]
+pub struct OggFormat;
+
+impl FragmentedFormat for OggFormat {
+    fn name(&self) -> &'static str {
+        "ogg"
+    }
+
+    fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
+        let head = source.read_vec(offset, 4)?;
+        if head.as_slice() == OGG_CAPTURE {
+            return Ok(Some(4));
+        }
+        Ok(None)
+    }
+
+    fn find_end(
+        &self,
+        source: &dyn ReadOnlySource,
+        start: u64,
+        max_len: u64,
+    ) -> Result<Option<u64>> {
+        let limit = start.saturating_add(max_len).min(source.len());
+        Ok(crate::carve::ogg_file_extent(source, start, limit))
+    }
+
+    fn max_size(&self) -> u64 {
+        4 * 1024 * 1024 * 1024
+    }
+}
+
+/// GZIP structural probing shared with the normal carver.
+#[derive(Debug, Clone)]
+pub struct GzipFormat;
+
+impl FragmentedFormat for GzipFormat {
+    fn name(&self) -> &'static str {
+        "gz"
+    }
+
+    fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
+        let head = source.read_vec(offset, 3)?;
+        if head.as_slice() == GZIP_MAGIC {
+            return Ok(Some(3));
+        }
+        Ok(None)
+    }
+
+    fn find_end(
+        &self,
+        source: &dyn ReadOnlySource,
+        start: u64,
+        max_len: u64,
+    ) -> Result<Option<u64>> {
+        let limit = start.saturating_add(max_len).min(source.len());
+        Ok(crate::carve::gzip_file_extent(source, start, limit))
+    }
+
+    fn max_size(&self) -> u64 {
+        1024 * 1024 * 1024
+    }
+}
+
+/// ZIP structural probing shared with the normal carver.
+#[derive(Debug, Clone)]
+pub struct ZipFormat;
+
+impl FragmentedFormat for ZipFormat {
+    fn name(&self) -> &'static str {
+        "zip"
+    }
+
+    fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
+        let head = source.read_vec(offset, 4)?;
+        if head.as_slice() == ZIP_LOCAL_SIG {
+            return Ok(Some(4));
+        }
+        Ok(None)
+    }
+
+    fn find_end(
+        &self,
+        source: &dyn ReadOnlySource,
+        start: u64,
+        max_len: u64,
+    ) -> Result<Option<u64>> {
+        let limit = start.saturating_add(max_len).min(source.len());
+        Ok(crate::carve::zip_file_extent(source, start, limit))
+    }
+
+    fn max_size(&self) -> u64 {
+        1024 * 1024 * 1024
+    }
+}
+
 /// Conservative fragmented-carving coordinator.
 pub struct FragmentedCarver {
     formats: Vec<Box<dyn FragmentedFormat>>,
@@ -191,7 +381,14 @@ impl fmt::Debug for FragmentedCarver {
 impl FragmentedCarver {
     pub fn new() -> Self {
         Self {
-            formats: vec![Box::new(JpegFormat), Box::new(Mp4Format)],
+            formats: vec![
+                Box::new(JpegFormat),
+                Box::new(Mp4Format),
+                Box::new(PngFormat),
+                Box::new(ZipFormat),
+                Box::new(OggFormat),
+                Box::new(GzipFormat),
+            ],
             cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -270,10 +467,17 @@ impl FragmentedCarver {
     ///
     /// Single-fragment results with an exact contiguous extent are emitted as
     /// verified. Multi-fragment results are emitted only when they carry
-    /// [`FragmentEvidence::RestartSequence`], terminated at a real EOI marker,
-    /// and are labeled `likely` (never `verified`): restart-marker continuity
-    /// proves fragment order, not byte-exactness of the logical file. Anything
-    /// else fails closed.
+    /// evidence that proves fragment order
+    /// ([`FragmentEvidence::RestartSequence`] ending at a real JPEG EOI,
+    /// [`FragmentEvidence::ChunkCrcSequence`] ending at a PNG IEND,
+    /// [`FragmentEvidence::ZipCrcSequence`] ending at a validated ZIP EOCD,
+    /// [`FragmentEvidence::OggPageCrcSequence`] ending at an EOS Ogg page, or
+    /// [`FragmentEvidence::GzipStreamCrcIsize`] ending at a gzip trailer whose
+    /// CRC-32/ISIZE matches the continued deflate stream),
+    /// and are labeled `likely` (never `verified`): restart-marker, chunk-CRC,
+    /// ZIP CRC/structure, Ogg page-CRC/sequence, or gzip deflate/CRC-32/ISIZE
+    /// continuity proves fragment order, not byte-exactness of the logical
+    /// file. Anything else fails closed.
     pub fn to_candidates(
         &self,
         results: &[FragmentedCarveResult],
@@ -287,7 +491,16 @@ impl FragmentedCarver {
                 continue;
             }
             let multi = result.fragments.len() > 1;
-            if multi && result.evidence != FragmentEvidence::RestartSequence {
+            if multi
+                && !matches!(
+                    result.evidence,
+                    FragmentEvidence::RestartSequence
+                        | FragmentEvidence::ChunkCrcSequence
+                        | FragmentEvidence::ZipCrcSequence
+                        | FragmentEvidence::OggPageCrcSequence
+                        | FragmentEvidence::GzipStreamCrcIsize
+                )
+            {
                 continue;
             }
             let segments: Vec<Segment> = result
@@ -825,7 +1038,2805 @@ pub fn index_restart_markers(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// PNG chunk-CRC fragment reassembly
+// ---------------------------------------------------------------------------
+
+/// PNG 8-byte signature.
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+/// Mirrors the primary PNG validator's per-chunk payload cap.
+const MAX_PNG_CHUNK_LEN: u64 = 512 * 1024 * 1024;
+/// Maximum PNG signature seeds offered to the reassembler per volume.
+const MAX_PNG_SEEDS: usize = 256;
+/// Maximum candidate range associations explored for one seed.
+const MAX_PNG_SEARCH_NODES: u32 = 4096;
+/// Maximum IEND-terminated chains whose assembled bytes are re-validated for
+/// one seed. Two valid complete chains already prove the association ambiguous.
+const MAX_PNG_SEARCH_LEAVES: u32 = 8;
+
+/// A chunk-CRC-proven reconstruction of one fragmented PNG.
+#[derive(Debug, Clone)]
+pub struct PngReassembly {
+    /// Absolute offset of the PNG signature.
+    pub start_offset: u64,
+    /// Source segments in file order; concatenating them yields the
+    /// reconstructed PNG stream (ending at the IEND chunk).
+    pub segments: Vec<Segment>,
+    /// Sum of segment lengths.
+    pub total_size: u64,
+    /// Complete chunks whose CRC-32 was verified across the reconstructed
+    /// stream (including chunks completed across a fragment boundary).
+    pub verified_chunks: u64,
+}
+
+/// A chunk cut across a fragment boundary: its header was read in the prefix
+/// and the next fragment must supply the remaining payload and CRC bytes.
+#[derive(Debug, Clone)]
+struct PngPendingChunk {
+    typ: [u8; 4],
+    data_len: u64,
+    /// Source offset where the chunk payload starts in the prefix fragment.
+    data_prefix_offset: u64,
+    /// Payload bytes present in the prefix fragment.
+    data_prefix_len: u64,
+    /// CRC bytes present at the end of the prefix fragment (0..=3).
+    crc_prefix_len: u8,
+    crc_prefix: [u8; 4],
+    /// Bytes still required from the continuation: remaining payload + CRC.
+    remaining: u64,
+}
+
+/// Where the logical PNG stream stands at the end of the bytes consumed so far.
+#[derive(Debug, Clone)]
+enum PngContinuationState {
+    /// The next logical byte must start a fresh chunk header.
+    Boundary,
+    /// The chunk described here must be completed first.
+    MidChunk(PngPendingChunk),
+}
+
+enum PngChunkHead {
+    Chunk {
+        len: u64,
+        typ: [u8; 4],
+    },
+    /// The eight bytes are not a plausible PNG chunk header (the type is not
+    /// four ASCII letters): treat them as trailing garbage after the last
+    /// verified chunk boundary.
+    Garbage,
+    /// A plausible header whose declared size cannot fit the reassembly
+    /// budget, or a source read failure. Callers fail closed.
+    Unsupported,
+}
+
+fn read_png_chunk_head(
+    src: &dyn ReadOnlySource,
+    at: u64,
+    limit: u64,
+    max_total: u64,
+) -> PngChunkHead {
+    if at.checked_add(8).is_none_or(|end| end > limit) {
+        return PngChunkHead::Unsupported;
+    }
+    let Ok(head) = src.read_vec(at, 8) else {
+        return PngChunkHead::Unsupported;
+    };
+    let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
+    let typ = [head[4], head[5], head[6], head[7]];
+    if !typ.iter().all(|b| b.is_ascii_alphabetic()) {
+        return PngChunkHead::Garbage;
+    }
+    if len > MAX_PNG_CHUNK_LEN || len.checked_add(12).is_none_or(|total| total > max_total) {
+        return PngChunkHead::Unsupported;
+    }
+    PngChunkHead::Chunk { len, typ }
+}
+
+fn crc_feed_range(
+    hasher: &mut crc32fast::Hasher,
+    src: &dyn ReadOnlySource,
+    offset: u64,
+    len: u64,
+) -> Option<()> {
+    let mut buf = [0u8; 32 * 1024];
+    let mut at = offset;
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(buf.len() as u64) as usize;
+        src.read_exact_at(at, &mut buf[..n]).ok()?;
+        hasher.update(&buf[..n]);
+        at = at.checked_add(n as u64)?;
+        left -= n as u64;
+    }
+    Some(())
+}
+
+fn png_chunk_crc_matches(
+    src: &dyn ReadOnlySource,
+    typ: &[u8; 4],
+    data_offset: u64,
+    data_len: u64,
+    stored: u32,
+) -> bool {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(typ);
+    crc_feed_range(&mut hasher, src, data_offset, data_len).is_some() && hasher.finalize() == stored
+}
+
+fn read_be_u32_at(src: &dyn ReadOnlySource, at: u64) -> Option<u32> {
+    let bytes = src.read_vec(at, 4).ok()?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+struct PngPrefix {
+    /// Absolute end of the bytes consumed from the header's free range.
+    end: u64,
+    state: PngContinuationState,
+    chunks: u64,
+}
+
+/// Parse the contiguous prefix inside the header's own free range.
+///
+/// Requires the PNG signature plus a complete, CRC-verified IHDR (the spec's
+/// mandatory first chunk) so a seed is anchored on more than the 8-byte
+/// signature. Returns `None` for a complete contiguous PNG (the primary carver
+/// owns it), for any corrupt chunk inside the contiguous prefix, and for a cut
+/// inside a chunk header.
+fn parse_png_prefix(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    prefix_limit: u64,
+    max_total: u64,
+) -> Option<PngPrefix> {
+    if header_offset.checked_add(8)? > prefix_limit {
+        return None;
+    }
+    let sig = src.read_vec(header_offset, 8).ok()?;
+    if sig.as_slice() != PNG_SIGNATURE {
+        return None;
+    }
+    let ihdr_start = header_offset + 8;
+    let (ihdr_len, ihdr_typ) = match read_png_chunk_head(src, ihdr_start, prefix_limit, max_total) {
+        PngChunkHead::Chunk { len, typ } if &typ == b"IHDR" && len == 13 => (len, typ),
+        _ => return None,
+    };
+    let ihdr_end = ihdr_start.checked_add(12)?.checked_add(ihdr_len)?;
+    if ihdr_end > prefix_limit {
+        return None;
+    }
+    let stored = read_be_u32_at(src, ihdr_end - 4)?;
+    if !png_chunk_crc_matches(src, &ihdr_typ, ihdr_start + 8, ihdr_len, stored) {
+        return None;
+    }
+    let mut pos = ihdr_end;
+    let mut chunks = 1u64;
+    loop {
+        if pos == prefix_limit {
+            return Some(PngPrefix {
+                end: prefix_limit,
+                state: PngContinuationState::Boundary,
+                chunks,
+            });
+        }
+        if pos.checked_add(8).is_none_or(|end| end > prefix_limit) {
+            // A cut inside an 8-byte chunk header has no self-synchronizing
+            // evidence; fail closed instead of guessing the header's tail.
+            return None;
+        }
+        let (len, typ) = match read_png_chunk_head(src, pos, prefix_limit, max_total) {
+            PngChunkHead::Chunk { len, typ } => (len, typ),
+            PngChunkHead::Garbage => {
+                // Trailing bytes cannot start a chunk; the fragment logically
+                // ends at the last CRC-verified chunk boundary.
+                return Some(PngPrefix {
+                    end: pos,
+                    state: PngContinuationState::Boundary,
+                    chunks,
+                });
+            }
+            PngChunkHead::Unsupported => return None,
+        };
+        let chunk_end = pos.checked_add(12)?.checked_add(len)?;
+        if chunk_end > prefix_limit {
+            let avail = prefix_limit - pos; // >= 8 because the header was read
+            let data_avail = (avail - 8).min(len);
+            let crc_prefix_len = avail.saturating_sub(8 + len); // 0..=3
+            let mut crc_prefix = [0u8; 4];
+            if crc_prefix_len > 0 {
+                let crc_at = pos.checked_add(8)?.checked_add(len)?;
+                src.read_exact_at(crc_at, &mut crc_prefix[..crc_prefix_len as usize])
+                    .ok()?;
+            }
+            let remaining = (len - data_avail) + (4 - crc_prefix_len);
+            return Some(PngPrefix {
+                end: prefix_limit,
+                state: PngContinuationState::MidChunk(PngPendingChunk {
+                    typ,
+                    data_len: len,
+                    data_prefix_offset: pos.checked_add(8)?,
+                    data_prefix_len: data_avail,
+                    crc_prefix_len: crc_prefix_len as u8,
+                    crc_prefix,
+                    remaining,
+                }),
+                chunks,
+            });
+        }
+        let stored = read_be_u32_at(src, chunk_end - 4)?;
+        if !png_chunk_crc_matches(src, &typ, pos + 8, len, stored) {
+            // A plausible chunk whose bytes are all inside the contiguous
+            // prefix failed its CRC: that is corruption, not a clean boundary.
+            return None;
+        }
+        if &typ == b"IEND" {
+            if len != 0 {
+                return None;
+            }
+            // Complete contiguous PNG inside one range: the primary carver
+            // emits it, so the reassembler declines.
+            return None;
+        }
+        chunks += 1;
+        pos = chunk_end;
+    }
+}
+
+enum PngAttach {
+    /// IEND was reached within this range.
+    Complete { segment_len: u64, chunks_added: u64 },
+    /// The range was consumed (or its valid prefix was) and the stream
+    /// continues in a later range with the returned state.
+    Continue {
+        state: PngContinuationState,
+        segment_len: u64,
+        chunks_added: u64,
+    },
+    /// This range cannot continue the stream.
+    None,
+}
+
+/// Try to consume one later free range starting at `rs`. `limit` is the range
+/// end clipped to the source and overall length cap.
+fn png_attach_range(
+    src: &dyn ReadOnlySource,
+    rs: u64,
+    limit: u64,
+    state: &PngContinuationState,
+    max_total: u64,
+) -> PngAttach {
+    let mut p = rs;
+    let mut chunks_added = 0u64;
+
+    if let PngContinuationState::MidChunk(pending) = state {
+        let needed_end = match p.checked_add(pending.remaining) {
+            Some(end) if end <= limit => end,
+            _ => return PngAttach::None,
+        };
+        let cont_data_len = pending.data_len - pending.data_prefix_len;
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&pending.typ);
+        if crc_feed_range(
+            &mut hasher,
+            src,
+            pending.data_prefix_offset,
+            pending.data_prefix_len,
+        )
+        .is_none()
+        {
+            return PngAttach::None;
+        }
+        if crc_feed_range(&mut hasher, src, p, cont_data_len).is_none() {
+            return PngAttach::None;
+        }
+        let crc_prefix_len = pending.crc_prefix_len as usize;
+        let cont_crc_len = 4 - crc_prefix_len;
+        let mut crc_bytes = pending.crc_prefix;
+        let crc_at = p + cont_data_len;
+        if cont_crc_len > 0 {
+            if src
+                .read_exact_at(crc_at, &mut crc_bytes[crc_prefix_len..])
+                .is_err()
+            {
+                return PngAttach::None;
+            }
+        }
+        if hasher.finalize() != u32::from_be_bytes(crc_bytes) {
+            return PngAttach::None;
+        }
+        p = needed_end;
+        chunks_added += 1;
+        if &pending.typ == b"IEND" {
+            if pending.data_len != 0 {
+                return PngAttach::None;
+            }
+            return PngAttach::Complete {
+                segment_len: p - rs,
+                chunks_added,
+            };
+        }
+    }
+
+    loop {
+        if p == limit {
+            if p == rs {
+                return PngAttach::None;
+            }
+            return PngAttach::Continue {
+                state: PngContinuationState::Boundary,
+                segment_len: p - rs,
+                chunks_added,
+            };
+        }
+        if p.checked_add(8).is_none_or(|end| end > limit) {
+            // The range ends inside a chunk header: cannot self-synchronize.
+            return PngAttach::None;
+        }
+        let (len, typ) = match read_png_chunk_head(src, p, limit, max_total) {
+            PngChunkHead::Chunk { len, typ } => (len, typ),
+            PngChunkHead::Garbage => {
+                if p == rs {
+                    return PngAttach::None;
+                }
+                return PngAttach::Continue {
+                    state: PngContinuationState::Boundary,
+                    segment_len: p - rs,
+                    chunks_added,
+                };
+            }
+            PngChunkHead::Unsupported => return PngAttach::None,
+        };
+        let Some(chunk_end) = p.checked_add(12).and_then(|v| v.checked_add(len)) else {
+            return PngAttach::None;
+        };
+        if chunk_end > limit {
+            let avail = limit - p; // >= 8 because the header was read
+            let data_avail = (avail - 8).min(len);
+            let crc_prefix_len = avail.saturating_sub(8 + len); // 0..=3
+            let Some(crc_at) = p.checked_add(8).and_then(|v| v.checked_add(len)) else {
+                return PngAttach::None;
+            };
+            let mut crc_prefix = [0u8; 4];
+            if crc_prefix_len > 0
+                && src
+                    .read_exact_at(crc_at, &mut crc_prefix[..crc_prefix_len as usize])
+                    .is_err()
+            {
+                return PngAttach::None;
+            }
+            let remaining = (len - data_avail) + (4 - crc_prefix_len);
+            return PngAttach::Continue {
+                state: PngContinuationState::MidChunk(PngPendingChunk {
+                    typ,
+                    data_len: len,
+                    data_prefix_offset: p + 8,
+                    data_prefix_len: data_avail,
+                    crc_prefix_len: crc_prefix_len as u8,
+                    crc_prefix,
+                    remaining,
+                }),
+                segment_len: limit - rs,
+                chunks_added,
+            };
+        }
+        let Some(stored) = read_be_u32_at(src, chunk_end - 4) else {
+            return PngAttach::None;
+        };
+        if !png_chunk_crc_matches(src, &typ, p + 8, len, stored) {
+            return PngAttach::None;
+        }
+        chunks_added += 1;
+        if &typ == b"IEND" {
+            if len != 0 {
+                return PngAttach::None;
+            }
+            return PngAttach::Complete {
+                segment_len: chunk_end - rs,
+                chunks_added,
+            };
+        }
+        p = chunk_end;
+    }
+}
+
+struct PngReassemblySearch<'a> {
+    src: &'a dyn ReadOnlySource,
+    free_ranges: &'a [(u64, u64)],
+    max_total: u64,
+    limit: u64,
+    segments: Vec<Segment>,
+    total: u64,
+    chunks: u64,
+    nodes: u32,
+    leaves: u32,
+    /// Budget exhaustion or another unmodelled failure. The caller must not
+    /// trust a partial search even if one solution was found.
+    aborted: bool,
+    solutions: Vec<(Vec<Segment>, u64, u64)>,
+}
+
+impl PngReassemblySearch<'_> {
+    fn search(&mut self, next_range_index: usize, state: PngContinuationState, fragments: usize) {
+        if self.aborted || self.solutions.len() > 1 || fragments as u32 >= MAX_FRAGMENTS {
+            return;
+        }
+        let ranges_len = self.free_ranges.len();
+        for range_index in next_range_index..ranges_len {
+            if self.aborted || self.solutions.len() > 1 {
+                return;
+            }
+            let (rs, re) = self.free_ranges[range_index];
+            let walk_limit = re.min(self.limit);
+            if walk_limit <= rs {
+                continue;
+            }
+            self.nodes += 1;
+            if self.nodes > MAX_PNG_SEARCH_NODES {
+                self.aborted = true;
+                return;
+            }
+            match png_attach_range(self.src, rs, walk_limit, &state, self.max_total) {
+                PngAttach::None => {}
+                PngAttach::Complete {
+                    segment_len,
+                    chunks_added,
+                } => {
+                    if segment_len == 0 {
+                        continue;
+                    }
+                    let Some(new_total) = self.total.checked_add(segment_len) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_total > self.max_total {
+                        continue;
+                    }
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total = new_total;
+                    self.chunks += chunks_added;
+                    self.leaves += 1;
+                    if self.leaves > MAX_PNG_SEARCH_LEAVES {
+                        self.aborted = true;
+                    } else if self.segments.len() >= 2 && self.revalidates_as_complete_png() {
+                        self.solutions
+                            .push((self.segments.clone(), self.total, self.chunks));
+                    }
+                    self.segments.pop();
+                    self.total -= segment_len;
+                    self.chunks -= chunks_added;
+                }
+                PngAttach::Continue {
+                    state: next_state,
+                    segment_len,
+                    chunks_added,
+                } => {
+                    if segment_len == 0 {
+                        continue;
+                    }
+                    let Some(new_total) = self.total.checked_add(segment_len) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_total > self.max_total {
+                        continue;
+                    }
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total = new_total;
+                    self.chunks += chunks_added;
+                    self.search(range_index + 1, next_state, fragments + 1);
+                    self.segments.pop();
+                    self.total -= segment_len;
+                    self.chunks -= chunks_added;
+                }
+            }
+        }
+    }
+
+    /// Re-validate the assembled stream end to end with the ordinary PNG
+    /// validator: a claimed reconstruction must parse as one complete PNG.
+    fn revalidates_as_complete_png(&self) -> bool {
+        let mut assembled = Vec::with_capacity(self.total as usize);
+        for segment in &self.segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    let Ok(bytes) = self.src.read_vec(*offset, *length) else {
+                        return false;
+                    };
+                    assembled.extend_from_slice(&bytes);
+                }
+                Segment::Zero { .. } => return false,
+            }
+        }
+        if assembled.len() as u64 != self.total {
+            return false;
+        }
+        let check = crate::source::BufferSource::new(assembled);
+        crate::carve::png_file_extent(&check, 0, check.len()) == Some(self.total)
+    }
+}
+
+/// Reassemble a fragmented PNG using chunk CRC-32 verification across joins.
+///
+/// Evidence required: the PNG signature and a complete CRC-verified IHDR in
+/// the header's own free range, then a unique chain of later free ranges that
+/// completes every chunk across fragment boundaries with a valid CRC-32 and
+/// ends at a zero-length IEND. The assembled bytes must re-validate through
+/// the ordinary PNG validator. Zero or multiple complete chains fail closed
+/// (`None`). Cut chunks must be completed entirely by the next fragment; a
+/// header split across a boundary, or a chunk spanning more than one fragment
+/// boundary, fails closed.
+///
+/// `free_ranges` are the searched (unallocated) byte ranges `(start, end)`.
+pub fn reassemble_fragmented_png(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    free_ranges: &[(u64, u64)],
+    max_total: u64,
+) -> Option<PngReassembly> {
+    let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+    if max_total == 0 {
+        return None;
+    }
+    if free_ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return None;
+    }
+    let limit = src.len().min(header_offset.saturating_add(max_total));
+    let header_range = free_ranges
+        .iter()
+        .find(|&&(s, e)| header_offset >= s && header_offset < e)?;
+    let prefix_limit = limit.min(header_range.1);
+    let prefix = parse_png_prefix(src, header_offset, prefix_limit, max_total)?;
+    if prefix.end <= header_offset {
+        return None;
+    }
+    let prefix_len = prefix.end - header_offset;
+    if prefix_len > max_total {
+        return None;
+    }
+    let continuation_start = free_ranges.partition_point(|&(s, _)| s < header_range.1);
+    if continuation_start >= free_ranges.len() {
+        return None;
+    }
+    let mut search = PngReassemblySearch {
+        src,
+        free_ranges,
+        max_total,
+        limit,
+        segments: vec![Segment::data(header_offset, prefix_len)],
+        total: prefix_len,
+        chunks: prefix.chunks,
+        nodes: 0,
+        leaves: 0,
+        aborted: false,
+        solutions: Vec::new(),
+    };
+    search.search(continuation_start, prefix.state, 1);
+    if search.aborted || search.solutions.len() != 1 {
+        return None;
+    }
+    let (segments, total, verified_chunks) = search.solutions.pop()?;
+    if segments.len() < 2 || total > MAX_REASSEMBLY_TOTAL {
+        return None;
+    }
+    Some(PngReassembly {
+        start_offset: header_offset,
+        segments,
+        total_size: total,
+        verified_chunks,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ZIP entry-CRC + central-directory fragment reassembly
+// ---------------------------------------------------------------------------
+
+/// ZIP local file header signature.
+const ZIP_LOCAL_SIG: &[u8; 4] = b"PK\x03\x04";
+/// ZIP central directory file header signature.
+const ZIP_CENTRAL_SIG: &[u8; 4] = b"PK\x01\x02";
+/// ZIP end-of-central-directory signature.
+const ZIP_EOCD_SIG: &[u8; 4] = b"PK\x05\x06";
+/// Maximum ZIP local-header seeds offered to the reassembler per volume.
+const MAX_ZIP_SEEDS: usize = 256;
+/// Maximum candidate range associations explored for one seed.
+const MAX_ZIP_SEARCH_NODES: u32 = 4096;
+/// Maximum EOCD-terminated chains whose assembled bytes are re-validated for
+/// one seed. Two valid complete chains already prove the association ambiguous.
+const MAX_ZIP_SEARCH_LEAVES: u32 = 8;
+/// Per-fragment structural-record bound; the final validator bounds the whole
+/// archive again.
+const MAX_ZIP_FRAGMENT_RECORDS: usize = 1_000_000;
+/// Bound on local-entry metadata retained during final verification.
+const MAX_ZIP_REASSEMBLY_ENTRIES: usize = 1_000_000;
+/// Bound on total decompressed bytes verified for one candidate archive.
+/// Deflate can expand a small stream enormously; verification fails closed
+/// instead of acting as an unbounded decompression service.
+const MAX_ZIP_VERIFY_OUTPUT: u64 = 64 * 1024 * 1024;
+/// General-purpose flag bits accepted by the ZIP reassembler: bits 1-2
+/// (deflate compression option) and bit 11 (UTF-8 names). Encryption, data
+/// descriptors, enhanced/patched deflate, and central-directory encryption
+/// are rejected.
+const ZIP_SAFE_FLAGS: u16 = 0x0806;
+
+/// A ZIP CRC/central-directory-proven reconstruction of one fragmented archive.
+#[derive(Debug, Clone)]
+pub struct ZipReassembly {
+    /// Absolute offset of the first local file header.
+    pub start_offset: u64,
+    /// Source segments in file order; concatenating them yields the
+    /// reconstructed archive (ending at the EOCD record).
+    pub segments: Vec<Segment>,
+    /// Sum of segment lengths.
+    pub total_size: u64,
+    /// Local entries whose decompressed/ stored bytes passed CRC-32 and size
+    /// verification and matched their central-directory records.
+    pub verified_entries: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ZipNeedKind {
+    /// The remainder of a local header name/extra plus its compressed data.
+    LocalRest,
+    /// The remainder of a central-directory record (name/extra/comment).
+    CentralRest,
+    /// The EOCD archive comment.
+    EocdComment,
+}
+
+/// Where the logical ZIP stream stands at the end of the bytes consumed so far.
+#[derive(Debug, Clone)]
+enum ZipContinuationState {
+    /// The next logical byte must start a local file header, a central
+    /// directory header, or an EOCD record.
+    LocalBoundary,
+    /// The next logical byte must start a central-directory record or EOCD.
+    CentralBoundary,
+    /// A known-length record section was cut by a fragment boundary.
+    Need { kind: ZipNeedKind, remaining: u64 },
+}
+
+enum ZipFragmentOutcome {
+    /// The EOCD record ended at `consumed` bytes from the range start.
+    Complete { consumed: u64 },
+    /// The fragment range ended cleanly or cut inside a known-length record.
+    Continue {
+        consumed: u64,
+        state: ZipContinuationState,
+    },
+}
+
+fn zip_le16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn zip_le32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn zip_scan_eocd(
+    src: &dyn ReadOnlySource,
+    p: u64,
+    limit: u64,
+    range_start: u64,
+) -> Option<ZipFragmentOutcome> {
+    if p.checked_add(22).is_none_or(|end| end > limit) {
+        // Cutting inside the fixed EOCD header has no independent sync anchor.
+        return None;
+    }
+    let head = src.read_vec(p, 22).ok()?;
+    if head.get(0..4)? != ZIP_EOCD_SIG.as_slice() {
+        return None;
+    }
+    let comment_len = zip_le16(&head, 20)? as u64;
+    let end = p.checked_add(22)?.checked_add(comment_len)?;
+    if end > limit {
+        return Some(ZipFragmentOutcome::Continue {
+            consumed: limit - range_start,
+            state: ZipContinuationState::Need {
+                kind: ZipNeedKind::EocdComment,
+                remaining: end - limit,
+            },
+        });
+    }
+    Some(ZipFragmentOutcome::Complete {
+        consumed: end - range_start,
+    })
+}
+
+/// Consume one fragment range starting at `range_start` against `initial`.
+///
+/// The range is treated as packed logical ZIP bytes up to either a clean
+/// record boundary or a cut inside a known-length record; bytes after a clean
+/// boundary that cannot begin another record are treated as trailing garbage
+/// outside the archive. Fixed record headers cut by a boundary fail closed.
+fn zip_scan_fragment(
+    src: &dyn ReadOnlySource,
+    range_start: u64,
+    limit: u64,
+    initial: &ZipContinuationState,
+    max_total: u64,
+) -> Option<ZipFragmentOutcome> {
+    if limit <= range_start {
+        return None;
+    }
+    let mut p = range_start;
+    let mut state = initial.clone();
+    let mut records = 0usize;
+    if let ZipContinuationState::Need { kind, remaining } = state.clone() {
+        let end = p.checked_add(remaining)?;
+        if end > limit {
+            return None;
+        }
+        p = end;
+        match kind {
+            ZipNeedKind::LocalRest => state = ZipContinuationState::LocalBoundary,
+            ZipNeedKind::CentralRest => state = ZipContinuationState::CentralBoundary,
+            ZipNeedKind::EocdComment => {
+                return Some(ZipFragmentOutcome::Complete {
+                    consumed: p - range_start,
+                });
+            }
+        }
+    }
+    loop {
+        if p == limit {
+            return Some(ZipFragmentOutcome::Continue {
+                consumed: p - range_start,
+                state,
+            });
+        }
+        match state {
+            ZipContinuationState::Need { .. } => return None,
+            ZipContinuationState::LocalBoundary => {
+                if p.checked_add(4).is_none_or(|end| end > limit) {
+                    return if p > range_start {
+                        Some(ZipFragmentOutcome::Continue {
+                            consumed: p - range_start,
+                            state: ZipContinuationState::LocalBoundary,
+                        })
+                    } else {
+                        None
+                    };
+                }
+                let sig = src.read_vec(p, 4).ok()?;
+                if sig.as_slice() == ZIP_LOCAL_SIG.as_slice() {
+                    if p.checked_add(30).is_none_or(|end| end > limit) {
+                        return None;
+                    }
+                    let h = src.read_vec(p, 30).ok()?;
+                    let flags = zip_le16(&h, 6)?;
+                    let method = zip_le16(&h, 8)?;
+                    let comp = zip_le32(&h, 18)? as u64;
+                    let uncomp = zip_le32(&h, 22)? as u64;
+                    let name_len = zip_le16(&h, 26)? as u64;
+                    let extra_len = zip_le16(&h, 28)? as u64;
+                    if flags & !ZIP_SAFE_FLAGS != 0
+                        || (method != 0 && method != 8)
+                        || comp == 0xFFFF_FFFF
+                        || uncomp == 0xFFFF_FFFF
+                        || comp > max_total
+                        || uncomp > MAX_ZIP_VERIFY_OUTPUT
+                    {
+                        return None;
+                    }
+                    let entry_len = 30u64
+                        .checked_add(name_len)?
+                        .checked_add(extra_len)?
+                        .checked_add(comp)?;
+                    let entry_end = p.checked_add(entry_len)?;
+                    if entry_end > limit {
+                        return Some(ZipFragmentOutcome::Continue {
+                            consumed: limit - range_start,
+                            state: ZipContinuationState::Need {
+                                kind: ZipNeedKind::LocalRest,
+                                remaining: entry_end - limit,
+                            },
+                        });
+                    }
+                    records += 1;
+                    if records > MAX_ZIP_FRAGMENT_RECORDS {
+                        return None;
+                    }
+                    p = entry_end;
+                } else if sig.as_slice() == ZIP_CENTRAL_SIG.as_slice() {
+                    state = ZipContinuationState::CentralBoundary;
+                } else if sig.as_slice() == ZIP_EOCD_SIG.as_slice() {
+                    return zip_scan_eocd(src, p, limit, range_start);
+                } else if p > range_start {
+                    return Some(ZipFragmentOutcome::Continue {
+                        consumed: p - range_start,
+                        state: ZipContinuationState::LocalBoundary,
+                    });
+                } else {
+                    return None;
+                }
+            }
+            ZipContinuationState::CentralBoundary => {
+                if p.checked_add(4).is_none_or(|end| end > limit) {
+                    return if p > range_start {
+                        Some(ZipFragmentOutcome::Continue {
+                            consumed: p - range_start,
+                            state: ZipContinuationState::CentralBoundary,
+                        })
+                    } else {
+                        None
+                    };
+                }
+                let sig = src.read_vec(p, 4).ok()?;
+                if sig.as_slice() == ZIP_CENTRAL_SIG.as_slice() {
+                    if p.checked_add(46).is_none_or(|end| end > limit) {
+                        return None;
+                    }
+                    let h = src.read_vec(p, 46).ok()?;
+                    let name_len = zip_le16(&h, 28)? as u64;
+                    let extra_len = zip_le16(&h, 30)? as u64;
+                    let comment_len = zip_le16(&h, 32)? as u64;
+                    let entry_len = 46u64
+                        .checked_add(name_len)?
+                        .checked_add(extra_len)?
+                        .checked_add(comment_len)?;
+                    let entry_end = p.checked_add(entry_len)?;
+                    if entry_end > limit {
+                        return Some(ZipFragmentOutcome::Continue {
+                            consumed: limit - range_start,
+                            state: ZipContinuationState::Need {
+                                kind: ZipNeedKind::CentralRest,
+                                remaining: entry_end - limit,
+                            },
+                        });
+                    }
+                    records += 1;
+                    if records > MAX_ZIP_FRAGMENT_RECORDS {
+                        return None;
+                    }
+                    p = entry_end;
+                } else if sig.as_slice() == ZIP_EOCD_SIG.as_slice() {
+                    return zip_scan_eocd(src, p, limit, range_start);
+                } else if p > range_start {
+                    return Some(ZipFragmentOutcome::Continue {
+                        consumed: p - range_start,
+                        state: ZipContinuationState::CentralBoundary,
+                    });
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn parse_zip_prefix(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    prefix_limit: u64,
+    max_total: u64,
+) -> Option<(u64, ZipContinuationState)> {
+    if prefix_limit <= header_offset || header_offset.checked_add(4)? > prefix_limit {
+        return None;
+    }
+    let sig = src.read_vec(header_offset, 4).ok()?;
+    if sig.as_slice() != ZIP_LOCAL_SIG.as_slice() {
+        return None;
+    }
+    match zip_scan_fragment(
+        src,
+        header_offset,
+        prefix_limit,
+        &ZipContinuationState::LocalBoundary,
+        max_total,
+    )? {
+        ZipFragmentOutcome::Continue { consumed, state } if consumed > 0 => Some((consumed, state)),
+        // A complete contiguous archive belongs to the primary carver.
+        _ => None,
+    }
+}
+
+enum ZipAttach {
+    Complete {
+        segment_len: u64,
+    },
+    Continue {
+        state: ZipContinuationState,
+        segment_len: u64,
+    },
+    None,
+}
+
+fn zip_attach_range(
+    src: &dyn ReadOnlySource,
+    rs: u64,
+    limit: u64,
+    state: &ZipContinuationState,
+    max_total: u64,
+) -> ZipAttach {
+    match zip_scan_fragment(src, rs, limit, state, max_total) {
+        Some(ZipFragmentOutcome::Complete { consumed }) if consumed > 0 => ZipAttach::Complete {
+            segment_len: consumed,
+        },
+        Some(ZipFragmentOutcome::Continue { consumed, state }) if consumed > 0 => {
+            ZipAttach::Continue {
+                state,
+                segment_len: consumed,
+            }
+        }
+        _ => ZipAttach::None,
+    }
+}
+
+struct ZipLocalMeta {
+    name: Vec<u8>,
+    flags: u16,
+    method: u16,
+    crc: u32,
+    comp: u32,
+    uncomp: u32,
+    offset: u32,
+}
+
+/// Strong verification for a reassembled archive: every local entry must be
+/// stored or deflate-encoded (no encryption/data descriptors/unsupported
+/// flags), its decompressed bytes must match the declared size and CRC-32
+/// without exceeding [`MAX_ZIP_VERIFY_OUTPUT`] in total, and every
+/// central-directory record must agree with the corresponding local entry and
+/// EOCD offsets.
+fn verify_zip_entries(bytes: &[u8]) -> Option<u64> {
+    use std::io::Read as _;
+
+    let total_len = bytes.len();
+    let mut pos = 0usize;
+    let mut locals = Vec::new();
+    let mut total_out = 0u64;
+    loop {
+        let sig = bytes.get(pos..pos.checked_add(4)?)?;
+        if sig == ZIP_LOCAL_SIG.as_slice() {
+            if pos.checked_add(30)? > total_len {
+                return None;
+            }
+            let h = &bytes[pos..pos + 30];
+            let flags = zip_le16(h, 6)?;
+            let method = zip_le16(h, 8)?;
+            let crc = zip_le32(h, 14)?;
+            let comp = zip_le32(h, 18)?;
+            let uncomp = zip_le32(h, 22)?;
+            let name_len = zip_le16(h, 26)? as usize;
+            let extra_len = zip_le16(h, 28)? as usize;
+            if flags & !ZIP_SAFE_FLAGS != 0
+                || (method != 0 && method != 8)
+                || comp == 0xFFFF_FFFF
+                || uncomp == 0xFFFF_FFFF
+                || u64::from(uncomp) > MAX_ZIP_VERIFY_OUTPUT
+            {
+                return None;
+            }
+            let name_start = pos.checked_add(30)?;
+            let name_end = name_start.checked_add(name_len)?;
+            let data_start = name_end.checked_add(extra_len)?;
+            let data_end = data_start.checked_add(comp as usize)?;
+            if data_end > total_len {
+                return None;
+            }
+            let name = bytes.get(name_start..name_end)?.to_vec();
+            let data = bytes.get(data_start..data_end)?;
+            match method {
+                0 => {
+                    if data.len() as u64 != u64::from(uncomp) || crc32fast::hash(data) != crc {
+                        return None;
+                    }
+                    total_out = total_out.checked_add(u64::from(uncomp))?;
+                    if total_out > MAX_ZIP_VERIFY_OUTPUT {
+                        return None;
+                    }
+                }
+                8 => {
+                    let mut decoder = flate2::read::DeflateDecoder::new(data);
+                    let mut hasher = crc32fast::Hasher::new();
+                    let mut out_len = 0u64;
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match decoder.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                out_len += n as u64;
+                                total_out = total_out.checked_add(n as u64)?;
+                                if out_len > u64::from(uncomp) || total_out > MAX_ZIP_VERIFY_OUTPUT
+                                {
+                                    return None;
+                                }
+                                hasher.update(&buf[..n]);
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                    if out_len != u64::from(uncomp)
+                        || hasher.finalize() != crc
+                        || decoder.total_in() as usize != data.len()
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            locals.push(ZipLocalMeta {
+                name,
+                flags,
+                method,
+                crc,
+                comp,
+                uncomp,
+                offset: pos as u32,
+            });
+            if locals.len() > MAX_ZIP_REASSEMBLY_ENTRIES {
+                return None;
+            }
+            pos = data_end;
+        } else if sig == ZIP_CENTRAL_SIG.as_slice() {
+            break;
+        } else {
+            return None;
+        }
+    }
+
+    let cd_start = pos;
+    let mut index = 0usize;
+    loop {
+        let sig = bytes.get(pos..pos.checked_add(4)?)?;
+        if sig == ZIP_CENTRAL_SIG.as_slice() {
+            if pos.checked_add(46)? > total_len {
+                return None;
+            }
+            let h = &bytes[pos..pos + 46];
+            let flags = zip_le16(h, 8)?;
+            let method = zip_le16(h, 10)?;
+            let crc = zip_le32(h, 16)?;
+            let comp = zip_le32(h, 20)?;
+            let uncomp = zip_le32(h, 24)?;
+            let name_len = zip_le16(h, 28)? as usize;
+            let extra_len = zip_le16(h, 30)? as usize;
+            let comment_len = zip_le16(h, 32)? as usize;
+            let local_offset = zip_le32(h, 42)?;
+            let name_start = pos.checked_add(46)?;
+            let name_end = name_start.checked_add(name_len)?;
+            let record_end = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
+            if record_end > total_len {
+                return None;
+            }
+            let local = locals.get(index)?;
+            if flags != local.flags
+                || method != local.method
+                || crc != local.crc
+                || comp != local.comp
+                || uncomp != local.uncomp
+                || local_offset != local.offset
+                || bytes.get(name_start..name_end)? != local.name.as_slice()
+            {
+                return None;
+            }
+            index += 1;
+            pos = record_end;
+        } else if sig == ZIP_EOCD_SIG.as_slice() {
+            break;
+        } else {
+            return None;
+        }
+    }
+    if index != locals.len() {
+        return None;
+    }
+    let eocd = bytes.get(pos..pos.checked_add(22)?)?;
+    if eocd.get(0..4)? != ZIP_EOCD_SIG.as_slice() {
+        return None;
+    }
+    let disk = zip_le16(eocd, 4)?;
+    let cd_disk = zip_le16(eocd, 6)?;
+    let on_disk = zip_le16(eocd, 8)?;
+    let total_entries = zip_le16(eocd, 10)?;
+    let cd_size = zip_le32(eocd, 12)? as usize;
+    let cd_offset = zip_le32(eocd, 16)? as usize;
+    let comment_len = zip_le16(eocd, 20)? as usize;
+    if disk != 0
+        || cd_disk != 0
+        || on_disk == 0xFFFF
+        || total_entries == 0xFFFF
+        || on_disk as usize != locals.len()
+        || total_entries as usize != locals.len()
+        || cd_offset != cd_start
+        || cd_size != pos.checked_sub(cd_start)?
+    {
+        return None;
+    }
+    let end = pos.checked_add(22)?.checked_add(comment_len)?;
+    if end != total_len {
+        return None;
+    }
+    Some(locals.len() as u64)
+}
+
+struct ZipReassemblySearch<'a> {
+    src: &'a dyn ReadOnlySource,
+    free_ranges: &'a [(u64, u64)],
+    max_total: u64,
+    limit: u64,
+    segments: Vec<Segment>,
+    total: u64,
+    nodes: u32,
+    leaves: u32,
+    aborted: bool,
+    solutions: Vec<(Vec<Segment>, u64, u64)>,
+}
+
+impl ZipReassemblySearch<'_> {
+    fn search(&mut self, next_range_index: usize, state: ZipContinuationState, fragments: usize) {
+        if self.aborted || self.solutions.len() > 1 || fragments as u32 >= MAX_FRAGMENTS {
+            return;
+        }
+        let ranges_len = self.free_ranges.len();
+        for range_index in next_range_index..ranges_len {
+            if self.aborted || self.solutions.len() > 1 {
+                return;
+            }
+            let (rs, re) = self.free_ranges[range_index];
+            let walk_limit = re.min(self.limit);
+            if walk_limit <= rs {
+                continue;
+            }
+            self.nodes += 1;
+            if self.nodes > MAX_ZIP_SEARCH_NODES {
+                self.aborted = true;
+                return;
+            }
+            match zip_attach_range(self.src, rs, walk_limit, &state, self.max_total) {
+                ZipAttach::None => {}
+                ZipAttach::Complete { segment_len } => {
+                    let Some(new_total) = self.total.checked_add(segment_len) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_total > self.max_total {
+                        continue;
+                    }
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total = new_total;
+                    self.leaves += 1;
+                    if self.leaves > MAX_ZIP_SEARCH_LEAVES {
+                        self.aborted = true;
+                    } else if self.segments.len() >= 2 {
+                        if let Some(verified_entries) = self.revalidates_as_complete_zip() {
+                            self.solutions.push((
+                                self.segments.clone(),
+                                self.total,
+                                verified_entries,
+                            ));
+                        }
+                    }
+                    self.segments.pop();
+                    self.total -= segment_len;
+                }
+                ZipAttach::Continue {
+                    state: next_state,
+                    segment_len,
+                } => {
+                    let Some(new_total) = self.total.checked_add(segment_len) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_total > self.max_total {
+                        continue;
+                    }
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total = new_total;
+                    self.search(range_index + 1, next_state, fragments + 1);
+                    self.segments.pop();
+                    self.total -= segment_len;
+                }
+            }
+        }
+    }
+
+    fn revalidates_as_complete_zip(&self) -> Option<u64> {
+        let mut assembled = Vec::with_capacity(self.total as usize);
+        for segment in &self.segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    let bytes = self.src.read_vec(*offset, *length).ok()?;
+                    assembled.extend_from_slice(&bytes);
+                }
+                Segment::Zero { .. } => return None,
+            }
+        }
+        if assembled.len() as u64 != self.total {
+            return None;
+        }
+        let check = crate::source::BufferSource::new(assembled);
+        if crate::carve::zip_file_extent(&check, 0, check.len()) != Some(self.total) {
+            return None;
+        }
+        verify_zip_entries(check.as_slice())
+    }
+}
+
+/// Reassemble a fragmented non-ZIP64 archive using entry CRC-32 verification
+/// and ZIP central-directory/EOCD structure across joins.
+///
+/// Evidence required: a local file header in the header's own free range,
+/// complete local header/entry records (stored or deflate, unencrypted, no
+/// data descriptor) and central-directory records across a unique chain of
+/// later free ranges, and an EOCD whose relative central-directory offset and
+/// size agree with the assembled stream. The assembled bytes must pass the
+/// ordinary ZIP validator, every entry's SHA-agnostic CRC-32 and uncompressed
+/// size must verify, and central-directory records must match the local
+/// entries. Zero or multiple complete chains, cuts inside fixed record
+/// headers, unsupported methods, ZIP64 placeholders, and budget exhaustion
+/// fail closed (`None`).
+pub fn reassemble_fragmented_zip(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    free_ranges: &[(u64, u64)],
+    max_total: u64,
+) -> Option<ZipReassembly> {
+    let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+    if max_total == 0 || free_ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return None;
+    }
+    let limit = src.len().min(header_offset.saturating_add(max_total));
+    let header_range = free_ranges
+        .iter()
+        .find(|&&(s, e)| header_offset >= s && header_offset < e)?;
+    let prefix_limit = limit.min(header_range.1);
+    let (prefix_len, prefix_state) = parse_zip_prefix(src, header_offset, prefix_limit, max_total)?;
+    if prefix_len == 0 || prefix_len > max_total {
+        return None;
+    }
+    let continuation_start = free_ranges.partition_point(|&(s, _)| s < header_range.1);
+    if continuation_start >= free_ranges.len() {
+        return None;
+    }
+    let mut search = ZipReassemblySearch {
+        src,
+        free_ranges,
+        max_total,
+        limit,
+        segments: vec![Segment::data(header_offset, prefix_len)],
+        total: prefix_len,
+        nodes: 0,
+        leaves: 0,
+        aborted: false,
+        solutions: Vec::new(),
+    };
+    search.search(continuation_start, prefix_state, 1);
+    if search.aborted || search.solutions.len() != 1 {
+        return None;
+    }
+    let (segments, total, verified_entries) = search.solutions.pop()?;
+    if segments.len() < 2 || total > MAX_REASSEMBLY_TOTAL {
+        return None;
+    }
+    Some(ZipReassembly {
+        start_offset: header_offset,
+        segments,
+        total_size: total,
+        verified_entries,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Ogg page CRC + serial/sequence fragment reassembly
+// ---------------------------------------------------------------------------
+
+/// Ogg page capture pattern.
+const OGG_CAPTURE: &[u8; 4] = b"OggS";
+/// Maximum Ogg page length: 27-byte header + 255 lacing bytes + 255*255 body.
+const MAX_OGG_PAGE_LEN: u64 = 65_307;
+/// Maximum Ogg capture-pattern seeds offered to the reassembler per volume.
+const MAX_OGG_SEEDS: usize = 256;
+/// Maximum candidate range associations explored for one seed.
+const MAX_OGG_SEARCH_NODES: u32 = 4096;
+/// Maximum EOS-terminated chains whose assembled bytes are re-validated for
+/// one seed. Two valid complete chains already prove the association ambiguous.
+const MAX_OGG_SEARCH_LEAVES: u32 = 8;
+/// Mirrors the primary Ogg validator's page-count bound.
+const MAX_OGG_REASSEMBLY_PAGES: u64 = 1_000_000;
+
+/// A page-CRC/serial/sequence-proven reconstruction of one fragmented Ogg
+/// stream.
+#[derive(Debug, Clone)]
+pub struct OggReassembly {
+    /// Absolute offset of the first BOS page.
+    pub start_offset: u64,
+    /// Source segments in file order; concatenating them yields the
+    /// reconstructed Ogg stream (ending at the EOS page).
+    pub segments: Vec<Segment>,
+    /// Sum of segment lengths.
+    pub total_size: u64,
+    /// Complete pages whose CRC-32 and serial/sequence continuity were verified.
+    pub verified_pages: u64,
+}
+
+/// A page cut across a fragment boundary: its fixed header and segment table
+/// were read in the previous range, and the next range must supply the rest.
+#[derive(Debug, Clone)]
+struct OggPendingPage {
+    page_start: u64,
+    prefix_len: u64,
+    remaining: u64,
+    htype: u8,
+    stored_crc: u32,
+}
+
+/// Where the logical Ogg stream stands at the end of the bytes consumed so far.
+#[derive(Debug, Clone)]
+enum OggContinuationState {
+    /// The next logical byte must start a new Ogg page.
+    Boundary { serial: u32, next_seq: u32 },
+    /// The pending page must be completed with the next range's first bytes,
+    /// after which the stream continues at a page boundary.
+    MidPage {
+        pending: OggPendingPage,
+        serial: u32,
+        next_seq: u32,
+    },
+}
+
+enum OggAttach {
+    Complete {
+        segment_len: u64,
+        pages_added: u64,
+    },
+    Continue {
+        state: OggContinuationState,
+        segment_len: u64,
+        pages_added: u64,
+    },
+    None,
+}
+
+fn ogg_le32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Parse the contiguous prefix inside the header's own free range.
+///
+/// Requires a complete, CRC-verified BOS page to anchor the seed, then walks
+/// subsequent pages while the same serial number and consecutive sequence
+/// numbers hold. A complete stream ending with EOS inside the prefix belongs to
+/// the primary carver and is declined. Cuts inside a fixed page header or the
+/// segment table fail closed; a cut in a later page's body/CRC is carried as a
+/// pending page for the next range.
+fn parse_ogg_prefix(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    prefix_limit: u64,
+) -> Option<(u64, OggContinuationState, u64)> {
+    if prefix_limit <= header_offset || header_offset.checked_add(4)? > prefix_limit {
+        return None;
+    }
+    let signature = src.read_vec(header_offset, 4).ok()?;
+    if signature.as_slice() != OGG_CAPTURE.as_slice() {
+        return None;
+    }
+    let mut p = header_offset;
+    let mut serial: Option<u32> = None;
+    let mut expected_seq: Option<u32> = None;
+    let mut pages = 0u64;
+    loop {
+        if p == prefix_limit {
+            return Some((
+                p - header_offset,
+                OggContinuationState::Boundary {
+                    serial: serial?,
+                    next_seq: expected_seq?,
+                },
+                pages,
+            ));
+        }
+        if p.checked_add(27).is_none_or(|end| end > prefix_limit) {
+            // A cut inside a fixed 27-byte page header has no sync anchor.
+            return None;
+        }
+        let head = src.read_vec(p, 27).ok()?;
+        if head.get(0..4)? != OGG_CAPTURE.as_slice() || head[4] != 0 {
+            return None;
+        }
+        let htype = head[5];
+        let page_serial = ogg_le32(&head, 14)?;
+        let page_seq = ogg_le32(&head, 18)?;
+        let stored_crc = ogg_le32(&head, 22)?;
+        let nsegs = u64::from(head[26]);
+        let seg_start = p.checked_add(27)?;
+        let seg_end = seg_start.checked_add(nsegs)?;
+        if seg_end > prefix_limit {
+            // Cut inside the lacing table: the page length is unknowable.
+            return None;
+        }
+        let seg = src.read_vec(seg_start, nsegs).ok()?;
+        let body: u64 = seg.iter().map(|value| u64::from(*value)).sum();
+        let page_len = 27u64.checked_add(nsegs)?.checked_add(body)?;
+        if page_len > MAX_OGG_PAGE_LEN {
+            return None;
+        }
+        let page_end = p.checked_add(page_len)?;
+        if pages == 0 {
+            if htype & 0x02 == 0 {
+                return None;
+            }
+        } else if Some(page_serial) != serial || Some(page_seq) != expected_seq {
+            return None;
+        }
+        if page_end > prefix_limit {
+            if pages == 0 {
+                // The BOS page itself must be complete inside the prefix to
+                // anchor the seed on verified bytes.
+                return None;
+            }
+            let prefix_len = prefix_limit - p;
+            let remaining = page_end - prefix_limit;
+            return Some((
+                prefix_limit - header_offset,
+                OggContinuationState::MidPage {
+                    pending: OggPendingPage {
+                        page_start: p,
+                        prefix_len,
+                        remaining,
+                        htype,
+                        stored_crc,
+                    },
+                    serial: page_serial,
+                    next_seq: page_seq.wrapping_add(1),
+                },
+                pages,
+            ));
+        }
+        let mut page = src.read_vec(p, page_len).ok()?;
+        page[22..26].fill(0);
+        if crate::carve::ogg_crc(&page) != stored_crc {
+            return None;
+        }
+        pages = pages.checked_add(1)?;
+        if pages > MAX_OGG_REASSEMBLY_PAGES {
+            return None;
+        }
+        if htype & 0x04 != 0 {
+            // Complete contiguous stream inside one free range: the primary
+            // carver emits it, so the reassembler declines.
+            return None;
+        }
+        serial = Some(page_serial);
+        expected_seq = Some(page_seq.wrapping_add(1));
+        p = page_end;
+    }
+}
+
+/// Try to consume one later free range starting at `rs` as the continuation of
+/// `state`. `limit` is the range end clipped to the source and length cap.
+fn ogg_attach_range(
+    src: &dyn ReadOnlySource,
+    rs: u64,
+    limit: u64,
+    state: &OggContinuationState,
+) -> OggAttach {
+    if limit <= rs {
+        return OggAttach::None;
+    }
+    let mut p = rs;
+    let mut pages_added = 0u64;
+    let serial;
+    let mut next_seq;
+    match state {
+        OggContinuationState::Boundary {
+            serial: current_serial,
+            next_seq: current_next,
+        } => {
+            serial = *current_serial;
+            next_seq = *current_next;
+        }
+        OggContinuationState::MidPage {
+            pending,
+            serial: current_serial,
+            next_seq: after_pending,
+        } => {
+            let Some(needed_end) = p.checked_add(pending.remaining) else {
+                return OggAttach::None;
+            };
+            if needed_end > limit {
+                // A page cut at one boundary must be completed within the
+                // immediately following range; spanning another boundary fails
+                // closed instead of guessing further assignments.
+                return OggAttach::None;
+            }
+            let Ok(mut page) = src.read_vec(pending.page_start, pending.prefix_len) else {
+                return OggAttach::None;
+            };
+            let Ok(cont) = src.read_vec(p, pending.remaining) else {
+                return OggAttach::None;
+            };
+            if page.len() as u64 != pending.prefix_len || page.len() < 26 {
+                return OggAttach::None;
+            }
+            page.extend_from_slice(&cont);
+            page[22..26].fill(0);
+            if crate::carve::ogg_crc(&page) != pending.stored_crc {
+                return OggAttach::None;
+            }
+            p = needed_end;
+            pages_added += 1;
+            if pages_added > MAX_OGG_REASSEMBLY_PAGES {
+                return OggAttach::None;
+            }
+            serial = *current_serial;
+            next_seq = *after_pending;
+            if pending.htype & 0x04 != 0 {
+                return OggAttach::Complete {
+                    segment_len: p - rs,
+                    pages_added,
+                };
+            }
+        }
+    }
+
+    loop {
+        if p == limit {
+            if p == rs {
+                return OggAttach::None;
+            }
+            return OggAttach::Continue {
+                state: OggContinuationState::Boundary { serial, next_seq },
+                segment_len: p - rs,
+                pages_added,
+            };
+        }
+        let Some(header_end) = p.checked_add(27) else {
+            return OggAttach::None;
+        };
+        if header_end > limit {
+            // Range ends inside a fixed page header: cannot self-synchronize.
+            return OggAttach::None;
+        }
+        let Ok(head) = src.read_vec(p, 27) else {
+            return OggAttach::None;
+        };
+        if head.get(0..4) != Some(OGG_CAPTURE.as_slice()) || head[4] != 0 {
+            if p > rs {
+                // Bytes after a verified page boundary that cannot start an
+                // Ogg page are treated as trailing garbage outside the stream.
+                return OggAttach::Continue {
+                    state: OggContinuationState::Boundary { serial, next_seq },
+                    segment_len: p - rs,
+                    pages_added,
+                };
+            }
+            return OggAttach::None;
+        }
+        let htype = head[5];
+        let Some(page_serial) = ogg_le32(&head, 14) else {
+            return OggAttach::None;
+        };
+        let Some(page_seq) = ogg_le32(&head, 18) else {
+            return OggAttach::None;
+        };
+        let Some(stored_crc) = ogg_le32(&head, 22) else {
+            return OggAttach::None;
+        };
+        if page_serial != serial || page_seq != next_seq {
+            return OggAttach::None;
+        }
+        let nsegs = u64::from(head[26]);
+        let Some(seg_start) = p.checked_add(27) else {
+            return OggAttach::None;
+        };
+        let Some(seg_end) = seg_start.checked_add(nsegs) else {
+            return OggAttach::None;
+        };
+        if seg_end > limit {
+            // Cut inside the lacing table: the page length is unknowable.
+            return OggAttach::None;
+        }
+        let Ok(seg) = src.read_vec(seg_start, nsegs) else {
+            return OggAttach::None;
+        };
+        let body: u64 = seg.iter().map(|value| u64::from(*value)).sum();
+        let Some(page_len) = 27u64.checked_add(nsegs).and_then(|v| v.checked_add(body)) else {
+            return OggAttach::None;
+        };
+        if page_len > MAX_OGG_PAGE_LEN {
+            return OggAttach::None;
+        }
+        let Some(page_end) = p.checked_add(page_len) else {
+            return OggAttach::None;
+        };
+        if page_end > limit {
+            let prefix_len = limit - p;
+            let remaining = page_end - limit;
+            return OggAttach::Continue {
+                state: OggContinuationState::MidPage {
+                    pending: OggPendingPage {
+                        page_start: p,
+                        prefix_len,
+                        remaining,
+                        htype,
+                        stored_crc,
+                    },
+                    serial,
+                    next_seq: page_seq.wrapping_add(1),
+                },
+                segment_len: limit - rs,
+                pages_added,
+            };
+        }
+        let Ok(mut page) = src.read_vec(p, page_len) else {
+            return OggAttach::None;
+        };
+        page[22..26].fill(0);
+        if crate::carve::ogg_crc(&page) != stored_crc {
+            return OggAttach::None;
+        }
+        pages_added += 1;
+        if pages_added > MAX_OGG_REASSEMBLY_PAGES {
+            return OggAttach::None;
+        }
+        next_seq = page_seq.wrapping_add(1);
+        p = page_end;
+        if htype & 0x04 != 0 {
+            return OggAttach::Complete {
+                segment_len: p - rs,
+                pages_added,
+            };
+        }
+    }
+}
+
+struct OggReassemblySearch<'a> {
+    src: &'a dyn ReadOnlySource,
+    free_ranges: &'a [(u64, u64)],
+    max_total: u64,
+    limit: u64,
+    segments: Vec<Segment>,
+    total: u64,
+    pages: u64,
+    nodes: u32,
+    leaves: u32,
+    /// Budget exhaustion or another unmodelled failure. The caller must not
+    /// trust a partial search even if one solution was found.
+    aborted: bool,
+    solutions: Vec<(Vec<Segment>, u64, u64)>,
+}
+
+impl OggReassemblySearch<'_> {
+    fn search(&mut self, next_range_index: usize, state: OggContinuationState, fragments: usize) {
+        if self.aborted || self.solutions.len() > 1 || fragments as u32 >= MAX_FRAGMENTS {
+            return;
+        }
+        let ranges_len = self.free_ranges.len();
+        for range_index in next_range_index..ranges_len {
+            if self.aborted || self.solutions.len() > 1 {
+                return;
+            }
+            let (rs, re) = self.free_ranges[range_index];
+            let walk_limit = re.min(self.limit);
+            if walk_limit <= rs {
+                continue;
+            }
+            self.nodes += 1;
+            if self.nodes > MAX_OGG_SEARCH_NODES {
+                self.aborted = true;
+                return;
+            }
+            match ogg_attach_range(self.src, rs, walk_limit, &state) {
+                OggAttach::None => {}
+                OggAttach::Complete {
+                    segment_len,
+                    pages_added,
+                } => {
+                    if segment_len == 0 {
+                        continue;
+                    }
+                    let Some(new_total) = self.total.checked_add(segment_len) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_total > self.max_total {
+                        continue;
+                    }
+                    let Some(new_pages) = self.pages.checked_add(pages_added) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_pages > MAX_OGG_REASSEMBLY_PAGES {
+                        continue;
+                    }
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total = new_total;
+                    self.pages = new_pages;
+                    self.leaves += 1;
+                    if self.leaves > MAX_OGG_SEARCH_LEAVES {
+                        self.aborted = true;
+                    } else if self.segments.len() >= 2 && self.revalidates_as_complete_ogg() {
+                        self.solutions
+                            .push((self.segments.clone(), self.total, self.pages));
+                    }
+                    self.segments.pop();
+                    self.total -= segment_len;
+                    self.pages -= pages_added;
+                }
+                OggAttach::Continue {
+                    state: next_state,
+                    segment_len,
+                    pages_added,
+                } => {
+                    if segment_len == 0 {
+                        continue;
+                    }
+                    let Some(new_total) = self.total.checked_add(segment_len) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_total > self.max_total {
+                        continue;
+                    }
+                    let Some(new_pages) = self.pages.checked_add(pages_added) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_pages > MAX_OGG_REASSEMBLY_PAGES {
+                        continue;
+                    }
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total = new_total;
+                    self.pages = new_pages;
+                    self.search(range_index + 1, next_state, fragments + 1);
+                    self.segments.pop();
+                    self.total -= segment_len;
+                    self.pages -= pages_added;
+                }
+            }
+        }
+    }
+
+    /// Re-validate the assembled stream end to end with the ordinary Ogg
+    /// validator: a claimed reconstruction must parse as one complete stream.
+    fn revalidates_as_complete_ogg(&self) -> bool {
+        let mut assembled = Vec::with_capacity(self.total as usize);
+        for segment in &self.segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    let Ok(bytes) = self.src.read_vec(*offset, *length) else {
+                        return false;
+                    };
+                    assembled.extend_from_slice(&bytes);
+                }
+                Segment::Zero { .. } => return false,
+            }
+        }
+        if assembled.len() as u64 != self.total {
+            return false;
+        }
+        let check = crate::source::BufferSource::new(assembled);
+        crate::carve::ogg_file_extent(&check, 0, check.len()) == Some(self.total)
+    }
+}
+
+/// Reassemble a fragmented Ogg stream using per-page CRC-32 and serial/sequence
+/// continuity across joins.
+///
+/// Evidence required: the header's own free range starts with a complete,
+/// CRC-verified BOS page, then a unique chain of later free ranges whose pages
+/// keep the same serial number, advance the page sequence by one, and pass each
+/// stored page CRC-32 (including a page cut at a fragment boundary) until an
+/// EOS page. The assembled bytes must re-validate through the ordinary Ogg
+/// validator. Zero or multiple complete chains, cuts inside fixed headers or
+/// lacing tables, pages spanning more than one boundary, and budget exhaustion
+/// fail closed (`None`).
+///
+/// `free_ranges` are the searched (unallocated) byte ranges `(start, end)`.
+pub fn reassemble_fragmented_ogg(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    free_ranges: &[(u64, u64)],
+    max_total: u64,
+) -> Option<OggReassembly> {
+    let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+    if max_total == 0 || free_ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return None;
+    }
+    let limit = src.len().min(header_offset.saturating_add(max_total));
+    let header_range = free_ranges
+        .iter()
+        .find(|&&(s, e)| header_offset >= s && header_offset < e)?;
+    let prefix_limit = limit.min(header_range.1);
+    let (prefix_len, prefix_state, prefix_pages) =
+        parse_ogg_prefix(src, header_offset, prefix_limit)?;
+    if prefix_len == 0 || prefix_len > max_total {
+        return None;
+    }
+    let continuation_start = free_ranges.partition_point(|&(s, _)| s < header_range.1);
+    if continuation_start >= free_ranges.len() {
+        return None;
+    }
+    let mut search = OggReassemblySearch {
+        src,
+        free_ranges,
+        max_total,
+        limit,
+        segments: vec![Segment::data(header_offset, prefix_len)],
+        total: prefix_len,
+        pages: prefix_pages,
+        nodes: 0,
+        leaves: 0,
+        aborted: false,
+        solutions: Vec::new(),
+    };
+    search.search(continuation_start, prefix_state, 1);
+    if search.aborted || search.solutions.len() != 1 {
+        return None;
+    }
+    let (segments, total, verified_pages) = search.solutions.pop()?;
+    if segments.len() < 2 || total > MAX_REASSEMBLY_TOTAL {
+        return None;
+    }
+    Some(OggReassembly {
+        start_offset: header_offset,
+        segments,
+        total_size: total,
+        verified_pages,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// GZIP streaming-deflate + CRC-32/ISIZE fragment reassembly
+// ---------------------------------------------------------------------------
+
+/// GZIP header magic and deflate method byte used to seed reassembly.
+const GZIP_MAGIC: &[u8; 3] = b"\x1F\x8B\x08";
+/// Maximum gzip header seeds offered to the reassembler per volume.
+const MAX_GZIP_SEEDS: usize = 256;
+/// Maximum candidate range associations explored for one seed.
+const MAX_GZIP_SEARCH_NODES: u32 = 4096;
+/// Maximum completed stream chains whose assembled bytes are re-validated for
+/// one seed. Two valid complete chains already prove the association ambiguous.
+const MAX_GZIP_SEARCH_LEAVES: u32 = 8;
+/// Maximum decoded output produced for one reconstructed member. A gzip stream
+/// can expand without bound, so reassembly fails closed beyond this cap even
+/// when the compressed extent is small.
+const MAX_GZIP_REASSEMBLY_OUT: u64 = 64 * 1024 * 1024;
+/// Maximum combined input-consumed plus output-produced bytes across all
+/// exploration for one seed before the search aborts and fails closed.
+const MAX_GZIP_SEARCH_WORK: u64 = 256 * 1024 * 1024;
+
+/// A streaming-deflate and CRC-32/ISIZE-proven reconstruction of one
+/// fragmented gzip member.
+#[derive(Debug, Clone)]
+pub struct GzipReassembly {
+    /// Absolute offset of the gzip header.
+    pub start_offset: u64,
+    /// Source segments in file order; concatenating them yields the
+    /// reconstructed gzip member (ending at the 8-byte trailer).
+    pub segments: Vec<Segment>,
+    /// Sum of segment lengths.
+    pub total_size: u64,
+    /// Decoded size of the deflate stream (matches the gzip ISIZE trailer).
+    pub uncompressed_size: u64,
+}
+
+/// Where the logical gzip stream stands at the end of the bytes consumed so
+/// far. The inflater state is cloneable, so each candidate continuation range
+/// resumes from an exact copy without replaying earlier fragments.
+#[derive(Clone)]
+enum GzipContinuationState {
+    Inflate {
+        state: Box<miniz_oxide::inflate::stream::InflateState>,
+        crc: crc32fast::Hasher,
+        output_size: u64,
+    },
+    Trailer {
+        crc: u32,
+        isize: u32,
+        /// Trailer bytes already validated against the expected encoding.
+        have: usize,
+    },
+}
+
+enum GzipAttachOutcome {
+    None,
+    Complete {
+        segment_len: u64,
+        output_added: u64,
+    },
+    Continue {
+        state: GzipContinuationState,
+        segment_len: u64,
+        output_added: u64,
+    },
+    BudgetExceeded,
+}
+
+fn gzip_trailer_bytes(crc: u32, isize: u32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[..4].copy_from_slice(&crc.to_le_bytes());
+    out[4..].copy_from_slice(&isize.to_le_bytes());
+    out
+}
+
+/// Try to consume one later free range starting at `rs` as the continuation of
+/// `state`. `limit` is the range end clipped to the source, length cap, and
+/// remaining budget. `scratch` and `out` are caller-owned reusable buffers.
+fn gzip_attach_range(
+    src: &dyn ReadOnlySource,
+    rs: u64,
+    limit: u64,
+    state: &GzipContinuationState,
+    scratch: &mut [u8],
+    out: &mut [u8],
+    work: &mut u64,
+) -> GzipAttachOutcome {
+    if limit <= rs || scratch.is_empty() || out.is_empty() {
+        return GzipAttachOutcome::None;
+    }
+    match state {
+        GzipContinuationState::Trailer { crc, isize, have } => {
+            let expected = gzip_trailer_bytes(*crc, *isize);
+            let need = 8usize.saturating_sub(*have);
+            if need == 0 {
+                return GzipAttachOutcome::None;
+            }
+            let take = ((limit - rs) as usize).min(need).min(scratch.len());
+            if take == 0 {
+                return GzipAttachOutcome::None;
+            }
+            if src.read_exact_at(rs, &mut scratch[..take]).is_err() {
+                return GzipAttachOutcome::None;
+            }
+            if scratch[..take] != expected[*have..*have + take] {
+                return GzipAttachOutcome::None;
+            }
+            *work = work.saturating_add(take as u64);
+            if *work > MAX_GZIP_SEARCH_WORK {
+                return GzipAttachOutcome::BudgetExceeded;
+            }
+            let new_have = *have + take;
+            if new_have == 8 {
+                GzipAttachOutcome::Complete {
+                    segment_len: take as u64,
+                    output_added: 0,
+                }
+            } else {
+                GzipAttachOutcome::Continue {
+                    state: GzipContinuationState::Trailer {
+                        crc: *crc,
+                        isize: *isize,
+                        have: new_have,
+                    },
+                    segment_len: take as u64,
+                    output_added: 0,
+                }
+            }
+        }
+        GzipContinuationState::Inflate {
+            state,
+            crc,
+            output_size,
+        } => {
+            let mut inflater = state.clone();
+            let mut hasher = crc.clone();
+            let mut total_out = *output_size;
+            let range_len = limit - rs;
+            let mut pos = 0u64;
+            loop {
+                if pos == range_len {
+                    let output_added = total_out - *output_size;
+                    return GzipAttachOutcome::Continue {
+                        state: GzipContinuationState::Inflate {
+                            state: inflater,
+                            crc: hasher,
+                            output_size: total_out,
+                        },
+                        segment_len: range_len,
+                        output_added,
+                    };
+                }
+                let want = ((range_len - pos) as usize).min(scratch.len());
+                let chunk_start = rs + pos;
+                if src
+                    .read_exact_at(chunk_start, &mut scratch[..want])
+                    .is_err()
+                {
+                    return GzipAttachOutcome::None;
+                }
+                let mut chunk_pos = 0usize;
+                loop {
+                    let input_slice = &scratch[chunk_pos..want];
+                    let res = miniz_oxide::inflate::stream::inflate(
+                        &mut inflater,
+                        input_slice,
+                        out,
+                        miniz_oxide::MZFlush::None,
+                    );
+                    let consumed = res.bytes_consumed;
+                    let written = res.bytes_written;
+                    *work = work.saturating_add((consumed + written) as u64);
+                    if *work > MAX_GZIP_SEARCH_WORK {
+                        return GzipAttachOutcome::BudgetExceeded;
+                    }
+                    chunk_pos += consumed;
+                    if written > 0 {
+                        let Some(next_out) = total_out.checked_add(written as u64) else {
+                            return GzipAttachOutcome::None;
+                        };
+                        total_out = next_out;
+                        if total_out > MAX_GZIP_REASSEMBLY_OUT {
+                            return GzipAttachOutcome::None;
+                        }
+                        hasher.update(&out[..written]);
+                    }
+                    match res.status {
+                        Ok(miniz_oxide::MZStatus::StreamEnd) => {
+                            let stream_end = chunk_start + chunk_pos as u64;
+                            let output_added = total_out - *output_size;
+                            let computed_crc = hasher.clone().finalize();
+                            let isize = total_out as u32;
+                            let expected = gzip_trailer_bytes(computed_crc, isize);
+                            let remaining = limit - stream_end;
+                            if remaining >= 8 {
+                                if src.read_exact_at(stream_end, &mut scratch[..8]).is_err() {
+                                    return GzipAttachOutcome::None;
+                                }
+                                if scratch[..8] != expected {
+                                    return GzipAttachOutcome::None;
+                                }
+                                return GzipAttachOutcome::Complete {
+                                    segment_len: stream_end + 8 - rs,
+                                    output_added,
+                                };
+                            }
+                            let rem = remaining as usize;
+                            if rem > 0 {
+                                if rem > scratch.len()
+                                    || src.read_exact_at(stream_end, &mut scratch[..rem]).is_err()
+                                {
+                                    return GzipAttachOutcome::None;
+                                }
+                                if scratch[..rem] != expected[..rem] {
+                                    return GzipAttachOutcome::None;
+                                }
+                            }
+                            return GzipAttachOutcome::Continue {
+                                state: GzipContinuationState::Trailer {
+                                    crc: computed_crc,
+                                    isize,
+                                    have: rem,
+                                },
+                                segment_len: range_len,
+                                output_added,
+                            };
+                        }
+                        Ok(miniz_oxide::MZStatus::Ok) => {
+                            if consumed == 0 && written == 0 {
+                                if chunk_pos == want {
+                                    break;
+                                }
+                                return GzipAttachOutcome::None;
+                            }
+                            if chunk_pos == want && written < out.len() {
+                                break;
+                            }
+                        }
+                        Ok(miniz_oxide::MZStatus::NeedDict) => return GzipAttachOutcome::None,
+                        Err(miniz_oxide::MZError::Buf) => {
+                            if written > 0 {
+                                continue;
+                            }
+                            if chunk_pos == want {
+                                break;
+                            }
+                            return GzipAttachOutcome::None;
+                        }
+                        Err(_) => return GzipAttachOutcome::None,
+                    }
+                }
+                pos += want as u64;
+            }
+        }
+    }
+}
+
+/// Parse the contiguous prefix inside the header's own free range.
+///
+/// Requires the complete gzip header (through any optional fields) to fit in
+/// the prefix. A contiguous member that completes inside the prefix belongs to
+/// the primary carver and is declined. Otherwise the returned state carries
+/// the cloned inflater (or pending trailer count) into later ranges.
+fn parse_gzip_prefix(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    prefix_limit: u64,
+    scratch: &mut [u8],
+    out: &mut [u8],
+    work: &mut u64,
+) -> Option<(u64, GzipContinuationState)> {
+    if prefix_limit <= header_offset {
+        return None;
+    }
+    let data_start = crate::carve::gzip_data_start(src, header_offset, prefix_limit)?;
+    if data_start > prefix_limit {
+        return None;
+    }
+    let header_len = data_start - header_offset;
+    let initial = GzipContinuationState::Inflate {
+        state: miniz_oxide::inflate::stream::InflateState::new_boxed(miniz_oxide::DataFormat::Raw),
+        crc: crc32fast::Hasher::new(),
+        output_size: 0,
+    };
+    if data_start == prefix_limit {
+        return Some((header_len, initial));
+    }
+    match gzip_attach_range(src, data_start, prefix_limit, &initial, scratch, out, work) {
+        GzipAttachOutcome::Continue {
+            state, segment_len, ..
+        } => {
+            let prefix_len = header_len.checked_add(segment_len)?;
+            if prefix_len == 0 || prefix_len > MAX_REASSEMBLY_TOTAL {
+                None
+            } else {
+                Some((prefix_len, state))
+            }
+        }
+        // A complete contiguous member (or an invalid one) is not a
+        // fragmented reconstruction candidate.
+        GzipAttachOutcome::Complete { .. }
+        | GzipAttachOutcome::None
+        | GzipAttachOutcome::BudgetExceeded => None,
+    }
+}
+
+struct GzipReassemblySearch<'a> {
+    src: &'a dyn ReadOnlySource,
+    free_ranges: &'a [(u64, u64)],
+    max_total: u64,
+    limit: u64,
+    segments: Vec<Segment>,
+    total: u64,
+    output_size: u64,
+    nodes: u32,
+    leaves: u32,
+    work: u64,
+    aborted: bool,
+    solutions: Vec<(Vec<Segment>, u64, u64)>,
+}
+
+impl GzipReassemblySearch<'_> {
+    fn search(
+        &mut self,
+        next_range_index: usize,
+        state: GzipContinuationState,
+        fragments: usize,
+        scratch: &mut [u8],
+        out: &mut [u8],
+    ) {
+        if self.aborted || self.solutions.len() > 1 || fragments as u32 >= MAX_FRAGMENTS {
+            return;
+        }
+        let ranges_len = self.free_ranges.len();
+        for range_index in next_range_index..ranges_len {
+            if self.aborted || self.solutions.len() > 1 {
+                return;
+            }
+            let remaining = self.max_total.saturating_sub(self.total);
+            if remaining == 0 {
+                return;
+            }
+            let (rs, re) = self.free_ranges[range_index];
+            let walk_limit = re.min(self.limit).min(rs.saturating_add(remaining));
+            if walk_limit <= rs {
+                continue;
+            }
+            self.nodes += 1;
+            if self.nodes > MAX_GZIP_SEARCH_NODES {
+                self.aborted = true;
+                return;
+            }
+            match gzip_attach_range(
+                self.src,
+                rs,
+                walk_limit,
+                &state,
+                scratch,
+                out,
+                &mut self.work,
+            ) {
+                GzipAttachOutcome::None => {}
+                GzipAttachOutcome::BudgetExceeded => {
+                    self.aborted = true;
+                    return;
+                }
+                GzipAttachOutcome::Complete {
+                    segment_len,
+                    output_added,
+                } => {
+                    if segment_len == 0 {
+                        continue;
+                    }
+                    let Some(new_total) = self.total.checked_add(segment_len) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_total > self.max_total {
+                        continue;
+                    }
+                    let Some(new_output) = self.output_size.checked_add(output_added) else {
+                        continue;
+                    };
+                    if new_output > MAX_GZIP_REASSEMBLY_OUT {
+                        continue;
+                    }
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total = new_total;
+                    self.output_size = new_output;
+                    self.leaves += 1;
+                    if self.leaves > MAX_GZIP_SEARCH_LEAVES {
+                        self.aborted = true;
+                    } else if self.segments.len() >= 2 && self.revalidates_as_complete_gzip() {
+                        self.solutions
+                            .push((self.segments.clone(), self.total, self.output_size));
+                    }
+                    self.segments.pop();
+                    self.total -= segment_len;
+                    self.output_size -= output_added;
+                }
+                GzipAttachOutcome::Continue {
+                    state: next_state,
+                    segment_len,
+                    output_added,
+                } => {
+                    if segment_len == 0 {
+                        continue;
+                    }
+                    let Some(new_total) = self.total.checked_add(segment_len) else {
+                        self.aborted = true;
+                        return;
+                    };
+                    if new_total > self.max_total {
+                        continue;
+                    }
+                    let Some(new_output) = self.output_size.checked_add(output_added) else {
+                        continue;
+                    };
+                    if new_output > MAX_GZIP_REASSEMBLY_OUT {
+                        continue;
+                    }
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total = new_total;
+                    self.output_size = new_output;
+                    self.search(range_index + 1, next_state, fragments + 1, scratch, out);
+                    self.segments.pop();
+                    self.total -= segment_len;
+                    self.output_size -= output_added;
+                }
+            }
+        }
+    }
+
+    /// Re-validate the assembled member end to end with the ordinary gzip
+    /// validator: a claimed reconstruction must parse and checksum as one
+    /// complete gzip member.
+    fn revalidates_as_complete_gzip(&self) -> bool {
+        let mut assembled = Vec::with_capacity(self.total as usize);
+        for segment in &self.segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    let Ok(bytes) = self.src.read_vec(*offset, *length) else {
+                        return false;
+                    };
+                    assembled.extend_from_slice(&bytes);
+                }
+                Segment::Zero { .. } => return false,
+            }
+        }
+        if assembled.len() as u64 != self.total {
+            return false;
+        }
+        let check = crate::source::BufferSource::new(assembled);
+        crate::carve::gzip_file_extent(&check, 0, check.len()) == Some(self.total)
+    }
+}
+
+/// Reassemble a fragmented gzip member by continuing one raw-deflate inflater
+/// state across joins and verifying the trailing CRC-32 and ISIZE.
+///
+/// Evidence required: a complete gzip header in the header's own free range,
+/// then a unique chain of later free ranges that lets the same deflate stream
+/// reach its final block and supplies a matching 8-byte trailer (CRC-32 and
+/// ISIZE, which may itself be cut across range bounds). The assembled bytes
+/// must re-validate through the ordinary gzip validator. Complete contiguous
+/// members, zero or multiple complete chains, cuts inside the gzip header,
+/// corrupt streams, decoded output above [`MAX_GZIP_REASSEMBLY_OUT`], and
+/// search-budget exhaustion fail closed (`None`).
+///
+/// `free_ranges` are the searched (unallocated) byte ranges `(start, end)`.
+pub fn reassemble_fragmented_gzip(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    free_ranges: &[(u64, u64)],
+    max_total: u64,
+) -> Option<GzipReassembly> {
+    let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+    if max_total == 0 || free_ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return None;
+    }
+    let limit = src.len().min(header_offset.saturating_add(max_total));
+    let header_range = free_ranges
+        .iter()
+        .find(|&&(s, e)| header_offset >= s && header_offset < e)?;
+    let prefix_limit = limit.min(header_range.1);
+    let mut scratch = vec![0u8; 32 * 1024];
+    let mut out = vec![0u8; 32 * 1024];
+    let mut work = 0u64;
+    let (prefix_len, prefix_state) = parse_gzip_prefix(
+        src,
+        header_offset,
+        prefix_limit,
+        &mut scratch,
+        &mut out,
+        &mut work,
+    )?;
+    if prefix_len == 0 || prefix_len > max_total || work > MAX_GZIP_SEARCH_WORK {
+        return None;
+    }
+    let continuation_start = free_ranges.partition_point(|&(s, _)| s < header_range.1);
+    if continuation_start >= free_ranges.len() {
+        return None;
+    }
+    let output_size = match &prefix_state {
+        GzipContinuationState::Inflate { output_size, .. } => *output_size,
+        GzipContinuationState::Trailer { isize, .. } => u64::from(*isize),
+    };
+    if output_size > MAX_GZIP_REASSEMBLY_OUT {
+        return None;
+    }
+    let mut search = GzipReassemblySearch {
+        src,
+        free_ranges,
+        max_total,
+        limit,
+        segments: vec![Segment::data(header_offset, prefix_len)],
+        total: prefix_len,
+        output_size,
+        nodes: 0,
+        leaves: 0,
+        work,
+        aborted: false,
+        solutions: Vec::new(),
+    };
+    search.search(continuation_start, prefix_state, 1, &mut scratch, &mut out);
+    if search.aborted || search.solutions.len() != 1 {
+        return None;
+    }
+    let (segments, total, uncompressed_size) = search.solutions.pop()?;
+    if segments.len() < 2 || total > MAX_REASSEMBLY_TOTAL {
+        return None;
+    }
+    Some(GzipReassembly {
+        start_offset: header_offset,
+        segments,
+        total_size: total,
+        uncompressed_size,
+    })
+}
+
 impl FragmentedCarver {
+    /// Seed fragmented PNG reassembly from signatures in the searched ranges.
+    /// Headers with a complete contiguous extent are skipped (the primary
+    /// carver already emitted them); the rest go through the chunk-CRC
+    /// reassembler, which only returns IEND-terminated reconstructions whose
+    /// assembled bytes re-validate as a complete PNG.
+    pub fn carve_fragmented_pngs(
+        &self,
+        source: &dyn ReadOnlySource,
+        free_ranges: &[(u64, u64)],
+        max_total: u64,
+    ) -> Result<Vec<FragmentedCarveResult>> {
+        let mut results = Vec::new();
+        let mut seen_headers: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut buf = vec![0u8; 256 * 1024 + PNG_SIGNATURE.len() - 1];
+        'ranges: for &(range_start, range_end) in free_ranges {
+            let hi = range_end.min(source.len());
+            let mut at = range_start.min(hi);
+            let mut carry = 0usize;
+            while at < hi {
+                if self.is_cancelled() {
+                    break 'ranges;
+                }
+                let want = ((hi - at) as usize).min(buf.len() - carry);
+                if want == 0 {
+                    break;
+                }
+                let n = source.read_at(at, &mut buf[carry..carry + want])?;
+                if n == 0 {
+                    break;
+                }
+                let window_len = carry + n;
+                {
+                    let window = &buf[..window_len];
+                    let mut i = 0;
+                    while let Some(rel) = memchr::memmem::find(&window[i..], PNG_SIGNATURE) {
+                        let pos = at - carry as u64 + i as u64 + rel as u64;
+                        i += rel + 1;
+                        if pos + PNG_SIGNATURE.len() as u64 > hi || !seen_headers.insert(pos) {
+                            continue;
+                        }
+                        if results.len() >= MAX_PNG_SEEDS {
+                            break 'ranges;
+                        }
+                        let Some(&(_, header_range_end)) =
+                            free_ranges.iter().find(|&&(s, e)| pos >= s && pos < e)
+                        else {
+                            continue;
+                        };
+                        let limit = source
+                            .len()
+                            .min(pos.saturating_add(max_total))
+                            .min(header_range_end);
+                        // Complete contiguous files were already emitted by the
+                        // primary signature carver; only fragmented headers are
+                        // interesting here.
+                        if crate::carve::png_file_extent(source, pos, limit).is_some() {
+                            continue;
+                        }
+                        let Some(reassembly) =
+                            reassemble_fragmented_png(source, pos, free_ranges, max_total)
+                        else {
+                            continue;
+                        };
+                        let fragments: Vec<Fragment> = reassembly
+                            .segments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, segment)| match segment {
+                                Segment::Data { offset, length } => Some(Fragment {
+                                    offset: *offset,
+                                    length: *length,
+                                    sequence: i as u32,
+                                    confidence: 70,
+                                }),
+                                Segment::Zero { .. } => None,
+                            })
+                            .collect();
+                        results.push(FragmentedCarveResult {
+                            format: "png".to_string(),
+                            start_offset: reassembly.start_offset,
+                            fragments,
+                            total_size: reassembly.total_size,
+                            complete: true,
+                            confidence: ConfidenceLabel::Likely,
+                            reason: format!(
+                                "PNG chunk CRC-32 values verified across {} fragments \
+                                 ({} chunks); assembled bytes re-validate as a complete \
+                                 PNG, but byte-exactness is not guaranteed",
+                                reassembly.segments.len(),
+                                reassembly.verified_chunks
+                            ),
+                            evidence: FragmentEvidence::ChunkCrcSequence,
+                        });
+                    }
+                }
+                carry = (PNG_SIGNATURE.len() - 1).min(window_len);
+                buf.copy_within(window_len - carry.., 0);
+                at += n as u64;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Seed fragmented ZIP reassembly from local-header signatures in the
+    /// searched ranges. Archives with a complete contiguous extent are skipped
+    /// (the primary carver already emitted them); the rest go through the
+    /// entry-CRC/central-directory reassembler, which only returns
+    /// EOCD-terminated reconstructions whose assembled bytes re-validate as a
+    /// complete non-ZIP64 archive with verified entry CRC-32s.
+    pub fn carve_fragmented_zips(
+        &self,
+        source: &dyn ReadOnlySource,
+        free_ranges: &[(u64, u64)],
+        max_total: u64,
+    ) -> Result<Vec<FragmentedCarveResult>> {
+        let mut results = Vec::new();
+        let mut seen_headers: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut buf = vec![0u8; 256 * 1024 + ZIP_LOCAL_SIG.len() - 1];
+        'ranges: for &(range_start, range_end) in free_ranges {
+            let hi = range_end.min(source.len());
+            let mut at = range_start.min(hi);
+            let mut carry = 0usize;
+            while at < hi {
+                if self.is_cancelled() {
+                    break 'ranges;
+                }
+                let want = ((hi - at) as usize).min(buf.len() - carry);
+                if want == 0 {
+                    break;
+                }
+                let n = source.read_at(at, &mut buf[carry..carry + want])?;
+                if n == 0 {
+                    break;
+                }
+                let window_len = carry + n;
+                {
+                    let window = &buf[..window_len];
+                    let mut i = 0;
+                    while let Some(rel) = memchr::memmem::find(&window[i..], ZIP_LOCAL_SIG) {
+                        let pos = at - carry as u64 + i as u64 + rel as u64;
+                        i += rel + 1;
+                        if pos + ZIP_LOCAL_SIG.len() as u64 > hi || !seen_headers.insert(pos) {
+                            continue;
+                        }
+                        if results.len() >= MAX_ZIP_SEEDS {
+                            break 'ranges;
+                        }
+                        let Some(&(_, header_range_end)) =
+                            free_ranges.iter().find(|&&(s, e)| pos >= s && pos < e)
+                        else {
+                            continue;
+                        };
+                        let limit = source
+                            .len()
+                            .min(pos.saturating_add(max_total))
+                            .min(header_range_end);
+                        // Complete contiguous archives were already emitted by
+                        // the primary signature carver.
+                        if crate::carve::zip_file_extent(source, pos, limit).is_some() {
+                            continue;
+                        }
+                        let Some(reassembly) =
+                            reassemble_fragmented_zip(source, pos, free_ranges, max_total)
+                        else {
+                            continue;
+                        };
+                        let fragments: Vec<Fragment> = reassembly
+                            .segments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, segment)| match segment {
+                                Segment::Data { offset, length } => Some(Fragment {
+                                    offset: *offset,
+                                    length: *length,
+                                    sequence: i as u32,
+                                    confidence: 70,
+                                }),
+                                Segment::Zero { .. } => None,
+                            })
+                            .collect();
+                        results.push(FragmentedCarveResult {
+                            format: "zip".to_string(),
+                            start_offset: reassembly.start_offset,
+                            fragments,
+                            total_size: reassembly.total_size,
+                            complete: true,
+                            confidence: ConfidenceLabel::Likely,
+                            reason: format!(
+                                "ZIP entry CRC-32s and central-directory records verified for \
+                                 {} entries across {} fragments; assembled bytes re-validate \
+                                 as a complete ZIP, but byte-exactness is not guaranteed",
+                                reassembly.verified_entries,
+                                reassembly.segments.len()
+                            ),
+                            evidence: FragmentEvidence::ZipCrcSequence,
+                        });
+                    }
+                }
+                carry = (ZIP_LOCAL_SIG.len() - 1).min(window_len);
+                buf.copy_within(window_len - carry.., 0);
+                at += n as u64;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Seed fragmented Ogg reassembly from capture-pattern signatures in the
+    /// searched ranges. Streams with a complete contiguous extent are skipped
+    /// (the primary carver already emitted them); the rest go through the
+    /// page-CRC/serial/sequence reassembler, which only returns EOS-terminated
+    /// reconstructions whose assembled bytes re-validate as a complete stream.
+    pub fn carve_fragmented_oggs(
+        &self,
+        source: &dyn ReadOnlySource,
+        free_ranges: &[(u64, u64)],
+        max_total: u64,
+    ) -> Result<Vec<FragmentedCarveResult>> {
+        let mut results = Vec::new();
+        let mut seen_headers: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut buf = vec![0u8; 256 * 1024 + OGG_CAPTURE.len() - 1];
+        'ranges: for &(range_start, range_end) in free_ranges {
+            let hi = range_end.min(source.len());
+            let mut at = range_start.min(hi);
+            let mut carry = 0usize;
+            while at < hi {
+                if self.is_cancelled() {
+                    break 'ranges;
+                }
+                let want = ((hi - at) as usize).min(buf.len() - carry);
+                if want == 0 {
+                    break;
+                }
+                let n = source.read_at(at, &mut buf[carry..carry + want])?;
+                if n == 0 {
+                    break;
+                }
+                let window_len = carry + n;
+                {
+                    let window = &buf[..window_len];
+                    let mut i = 0;
+                    while let Some(rel) = memchr::memmem::find(&window[i..], OGG_CAPTURE) {
+                        let pos = at - carry as u64 + i as u64 + rel as u64;
+                        i += rel + 1;
+                        if pos + OGG_CAPTURE.len() as u64 > hi || !seen_headers.insert(pos) {
+                            continue;
+                        }
+                        if results.len() >= MAX_OGG_SEEDS {
+                            break 'ranges;
+                        }
+                        let Some(&(_, header_range_end)) =
+                            free_ranges.iter().find(|&&(s, e)| pos >= s && pos < e)
+                        else {
+                            continue;
+                        };
+                        let limit = source
+                            .len()
+                            .min(pos.saturating_add(max_total))
+                            .min(header_range_end);
+                        // Complete contiguous streams were already emitted by
+                        // the primary signature carver.
+                        if crate::carve::ogg_file_extent(source, pos, limit).is_some() {
+                            continue;
+                        }
+                        let Some(reassembly) =
+                            reassemble_fragmented_ogg(source, pos, free_ranges, max_total)
+                        else {
+                            continue;
+                        };
+                        let fragments: Vec<Fragment> = reassembly
+                            .segments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, segment)| match segment {
+                                Segment::Data { offset, length } => Some(Fragment {
+                                    offset: *offset,
+                                    length: *length,
+                                    sequence: i as u32,
+                                    confidence: 70,
+                                }),
+                                Segment::Zero { .. } => None,
+                            })
+                            .collect();
+                        results.push(FragmentedCarveResult {
+                            format: "ogg".to_string(),
+                            start_offset: reassembly.start_offset,
+                            fragments,
+                            total_size: reassembly.total_size,
+                            complete: true,
+                            confidence: ConfidenceLabel::Likely,
+                            reason: format!(
+                                "Ogg page CRC-32s, serials, and sequence numbers verified across \
+                                 {} fragments ({} pages); assembled bytes re-validate as a \
+                                 complete Ogg stream, but byte-exactness is not guaranteed",
+                                reassembly.segments.len(),
+                                reassembly.verified_pages
+                            ),
+                            evidence: FragmentEvidence::OggPageCrcSequence,
+                        });
+                    }
+                }
+                carry = (OGG_CAPTURE.len() - 1).min(window_len);
+                buf.copy_within(window_len - carry.., 0);
+                at += n as u64;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Seed fragmented GZIP reassembly from magic/method signatures in the
+    /// searched ranges. Members with a complete contiguous extent are skipped
+    /// (the primary carver already emitted them); the rest go through the
+    /// streaming-deflate/CRC-32/ISIZE reassembler, which only returns
+    /// trailer-verified reconstructions whose assembled bytes re-validate as a
+    /// complete gzip member.
+    pub fn carve_fragmented_gzips(
+        &self,
+        source: &dyn ReadOnlySource,
+        free_ranges: &[(u64, u64)],
+        max_total: u64,
+    ) -> Result<Vec<FragmentedCarveResult>> {
+        let mut results = Vec::new();
+        let mut seen_headers: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut buf = vec![0u8; 256 * 1024 + GZIP_MAGIC.len() - 1];
+        'ranges: for &(range_start, range_end) in free_ranges {
+            let hi = range_end.min(source.len());
+            let mut at = range_start.min(hi);
+            let mut carry = 0usize;
+            while at < hi {
+                if self.is_cancelled() {
+                    break 'ranges;
+                }
+                let want = ((hi - at) as usize).min(buf.len() - carry);
+                if want == 0 {
+                    break;
+                }
+                let n = source.read_at(at, &mut buf[carry..carry + want])?;
+                if n == 0 {
+                    break;
+                }
+                let window_len = carry + n;
+                {
+                    let window = &buf[..window_len];
+                    let mut i = 0;
+                    while let Some(rel) = memchr::memmem::find(&window[i..], GZIP_MAGIC) {
+                        let pos = at - carry as u64 + i as u64 + rel as u64;
+                        i += rel + 1;
+                        if pos + GZIP_MAGIC.len() as u64 > hi || !seen_headers.insert(pos) {
+                            continue;
+                        }
+                        if results.len() >= MAX_GZIP_SEEDS {
+                            break 'ranges;
+                        }
+                        let Some(&(_, header_range_end)) =
+                            free_ranges.iter().find(|&&(s, e)| pos >= s && pos < e)
+                        else {
+                            continue;
+                        };
+                        let limit = source
+                            .len()
+                            .min(pos.saturating_add(max_total))
+                            .min(header_range_end);
+                        // Complete contiguous members were already emitted by
+                        // the primary signature carver.
+                        if crate::carve::gzip_file_extent(source, pos, limit).is_some() {
+                            continue;
+                        }
+                        let Some(reassembly) =
+                            reassemble_fragmented_gzip(source, pos, free_ranges, max_total)
+                        else {
+                            continue;
+                        };
+                        let fragments: Vec<Fragment> = reassembly
+                            .segments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, segment)| match segment {
+                                Segment::Data { offset, length } => Some(Fragment {
+                                    offset: *offset,
+                                    length: *length,
+                                    sequence: i as u32,
+                                    confidence: 70,
+                                }),
+                                Segment::Zero { .. } => None,
+                            })
+                            .collect();
+                        results.push(FragmentedCarveResult {
+                            format: "gz".to_string(),
+                            start_offset: reassembly.start_offset,
+                            fragments,
+                            total_size: reassembly.total_size,
+                            complete: true,
+                            confidence: ConfidenceLabel::Likely,
+                            reason: format!(
+                                "gzip deflate stream continued across {} fragments and its \
+                                 trailing CRC-32/ISIZE matched {} decoded bytes; assembled bytes \
+                                 re-validate as a complete gzip member, but byte-exactness is \
+                                 not guaranteed",
+                                reassembly.segments.len(),
+                                reassembly.uncompressed_size
+                            ),
+                            evidence: FragmentEvidence::GzipStreamCrcIsize,
+                        });
+                    }
+                }
+                carry = (GZIP_MAGIC.len() - 1).min(window_len);
+                buf.copy_within(window_len - carry.., 0);
+                at += n as u64;
+            }
+        }
+        Ok(results)
+    }
+
     /// Seed fragmented JPEG reassembly from SOI markers in the searched
     /// ranges. Headers with a complete contiguous extent are skipped (the
     /// primary carver already emitted them); the rest go through the
@@ -1418,5 +4429,1186 @@ mod tests {
             DataLocation::Segments { segments } => assert!(segments.len() >= 2),
             other => panic!("expected segments, got {other:?}"),
         }
+    }
+
+    // ---- PNG chunk-CRC fragmented reassembly ----
+
+    fn png_chunk_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let mut checked = kind.to_vec();
+        checked.extend_from_slice(payload);
+        out.extend_from_slice(&crc32fast::hash(&checked).to_be_bytes());
+        out
+    }
+
+    fn png_header_chunk() -> Vec<u8> {
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png_chunk_bytes(b"IHDR", &ihdr)
+    }
+
+    fn png_with_idat(idat: &[u8]) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend_from_slice(&png_header_chunk());
+        out.extend_from_slice(&png_chunk_bytes(b"IDAT", idat));
+        out.extend_from_slice(&png_chunk_bytes(b"IEND", &[]));
+        out
+    }
+
+    fn png_with_two_idats(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend_from_slice(&png_header_chunk());
+        out.extend_from_slice(&png_chunk_bytes(b"IDAT", first));
+        out.extend_from_slice(&png_chunk_bytes(b"IDAT", second));
+        out.extend_from_slice(&png_chunk_bytes(b"IEND", &[]));
+        out
+    }
+
+    fn assemble_segments(source: &dyn ReadOnlySource, segments: &[Segment]) -> Vec<u8> {
+        let mut assembled = Vec::new();
+        for segment in segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    assembled.extend_from_slice(&source.read_vec(*offset, *length).unwrap())
+                }
+                Segment::Zero { .. } => panic!("no zero segments expected"),
+            }
+        }
+        assembled
+    }
+
+    #[test]
+    fn png_reassembly_reconstructs_mid_chunk_cut_byte_exactly() {
+        let idat: Vec<u8> = (0..900).map(|i| (i * 7 + 3) as u8).collect();
+        let png = png_with_idat(&idat);
+        // Cut 250 bytes into the IDAT payload (after signature + IHDR + 8-byte
+        // chunk header).
+        let split = 8 + 25 + 8 + 250;
+        assert!(split < png.len() - 12);
+        let (image, ranges) = fragmented_image(&png, &[split], &[0x5A; 123]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(
+            assemble_segments(&src, &re.segments),
+            png,
+            "reconstructed bytes must match the original"
+        );
+        assert_eq!(re.total_size, png.len() as u64);
+        assert_eq!(re.segments.len(), 2);
+        assert_eq!(re.verified_chunks, 3, "IHDR, IDAT, and IEND verified");
+    }
+
+    #[test]
+    fn png_reassembly_reconstructs_a_boundary_cut_between_chunks() {
+        let png = png_with_two_idats(&[0x11; 200], &[0x22; 300]);
+        // Split exactly at the chunk boundary between the two IDAT chunks.
+        let split = 8 + 25 + 12 + 200;
+        let (image, ranges) = fragmented_image(&png, &[split], &[0x33; 77]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), png);
+        assert_eq!(re.segments.len(), 2);
+        assert_eq!(re.verified_chunks, 4);
+    }
+
+    #[test]
+    fn png_reassembly_ignores_trailing_garbage_after_a_verified_boundary() {
+        let png = png_with_idat(&[0x42; 64]);
+        let split = 8 + 25 + 12 + 64; // chunk boundary after IDAT, before IEND
+        let prefix_offset = 16usize;
+        let mut image = vec![0xAA; prefix_offset];
+        image.extend_from_slice(&png[..split]);
+        image.extend_from_slice(&[0xFF; 37]); // non-chunk trailing bytes in the range
+        let prefix_range_end = image.len() as u64;
+        image.extend_from_slice(&[0xBB; 10]);
+        let second_start = image.len() as u64;
+        image.extend_from_slice(&png[split..]);
+        let ranges = vec![
+            (prefix_offset as u64, prefix_range_end),
+            (second_start, image.len() as u64),
+        ];
+        let src = BufferSource::new(image);
+        let re =
+            reassemble_fragmented_png(&src, prefix_offset as u64, &ranges, MAX_REASSEMBLY_TOTAL)
+                .unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), png);
+        let Segment::Data { length, .. } = re.segments[0] else {
+            panic!("expected data segment");
+        };
+        assert_eq!(length, split as u64, "trailing garbage must be excluded");
+    }
+
+    #[test]
+    fn png_reassembly_rejects_contiguous_complete_png() {
+        let png = png_with_idat(&[0x24; 128]);
+        let len = png.len() as u64;
+        let src = BufferSource::new(png);
+        assert!(reassemble_fragmented_png(&src, 0, &[(0, len)], MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn png_reassembly_completes_an_iend_cut_inside_its_crc() {
+        let png = png_with_idat(&[0x42; 64]);
+        let split = png.len() - 2;
+        let (image, ranges) = fragmented_image(&png, &[split], &[0x00; 19]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), png);
+        assert_eq!(re.segments.len(), 2);
+        assert_eq!(re.verified_chunks, 3);
+    }
+
+    #[test]
+    fn png_reassembly_requires_a_valid_ihdr_anchor() {
+        let png = png_with_idat(&[0x31; 200]);
+        // Splitting inside IHDR (after signature + 12 bytes of the chunk) must
+        // fail closed: the reassembler never seeds on the bare signature.
+        let (image, ranges) = fragmented_image(&png, &[20], &[0x00; 20]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // A corrupted IHDR CRC must also fail closed.
+        let mut bad = png.clone();
+        bad[30] ^= 0xFF; // inside IHDR payload
+        let src = BufferSource::new(bad);
+        assert!(reassemble_fragmented_png(&src, 0, &[(0, 33)], MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn png_reassembly_rejects_a_cut_inside_a_chunk_header() {
+        let png = png_with_two_idats(&[0x12; 80], &[0x34; 80]);
+        // 4 bytes into the second chunk's 8-byte header.
+        let split = 8 + 25 + 12 + 80 + 4;
+        let (image, ranges) = fragmented_image(&png, &[split], &[0x00; 16]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn png_reassembly_fails_closed_on_corrupt_or_missing_continuation() {
+        let idat: Vec<u8> = (0..900).map(|i| (i * 3) as u8).collect();
+        let png = png_with_idat(&idat);
+        let split = 8 + 25 + 8 + 250;
+        let (image, ranges) = fragmented_image(&png, &[split], &[0x44; 91]);
+
+        // Corrupt one byte in the continuation payload: join CRC must reject.
+        let mut corrupted = image.clone();
+        corrupted[(ranges[1].0 + 10) as usize] ^= 0xFF;
+        let src = BufferSource::new(corrupted);
+        assert!(reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Truncate the continuation so the cut chunk can never complete.
+        let mut truncated = image.clone();
+        truncated.truncate((ranges[1].0 + 100) as usize);
+        let src = BufferSource::new(truncated);
+        assert!(reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn png_reassembly_skips_a_decoy_range_that_fails_the_join_crc() {
+        let idat: Vec<u8> = (0..300).map(|i| (i * 5 + 1) as u8).collect();
+        let png = png_with_idat(&idat);
+        let split = 8 + 25 + 8 + 100;
+        let tail = &png[split..];
+        let mut image = png[..split].to_vec();
+        image.extend_from_slice(&[0x66; 40]);
+        let decoy_start = image.len() as u64;
+        image.extend_from_slice(&[0x77; 320]); // long enough, but wrong bytes
+        let decoy_end = image.len() as u64;
+        image.extend_from_slice(&[0x55; 40]);
+        let tail_start = image.len() as u64;
+        image.extend_from_slice(tail);
+        let tail_end = image.len() as u64;
+        let ranges = vec![
+            (0u64, split as u64),
+            (decoy_start, decoy_end),
+            (tail_start, tail_end),
+        ];
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), png);
+        assert_eq!(re.segments.len(), 2);
+    }
+
+    #[test]
+    fn png_reassembly_fails_closed_when_two_ranges_complete_a_valid_chain() {
+        let png = png_with_idat(&[0x58; 200]);
+        let split = 8 + 25 + 8 + 80;
+        let tail = &png[split..];
+        let mut image = png[..split].to_vec();
+        image.extend_from_slice(&[0x10; 33]);
+        let first_tail = image.len() as u64;
+        image.extend_from_slice(tail);
+        let first_tail_end = image.len() as u64;
+        image.extend_from_slice(&[0x20; 33]);
+        let second_tail = image.len() as u64;
+        image.extend_from_slice(tail);
+        let second_tail_end = image.len() as u64;
+        let ranges = vec![
+            (0u64, split as u64),
+            (first_tail, first_tail_end),
+            (second_tail, second_tail_end),
+        ];
+        let src = BufferSource::new(image);
+        assert!(
+            reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none(),
+            "two independently valid completions must be treated as ambiguous"
+        );
+    }
+
+    #[test]
+    fn png_reassembly_rejects_unsorted_ranges_and_budget_overruns() {
+        let png = png_with_idat(&[0x61; 300]);
+        let split = 8 + 25 + 8 + 100;
+        let (image, mut ranges) = fragmented_image(&png, &[split], &[0x00; 23]);
+        let src = BufferSource::new(image.clone());
+        ranges.reverse();
+        assert!(reassemble_fragmented_png(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+        ranges.reverse();
+        assert!(
+            reassemble_fragmented_png(&src, 0, &ranges, 200).is_none(),
+            "max_total smaller than the chunk must fail closed"
+        );
+        assert!(reassemble_fragmented_png(&src, 0, &ranges, 0).is_none());
+    }
+
+    #[test]
+    fn fragmented_png_candidates_are_likely_with_chunk_crc_evidence() {
+        let idat: Vec<u8> = (0..600).map(|i| (i % 251) as u8).collect();
+        let png = png_with_idat(&idat);
+        let split = 8 + 25 + 8 + 200;
+        let (image, ranges) = fragmented_image(&png, &[split], &[0x5A; 57]);
+        let src = BufferSource::new(image);
+        let carver = FragmentedCarver::new();
+        let results = carver
+            .carve_fragmented_pngs(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].format, "png");
+        assert_eq!(results[0].evidence, FragmentEvidence::ChunkCrcSequence);
+        assert!(results[0].fragments.len() >= 2);
+        let volume = VolumeRef::new(0, src.len());
+        let candidates = carver.to_candidates(&results, &volume, &mut 0);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].confidence.label, ConfidenceLabel::Likely);
+        match &candidates[0].data {
+            DataLocation::Segments { segments } => assert!(segments.len() >= 2),
+            other => panic!("expected segments, got {other:?}"),
+        }
+
+        // A contiguous copy inside its own free range belongs to the primary
+        // carver and must not be re-emitted as a fragmented candidate.
+        let mut image = vec![0xAA; 32];
+        image.extend_from_slice(&png);
+        let ranges = vec![(32u64, (32 + png.len()) as u64)];
+        let src = BufferSource::new(image);
+        assert!(carver
+            .carve_fragmented_pngs(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap()
+            .is_empty());
+    }
+
+    // ---- ZIP entry-CRC + central-directory fragmented reassembly ----
+
+    fn zip_archive_entries(entries: &[(&[u8], &[u8], bool)], comment: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut metas = Vec::new();
+        for (name, raw, deflated) in entries {
+            let comp = if *deflated {
+                use std::io::Write as _;
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(raw).unwrap();
+                enc.finish().unwrap()
+            } else {
+                raw.to_vec()
+            };
+            let method: u16 = if *deflated { 8 } else { 0 };
+            let crc = crc32fast::hash(raw);
+            let offset = out.len() as u32;
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&comp);
+            metas.push((name, method, crc, comp.len(), raw.len(), offset));
+        }
+        let cd_start = out.len() as u32;
+        for (name, method, crc, comp_len, uncomp_len, offset) in &metas {
+            out.extend_from_slice(b"PK\x01\x02");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(*comp_len as u32).to_le_bytes());
+            out.extend_from_slice(&(*uncomp_len as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            out.extend_from_slice(&offset.to_le_bytes()); // local header offset
+            out.extend_from_slice(name);
+        }
+        let cd_size = (out.len() as u32) - cd_start;
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(metas.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(metas.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(comment);
+        out
+    }
+
+    fn zip_archive(name: &[u8], raw: &[u8], deflated: bool) -> Vec<u8> {
+        zip_archive_entries(&[(name, raw, deflated)], b"")
+    }
+
+    #[test]
+    fn zip_reassembly_reconstructs_mid_data_cut_byte_exactly() {
+        let data: Vec<u8> = (0..1200).map(|i| (i % 251) as u8).collect();
+        let zip = zip_archive(b"notes.txt", &data, false);
+        let split = zip.len() / 2;
+        let (image, ranges) = fragmented_image(&zip, &[split], &[0x4C; 137]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), zip);
+        assert_eq!(re.segments.len(), 2);
+        assert_eq!(re.verified_entries, 1);
+    }
+
+    #[test]
+    fn zip_reassembly_reconstructs_deflate_entry_cut_mid_stream() {
+        let raw: Vec<u8> = (0..2000).map(|i| ((i * 7) % 251) as u8).collect();
+        let zip = zip_archive(b"data.bin", &raw, true);
+        let split = zip.len() / 2;
+        let (image, ranges) = fragmented_image(&zip, &[split], &[0x6B; 211]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), zip);
+        assert_eq!(re.segments.len(), 2);
+        assert_eq!(re.verified_entries, 1);
+    }
+
+    #[test]
+    fn zip_reassembly_reconstructs_cut_inside_central_directory_variable_field() {
+        let data: Vec<u8> = (0..700).map(|i| (i % 251) as u8).collect();
+        let zip = zip_archive(b"doc.txt", &data, false);
+        let cd = zip
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory signature");
+        let split = cd + 46 + 2; // two bytes into the central record name
+        assert!(split < zip.len());
+        let (image, ranges) = fragmented_image(&zip, &[split], &[0x2D; 83]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), zip);
+        assert_eq!(re.verified_entries, 1);
+    }
+
+    #[test]
+    fn zip_reassembly_reconstructs_multientry_archive_at_record_and_comment_cuts() {
+        let a: Vec<u8> = (0..500).map(|i| (i % 251) as u8).collect();
+        let b: Vec<u8> = (0..1500).map(|i| ((i * 17) % 251) as u8).collect();
+        let zip = zip_archive_entries(
+            &[(b"a.txt", &a, false), (b"b.bin", &b, true)],
+            b"trailing archive comment",
+        );
+        let local_positions: Vec<usize> = zip
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"PK\x03\x04")
+            .map(|(i, _)| i)
+            .collect();
+        let eocd = zip
+            .windows(4)
+            .position(|w| w == b"PK\x05\x06")
+            .expect("EOCD signature");
+        assert_eq!(local_positions.len(), 2);
+        for split in [local_positions[1], eocd, eocd + 22 + 5] {
+            let (image, ranges) = fragmented_image(&zip, &[split], &[0x33; 41]);
+            let src = BufferSource::new(image);
+            let re = reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+                .unwrap_or_else(|| panic!("split {split} should reconstruct"));
+            assert_eq!(assemble_segments(&src, &re.segments), zip, "split={split}");
+            assert_eq!(re.verified_entries, 2);
+            assert_eq!(re.segments.len(), 2);
+        }
+    }
+
+    #[test]
+    fn zip_reassembly_fails_closed_on_bad_crc_flags_and_central_mismatch() {
+        // A stored entry whose byte no longer matches its CRC must fail even
+        // though validate_zip's structural checks pass.
+        let data: Vec<u8> = (0..900).map(|i| (i % 251) as u8).collect();
+        let mut stored = zip_archive(b"payload.bin", &data, false);
+        let name_len = b"payload.bin".len();
+        stored[30 + name_len + 100] ^= 0xFF;
+        let split = stored.len() / 2;
+        let (image, ranges) = fragmented_image(&stored, &[split], &[0x44; 53]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Corrupt compressed data in a deflate entry: decompression or CRC
+        // verification must reject the candidate.
+        let raw: Vec<u8> = (0..1800).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let deflated = zip_archive(b"payload.bin", &raw, true);
+        let comp_len = u32::from_le_bytes(deflated[18..22].try_into().unwrap()) as usize;
+        let split = 30 + name_len + comp_len / 2;
+        let (image, ranges) = fragmented_image(&deflated, &[split], &[0x44; 53]);
+        let mut corrupt = image;
+        corrupt[(ranges[1].0 as usize) + 3] ^= 0x5A;
+        let src = BufferSource::new(corrupt);
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Unsupported general-purpose flags fail closed even with intact bytes.
+        let cd = deflated
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        for bit in [0u16, 3, 5, 6, 13] {
+            let mut flagged = deflated.clone();
+            let flags = 1u16 << bit;
+            flagged[6..8].copy_from_slice(&flags.to_le_bytes());
+            flagged[cd + 8..cd + 10].copy_from_slice(&flags.to_le_bytes());
+            let (image, ranges) = fragmented_image(&flagged, &[split], &[0x44; 53]);
+            let src = BufferSource::new(image);
+            assert!(
+                reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none(),
+                "flag bit {bit} must fail closed"
+            );
+        }
+
+        // Central-directory name and CRC must agree with the local entry.
+        let name_pos = cd + 46;
+        for pos in [name_pos, cd + 16] {
+            let mut mismatched = deflated.clone();
+            mismatched[pos] ^= 0x5A;
+            let (image, ranges) = fragmented_image(&mismatched, &[split], &[0x44; 53]);
+            let src = BufferSource::new(image);
+            assert!(
+                reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none(),
+                "mismatch at {pos} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_reassembly_fails_closed_on_corrupt_missing_or_misaligned_continuations() {
+        let data: Vec<u8> = (0..900).map(|i| (i % 239) as u8).collect();
+        let zip = zip_archive(b"photo.bin", &data, false);
+        let split = zip.len() / 2;
+        let (image, ranges) = fragmented_image(&zip, &[split], &[0x77; 91]);
+
+        let mut corrupted = image.clone();
+        corrupted[ranges[1].0 as usize] ^= 0xFF;
+        let src = BufferSource::new(corrupted);
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        let mut truncated = image.clone();
+        truncated.truncate((ranges[1].0 + (zip.len() - split - 10) as u64) as usize);
+        let src = BufferSource::new(truncated);
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // A cut inside the fixed 30-byte local header has no sync anchor.
+        let (bad_cut_image, bad_cut_ranges) = fragmented_image(&zip, &[16], &[0x00; 21]);
+        let src = BufferSource::new(bad_cut_image);
+        assert!(
+            reassemble_fragmented_zip(&src, 0, &bad_cut_ranges, MAX_REASSEMBLY_TOTAL).is_none()
+        );
+
+        // Unsupported compression method fails closed even if bytes match.
+        let mut unsupported = zip.clone();
+        unsupported[8..10].copy_from_slice(&99u16.to_le_bytes());
+        let (image, ranges) = fragmented_image(&unsupported, &[split], &[0x77; 91]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn zip_reassembly_fails_closed_when_two_ranges_complete_a_valid_chain() {
+        let data: Vec<u8> = (0..600).map(|i| (i % 251) as u8).collect();
+        let zip = zip_archive(b"dup.txt", &data, false);
+        let split = zip.len() / 2;
+        let tail = &zip[split..];
+        let mut image = zip[..split].to_vec();
+        image.extend_from_slice(&[0x10; 33]);
+        let first_start = image.len() as u64;
+        image.extend_from_slice(tail);
+        let first_end = image.len() as u64;
+        image.extend_from_slice(&[0x20; 33]);
+        let second_start = image.len() as u64;
+        image.extend_from_slice(tail);
+        let second_end = image.len() as u64;
+        let ranges = vec![
+            (0u64, split as u64),
+            (first_start, first_end),
+            (second_start, second_end),
+        ];
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn zip_reassembly_rejects_contiguous_archives_unsorted_ranges_and_budget_overruns() {
+        let data: Vec<u8> = (0..800).map(|i| (i % 251) as u8).collect();
+        let zip = zip_archive(b"budget.txt", &data, false);
+        let len = zip.len() as u64;
+        let src = BufferSource::new(zip.clone());
+        assert!(reassemble_fragmented_zip(&src, 0, &[(0, len)], MAX_REASSEMBLY_TOTAL).is_none());
+
+        let split = zip.len() / 2;
+        let (image, mut ranges) = fragmented_image(&zip, &[split], &[0x00; 17]);
+        let src = BufferSource::new(image);
+        ranges.reverse();
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+        ranges.reverse();
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, 0).is_none());
+        assert!(reassemble_fragmented_zip(&src, 0, &ranges, zip.len() as u64 - 1).is_none());
+    }
+
+    #[test]
+    fn fragmented_zip_candidates_are_likely_with_entry_crc_evidence() {
+        let data: Vec<u8> = (0..900).map(|i| (i % 241) as u8).collect();
+        let zip = zip_archive(b"report.bin", &data, true);
+        let split = zip.len() / 2;
+        let (image, ranges) = fragmented_image(&zip, &[split], &[0x5A; 57]);
+        let src = BufferSource::new(image);
+        let carver = FragmentedCarver::new();
+        let results = carver
+            .carve_fragmented_zips(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].format, "zip");
+        assert_eq!(results[0].evidence, FragmentEvidence::ZipCrcSequence);
+        assert!(results[0].fragments.len() >= 2);
+        let keys = results[0].fragments.iter().map(|f| f.offset);
+        let mut total = 0u64;
+        for f in &results[0].fragments {
+            total += f.length;
+        }
+        let volume = VolumeRef::new(0, src.len());
+        let candidates = carver.to_candidates(&results, &volume, &mut 0);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].confidence.label, ConfidenceLabel::Likely);
+        assert_eq!(candidates[0].size, total);
+        assert_eq!(candidates[0].size, zip.len() as u64);
+        match &candidates[0].data {
+            DataLocation::Segments { segments } => {
+                let mut assembled = Vec::new();
+                for segment in segments {
+                    match segment {
+                        Segment::Data { offset, length } => {
+                            assembled.extend_from_slice(&src.read_vec(*offset, *length).unwrap())
+                        }
+                        Segment::Zero { .. } => panic!("no zero segments expected"),
+                    }
+                }
+                assert_eq!(assembled, zip);
+            }
+            other => panic!("expected segments, got {other:?}"),
+        }
+        assert!(keys.count() >= 1);
+
+        let mut plain = vec![0xAA; 32];
+        plain.extend_from_slice(&zip);
+        let ranges = vec![(32u64, (32 + zip.len()) as u64)];
+        let src = BufferSource::new(plain);
+        assert!(carver
+            .carve_fragmented_zips(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap()
+            .is_empty());
+    }
+
+    // ---- Ogg page-CRC/serial/sequence fragmented reassembly ----
+
+    fn ogg_test_page(serial: u32, seq: u32, htype: u8, body: &[u8]) -> Vec<u8> {
+        let mut lacing = Vec::new();
+        let mut remaining = body.len();
+        loop {
+            if remaining >= 255 {
+                lacing.push(255u8);
+                remaining -= 255;
+            } else {
+                lacing.push(remaining as u8);
+                break;
+            }
+        }
+        assert!(lacing.len() <= 255);
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0);
+        page.push(htype);
+        page.extend_from_slice(&0u64.to_le_bytes());
+        page.extend_from_slice(&serial.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.push(lacing.len() as u8);
+        page.extend_from_slice(&lacing);
+        page.extend_from_slice(body);
+        let crc = crate::carve::ogg_crc(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    fn ogg_test_stream(serial: u32, bodies: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (index, body) in bodies.iter().enumerate() {
+            let mut htype = 0u8;
+            if index == 0 {
+                htype |= 0x02;
+            }
+            if index + 1 == bodies.len() {
+                htype |= 0x04;
+            }
+            out.extend_from_slice(&ogg_test_page(serial, index as u32, htype, body));
+        }
+        out
+    }
+
+    #[test]
+    fn ogg_reassembly_reconstructs_boundary_mid_page_and_crc_cuts_byte_exactly() {
+        let serial = 0x1234_5678;
+        let bodies = [
+            vec![0x11u8; 300],
+            vec![0x22u8; 500],
+            vec![0x33u8; 420],
+            vec![0x44u8; 260],
+        ];
+        let refs: Vec<&[u8]> = bodies.iter().map(|body| body.as_slice()).collect();
+        let original = ogg_test_stream(serial, &refs);
+        let page1 = ogg_test_page(serial, 0, 0x02, &bodies[0]);
+        let page2 = ogg_test_page(serial, 1, 0x00, &bodies[1]);
+        let page2_end = page1.len() + page2.len();
+        let cuts = [
+            page2_end,                      // exactly between pages
+            page1.len() + page2.len() - 80, // mid page body
+            page2_end - 2,                  // inside the stored CRC-32
+            page1.len() + 100,              // mid page body, earlier
+        ];
+        for &split in &cuts {
+            let (image, ranges) = fragmented_image(&original, &[split], &[0x77; 97]);
+            let src = BufferSource::new(image);
+            let re = reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+                .unwrap_or_else(|| panic!("split {split} should reconstruct"));
+            assert_eq!(
+                assemble_segments(&src, &re.segments),
+                original,
+                "split={split}"
+            );
+            assert_eq!(re.segments.len(), 2);
+            assert_eq!(re.total_size, original.len() as u64);
+            assert_eq!(re.verified_pages, 4);
+        }
+    }
+
+    #[test]
+    fn ogg_reassembly_ignores_trailing_garbage_after_eos() {
+        let serial = 7;
+        let bodies = [vec![0x10u8; 300], vec![0x20u8; 400], vec![0x30u8; 260]];
+        let refs: Vec<&[u8]> = bodies.iter().map(|body| body.as_slice()).collect();
+        let original = ogg_test_stream(serial, &refs);
+        let page1 = ogg_test_page(serial, 0, 0x02, &bodies[0]);
+        let split = page1.len() + 100; // inside page 2's body
+        let mut padded = original.clone();
+        padded.extend_from_slice(&[0xAA; 64]);
+        let (image, ranges) = fragmented_image(&padded, &[split], &[0x55; 41]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), original);
+        assert_eq!(re.total_size, original.len() as u64);
+        assert_eq!(re.verified_pages, 3);
+    }
+
+    #[test]
+    fn ogg_reassembly_fails_closed_on_bad_crc_serial_sequence_and_missing_eos() {
+        let serial = 99;
+        let bodies = [vec![0x41u8; 320], vec![0x42u8; 480], vec![0x43u8; 360]];
+        let refs: Vec<&[u8]> = bodies.iter().map(|body| body.as_slice()).collect();
+        let original = ogg_test_stream(serial, &refs);
+        let page1 = ogg_test_page(serial, 0, 0x02, &bodies[0]);
+        let split = page1.len() + 120; // inside page 2's body
+        let (image, ranges) = fragmented_image(&original, &[split], &[0x66; 73]);
+        let src = BufferSource::new(image.clone());
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_some());
+
+        // Corrupt a byte in the continuation range; the page CRC across the
+        // join must fail.
+        let mut corrupt = image;
+        corrupt[(ranges[1].0 as usize) + 50] ^= 0xFF;
+        let src = BufferSource::new(corrupt);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        let boundary = page1.len();
+        // Broken page sequence (0 -> 2 instead of 0 -> 1).
+        let mut bad_sequence = Vec::new();
+        bad_sequence.extend_from_slice(&ogg_test_page(serial, 0, 0x02, &bodies[0]));
+        bad_sequence.extend_from_slice(&ogg_test_page(serial, 2, 0x00, &bodies[1]));
+        bad_sequence.extend_from_slice(&ogg_test_page(serial, 3, 0x04, &bodies[2]));
+        let (image, ranges) = fragmented_image(&bad_sequence, &[boundary], &[0x22; 45]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Serial number changes on the continuation page.
+        let mut bad_serial = Vec::new();
+        bad_serial.extend_from_slice(&ogg_test_page(serial, 0, 0x02, &bodies[0]));
+        bad_serial.extend_from_slice(&ogg_test_page(serial + 1, 1, 0x00, &bodies[1]));
+        bad_serial.extend_from_slice(&ogg_test_page(serial, 2, 0x04, &bodies[2]));
+        let (image, ranges) = fragmented_image(&bad_serial, &[boundary], &[0x22; 45]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Valid pages but no EOS flag anywhere: never complete.
+        let mut no_eos = Vec::new();
+        no_eos.extend_from_slice(&ogg_test_page(serial, 0, 0x02, &bodies[0]));
+        no_eos.extend_from_slice(&ogg_test_page(serial, 1, 0x00, &bodies[1]));
+        no_eos.extend_from_slice(&ogg_test_page(serial, 2, 0x00, &bodies[2]));
+        let (image, ranges) = fragmented_image(&no_eos, &[boundary], &[0x22; 45]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn ogg_reassembly_fails_closed_on_header_lacing_and_multi_boundary_cuts() {
+        let serial = 5;
+        let bodies = [vec![0x51u8; 300], vec![0x52u8; 420], vec![0x53u8; 280]];
+        let refs: Vec<&[u8]> = bodies.iter().map(|body| body.as_slice()).collect();
+        let original = ogg_test_stream(serial, &refs);
+        let page1 = ogg_test_page(serial, 0, 0x02, &bodies[0]);
+
+        // Cut inside the fixed 27-byte header.
+        let (image, ranges) = fragmented_image(&original, &[10], &[0x11; 33]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Cut inside the lacing table (first page has two lacing values).
+        let (image, ranges) = fragmented_image(&original, &[28], &[0x11; 33]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // A page cut inside the body spans more than one fragment boundary.
+        let first = page1.len() + 60;
+        let second = page1.len() + 120;
+        let (image, ranges) = fragmented_image(&original, &[first, second], &[0x22; 29]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Continuation range cuts inside the next page's fixed header.
+        let boundary = page1.len();
+        let (image, ranges) = fragmented_image(&original, &[boundary, boundary + 10], &[0x33; 17]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn ogg_reassembly_fails_closed_when_two_ranges_complete_a_valid_chain() {
+        let serial = 77;
+        let bodies = [vec![0x61u8; 300], vec![0x62u8; 340], vec![0x63u8; 220]];
+        let refs: Vec<&[u8]> = bodies.iter().map(|body| body.as_slice()).collect();
+        let original = ogg_test_stream(serial, &refs);
+        let page1 = ogg_test_page(serial, 0, 0x02, &bodies[0]);
+        let tail = &original[page1.len()..];
+        let mut image = page1.clone();
+        image.extend_from_slice(&[0x10; 33]);
+        let first_start = image.len() as u64;
+        image.extend_from_slice(tail);
+        let first_end = image.len() as u64;
+        image.extend_from_slice(&[0x20; 33]);
+        let second_start = image.len() as u64;
+        image.extend_from_slice(tail);
+        let second_end = image.len() as u64;
+        let ranges = vec![
+            (0u64, page1.len() as u64),
+            (first_start, first_end),
+            (second_start, second_end),
+        ];
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn ogg_reassembly_rejects_contiguous_streams_unsorted_ranges_and_budget_overruns() {
+        let serial = 42;
+        let bodies = [vec![0x71u8; 300], vec![0x72u8; 340]];
+        let refs: Vec<&[u8]> = bodies.iter().map(|body| body.as_slice()).collect();
+        let original = ogg_test_stream(serial, &refs);
+        let len = original.len() as u64;
+        let src = BufferSource::new(original.clone());
+        assert!(reassemble_fragmented_ogg(&src, 0, &[(0, len)], MAX_REASSEMBLY_TOTAL).is_none());
+
+        let page1 = ogg_test_page(serial, 0, 0x02, &bodies[0]);
+        let split = page1.len() + 80;
+        let (image, mut ranges) = fragmented_image(&original, &[split], &[0x00; 17]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_some());
+        ranges.reverse();
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+        ranges.reverse();
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, 0).is_none());
+        assert!(reassemble_fragmented_ogg(&src, 0, &ranges, original.len() as u64 - 1).is_none());
+    }
+
+    #[test]
+    fn fragmented_ogg_candidates_are_likely_with_page_crc_evidence() {
+        let serial = 0xABCD;
+        let bodies = [vec![0x71u8; 330], vec![0x72u8; 460], vec![0x73u8; 280]];
+        let refs: Vec<&[u8]> = bodies.iter().map(|body| body.as_slice()).collect();
+        let original = ogg_test_stream(serial, &refs);
+        let page1 = ogg_test_page(serial, 0, 0x02, &bodies[0]);
+        let split = page1.len() + 110;
+        let (image, ranges) = fragmented_image(&original, &[split], &[0x5A; 57]);
+        let src = BufferSource::new(image);
+        let carver = FragmentedCarver::new();
+        let results = carver
+            .carve_fragmented_oggs(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].format, "ogg");
+        assert_eq!(results[0].evidence, FragmentEvidence::OggPageCrcSequence);
+        assert!(results[0].fragments.len() >= 2);
+        let volume = VolumeRef::new(0, src.len());
+        let candidates = carver.to_candidates(&results, &volume, &mut 0);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].confidence.label, ConfidenceLabel::Likely);
+        assert_eq!(candidates[0].size, original.len() as u64);
+        match &candidates[0].data {
+            DataLocation::Segments { segments } => {
+                let mut assembled = Vec::new();
+                for segment in segments {
+                    match segment {
+                        Segment::Data { offset, length } => {
+                            assembled.extend_from_slice(&src.read_vec(*offset, *length).unwrap())
+                        }
+                        Segment::Zero { .. } => panic!("no zero segments expected"),
+                    }
+                }
+                assert_eq!(assembled, original);
+            }
+            other => panic!("expected segments, got {other:?}"),
+        }
+
+        let mut plain = vec![0xAA; 32];
+        plain.extend_from_slice(&original);
+        let contiguous_ranges = vec![(32u64, (32 + original.len()) as u64)];
+        let plain_src = BufferSource::new(plain);
+        assert!(carver
+            .carve_fragmented_oggs(&plain_src, &contiguous_ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap()
+            .is_empty());
+
+        let check = BufferSource::new(original.clone());
+        assert_eq!(OggFormat.find_header(&check, 0).unwrap(), Some(4));
+        assert_eq!(
+            OggFormat.find_end(&check, 0, check.len()).unwrap(),
+            Some(original.len() as u64)
+        );
+        let short = BufferSource::new(b"OggS".to_vec());
+        assert!(OggFormat
+            .find_end(&short, 0, short.len())
+            .unwrap()
+            .is_none());
+    }
+
+    // ---- GZIP streaming-deflate/CRC-32/ISIZE fragmented reassembly ----
+
+    fn gzip_test_compressed() -> (Vec<u8>, Vec<u8>) {
+        let mut data = Vec::new();
+        for index in 0..512u32 {
+            if index % 5 == 0 {
+                data.extend_from_slice(&index.to_le_bytes());
+            } else {
+                data.extend_from_slice(b"relift-gzip-fragment-reassembly-");
+            }
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+        {
+            use std::io::Write as _;
+            encoder.write_all(&data).unwrap();
+        }
+        let original = encoder.finish().unwrap();
+        (original, data)
+    }
+
+    fn gzip_test_stored(data: &[u8]) -> Vec<u8> {
+        assert!(data.len() <= 0xFFFF);
+        let mut out = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xFF];
+        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn gzip_test_optional_header(data: &[u8]) -> (Vec<u8>, usize) {
+        let mut header = vec![0x1F, 0x8B, 0x08, 0x1E, 0, 0, 0, 0, 0x00, 0xFF];
+        header.extend_from_slice(&5u16.to_le_bytes());
+        header.extend_from_slice(b"EXTRA");
+        header.extend_from_slice(b"note.txt\0");
+        header.extend_from_slice(b"comment\0");
+        let hcrc = (crc32fast::hash(&header) & 0xFFFF) as u16;
+        header.extend_from_slice(&hcrc.to_le_bytes());
+        let data_start = header.len();
+        let mut out = header;
+        out.push(0x01);
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        (out, data_start)
+    }
+
+    #[test]
+    fn gzip_reassembly_reconstructs_mid_stream_and_trailer_cuts_byte_exactly() {
+        let (original, data) = gzip_test_compressed();
+        assert!(original.len() > 64);
+        assert_eq!(original[..3], [0x1F, 0x8B, 0x08]);
+        let len = original.len();
+        let cuts = [
+            len / 2, // mid deflate stream
+            10 + 1,  // one compressed byte after the header
+            len - 8, // exact boundary before the 8-byte trailer
+            len - 4, // inside the trailer
+        ];
+        for &split in &cuts {
+            let (image, ranges) = fragmented_image(&original, &[split], &[0x77; 97]);
+            let src = BufferSource::new(image);
+            let re = reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+                .unwrap_or_else(|| panic!("split {split} should reconstruct"));
+            assert_eq!(
+                assemble_segments(&src, &re.segments),
+                original,
+                "split={split}"
+            );
+            assert_eq!(re.segments.len(), 2, "split={split}");
+            assert_eq!(re.total_size, original.len() as u64);
+            assert_eq!(re.uncompressed_size, data.len() as u64);
+        }
+
+        // Three fragments spanning the deflate stream still reconstruct when
+        // the final range carries the trailer.
+        let a = len / 3;
+        let b = (len * 2) / 3;
+        let (image, ranges) = fragmented_image(&original, &[a, b], &[0x33; 41]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), original);
+        assert_eq!(re.segments.len(), 3);
+        assert_eq!(re.uncompressed_size, data.len() as u64);
+    }
+
+    #[test]
+    fn gzip_reassembly_supports_optional_header_fields() {
+        let data: Vec<u8> = (0..300).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+        let (original, data_start) = gzip_test_optional_header(&data);
+        assert!(data_start > 10);
+
+        // Split exactly at the header boundary: the prefix range contains only
+        // the extended header and the continuation carries all deflate bytes.
+        let (image, ranges) = fragmented_image(&original, &[data_start], &[0x55; 64]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), original);
+        assert_eq!(re.segments.len(), 2);
+        assert_eq!(re.uncompressed_size, data.len() as u64);
+
+        // And a mid-stream split after the optional header.
+        let split = data_start + (original.len() - data_start) / 2;
+        let (image, ranges) = fragmented_image(&original, &[split], &[0x55; 64]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), original);
+    }
+
+    #[test]
+    fn gzip_reassembly_ignores_trailing_garbage_after_trailer() {
+        let (original, data) = gzip_test_compressed();
+        let mut padded = original.clone();
+        padded.extend_from_slice(&[0xAA; 64]);
+        let split = original.len() / 2;
+        let (image, ranges) = fragmented_image(&padded, &[split], &[0x44; 53]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).unwrap();
+        assert_eq!(assemble_segments(&src, &re.segments), original);
+        assert_eq!(re.total_size, original.len() as u64);
+        assert_eq!(re.uncompressed_size, data.len() as u64);
+    }
+
+    #[test]
+    fn gzip_reassembly_fails_closed_on_bad_crc_isize_corrupt_and_truncated() {
+        let (original, _) = gzip_test_compressed();
+        let split = original.len() / 2;
+        let trailer = original.len() - 8;
+
+        let mut bad_crc = original.clone();
+        bad_crc[trailer] ^= 0x01;
+        let (image, ranges) = fragmented_image(&bad_crc, &[split], &[0x66; 73]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        let mut bad_isize = original.clone();
+        bad_isize[trailer + 4] ^= 0x01;
+        let (image, ranges) = fragmented_image(&bad_isize, &[split], &[0x66; 73]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        let mut corrupt_prefix = original.clone();
+        corrupt_prefix[12] ^= 0xFF;
+        let (image, ranges) = fragmented_image(&corrupt_prefix, &[split], &[0x66; 73]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        let mut corrupt_suffix = original.clone();
+        corrupt_suffix[split + (original.len() - split) / 2] ^= 0xFF;
+        let (image, ranges) = fragmented_image(&corrupt_suffix, &[split], &[0x66; 73]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Missing any trailer byte leaves the member incomplete.
+        for missing in [1usize, 4, 8] {
+            let truncated = original[..original.len() - missing].to_vec();
+            let (image, ranges) = fragmented_image(&truncated, &[split], &[0x66; 73]);
+            let src = BufferSource::new(image);
+            assert!(
+                reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none(),
+                "missing {missing} trailer bytes must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn gzip_reassembly_fails_closed_when_two_ranges_complete_a_valid_stream() {
+        let (original, _) = gzip_test_compressed();
+        let split = original.len() / 2;
+        let prefix = &original[..split];
+        let tail = &original[split..];
+        let mut image = prefix.to_vec();
+        image.extend_from_slice(&[0x10; 33]);
+        let first_start = image.len() as u64;
+        image.extend_from_slice(tail);
+        let first_end = image.len() as u64;
+        image.extend_from_slice(&[0x20; 33]);
+        let second_start = image.len() as u64;
+        image.extend_from_slice(tail);
+        let second_end = image.len() as u64;
+        let ranges = vec![
+            (0u64, prefix.len() as u64),
+            (first_start, first_end),
+            (second_start, second_end),
+        ];
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn gzip_reassembly_rejects_contiguous_streams_unsorted_ranges_and_budget_overruns() {
+        let (original, _) = gzip_test_compressed();
+        let len = original.len() as u64;
+        let src = BufferSource::new(original.clone());
+        assert!(reassemble_fragmented_gzip(&src, 0, &[(0, len)], MAX_REASSEMBLY_TOTAL).is_none());
+
+        let split = original.len() / 2;
+        let (image, mut ranges) = fragmented_image(&original, &[split], &[0x00; 17]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_some());
+        ranges.reverse();
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+        ranges.reverse();
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, 0).is_none());
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, original.len() as u64 - 1).is_none());
+
+        // A cut inside the 10-byte gzip header fails closed because the
+        // header must be complete in the seed range.
+        let (image, ranges) = fragmented_image(&original, &[5], &[0x22; 19]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_gzip(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+
+        // Overlapping ranges are not a valid sorted free-range list.
+        let (image, ranges) = fragmented_image(&original, &[split], &[0x00; 17]);
+        let src = BufferSource::new(image);
+        let overlapping = vec![ranges[0], (ranges[0].1 - 1, ranges[1].1)];
+        assert!(reassemble_fragmented_gzip(&src, 0, &overlapping, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn fragmented_gzip_candidates_are_likely_with_stream_crc_evidence() {
+        let (original, data) = gzip_test_compressed();
+        let split = original.len() / 2;
+        let (image, ranges) = fragmented_image(&original, &[split], &[0x5A; 57]);
+        let src = BufferSource::new(image);
+        let carver = FragmentedCarver::new();
+        let results = carver
+            .carve_fragmented_gzips(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].format, "gz");
+        assert_eq!(results[0].evidence, FragmentEvidence::GzipStreamCrcIsize);
+        assert!(results[0].fragments.len() >= 2);
+        let volume = VolumeRef::new(0, src.len());
+        let candidates = carver.to_candidates(&results, &volume, &mut 0);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].confidence.label, ConfidenceLabel::Likely);
+        assert_eq!(candidates[0].size, original.len() as u64);
+        match &candidates[0].data {
+            DataLocation::Segments { segments } => {
+                let mut assembled = Vec::new();
+                for segment in segments {
+                    match segment {
+                        Segment::Data { offset, length } => {
+                            assembled.extend_from_slice(&src.read_vec(*offset, *length).unwrap())
+                        }
+                        Segment::Zero { .. } => panic!("no zero segments expected"),
+                    }
+                }
+                assert_eq!(assembled, original);
+            }
+            other => panic!("expected segments, got {other:?}"),
+        }
+
+        let mut plain = vec![0xAA; 32];
+        plain.extend_from_slice(&original);
+        let contiguous_ranges = vec![(32u64, (32 + original.len()) as u64)];
+        let plain_src = BufferSource::new(plain);
+        assert!(carver
+            .carve_fragmented_gzips(&plain_src, &contiguous_ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap()
+            .is_empty());
+
+        let stored_data = b"stored gzip fixture payload";
+        let stored = gzip_test_stored(stored_data);
+        let check = BufferSource::new(stored.clone());
+        assert_eq!(GzipFormat.find_header(&check, 0).unwrap(), Some(3));
+        assert_eq!(
+            GzipFormat.find_end(&check, 0, check.len()).unwrap(),
+            Some(stored.len() as u64)
+        );
+        assert!(data.len() > 1000);
+        let short = BufferSource::new(b"\x1F\x8B".to_vec());
+        assert!(GzipFormat
+            .find_end(&short, 0, short.len())
+            .unwrap()
+            .is_none());
     }
 }

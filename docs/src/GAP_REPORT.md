@@ -84,6 +84,78 @@ normal-support claims.
   `query_trim_state` remains explicitly unknown. Unit-tested with synthetic
   IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.
 
+## Recent additions (2026-12-30)
+
+- **GZIP streaming-deflate/CRC-32/ISIZE fragment reassembly**
+  (`fragmented_carve.rs`, `scan --fragmented`): a seed requires the `1F 8B 08`
+  magic/method bytes and a complete gzip header (including optional fields) in
+  its free range; a bounded backtracking search continues a cloned raw-deflate
+  inflater state across a unique chain of later free ranges until the final
+  block, then matches the trailing 8-byte CRC-32/ISIZE against the decoded
+  output (the trailer may be split across range bounds). The assembled bytes
+  must re-validate through the primary gzip validator. Complete contiguous
+  members, cuts inside the gzip header, corrupt streams or trailer fields,
+  truncation, decoding above 64 MiB, search-budget exhaustion, and competing
+  complete chains produce no output. Reconstructions are `likely`, with
+  segment provenance and `GzipStreamCrcIsize` evidence. The independent
+  synthetic fragment corpus now has twelve cases / 13 expected files (a
+  two-fragment gzip case was added) and scores 10 exact, 0 partial, 3 missed,
+  1 duplicate, and 4 unexpected outputs from 15 candidates under `--jobs 1`
+  and `--jobs 2`. Remaining fragmentation gaps are unchanged: general
+  multi-format stitching, fragmented MP4/MOV chains, PDF reassembly, braided
+  chains that are formally ambiguous, and real-media fragmented
+  JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented.
+- **Ogg page-CRC/serial-sequence fragment reassembly** (`fragmented_carve.rs`,
+  `scan --fragmented`): a seed requires `OggS` in its free range and a complete
+  CRC-verified BOS page; a bounded backtracking search finds a unique chain of
+  later free ranges whose pages keep one serial number, advance the page
+  sequence by one, verify each stored page CRC-32 (including a page cut at a
+  fragment boundary, completed within the next range), and end at an EOS page.
+  The assembled bytes must re-validate through the primary Ogg validator.
+  Zero/multiple complete chains, corrupt CRC/serial/sequence continuations,
+  missing EOS, cuts inside fixed page headers or lacing tables, pages spanning
+  more than one boundary, and budget exhaustion produce no output.
+  Reconstructions are `likely`, with segment provenance and
+  `OggPageCrcSequence` evidence. At that point the independent synthetic
+  fragment corpus had eleven cases / 12 expected files (a two-fragment Ogg case
+  was added) and scores 9 exact, 0 partial, 3 missed, 1 duplicate, and 4
+  unexpected outputs from 14 candidates under `--jobs 1` and `--jobs 2`.
+  Remaining fragmentation gaps are unchanged: general multi-format stitching,
+  fragmented MP4/MOV chains, PDF reassembly, braided chains that are formally
+  ambiguous, and real-media fragmented JPEG/PNG/ZIP/Ogg/GZIP validation are not
+  implemented.
+- **ZIP entry-CRC/central-directory fragment reassembly** (`fragmented_carve.rs`,
+  `scan --fragmented`): a seed requires a local file header in its free range;
+  a bounded backtracking search finds a unique chain of later free ranges
+  completing local entries, central-directory records, and EOCD. Only
+  non-ZIP64 stored/deflate entries with supported flags are considered;
+  encryption, data descriptors, unsupported methods/flags/placeholders, and
+  cuts inside fixed headers fail closed. Every local entry's decompressed or
+  stored bytes must match its declared size and CRC-32 within a 64 MiB total
+  verification cap, central-directory records must agree with local entries
+  and EOCD offsets, and the assembled bytes must re-validate through the
+  primary ZIP validator. Reconstructions are `likely`, with segment provenance
+  and `ZipCrcSequence` evidence. Zero/multiple complete chains, corrupt or
+  missing continuations, records spanning more than one boundary, and budget
+  exhaustion produce no output. At that point the independent synthetic
+  fragment corpus had ten cases / 11 expected files (a two-fragment stored ZIP
+  was added) and scored 8 exact, 0 partial, 3 missed, 1 duplicate, and 4
+  unexpected outputs from 13 candidates under `--jobs 1` and `--jobs 2`.
+- **PNG chunk-CRC-32 fragment reassembly** (`fragmented_carve.rs`,
+  `scan --fragmented`): seeds require the PNG signature and a complete
+  CRC-verified IHDR in the header's free range, then a bounded backtracking
+  search finds a unique chain of later free ranges where every chunk CRC-32
+  verifies (including chunks cut across a fragment boundary) and ends at a
+  zero-length IEND; assembled bytes must re-validate through the primary PNG
+  validator. Reconstructions are `likely`, with segment provenance and
+  `ChunkCrcSequence` evidence. Zero/multiple complete chains, corrupt or
+  missing continuations, cuts inside chunk headers, chunks spanning more than
+  one boundary, and budget exhaustion fail closed. With PNG added, the corpus
+  at that point scored 7/10 exact (previously 6/10). Remaining fragmentation
+  gaps at that point were unchanged: general multi-format stitching, fragmented
+  MP4/MOV chains, PDF reassembly, braided chains that are formally ambiguous,
+  and real-media fragmented PNG/ZIP validation are not implemented.
+
 ## Filesystem parsing gaps
 
 ### FAT12/16/32

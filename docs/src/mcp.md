@@ -36,7 +36,32 @@ On Windows, use the absolute path to `relift.exe` and escape backslashes.
 | `relift_devices` | optional `source`, `allow_raw_device`, `cursor`, `page_size` | Metadata-only enumeration by default; exact-path raw probe only with confirmation |
 | `relift_doctor` | optional `raw_device`, `allow_raw_device`, `cursor`, `page_size` | Local self-tests without physical access by default; opt-in exact-path raw read |
 | `relift_formats` | `cursor`, `page_size` | Every registered carve format |
-| `relift_scan` | `source`, `session`, `mode`, `carve`, `include_live`, `journal`, `journal_after`, `journal_before`, `ntfs_extra_found`, `fat_table`, `max_candidates`, `offset`, `length`, `resume`, `carve_formats`, `jobs`, `recursive_depth`, `allow_raw_device`, `unlock`, `unlock_cred`, `unlock_cred_file`, `unlock_cred_type` | Read-only scan into a session; optional credential unlock before scanning. `ntfs_extra_found` runs the opt-in NTFS orphan-MFT-record pass; `journal_after`/`journal_before` (epoch seconds) apply the opt-in ext4magic-style jbd2 time window; `fat_table` (fat1/fat2/both) selects the FAT allocation-table copy for chain recovery |
+| `relift_scan` | `source`, `session`, `mode`, `carve`, `carve_formats`, `custom_carvers`, `include_live`, `journal`, `journal_after`, `journal_before`, `ntfs_extra_found`, `fat_table`, `max_candidates`, `offset`, `length`, `resume`, `jobs`, `recursive_depth`, `allow_raw_device`, `unlock`, `unlock_cred`, `unlock_cred_file`, `unlock_cred_type` | Read-only scan into a session; optional credential unlock before scanning. `custom_carvers` adds up to 32 declarative, validator-gated carvers and enables carving when non-empty. Each uses `name`, `ext`, `magic` (hex), `max_size`, and a `length` object with `strategy: "fixed"` (`size`), `"size_field"` (`offset`, `width`, `endian`, `mul`, `add`), or `"footer"` (`marker`, `trailing`). `ntfs_extra_found` runs the opt-in NTFS orphan-MFT-record pass; `journal_after`/`journal_before` (epoch seconds) apply the opt-in ext4magic-style jbd2 time window; `fat_table` (fat1/fat2/both) selects the FAT allocation-table copy for chain recovery |
+
+### Agent-defined carvers
+
+`relift_scan.custom_carvers` accepts at most 32 JSON objects. The same shape is
+available to the CLI as repeatable `--custom-carver <JSON>` arguments. The
+magic, optional secondary bytes, and footer marker are hex. A non-empty list
+enables carving, and each rule is retained in the session so a resumed scan
+uses the same definitions.
+
+```json
+{
+  "name": "Example container",
+  "ext": "exm",
+  "magic": "45 58 41 4D",
+  "max_size": 1048576,
+  "length": { "strategy": "fixed", "size": 4096 },
+  "secondary": { "offset": 4, "bytes": "01 00" }
+}
+```
+
+Length strategies are `fixed` with `size`, `size_field` with `offset`, `width`
+(`8`, `16`, `32`, or `64` bits), `endian` (`le` or `be`), `mul`, and `add`, or
+`footer` with a hex `marker` and `trailing` byte count. Definitions must pass
+the core bounds and extension checks. MCP rejects invalid definitions before it
+opens the scan source; the CLI uses the same core checks.
 | `relift_list` | `session`, `limit`, `offset`, `min_confidence`, `filter`, `cursor`, `page_size` | Filter and page candidates |
 | `relift_session_info` | `session`, `cursor`, `page_size` | Session header and candidate count |
 | `relift_recover` | `session`, `dest`, `source`, `dry_run`, `confirm`, `verify`, `ids`, `min_confidence`, `filter`, `mapfile`, `allow_map_partial`, `allow_raw_device` | Plan or perform recovery, optionally enforcing ddrescue map coverage |

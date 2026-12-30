@@ -4210,6 +4210,7 @@ dependencies = [
  "libc",
  "md-5",
  "memchr",
+ "miniz_oxide 0.9.1",
  "pbkdf2",
  "proptest",
  "regex",

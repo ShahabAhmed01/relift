@@ -106,6 +106,7 @@ const MCP_MAX_PAGE_RECORDS: usize = 1000;
 /// Responses which cannot be paged below this limit fail rather than writing an
 /// unbounded line to the stdio transport.
 const MCP_MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MCP_MAX_CUSTOM_CARVERS: usize = 32;
 /// Leave room for a normal request ID and JSON-RPC envelope while a worker
 /// chooses a page size. `write_response` still enforces the exact final limit.
 const MCP_RESPONSE_ENVELOPE_RESERVE: usize = 4096;
@@ -675,7 +676,43 @@ fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), McpError> {
     };
     validate_against_input_schema(args, &tool["inputSchema"]).map_err(|message| {
         McpError::invalid_params(format!("invalid arguments for {name}: {message}"))
-    })
+    })?;
+    if name == "relift_scan" {
+        parse_custom_carvers(args).map_err(|error| {
+            McpError::invalid_params(format!(
+                "invalid arguments for {name}: custom_carvers: {error}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn parse_custom_carvers(
+    args: &Value,
+) -> anyhow::Result<Option<Vec<relift_core::carve::CustomCarver>>> {
+    let Some(value) = args.get("custom_carvers") else {
+        return Ok(None);
+    };
+    let specs = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("must be an array"))?;
+    if specs.len() > MCP_MAX_CUSTOM_CARVERS {
+        anyhow::bail!("supports at most {MCP_MAX_CUSTOM_CARVERS} definitions per scan");
+    }
+
+    let mut carvers = Vec::with_capacity(specs.len());
+    for (index, spec) in specs.iter().enumerate() {
+        let config: relift_core::carve::CustomCarverConfig = serde_json::from_value(spec.clone())
+            .map_err(|error| {
+            anyhow::anyhow!("definition {index} could not be parsed: {error}")
+        })?;
+        carvers.push(
+            config
+                .compile()
+                .map_err(|error| anyhow::anyhow!("definition {index} is invalid: {error}"))?,
+        );
+    }
+    Ok(Some(carvers))
 }
 
 fn validate_against_input_schema(args: &Value, schema: &Value) -> Result<(), String> {
@@ -724,10 +761,16 @@ fn validate_argument_type(key: &str, value: &Value, schema: &Value) -> Result<()
                 json_type_name(value)
             )
         })?;
+        if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64) {
+            if items.len() as u64 > max_items {
+                return Err(format!(
+                    "argument {key:?} must contain at most {max_items} items"
+                ));
+            }
+        }
         if let Some(item_schema) = schema.get("items") {
-            let item_type = item_schema.get("type").and_then(Value::as_str);
             for (index, item) in items.iter().enumerate() {
-                if let Some(item_type) = item_type {
+                if let Some(item_type) = item_schema.get("type").and_then(Value::as_str) {
                     if !value_matches_type(item, item_type) {
                         return Err(format!(
                             "argument {key:?} item {index} must be {}, got {}",
@@ -736,9 +779,21 @@ fn validate_argument_type(key: &str, value: &Value, schema: &Value) -> Result<()
                         ));
                     }
                 }
+                validate_argument_type(&format!("{key}[{index}]"), item, item_schema)?;
             }
         }
         return Ok(());
+    }
+
+    if expected == "object" && schema.get("properties").is_some() {
+        if !value.is_object() {
+            return Err(format!(
+                "argument {key:?} must be an object, got {}",
+                json_type_name(value)
+            ));
+        }
+        return validate_against_input_schema(value, schema)
+            .map_err(|message| format!("argument {key:?}: {message}"));
     }
 
     if value_matches_type(value, expected) {
@@ -1213,6 +1268,7 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
     ensure_tool_not_cancelled(&cancelled)?;
     let source = required_str(args, "source")?;
     let session = required_str(args, "session")?;
+    let custom_carvers = parse_custom_carvers(args)?;
     let src = open_mcp_source(source, args, "scan")?;
 
     let mode = optional_str(args, "mode").unwrap_or("quick");
@@ -1240,8 +1296,13 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
         Some("fat2") => relift_core::fs::FatTableChoice::Fat2,
         Some(other) => bail!("invalid fat_table {other:?}; use fat1, fat2, or both"),
     };
-    request.carve =
-        optional_bool(args, "carve").unwrap_or(false) || mode.eq_ignore_ascii_case("deep");
+    request.custom_carvers = custom_carvers;
+    request.carve = optional_bool(args, "carve").unwrap_or(false)
+        || mode.eq_ignore_ascii_case("deep")
+        || request
+            .custom_carvers
+            .as_ref()
+            .is_some_and(|carvers| !carvers.is_empty());
     request.max_candidates = optional_u64(args, "max_candidates")
         .unwrap_or(1_000_000)
         .clamp(1, usize::MAX as u64) as usize;
@@ -3398,6 +3459,49 @@ fn tool_definitions() -> Vec<Value> {
                         "items": { "type": "string" },
                         "description": "Restrict carving to these registered formats (see relift_formats). Omit for all formats."
                     },
+                    "custom_carvers": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "default": "example", "description": "Display name for the user-defined format." },
+                                "ext": { "type": "string", "default": "binx", "description": "Safe output extension (1-16 ASCII letters, digits, underscore, or hyphen)." },
+                                "magic": { "type": "string", "default": "AABB", "description": "Hex bytes that identify the format, for example 50 4B 03 04." },
+                                "magic_offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Offset of the magic bytes from the start of the candidate." },
+                                "max_size": { "type": "integer", "minimum": 1, "default": 64, "description": "Maximum candidate length in bytes (at most 1 TiB)." },
+                                "length": {
+                                    "type": "object",
+                                    "properties": {
+                                        "strategy": { "type": "string", "enum": ["fixed", "size_field", "footer"] },
+                                        "size": { "type": "integer", "minimum": 1, "default": 8, "description": "For fixed: exact candidate length." },
+                                        "offset": { "type": "integer", "minimum": 0, "description": "For size_field: size field offset." },
+                                        "width": { "type": "integer", "enum": [8, 16, 32, 64], "description": "For size_field: integer width in bits." },
+                                        "endian": { "type": "string", "enum": ["le", "be"], "description": "For size_field: little or big endian." },
+                                        "mul": { "type": "integer", "minimum": 0, "description": "For size_field: multiplier applied to the decoded value." },
+                                        "add": { "type": "integer", "minimum": 0, "description": "For size_field: bytes added after multiplication." },
+                                        "marker": { "type": "string", "description": "For footer: hex bytes marking the candidate end." },
+                                        "trailing": { "type": "integer", "minimum": 0, "description": "For footer: bytes included after the marker." }
+                                    },
+                                    "required": ["strategy"],
+                                    "additionalProperties": false,
+                                    "description": "Length rule: fixed requires size; size_field requires offset, width, endian, mul, and add; footer requires marker and trailing."
+                                },
+                                "secondary": {
+                                    "type": "object",
+                                    "properties": {
+                                        "offset": { "type": "integer", "minimum": 0 },
+                                        "bytes": { "type": "string", "description": "Additional hex bytes that must match at offset." }
+                                    },
+                                    "required": ["offset", "bytes"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "required": ["name", "ext", "magic", "max_size", "length"],
+                            "additionalProperties": false
+                        },
+                        "description": "Optional declarative carvers validated alongside registered formats. Supplying a non-empty array enables carving. Each scan accepts at most 32 definitions."
+                    },
                     "include_live": { "type": "boolean", "default": false, "description": "Include files that are not marked deleted." },
                     "journal": { "type": "boolean", "default": true, "description": "ext3/ext4: consult the jbd2 journal for older copies of deleted inodes whose extent tree was zeroed on deletion." },
                     "journal_after": { "type": "integer", "minimum": 0, "description": "ext3/ext4: journal time-window lower bound (Unix epoch seconds). The newest-first copy search stops at a journaled deletion older than this." },
@@ -4242,6 +4346,9 @@ mod tests {
     }
 
     fn valid_schema_value(schema: &Value) -> Value {
+        if let Some(default) = schema.get("default") {
+            return default.clone();
+        }
         if let Some(value) = schema
             .get("enum")
             .and_then(Value::as_array)
@@ -4254,6 +4361,19 @@ mod tests {
             "boolean" => json!(false),
             "integer" => json!(schema.get("minimum").and_then(Value::as_u64).unwrap_or(0)),
             "array" => json!([valid_schema_value(&schema["items"])]),
+            "object" => {
+                let mut object = serde_json::Map::new();
+                let properties = schema["properties"].as_object().unwrap();
+                for (key, property) in properties {
+                    let required = schema["required"]
+                        .as_array()
+                        .is_some_and(|required| required.iter().any(|value| value == key));
+                    if required || property.get("default").is_some() {
+                        object.insert(key.clone(), valid_schema_value(property));
+                    }
+                }
+                Value::Object(object)
+            }
             other => panic!("unsupported test schema type {other}"),
         }
     }
@@ -4390,6 +4510,51 @@ mod tests {
     }
 
     #[test]
+    fn scan_custom_carvers_are_bounded_and_validated_before_dispatch() {
+        let valid = json!({
+            "source": "disk.img",
+            "session": "session",
+            "custom_carvers": [{
+                "name": "example",
+                "ext": "binx",
+                "magic": "AABB",
+                "max_size": 64,
+                "length": { "strategy": "fixed", "size": 8 }
+            }]
+        });
+        validate_tool_arguments("relift_scan", &valid).unwrap();
+        let compiled = parse_custom_carvers(&valid).unwrap().unwrap();
+        assert_eq!(compiled.len(), 1);
+        assert_eq!(compiled[0].magic.as_slice(), &[0xAA, 0xBB]);
+
+        let mut bad_endian = valid.clone();
+        bad_endian["custom_carvers"][0]["length"] = json!({
+            "strategy": "size_field",
+            "offset": 4,
+            "width": 32,
+            "endian": "sideways",
+            "mul": 1,
+            "add": 0
+        });
+        let error = validate_tool_arguments("relift_scan", &bad_endian).unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("endian"));
+
+        let mut unknown_nested = valid.clone();
+        unknown_nested["custom_carvers"][0]["magic_offsettypo"] = json!(4);
+        let error = validate_tool_arguments("relift_scan", &unknown_nested).unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("magic_offsettypo"));
+
+        let mut too_many = valid;
+        let example = too_many["custom_carvers"][0].clone();
+        too_many["custom_carvers"] = Value::Array(vec![example; MCP_MAX_CUSTOM_CARVERS + 1]);
+        let error = validate_tool_arguments("relift_scan", &too_many).unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("at most 32"));
+    }
+
+    #[test]
     fn every_tool_rejects_wrong_scalar_and_array_types_before_dispatch() {
         let mut checked_scalars = 0usize;
         let mut checked_arrays = 0usize;
@@ -4415,6 +4580,7 @@ mod tests {
                     let wrong_item = match property["items"]["type"].as_str().unwrap() {
                         "string" => json!(1),
                         "integer" => json!("1"),
+                        "object" => json!("not an object"),
                         other => panic!("unsupported test array item type {other}"),
                     };
                     let mut arguments = required.as_object().unwrap().clone();
