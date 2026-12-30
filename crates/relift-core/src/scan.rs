@@ -45,9 +45,10 @@ pub struct ScanRequest {
     /// reconstructions with independent structural evidence (complete
     /// contiguous extent, a continuous JPEG restart-marker sequence, PNG
     /// chunk CRC-32s, ZIP entry CRC-32s and central-directory structure, Ogg
-    /// page CRC-32s with one serial and consecutive page sequence numbers, or
-    /// a gzip raw-deflate stream continued to a matching CRC-32/ISIZE trailer)
-    /// are emitted.
+    /// page CRC-32s with one serial and consecutive page sequence numbers, a
+    /// gzip raw-deflate stream continued to a matching CRC-32/ISIZE trailer,
+    /// or an ISO-BMFF box chain from a complete ftyp anchor that closes mdat
+    /// exactly and passes moov sample-table consistency) are emitted.
     pub fragmented: bool,
     /// Worker threads used for the signature scan; `0` and `1` are sequential.
     pub jobs: usize,
@@ -613,12 +614,12 @@ fn resolve_volumes(
 /// Collects the JPEG/MP4 headers carved during signature carving, derives the
 /// unallocated (free) byte ranges from the filesystem allocation bitmap, and
 /// asks the fragmented carver for evidence-based reconstructions. JPEG, PNG,
-/// ZIP, Ogg, and GZIP fragments are also seeded directly from free space so
-/// restart-marker, chunk-CRC, entry-CRC/central-directory, page-CRC/serial,
-/// and streaming-deflate/CRC-32/ISIZE chains that never produce a contiguous
-/// candidate are found. Work is bounded and fails closed: it never stitches
-/// unrelated free-space markers into a file. New candidates are emitted
-/// directly into the session.
+/// ZIP, Ogg, GZIP, and MP4 fragments are also seeded directly from free space
+/// so restart-marker, chunk-CRC, entry-CRC/central-directory, page-CRC/serial,
+/// streaming-deflate/CRC-32/ISIZE, and ISO-BMFF box-chain chains that never
+/// produce a contiguous candidate are found. Work is bounded and fails
+/// closed: it never stitches unrelated free-space markers into a file. New
+/// candidates are emitted directly into the session.
 fn run_fragmented_carving(
     src: &dyn ReadOnlySource,
     vol_ref: &VolumeRef,
@@ -705,6 +706,16 @@ fn run_fragmented_carving(
     // seed the streaming-deflate/CRC-32/ISIZE reassembler directly from free
     // space.
     results.extend(carver.carve_fragmented_gzips(
+        src,
+        &unallocated_ranges,
+        crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+    )?);
+    // MP4/ISO-BMFF files split across free ranges fail the contiguous
+    // validator, so seed the box-sequence reassembler directly from free
+    // space. Only ftyp-anchored chains that close mdat exactly, end at a
+    // top-level box boundary, and pass moov sample-table consistency come
+    // back.
+    results.extend(carver.carve_fragmented_mp4s(
         src,
         &unallocated_ranges,
         crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
@@ -1819,6 +1830,159 @@ mod tests {
             recovered, gzip,
             "reconstructed gzip must match the original"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a structurally valid MP4/ISO-BMFF document (`ftyp` + `moov` with
+    /// a real sample table + `mdat`) and split it mid-mdat into two
+    /// fragments, returned with the original bytes.
+    fn mp4_two_fragments() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        fn box32(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        let sample_count = 16u32;
+        let sample_size = 96u32;
+        let media: Vec<u8> = (0..(sample_count * sample_size) as usize)
+            .map(|i| ((i * 29 + 13) % 251) as u8)
+            .collect();
+        let mut ftyp_payload = b"isom".to_vec();
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(b"mp41");
+        let ftyp = box32(b"ftyp", &ftyp_payload);
+
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload.extend_from_slice(&box32(b"mp4v", &[0u8; 70]));
+        let stsd = box32(b"stsd", &stsd_payload);
+        let mut stts_payload = vec![0u8; 4];
+        stts_payload.extend_from_slice(&1u32.to_be_bytes());
+        stts_payload.extend_from_slice(&1u32.to_be_bytes());
+        stts_payload.extend_from_slice(&4u32.to_be_bytes());
+        let stts = box32(b"stts", &stts_payload);
+        let mut stsc_payload = vec![0u8; 4];
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&0u32.to_be_bytes());
+        let stsc = box32(b"stsc", &stsc_payload);
+        let mut stsz_payload = vec![0u8; 4];
+        stsz_payload.extend_from_slice(&sample_size.to_be_bytes());
+        stsz_payload.extend_from_slice(&sample_count.to_be_bytes());
+        let stsz = box32(b"stsz", &stsz_payload);
+        let stco_field = stsd.len() + stts.len() + stsc.len() + stsz.len();
+        let mut stco_payload = vec![0u8; 4];
+        stco_payload.extend_from_slice(&1u32.to_be_bytes());
+        stco_payload.extend_from_slice(&0u32.to_be_bytes());
+        let stco = box32(b"stco", &stco_payload);
+        let mut stbl_payload = Vec::new();
+        stbl_payload.extend_from_slice(&stsd);
+        stbl_payload.extend_from_slice(&stts);
+        stbl_payload.extend_from_slice(&stsc);
+        stbl_payload.extend_from_slice(&stsz);
+        stbl_payload.extend_from_slice(&stco);
+        let stbl = box32(b"stbl", &stbl_payload);
+        let minf = box32(b"minf", &stbl);
+        let mdia = box32(b"mdia", &minf);
+        let trak = box32(b"trak", &mdia);
+        let moov = box32(b"moov", &trak);
+
+        let mdat_start = ftyp.len() + moov.len() + 8;
+        // stco box start = ftyp + moov/trak/mdia/minf/stbl headers (5x8) +
+        // child sizes; its offset entry is 8 (header) + 8 (version/count)
+        // further in.
+        let stco_pos = ftyp.len() + 40 + stco_field + 16;
+        let mdat = box32(b"mdat", &media);
+        let mut doc = ftyp.clone();
+        doc.extend_from_slice(&moov);
+        doc.extend_from_slice(&mdat);
+        doc[stco_pos..stco_pos + 4].copy_from_slice(&(mdat_start as u32).to_be_bytes());
+
+        let split = mdat_start + media.len() / 2;
+        let frag1 = doc[..split].to_vec();
+        let frag2 = doc[split..].to_vec();
+        (doc, frag1, frag2)
+    }
+
+    #[test]
+    fn fragmented_pass_emits_mp4_box_sequence_candidate_in_free_ranges() {
+        let dir = std::env::temp_dir().join(format!("relift-scan-frag-mp4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = fat32_image();
+        let mut image = fixture.image().to_vec();
+        let len = image.len() as u64;
+        let image_path = dir.join("fat32.img");
+        std::fs::write(&image_path, &image).unwrap();
+        let src = open_test_source(&image_path);
+        let vol = VolumeRef::new(0, len);
+        let (bitmap, block_size, block_offset) =
+            crate::fs::allocation_bitmap(&src, &vol, crate::fs::FsKind::Fat32)
+                .unwrap()
+                .expect("fat32 fixture must expose an allocation bitmap");
+        let ranges = bitmap_free_ranges(&bitmap, block_size, block_offset, 0, len);
+        let usable: Vec<(u64, u64)> = ranges.into_iter().filter(|&(s, e)| e - s >= 1400).collect();
+        assert!(
+            usable.len() >= 2,
+            "fixture needs two free ranges of >=1400 bytes for this test"
+        );
+        let (mp4, frag1, frag2) = mp4_two_fragments();
+        let (a_start, a_end) = usable[0];
+        let (b_start, b_end) = usable[1];
+        assert!(a_end - a_start >= frag1.len() as u64);
+        assert!(b_end - b_start >= frag2.len() as u64);
+        image[a_start as usize..a_end as usize].fill(0);
+        image[b_start as usize..b_end as usize].fill(0);
+        let frag1_start = (a_end - frag1.len() as u64) as usize;
+        image[frag1_start..a_end as usize].copy_from_slice(&frag1);
+        image[b_start as usize..b_start as usize + frag2.len()].copy_from_slice(&frag2);
+        std::fs::write(&image_path, &image).unwrap();
+
+        let src = open_test_source(&image_path);
+        let session_dir = dir.join("session");
+        let mut request = ScanRequest::new(&session_dir);
+        request.carve = true;
+        request.fragmented = true;
+        let mut progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut progress).unwrap();
+        assert_eq!(header.status, SessionStatus::Complete);
+        let candidates = crate::session::load_candidates(&session_dir).unwrap();
+        let frag = candidates
+            .iter()
+            .find(|c| c.name.starts_with("fragmented_mp4_"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a fragmented_mp4_* candidate; got {:?}",
+                    candidates
+                        .iter()
+                        .map(|c| (&c.name, &c.format))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(frag.format, "mp4");
+        assert_eq!(
+            frag.confidence.label,
+            crate::candidate::ConfidenceLabel::Likely
+        );
+        let DataLocation::Segments { segments } = &frag.data else {
+            panic!("expected segments, got {:?}", frag.data);
+        };
+        assert!(
+            segments.len() >= 2,
+            "expected multiple segments: {segments:?}"
+        );
+        let mut recovered = Vec::new();
+        for segment in segments {
+            match segment {
+                crate::candidate::Segment::Data { offset, length } => {
+                    recovered.extend_from_slice(&src.read_vec(*offset, *length).unwrap());
+                }
+                crate::candidate::Segment::Zero { .. } => panic!("no zero segments expected"),
+            }
+        }
+        assert_eq!(recovered, mp4, "reconstructed MP4 must match the original");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

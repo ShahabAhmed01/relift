@@ -141,6 +141,26 @@ tracked work list.
   budget exhaustion, or competing complete chains fail closed with no output.
   Reassembled members are labeled `likely` with segment provenance, never
   `verified`.
+- MP4/ISO-BMFF box-sequence reassembly requires a complete `ftyp` box in the
+  header's free range, then a unique chain of later free ranges that keeps the
+  top-level box chain structurally valid (box headers may be split across
+  joins), closes `mdat` exactly, and ends at a top-level box boundary after
+  `ftyp`, `mdat`, and `moov` (or `moof`) have all closed. When a `moov` was
+  seen, every `stco`/`co64` chunk offset must land inside an assembled `mdat`
+  payload and the declared `stsz` sample bytes must fit the `mdat` payloads;
+  the assembled bytes must re-validate through the primary MP4 validator.
+  ISO-BMFF has no end-of-file terminator and box size arithmetic alone cannot
+  distinguish a real continuation from gap bytes a declared `mdat` happens to
+  span, so the primary MP4 validator stays strict (its window-wide box walk
+  must consume the window exactly); a complete contiguous file followed by
+  non-box trailing data inside one free range is instead recovered by a
+  free-range-confined box-chain leaf probe and emitted as `verified`. Cuts
+  inside the `ftyp` anchor, zero or multiple complete chains, corrupt or
+  ambiguous box chains, inconsistent sample tables, and search-budget
+  exhaustion fail closed with no output. Trailing padding boxes after the
+  logical end are dropped, and chains whose media bytes were replaced by
+  same-size wrong fragments are formally indistinguishable, so reconstructions
+  are labeled `likely` with segment provenance, never `verified`.
 - JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
   over-extend.
 

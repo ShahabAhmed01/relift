@@ -75,9 +75,10 @@ output's hash, size, physical source runs, and classification.
 The run was executed with `--jobs 1` and `--jobs 2` into separate new
 directories, first on 2026-12-16 and re-executed on 2026-12-30 after adding
 PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/
-serial-sequence, and gzip streaming-deflate/CRC-32/ISIZE reassembly. Both runs
-produced the same deterministic corpus manifest (SHA-256
-`924EC7E10AA6C73D78FC9FCFCE1C222E45975C9D27942BC76891B66E60669AE2`) and the
+serial-sequence, gzip streaming-deflate/CRC-32/ISIZE, and MP4/ISO-BMFF
+box-sequence reassembly. Both runs produced the same deterministic corpus
+manifest (SHA-256
+`A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02`) and the
 same scores:
 
 | Case | Expected | Exact | Missed | Duplicate | Unexpected |
@@ -88,15 +89,19 @@ same scores:
 | zip-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
 | ogg-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
 | gzip-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
+| mp4-contiguous | 1 | 1 | 0 | 0 | 0 |
+| mp4-non-aligned | 1 | 1 | 0 | 0 | 0 |
+| mp4-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
+| mp4-camera-two-fragments | 1 | 1 | 0 | 0 | 0 |
 | jpeg-contiguous | 1 | 1 | 0 | 0 | 0 |
 | jpeg-non-aligned | 1 | 1 | 0 | 0 | 0 |
 | jpeg-sequential-two-fragments | 1 | 1 | 0 | 0 | 1 |
 | jpeg-braided-two-files | 2 | 0 | 2 | 0 | 1 |
 | jpeg-missing-restart-fragment | 1 | 0 | 1 | 0 | 2 |
 | jpeg-duplicate-content-decoy | 1 | 1 | 0 | 1 | 0 |
-| **Total** | **13** | **10** | **3** | **1** | **4** |
+| **Total** | **17** | **14** | **3** | **1** | **4** |
 
-There were 15 candidates; every case classified all candidates, with no
+There were 19 candidates; every case classified all candidates, with no
 unusable outputs. The braided pair is deliberately ambiguous at the
 restart-marker layer: both files' continuations begin with the same expected
 RST number and each yields a complete, validator-approved chain, so Relift

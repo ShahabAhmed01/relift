@@ -369,6 +369,107 @@ pub fn ogg_document() -> Vec<u8> {
     out
 }
 
+fn mp4_box32(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// An ISO-BMFF document with a real sample table (uniform `stsz` + single-chunk
+/// `stco`) and a deterministic media payload. `camera` lays out
+/// `ftyp`+`mdat`+`moov` (typical recorder output); otherwise
+/// `ftyp`+`moov`+`mdat` (faststart). The `stco` chunk offset is patched to the
+/// real `mdat` payload start so sample tables are consistent. Comfortably
+/// larger than the default 512-byte carving floor.
+pub fn mp4_document(camera: bool) -> Vec<u8> {
+    let sample_count = 16u32;
+    let sample_size = 96u32;
+    let media: Vec<u8> = (0..(sample_count * sample_size) as usize)
+        .map(|i| ((i * 29 + 13) % 251) as u8)
+        .collect();
+    let mut ftyp_payload = b"isom".to_vec();
+    ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_payload.extend_from_slice(b"isom");
+    ftyp_payload.extend_from_slice(b"mp41");
+    let ftyp = mp4_box32(b"ftyp", &ftyp_payload);
+
+    let mut stsd_payload = vec![0u8; 8];
+    stsd_payload.extend_from_slice(&mp4_box32(b"mp4v", &[0u8; 70]));
+    let stsd = mp4_box32(b"stsd", &stsd_payload);
+    let mut stts_payload = vec![0u8; 4];
+    stts_payload.extend_from_slice(&1u32.to_be_bytes());
+    stts_payload.extend_from_slice(&1u32.to_be_bytes());
+    stts_payload.extend_from_slice(&4u32.to_be_bytes());
+    let stts = mp4_box32(b"stts", &stts_payload);
+    let mut stsc_payload = vec![0u8; 4];
+    stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+    stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+    stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+    stsc_payload.extend_from_slice(&0u32.to_be_bytes());
+    let stsc = mp4_box32(b"stsc", &stsc_payload);
+    let mut stsz_payload = vec![0u8; 4];
+    stsz_payload.extend_from_slice(&sample_size.to_be_bytes());
+    stsz_payload.extend_from_slice(&sample_count.to_be_bytes());
+    let stsz = mp4_box32(b"stsz", &stsz_payload);
+    let stco_field = stsd.len() + stts.len() + stsc.len() + stsz.len();
+    let mut stco_payload = vec![0u8; 4];
+    stco_payload.extend_from_slice(&1u32.to_be_bytes());
+    stco_payload.extend_from_slice(&0u32.to_be_bytes());
+    let stco = mp4_box32(b"stco", &stco_payload);
+    let mut stbl_payload = Vec::new();
+    stbl_payload.extend_from_slice(&stsd);
+    stbl_payload.extend_from_slice(&stts);
+    stbl_payload.extend_from_slice(&stsc);
+    stbl_payload.extend_from_slice(&stsz);
+    stbl_payload.extend_from_slice(&stco);
+    let stbl = mp4_box32(b"stbl", &stbl_payload);
+    let minf = mp4_box32(b"minf", &stbl);
+    let mdia = mp4_box32(b"mdia", &minf);
+    let trak = mp4_box32(b"trak", &mdia);
+    let moov = mp4_box32(b"moov", &trak);
+
+    let mdat_len = 8 + media.len();
+    let mdat_start = if camera {
+        ftyp.len() + 8
+    } else {
+        ftyp.len() + moov.len() + 8
+    };
+    // The stco offset entry sits inside moov (after the five container
+    // headers moov/trak/mdia/minf/stbl, 5x8, and the preceding stbl children)
+    // at +16 for the stco header and version/count. In the camera layout moov
+    // follows mdat; in the faststart layout it follows ftyp.
+    let stco_pos = if camera {
+        ftyp.len() + mdat_len + 40 + stco_field + 16
+    } else {
+        ftyp.len() + 40 + stco_field + 16
+    };
+    let mdat = mp4_box32(b"mdat", &media);
+    let mut doc = ftyp.clone();
+    if camera {
+        doc.extend_from_slice(&mdat);
+        doc.extend_from_slice(&moov);
+    } else {
+        doc.extend_from_slice(&moov);
+        doc.extend_from_slice(&mdat);
+    }
+    doc[stco_pos..stco_pos + 4].copy_from_slice(&(mdat_start as u32).to_be_bytes());
+    doc
+}
+
+/// A split point halfway into the `mdat` payload of an `mp4_document`. The
+/// `mdat` box is the first box whose fourcc appears after the container
+/// headers, and the fixture media never contains the literal `mdat` before it.
+fn mp4_mdat_split(document: &[u8]) -> usize {
+    let fourcc = document
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .expect("mp4 fixture must contain an mdat box");
+    // Payload starts four bytes after the fourcc; split halfway into the
+    // 1536-byte deterministic media payload.
+    fourcc + 4 + 768
+}
+
 /// A stored-deflate gzip member with real CRC-32/ISIZE trailer and a fixed
 /// header. The stored block keeps the fixture fully deterministic and
 /// comfortably larger than the default 512-byte carving floor.
@@ -684,6 +785,44 @@ pub fn build_corpus() -> Vec<FragmentCase> {
             }
         },
         contiguous_case(
+            "mp4-contiguous",
+            "mp4",
+            FragmentLayout::Contiguous,
+            mp4_document(false),
+        ),
+        contiguous_case(
+            "mp4-non-aligned",
+            "mp4",
+            FragmentLayout::NonAligned,
+            mp4_document(true),
+        ),
+        {
+            let original = mp4_document(false);
+            let split = mp4_mdat_split(&original);
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "mp4-sequential-two-fragments".into(),
+                format: "mp4".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.mp4", "mp4", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        {
+            let original = mp4_document(true);
+            let split = mp4_mdat_split(&original);
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "mp4-camera-two-fragments".into(),
+                format: "mp4".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.mp4", "mp4", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        contiguous_case(
             "jpeg-contiguous",
             "jpg",
             FragmentLayout::Contiguous,
@@ -775,7 +914,10 @@ pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseRep
     scan_volume(&source, &volume, &options, &mut sink, &mut |_, _| {})?;
     let mut candidates = sink.items;
 
-    if matches!(case.format.as_str(), "jpg" | "png" | "zip" | "ogg" | "gz") {
+    if matches!(
+        case.format.as_str(),
+        "jpg" | "png" | "zip" | "ogg" | "gz" | "mp4"
+    ) {
         let carver = FragmentedCarver::new();
         let results = match case.format.as_str() {
             "jpg" => {
@@ -792,6 +934,9 @@ pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseRep
             }
             "gz" => {
                 carver.carve_fragmented_gzips(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+            }
+            "mp4" => {
+                carver.carve_fragmented_mp4s(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
             }
             _ => unreachable!(),
         };
@@ -1092,6 +1237,41 @@ mod tests {
             assert_eq!(report.score.exact_matches, 1, "jobs={jobs}: {report:?}");
             assert_eq!(report.score.missed_files, 0, "{report:?}");
             assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn mp4_builder_validates_and_two_fragment_reassembly_is_byte_exact() {
+        for camera in [false, true] {
+            for layout in [FragmentLayout::Contiguous, FragmentLayout::NonAligned] {
+                let case = contiguous_case("mp4-test", "mp4", layout, mp4_document(camera));
+                let report = evaluate_case(&case, 1).unwrap();
+                assert_eq!(
+                    report.score.exact_matches, 1,
+                    "camera={camera} {layout:?}: {report:?}"
+                );
+                assert_eq!(report.score.missed_files, 0);
+            }
+            let original = mp4_document(camera);
+            let split = mp4_mdat_split(&original);
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            let case = FragmentCase {
+                id: "mp4-fragment-test".into(),
+                format: "mp4".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.mp4", "mp4", original, extents)],
+                free_ranges: ranges,
+            };
+            for jobs in [1, 2] {
+                let report = evaluate_case(&case, jobs).unwrap();
+                assert_eq!(
+                    report.score.exact_matches, 1,
+                    "camera={camera} jobs={jobs}: {report:?}"
+                );
+                assert_eq!(report.score.missed_files, 0, "{report:?}");
+                assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+            }
         }
     }
 

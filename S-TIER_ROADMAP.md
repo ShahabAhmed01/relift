@@ -11,7 +11,7 @@
 | Dimension | Status | Gap vs leaders |
 |---|---|---|
 | Filesystem metadata | FAT/exFAT/NTFS/ext4 validated; HFS+/APFS/Btrfs/XFS/ZFS/F2FS/ReFS/ReiserFS/ISO/UDF experimental | No APFS/Btrfs/XFS extent mapping; no real-media validation |
-| Signature carving | 480 registered IDs, validator-gated | Fragmented reconstruction limited to narrow JPEG RST, PNG chunk-CRC, ZIP entry-CRC, Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE reassembly; no block-graph reassembly |
+| Signature carving | 480 registered IDs, validator-gated | Fragmented reconstruction limited to narrow JPEG RST, PNG chunk-CRC, ZIP entry-CRC, Ogg page-CRC/serial-sequence, GZIP streaming-deflate/CRC-32/ISIZE, and MP4/ISO-BMFF box-sequence reassembly; no general block-graph reassembly |
 | Encryption | LUKS1/LUKS2 and BitLocker unlock implemented (passphrase/keyfile; recovery key/password/BEK/clear key; `relift unlock --out`, `scan --unlock`) | No APFS FileVault/VeraCrypt; no OS-produced validation media yet |
 | RAID/Storage | MD RAID detect + read-only assembly/image of linear/0/1/4/5/6/10-near, one-missing parity rebuild, mirror fallback, blind geometry; LVM detect only | No DDF/Storage Spaces/VMFS/NAS; no mdadm/physical validation; no RAID10 far/offset; no encrypted members |
 | Imaging/rescue | ddrescue maps, rescue state machine, domain rescue | No reverse/fill/generate; no real-ddrescue interop validation; no bootable media |

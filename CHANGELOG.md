@@ -6,6 +6,44 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **MP4/ISO-BMFF box-sequence fragment reassembly (`scan --fragmented`)**:
+  fragmented MP4/MOV/M4A files are now reconstructed conservatively alongside
+  JPEG, PNG, ZIP, Ogg, and GZIP reassembly. A seed requires a complete `ftyp`
+  box in the header's free range; a bounded backtracking search then continues
+  the top-level ISO-BMFF box walk across a unique chain of later free ranges
+  (box headers may be split across joins). Every box must declare a valid size,
+  the chain must close `mdat` exactly, and it must end at a top-level box
+  boundary after `ftyp`, `mdat`, and `moov` (or `moof`) have all closed. When a
+  `moov` was seen, its sample tables are cross-checked: every `stco`/`co64`
+  chunk offset must land inside an assembled `mdat` payload and the declared
+  `stsz` sample bytes must fit the `mdat` payloads (multi-`mdat` files keep
+  searching until their offsets are covered). The assembled bytes must
+  re-validate through the primary MP4 validator. Complete contiguous files,
+  zero or multiple complete chains, cuts inside the `ftyp` anchor, corrupt or
+  ambiguous box chains, inconsistent sample tables, and search-budget
+  exhaustion fail closed. Trailing padding boxes after the logical end are
+  dropped. Reconstructions are labeled `likely` (never `verified`) with segment
+  provenance and `Mp4BoxSequence` evidence. A free-range-confined box-chain
+  leaf probe (`mp4_complete_in_range`) additionally recovers a complete
+  contiguous MP4 followed by non-box trailing data inside the same free range —
+  which the strict primary validator rejects because its window-wide box walk
+  cannot bound the file — as a `verified` single-fragment `ExactContiguous`
+  candidate; the primary MP4 validator is deliberately left strict so it can
+  never emit a fragmented file as a wrong contiguous candidate (box size
+  arithmetic alone cannot tell a real continuation from gap bytes a declared
+  `mdat` spans). The independent fragment corpus now has sixteen cases / 17
+  expected files (four MP4 cases were added) and scores 14 exact, 0 partial, 3
+  missed, 1 duplicate, and 4 unexpected outputs from 19 candidates under
+  `--jobs 1` and `--jobs 2` with manifest SHA-256
+  `A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02`. Unit
+  tests cover mid-`mdat`, inside-`moov`, and split-box-header cuts in both
+  faststart and camera layouts, the PhotoRec-documented GoPro/DJI split
+  header-and-mdat case, three-fragment chains, contiguous rejection, the
+  contiguous-with-trailing-data leaf probe, truncated-file rejection,
+  missing/ambiguous/zero-filled continuations, corrupted `stco` offsets, and
+  `ftyp`-internal cuts; a FAT32 scan integration test and benchmark exactness
+  tests cover the wiring.
+
 - **GZIP streaming-deflate / CRC-32 / ISIZE fragment reassembly
   (`scan --fragmented`)**: fragmented gzip members are now reconstructed
   conservatively alongside JPEG, PNG, ZIP, and Ogg reassembly. A seed requires

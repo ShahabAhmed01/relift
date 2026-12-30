@@ -267,7 +267,7 @@ terminal rendering; CLI, GUI, and MCP are the primary supported interfaces.
 | Area | Gap | Status |
 |------|-----|--------|
 | Encryption | No unlock/decryption; detection only | Unsupported (by design) |
-| Fragmented files | General stitching absent; narrow JPEG RST, PNG chunk-CRC, ZIP entry-CRC, Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE reassembly (`likely`, fail-closed) | Narrow support; general stitching unsupported |
+| Fragmented files | General stitching absent; narrow JPEG RST, PNG chunk-CRC, ZIP entry-CRC, Ogg page-CRC/serial-sequence, GZIP streaming-deflate/CRC-32/ISIZE, and MP4/ISO-BMFF box-sequence reassembly (`likely`, fail-closed) | Narrow support; general stitching unsupported |
 | Real-media precision/recall | Not published; fixtures only | Unverified |
 | Filesystems | HFS+/APFS/Btrfs/XFS probe-only; others missing | Insufficiently tested |
 | `safety.rs` | At baseline; unhardened | Unverified-for-hardening |

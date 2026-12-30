@@ -350,11 +350,13 @@ struct ScanArgs {
     /// non-ZIP64 archives whose entry CRC-32s, decompressed sizes, and
     /// central-directory/EOCD records verify across joins, Ogg streams whose
     /// page CRC-32s, one serial number, and consecutive page sequence numbers
-    /// verify across joins up to an EOS page, and gzip members whose
-    /// raw-deflate stream continues across joins to a matching CRC-32/ISIZE
-    /// trailer. Such reconstructions are labeled "likely": fragment order is
-    /// proven, but bytes lost inside gaps are absent and byte-exactness is not
-    /// guaranteed.
+    /// verify across joins up to an EOS page, gzip members whose raw-deflate
+    /// stream continues across joins to a matching CRC-32/ISIZE trailer, and
+    /// MP4/ISO-BMFF files whose top-level box chain continues from a complete
+    /// ftyp anchor across joins, closes mdat exactly, ends at a box boundary,
+    /// and passes moov sample-table consistency. Such reconstructions are
+    /// labeled "likely": fragment order is proven, but bytes lost inside gaps
+    /// are absent and byte-exactness is not guaranteed.
     #[arg(long)]
     fragmented: bool,
 

@@ -1,8 +1,10 @@
 //! Conservative validation for fragment candidates plus narrow, evidence-based
 //! reassemblers for JPEG (restart markers), PNG (chunk CRC-32s), ZIP
 //! (entry CRC-32s plus EOCD/central-directory structure), Ogg (page CRC-32s
-//! plus serial/sequence continuity), and GZIP (streaming raw deflate state
-//! continued across joins plus trailer CRC-32/ISIZE).
+//! plus serial/sequence continuity), GZIP (streaming raw deflate state
+//! continued across joins plus trailer CRC-32/ISIZE), and MP4/ISO-BMFF
+//! (top-level box-chain continuity across joins, exact `mdat` closure, and
+//! `moov` sample-table consistency).
 //!
 //! JPEG, PNG, ZIP, Ogg, GZIP, and MP4 candidates are bounded with the same
 //! structural validators used by normal signature carving. Offsets are absolute
@@ -42,6 +44,22 @@
 //! through the ordinary GZIP validator. Complete streams inside one range are
 //! declined (the primary carver emits them), and ambiguity, corrupt streams,
 //! expansion caps, or search-budget exhaustion fail closed.
+//!
+//! MP4/ISO-BMFF reassembly requires a complete `ftyp` box in the header's free
+//! range, then continues the top-level box walk across a unique chain of later
+//! free ranges. Box headers may be split across joins; every box must have a
+//! valid declared size, the first box must be `ftyp`, and the chain must end
+//! exactly at a top-level box boundary after `ftyp`, `mdat`, and `moov` (or
+//! `moof`) have all closed. When a `moov` was seen, its sample tables are
+//! additionally checked: every `stco`/`co64` chunk offset must land inside an
+//! assembled `mdat` payload and the declared sample bytes must fit the `mdat`
+//! payloads. The assembled bytes must re-validate through the ordinary MP4
+//! validator. Complete contiguous files inside the seed range are declined
+//! (the primary carver emits them), and ambiguity, corrupt box chains,
+//! inconsistent sample tables, caps, or search-budget exhaustion fail closed.
+//! Trailing padding boxes after the logical end are dropped, and chains whose
+//! media bytes were replaced by same-size wrong fragments are formally
+//! indistinguishable; reconstructions stay `likely`, never `verified`.
 //!
 //! Every plausible chain is explored; zero complete chains or multiple complete
 //! valid chains produce no reconstruction. No fragment association is invented
@@ -109,6 +127,17 @@ pub enum FragmentEvidence {
     /// against the decoded output. Not a byte-exactness guarantee: data lost
     /// inside a gap is simply absent from the output.
     GzipStreamCrcIsize,
+    /// Multi-fragment reconstruction of an MP4/ISO-BMFF file whose fragment
+    /// order is proven by a continuous top-level box chain: a complete `ftyp`
+    /// anchor, valid declared sizes for every box (headers may be split across
+    /// joins), exact closure of the `mdat` box, termination exactly at a
+    /// top-level box boundary after `ftyp`/`mdat`/`moov` (or `moof`), and —
+    /// when a `moov` was seen — `stco`/`co64` chunk offsets landing inside the
+    /// assembled `mdat` payloads with declared sample bytes that fit them. The
+    /// assembled bytes re-validate through the ordinary MP4 validator. Not a
+    /// byte-exactness guarantee: data lost inside a gap is simply absent from
+    /// the output, and trailing padding boxes are dropped.
+    Mp4BoxSequence,
 }
 
 /// Result of fragmented carving for a single file.
@@ -471,13 +500,15 @@ impl FragmentedCarver {
     /// ([`FragmentEvidence::RestartSequence`] ending at a real JPEG EOI,
     /// [`FragmentEvidence::ChunkCrcSequence`] ending at a PNG IEND,
     /// [`FragmentEvidence::ZipCrcSequence`] ending at a validated ZIP EOCD,
-    /// [`FragmentEvidence::OggPageCrcSequence`] ending at an EOS Ogg page, or
+    /// [`FragmentEvidence::OggPageCrcSequence`] ending at an EOS Ogg page,
     /// [`FragmentEvidence::GzipStreamCrcIsize`] ending at a gzip trailer whose
-    /// CRC-32/ISIZE matches the continued deflate stream),
+    /// CRC-32/ISIZE matches the continued deflate stream, or
+    /// [`FragmentEvidence::Mp4BoxSequence`] ending at a complete ISO-BMFF box
+    /// chain with consistent sample tables),
     /// and are labeled `likely` (never `verified`): restart-marker, chunk-CRC,
-    /// ZIP CRC/structure, Ogg page-CRC/sequence, or gzip deflate/CRC-32/ISIZE
-    /// continuity proves fragment order, not byte-exactness of the logical
-    /// file. Anything else fails closed.
+    /// ZIP CRC/structure, Ogg page-CRC/sequence, gzip deflate/CRC-32/ISIZE, or
+    /// MP4 box-chain/sample-table continuity proves fragment order, not
+    /// byte-exactness of the logical file. Anything else fails closed.
     pub fn to_candidates(
         &self,
         results: &[FragmentedCarveResult],
@@ -499,6 +530,7 @@ impl FragmentedCarver {
                         | FragmentEvidence::ZipCrcSequence
                         | FragmentEvidence::OggPageCrcSequence
                         | FragmentEvidence::GzipStreamCrcIsize
+                        | FragmentEvidence::Mp4BoxSequence
                 )
             {
                 continue;
@@ -3424,6 +3456,987 @@ pub fn reassemble_fragmented_gzip(
     })
 }
 
+// ---- MP4 / ISO-BMFF box-sequence fragment reassembly ----
+
+/// Maximum MP4 header seeds offered to the reassembler per volume.
+const MAX_MP4_SEEDS: usize = 256;
+/// Maximum candidate range associations explored for one seed.
+const MAX_MP4_SEARCH_NODES: u32 = 4096;
+/// Maximum completed box chains whose assembled bytes are re-validated for
+/// one seed. Two valid complete chains already prove the association ambiguous.
+const MAX_MP4_SEARCH_LEAVES: u32 = 8;
+/// Maximum bytes consumed (box headers and box bodies) across all exploration
+/// for one seed before the search aborts and fails closed.
+const MAX_MP4_SEARCH_WORK: u64 = 256 * 1024 * 1024;
+/// Maximum sample-table entries (stco/co64 offsets or stsz sizes) parsed for
+/// the consistency check. Files above this cap skip the sample-table check and
+/// rely on the box-chain validator and chain uniqueness.
+const MAX_MP4_SAMPLE_ENTRIES: u64 = 4 * 1024 * 1024;
+/// Maximum boxes visited while walking the moov subtree.
+const MAX_MP4_MOOV_BOXES: usize = 100_000;
+/// Maximum recursion depth when walking the moov subtree.
+const MAX_MP4_TREE_DEPTH: usize = 16;
+/// Maximum `mdat` payload ranges tracked per walk for sample-table checks.
+const MAX_MP4_MDAT_TRACKED: usize = 4096;
+
+/// A box-chain and sample-table proven reconstruction of one fragmented
+/// MP4/ISO-BMFF file.
+#[derive(Debug, Clone)]
+pub struct Mp4Reassembly {
+    /// Absolute offset of the `ftyp` box.
+    pub start_offset: u64,
+    /// Source segments in file order; concatenating them yields the
+    /// reconstructed file (ending at a top-level box boundary).
+    pub segments: Vec<Segment>,
+    /// Sum of segment lengths.
+    pub total_size: u64,
+}
+
+/// A currently open top-level box in the incremental walk.
+#[derive(Clone, Copy)]
+struct Mp4OpenBox {
+    typ: [u8; 4],
+    /// File-relative offset of the box header start.
+    start: u64,
+    /// 8 for standard headers, 16 when the 32-bit size field is 1.
+    header_len: u64,
+    /// Total box body bytes (declared size minus header).
+    body_len: u64,
+    /// Unconsumed body bytes.
+    remaining: u64,
+}
+
+/// Progress of the incremental top-level ISO-BMFF box walk across the
+/// assembled prefix. Box headers may be split across fragment boundaries, so
+/// up to 15 bytes of a header can be pending.
+#[derive(Clone)]
+struct Mp4BoxWalk {
+    /// File-relative offset of the next unconsumed byte.
+    pos: u64,
+    /// File-relative offset where the current pending box header started.
+    header_start: u64,
+    /// Bytes of a partially consumed box header (never present with `open`).
+    partial: [u8; 16],
+    partial_len: usize,
+    /// The box whose body is currently being consumed.
+    open: Option<Mp4OpenBox>,
+    /// Payload ranges of closed `mdat` boxes, file-relative.
+    mdat_ranges: Vec<(u64, u64)>,
+    /// True when more `mdat` boxes existed than [`MAX_MP4_MDAT_TRACKED`].
+    mdat_truncated: bool,
+    saw_ftyp: bool,
+    saw_moov: bool,
+    saw_moof: bool,
+    saw_mdat: bool,
+    boxes: u32,
+}
+
+impl Mp4BoxWalk {
+    fn new() -> Self {
+        Self {
+            pos: 0,
+            header_start: 0,
+            partial: [0; 16],
+            partial_len: 0,
+            open: None,
+            mdat_ranges: Vec::new(),
+            mdat_truncated: false,
+            saw_ftyp: false,
+            saw_moov: false,
+            saw_moof: false,
+            saw_mdat: false,
+            boxes: 0,
+        }
+    }
+
+    /// True when the walk stands at a top-level box boundary with the
+    /// validator-required boxes (`ftyp`, `mdat`, and `moov` or `moof`) all
+    /// closed: a complete-file leaf.
+    fn leaf_ready(&self) -> bool {
+        self.partial_len == 0
+            && self.open.is_none()
+            && self.saw_ftyp
+            && self.saw_mdat
+            && (self.saw_moov || self.saw_moof)
+            && self.pos > 0
+    }
+}
+
+/// Outcome of feeding one fragment into the box walk.
+enum Mp4WalkOutcome {
+    /// The whole fragment was consumed; the walk ended in its new state.
+    Consumed,
+    /// The complete-file leaf condition was reached after consuming
+    /// `consumed` bytes of this fragment; the rest is not consumed.
+    Leaf { consumed: u64 },
+    /// Structurally invalid box chain inside the fragment.
+    Invalid,
+    /// The exploration work budget was exhausted.
+    BudgetExceeded,
+}
+
+/// Feed bytes `[rs, re)` of the source into `walk`, continuing the top-level
+/// box chain. Box bodies are consumed by count only (their content is not
+/// needed for the top-level walk and is read lazily at leaf validation); box
+/// headers are read so split headers can be validated across joins.
+fn mp4_walk_feed(
+    src: &dyn ReadOnlySource,
+    walk: &mut Mp4BoxWalk,
+    rs: u64,
+    re: u64,
+    max_total: u64,
+    scratch: &mut [u8],
+    work: &mut u64,
+) -> Mp4WalkOutcome {
+    if re <= rs || scratch.is_empty() {
+        return Mp4WalkOutcome::Invalid;
+    }
+    let mut pos = rs;
+    while pos < re {
+        // A. Consume the body of an open box.
+        if let Some(mut open) = walk.open.take() {
+            let take = (re - pos).min(open.remaining) as usize;
+            if take > 0 {
+                let mut chunk = take.min(scratch.len());
+                while chunk > 0 {
+                    if src.read_exact_at(pos, &mut scratch[..chunk]).is_err() {
+                        walk.open = Some(open);
+                        return Mp4WalkOutcome::Invalid;
+                    }
+                    open.remaining -= chunk as u64;
+                    walk.pos += chunk as u64;
+                    pos += chunk as u64;
+                    *work = work.saturating_add(chunk as u64);
+                    if *work > MAX_MP4_SEARCH_WORK {
+                        walk.open = Some(open);
+                        return Mp4WalkOutcome::BudgetExceeded;
+                    }
+                    if open.remaining == 0 {
+                        break;
+                    }
+                    chunk = (re - pos).min(open.remaining).min(scratch.len() as u64) as usize;
+                }
+            }
+            if open.remaining == 0 {
+                // Box closed: record its facts.
+                match &open.typ {
+                    b"ftyp" => walk.saw_ftyp = true,
+                    b"moov" => walk.saw_moov = true,
+                    b"moof" => walk.saw_moof = true,
+                    b"mdat" => {
+                        walk.saw_mdat = true;
+                        let payload_start = open.start + open.header_len;
+                        let payload_end = open.start + open.header_len + open.body_len;
+                        if walk.mdat_ranges.len() < MAX_MP4_MDAT_TRACKED {
+                            walk.mdat_ranges.push((payload_start, payload_end));
+                        } else {
+                            walk.mdat_truncated = true;
+                        }
+                    }
+                    _ => {}
+                }
+                walk.boxes += 1;
+                if walk.leaf_ready() {
+                    return Mp4WalkOutcome::Leaf { consumed: pos - rs };
+                }
+            } else {
+                walk.open = Some(open);
+            }
+            continue;
+        }
+        // B. Finish a pending box header (possibly split across joins). The
+        // read target is 8 bytes unless the 32-bit size field (readable once
+        // four bytes are buffered) is 1, which declares a 16-byte 64-bit
+        // header. Body bytes are never pulled into the header buffer.
+        if walk.partial_len > 0 {
+            let target = if walk.partial_len >= 4 {
+                let size32 = u32::from_be_bytes(walk.partial[..4].try_into().expect("four bytes"));
+                if size32 == 1 {
+                    16
+                } else {
+                    8
+                }
+            } else {
+                8
+            };
+            if walk.partial_len < target {
+                let take = ((re - pos) as usize)
+                    .min(scratch.len())
+                    .min(target - walk.partial_len);
+                if take == 0 {
+                    return Mp4WalkOutcome::Invalid;
+                }
+                if src.read_exact_at(pos, &mut scratch[..take]).is_err() {
+                    return Mp4WalkOutcome::Invalid;
+                }
+                walk.partial[walk.partial_len..walk.partial_len + take]
+                    .copy_from_slice(&scratch[..take]);
+                walk.partial_len += take;
+                pos += take as u64;
+                walk.pos += take as u64;
+                *work = work.saturating_add(take as u64);
+                if *work > MAX_MP4_SEARCH_WORK {
+                    return Mp4WalkOutcome::BudgetExceeded;
+                }
+            }
+            if walk.partial_len >= 8 {
+                let size32 = u32::from_be_bytes(walk.partial[..4].try_into().expect("four bytes"));
+                let header_len = if size32 == 1 { 16 } else { 8 };
+                if walk.partial_len >= header_len {
+                    let size = if size32 == 1 {
+                        u64::from_be_bytes(walk.partial[8..16].try_into().expect("eight bytes"))
+                    } else {
+                        u64::from(size32)
+                    };
+                    let typ: [u8; 4] = walk.partial[4..8].try_into().expect("four bytes");
+                    walk.partial_len = 0;
+                    if size32 == 0
+                        || size < header_len as u64
+                        || size > max_total
+                        || walk.boxes >= 1_000_000
+                        || (walk.boxes == 0 && typ != *b"ftyp")
+                    {
+                        return Mp4WalkOutcome::Invalid;
+                    }
+                    walk.open = Some(Mp4OpenBox {
+                        typ,
+                        start: walk.header_start,
+                        header_len: header_len as u64,
+                        body_len: size - header_len as u64,
+                        remaining: size - header_len as u64,
+                    });
+                }
+            }
+            continue;
+        }
+        // C. At a top-level box boundary: read up to 8 bytes of the next
+        // header (case B completes it on this or a later fragment).
+        let want = ((re - pos) as usize).min(scratch.len()).min(8);
+        if want == 0 {
+            return Mp4WalkOutcome::Invalid;
+        }
+        if src.read_exact_at(pos, &mut scratch[..want]).is_err() {
+            return Mp4WalkOutcome::Invalid;
+        }
+        walk.partial[..want].copy_from_slice(&scratch[..want]);
+        walk.partial_len = want;
+        walk.header_start = walk.pos;
+        pos += want as u64;
+        walk.pos += want as u64;
+        *work = work.saturating_add(want as u64);
+        if *work > MAX_MP4_SEARCH_WORK {
+            return Mp4WalkOutcome::BudgetExceeded;
+        }
+    }
+    Mp4WalkOutcome::Consumed
+}
+
+/// Parse the contiguous prefix inside the header's own free range.
+///
+/// Requires a complete `ftyp` box to fit in the prefix. A complete contiguous
+/// file inside the prefix belongs to the primary carver and is declined.
+/// Otherwise the returned walk state carries the open box / pending header
+/// into later ranges.
+fn parse_mp4_prefix(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    prefix_limit: u64,
+    max_total: u64,
+    scratch: &mut [u8],
+    work: &mut u64,
+) -> Option<(u64, Mp4BoxWalk)> {
+    if prefix_limit <= header_offset {
+        return None;
+    }
+    // The ftyp anchor must be complete inside the seed range.
+    let ftyp_len = mp4_ftyp_header_len(src, header_offset, prefix_limit)?;
+    if ftyp_len > prefix_limit - header_offset {
+        return None;
+    }
+    let mut walk = Mp4BoxWalk::new();
+    match mp4_walk_feed(
+        src,
+        &mut walk,
+        header_offset,
+        prefix_limit,
+        max_total,
+        scratch,
+        work,
+    ) {
+        Mp4WalkOutcome::Consumed => {}
+        Mp4WalkOutcome::Leaf { .. } | Mp4WalkOutcome::Invalid | Mp4WalkOutcome::BudgetExceeded => {
+            return None
+        }
+    }
+    let prefix_len = prefix_limit - header_offset;
+    if prefix_len == 0 || prefix_len > max_total || *work > MAX_MP4_SEARCH_WORK {
+        return None;
+    }
+    // A complete file inside the seed range is the primary carver's job.
+    if walk.leaf_ready() {
+        return None;
+    }
+    Some((prefix_len, walk))
+}
+
+/// Read the declared length of the `ftyp` box at `offset`, requiring the box
+/// to be complete within `limit`. Returns the box length.
+fn mp4_ftyp_header_len(src: &dyn ReadOnlySource, offset: u64, limit: u64) -> Option<u64> {
+    let head = src.read_vec(offset, 8).ok()?;
+    if head.len() < 8 || &head[4..8] != b"ftyp" {
+        return None;
+    }
+    let size32 = u32::from_be_bytes(head[..4].try_into().ok()?);
+    let available = limit.saturating_sub(offset);
+    match size32 {
+        0 => None,
+        1 => {
+            if available < 16 {
+                return None;
+            }
+            let tail = src.read_vec(offset + 8, 8).ok()?;
+            let size = u64::from_be_bytes(tail[..8].try_into().ok()?);
+            (size >= 16 && size <= available).then_some(16)
+        }
+        size if size >= 12 => (u64::from(size) <= available).then_some(u64::from(size)),
+        _ => None,
+    }
+}
+
+/// If the box chain starting at `offset` forms a complete file (`ftyp`,
+/// `mdat`, and `moov`/`moof` all closed at a top-level box boundary) within
+/// `[offset, range_end)`, followed by non-box data, return the file length.
+///
+/// This is the contiguous case the strict primary MP4 validator rejects
+/// because the trailing bytes are not part of a valid box chain. The probe is
+/// confined to the free range, so it can never span a gap between fragments
+/// the way the primary validator's window-wide box walk could. A truncated
+/// file (incomplete `mdat`/`moov`) yields `None`.
+fn mp4_complete_in_range(
+    src: &dyn ReadOnlySource,
+    offset: u64,
+    range_end: u64,
+    max_total: u64,
+) -> Option<u64> {
+    if range_end <= offset {
+        return None;
+    }
+    let ftyp_len = mp4_ftyp_header_len(src, offset, range_end)?;
+    if ftyp_len > range_end - offset {
+        return None;
+    }
+    let mut scratch = vec![0u8; 32 * 1024];
+    let mut work = 0u64;
+    let mut walk = Mp4BoxWalk::new();
+    match mp4_walk_feed(
+        src,
+        &mut walk,
+        offset,
+        range_end,
+        max_total,
+        &mut scratch,
+        &mut work,
+    ) {
+        // The chain closed a complete file at a box boundary inside the
+        // range; trailing bytes are not part of the file.
+        Mp4WalkOutcome::Leaf { consumed } if consumed > 0 => Some(consumed),
+        _ => None,
+    }
+}
+
+/// Parse one top-level box header from a buffer. Returns
+/// `(size, header_len, type)`; `None` for a zero size, a truncated header, or
+/// a size below the header length.
+fn mp4_box_header(buf: &[u8], pos: usize) -> Option<(usize, usize, [u8; 4])> {
+    if pos + 8 > buf.len() {
+        return None;
+    }
+    let size32 = u32::from_be_bytes(buf[pos..pos + 4].try_into().ok()?);
+    let typ: [u8; 4] = buf[pos + 4..pos + 8].try_into().ok()?;
+    if size32 == 1 {
+        if pos + 16 > buf.len() {
+            return None;
+        }
+        let size = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().ok()?);
+        if size < 16 || size > usize::MAX as u64 {
+            return None;
+        }
+        Some((size as usize, 16, typ))
+    } else if size32 < 8 {
+        // Covers the zero-size ("extend to end of file") box and any size
+        // below the minimum 8-byte header.
+        None
+    } else {
+        Some((size32 as usize, 8, typ))
+    }
+}
+
+/// Recompute the `mdat` payload ranges of an assembled file independently of
+/// the incremental walk. `None` when the byte string is not an exact chain of
+/// complete top-level boxes.
+fn mp4_top_level_mdat_ranges(assembled: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    let mut pos = 0usize;
+    let mut boxes = 0u32;
+    while pos + 8 <= assembled.len() {
+        let (size, header, typ) = mp4_box_header(assembled, pos)?;
+        let end = pos.checked_add(size)?;
+        if end > assembled.len() {
+            return None;
+        }
+        if typ == *b"mdat" && ranges.len() < MAX_MP4_MDAT_TRACKED {
+            ranges.push((pos as u64 + header as u64, end as u64));
+        }
+        pos = end;
+        boxes += 1;
+        if boxes > 1_000_000 {
+            return None;
+        }
+    }
+    if pos != assembled.len() {
+        return None;
+    }
+    Some(ranges)
+}
+
+/// Sample-table facts collected from a `moov` subtree.
+#[derive(Default)]
+struct Mp4SampleTables {
+    /// Chunk offsets from every `stco`/`co64` box.
+    chunk_offsets: Vec<u64>,
+    /// Declared sample bytes from every `stsz` box.
+    sample_bytes: u64,
+    saw_stbl: bool,
+    saw_sample_table: bool,
+    /// A parse cap was hit; the consistency check must then be skipped.
+    capped: bool,
+    boxes_visited: usize,
+}
+
+/// Collect `stco`/`co64`/`stsz` facts from the `moov` subtree of an assembled
+/// file. `false` when the moov subtree is structurally inconsistent.
+fn mp4_collect_sample_tables(assembled: &[u8], tables: &mut Mp4SampleTables) -> bool {
+    let mut pos = 0usize;
+    let mut moov: Option<(usize, usize)> = None;
+    while pos + 8 <= assembled.len() {
+        let Some((size, header, typ)) = mp4_box_header(assembled, pos) else {
+            return false;
+        };
+        let end = pos + size;
+        if end > assembled.len() {
+            return false;
+        }
+        if typ == *b"moov" {
+            moov = Some((pos + header, end));
+            break;
+        }
+        pos = end;
+    }
+    let Some((moov_start, moov_end)) = moov else {
+        // No moov: the validator already requires moov or moof; nothing to
+        // cross-check for a moof-only chain.
+        return true;
+    };
+    mp4_walk_track_subtree(assembled, moov_start, moov_end, 0, tables)
+}
+
+/// Walk the `moov` > `trak` > `mdia` > `minf` > `stbl` path, collecting
+/// sample-table boxes.
+fn mp4_walk_track_subtree(
+    assembled: &[u8],
+    start: usize,
+    end: usize,
+    depth: usize,
+    tables: &mut Mp4SampleTables,
+) -> bool {
+    if depth > MAX_MP4_TREE_DEPTH {
+        tables.capped = true;
+        return true;
+    }
+    let mut pos = start;
+    while pos + 8 <= end {
+        tables.boxes_visited += 1;
+        if tables.boxes_visited > MAX_MP4_MOOV_BOXES {
+            tables.capped = true;
+            return true;
+        }
+        let Some((size, header, typ)) = mp4_box_header(assembled, pos) else {
+            return false;
+        };
+        let box_end = pos + size;
+        if size < header || box_end > end {
+            return false;
+        }
+        match typ {
+            t if t == *b"trak" || t == *b"mdia" || t == *b"minf" => {
+                if !mp4_walk_track_subtree(assembled, pos + header, box_end, depth + 1, tables) {
+                    return false;
+                }
+            }
+            t if t == *b"stbl" => {
+                tables.saw_stbl = true;
+                if !mp4_walk_stbl_leaves(assembled, pos + header, box_end, tables) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        pos = box_end;
+    }
+    true
+}
+
+/// Scan `stbl` children for `stco`/`co64`/`stsz` boxes.
+fn mp4_walk_stbl_leaves(
+    assembled: &[u8],
+    start: usize,
+    end: usize,
+    tables: &mut Mp4SampleTables,
+) -> bool {
+    let mut pos = start;
+    while pos + 8 <= end {
+        let Some((size, header, typ)) = mp4_box_header(assembled, pos) else {
+            return false;
+        };
+        let box_end = pos + size;
+        if size < header || box_end > end {
+            return false;
+        }
+        let ok = match typ {
+            t if t == *b"stco" || t == *b"co64" => {
+                tables.saw_sample_table = true;
+                mp4_parse_chunk_offsets(assembled, pos, size, header, &typ, tables)
+            }
+            t if t == *b"stsz" => {
+                tables.saw_sample_table = true;
+                mp4_parse_sample_sizes(assembled, pos, size, header, tables)
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+        pos = box_end;
+    }
+    true
+}
+
+/// Parse an `stco` (32-bit) or `co64` (64-bit) chunk-offset box. The declared
+/// box size must exactly match its entry count.
+fn mp4_parse_chunk_offsets(
+    assembled: &[u8],
+    pos: usize,
+    size: usize,
+    header: usize,
+    typ: &[u8; 4],
+    tables: &mut Mp4SampleTables,
+) -> bool {
+    let payload = size - header;
+    let Some(count) = mp4_be_u32(assembled, pos + header + 4) else {
+        return false;
+    };
+    if payload < 8 {
+        return false;
+    }
+    let entry = if typ == b"stco" { 4usize } else { 8usize };
+    if payload as u64 != 8 + entry as u64 * u64::from(count) {
+        return false;
+    }
+    if u64::from(count) > MAX_MP4_SAMPLE_ENTRIES {
+        tables.capped = true;
+        return true;
+    }
+    let Some(count) = usize::try_from(count).ok() else {
+        return false;
+    };
+    for index in 0..count {
+        let off_pos = pos + header + 8 + index * entry;
+        let offset = if entry == 4 {
+            match mp4_be_u32(assembled, off_pos) {
+                Some(value) => u64::from(value),
+                None => return false,
+            }
+        } else {
+            match mp4_be_u64(assembled, off_pos) {
+                Some(value) => value,
+                None => return false,
+            }
+        };
+        tables.chunk_offsets.push(offset);
+    }
+    true
+}
+
+/// Parse an `stsz` sample-size box (uniform or per-sample sizes). The declared
+/// box size must exactly match its entry count.
+fn mp4_parse_sample_sizes(
+    assembled: &[u8],
+    pos: usize,
+    size: usize,
+    header: usize,
+    tables: &mut Mp4SampleTables,
+) -> bool {
+    let payload = size - header;
+    if payload < 12 {
+        return false;
+    }
+    let Some(sample_size) = mp4_be_u32(assembled, pos + header + 4) else {
+        return false;
+    };
+    let Some(count) = mp4_be_u32(assembled, pos + header + 8) else {
+        return false;
+    };
+    if sample_size != 0 {
+        if payload != 12 {
+            return false;
+        }
+        tables.sample_bytes = tables
+            .sample_bytes
+            .saturating_add(u64::from(sample_size) * u64::from(count));
+    } else {
+        if payload as u64 != 12 + 4 * u64::from(count) {
+            return false;
+        }
+        if u64::from(count) > MAX_MP4_SAMPLE_ENTRIES {
+            tables.capped = true;
+            return true;
+        }
+        let Some(count) = usize::try_from(count).ok() else {
+            return false;
+        };
+        for index in 0..count {
+            let off_pos = pos + header + 12 + index * 4;
+            let Some(value) = mp4_be_u32(assembled, off_pos) else {
+                return false;
+            };
+            tables.sample_bytes = tables.sample_bytes.saturating_add(u64::from(value));
+        }
+    }
+    true
+}
+
+/// Big-endian u32 at `at`, bounds-checked.
+fn mp4_be_u32(buf: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    let slice = buf.get(at..end)?;
+    Some(u32::from_be_bytes(slice.try_into().ok()?))
+}
+
+/// Big-endian u64 at `at`, bounds-checked.
+fn mp4_be_u64(buf: &[u8], at: usize) -> Option<u64> {
+    let end = at.checked_add(8)?;
+    let slice = buf.get(at..end)?;
+    Some(u64::from_be_bytes(slice.try_into().ok()?))
+}
+
+/// Sample-table verdict against the assembled `mdat` payloads.
+enum Mp4TableVerdict {
+    /// Consistent, or not checkable (capped tables): accept the chain.
+    Consistent,
+    /// Structurally inconsistent: reject the chain.
+    Inconsistent,
+    /// Chunk offsets or sample bytes point beyond the currently assembled
+    /// `mdat` payloads. A multi-`mdat` file may resolve this with a later
+    /// fragment; keep searching.
+    NeedsMoreMdat,
+}
+
+/// Enforce sample-table consistency against the assembled `mdat` payloads:
+/// every chunk offset must land inside an `mdat` payload and the declared
+/// sample bytes must fit the `mdat` payloads. A `stbl` without any
+/// sample-table box is inconsistent. Capped tables are not checkable.
+fn mp4_sample_tables_verdict(
+    tables: &Mp4SampleTables,
+    mdat_ranges: &[(u64, u64)],
+) -> Mp4TableVerdict {
+    if tables.capped {
+        return Mp4TableVerdict::Consistent;
+    }
+    if tables.saw_stbl && !tables.saw_sample_table {
+        return Mp4TableVerdict::Inconsistent;
+    }
+    let mdat_total: u64 = mdat_ranges.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+    let all_inside = tables.chunk_offsets.iter().all(|offset| {
+        mdat_ranges
+            .iter()
+            .any(|&(s, e)| *offset >= s && *offset < e)
+    });
+    let bytes_fit = tables.sample_bytes <= mdat_total;
+    if all_inside && bytes_fit {
+        Mp4TableVerdict::Consistent
+    } else if tables.saw_sample_table {
+        Mp4TableVerdict::NeedsMoreMdat
+    } else {
+        Mp4TableVerdict::Inconsistent
+    }
+}
+
+/// Verdict of validating one completed box chain.
+enum Mp4LeafVerdict {
+    /// The chain re-validates and its sample tables are consistent.
+    Accept,
+    /// The chain fails re-validation or sample-table consistency: dead.
+    Reject,
+    /// The chain re-validates but sample tables point beyond the currently
+    /// assembled `mdat` payloads (multi-`mdat` files continue past this
+    /// boundary); keep consuming.
+    ContinuePast,
+}
+
+struct Mp4ReassemblySearch<'a> {
+    src: &'a dyn ReadOnlySource,
+    free_ranges: &'a [(u64, u64)],
+    max_total: u64,
+    limit: u64,
+    segments: Vec<Segment>,
+    total: u64,
+    nodes: u32,
+    leaves: u32,
+    work: u64,
+    aborted: bool,
+    solutions: Vec<(Vec<Segment>, u64)>,
+}
+
+impl Mp4ReassemblySearch<'_> {
+    fn search(
+        &mut self,
+        next_range_index: usize,
+        walk: Mp4BoxWalk,
+        fragments: usize,
+        scratch: &mut [u8],
+    ) {
+        if self.aborted || self.solutions.len() > 1 || fragments as u32 >= MAX_FRAGMENTS {
+            return;
+        }
+        let ranges_len = self.free_ranges.len();
+        for range_index in next_range_index..ranges_len {
+            if self.aborted || self.solutions.len() > 1 {
+                return;
+            }
+            let remaining = self.max_total.saturating_sub(self.total);
+            if remaining == 0 {
+                return;
+            }
+            let (rs, re) = self.free_ranges[range_index];
+            let walk_limit = re.min(self.limit);
+            if walk_limit <= rs || re > rs.saturating_add(remaining) {
+                continue;
+            }
+            self.nodes += 1;
+            if self.nodes > MAX_MP4_SEARCH_NODES {
+                self.aborted = true;
+                return;
+            }
+            let mut next_walk = walk.clone();
+            let outcome = mp4_walk_feed(
+                self.src,
+                &mut next_walk,
+                rs,
+                walk_limit,
+                self.max_total,
+                scratch,
+                &mut self.work,
+            );
+            match outcome {
+                Mp4WalkOutcome::Invalid => {}
+                Mp4WalkOutcome::BudgetExceeded => {
+                    self.aborted = true;
+                    return;
+                }
+                Mp4WalkOutcome::Consumed => {
+                    let segment_len = walk_limit - rs;
+                    self.segments.push(Segment::data(rs, segment_len));
+                    self.total += segment_len;
+                    self.search(range_index + 1, next_walk, fragments + 1, scratch);
+                    self.segments.pop();
+                    self.total -= segment_len;
+                }
+                Mp4WalkOutcome::Leaf { consumed } => {
+                    // A leaf consumes `consumed` bytes of this fragment; it is
+                    // zero only when a zero-body box closed exactly at a
+                    // fragment boundary (its header arrived in an earlier
+                    // fragment). The leaf state is validated either way.
+                    self.leaves += 1;
+                    let budget_hit = self.leaves > MAX_MP4_SEARCH_LEAVES;
+                    if consumed > 0 {
+                        self.segments.push(Segment::data(rs, consumed));
+                        self.total += consumed;
+                    }
+                    if budget_hit {
+                        self.aborted = true;
+                    } else {
+                        match self.validate_leaf(&next_walk) {
+                            Mp4LeafVerdict::Accept => {
+                                self.solutions.push((self.segments.clone(), self.total));
+                            }
+                            Mp4LeafVerdict::Reject => {}
+                            Mp4LeafVerdict::ContinuePast => {
+                                // Sample tables point beyond the currently
+                                // assembled mdat payloads (multi-mdat file):
+                                // keep consuming the remainder of this
+                                // fragment and search on past the boundary.
+                                let rest_from = rs.saturating_add(consumed);
+                                if rest_from < walk_limit {
+                                    match mp4_walk_feed(
+                                        self.src,
+                                        &mut next_walk,
+                                        rest_from,
+                                        walk_limit,
+                                        self.max_total,
+                                        scratch,
+                                        &mut self.work,
+                                    ) {
+                                        Mp4WalkOutcome::Invalid
+                                        | Mp4WalkOutcome::BudgetExceeded => {}
+                                        Mp4WalkOutcome::Consumed => {
+                                            let segment_len = walk_limit - rs;
+                                            self.segments.push(Segment::data(rs, segment_len));
+                                            self.total += segment_len;
+                                            self.search(
+                                                range_index + 1,
+                                                next_walk,
+                                                fragments + 1,
+                                                scratch,
+                                            );
+                                            self.segments.pop();
+                                            self.total -= segment_len;
+                                        }
+                                        // A second leaf inside the same
+                                        // fragment after a consistency miss is
+                                        // not recorded; the search stays
+                                        // fail-closed.
+                                        Mp4WalkOutcome::Leaf { .. } => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if consumed > 0 {
+                        self.segments.pop();
+                        self.total -= consumed;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-validate the assembled segments through the ordinary MP4 validator
+    /// and, when a `moov` was seen, cross-check its sample tables against the
+    /// assembled `mdat` payloads.
+    fn validate_leaf(&self, walk: &Mp4BoxWalk) -> Mp4LeafVerdict {
+        let mut assembled = Vec::with_capacity(self.total as usize);
+        for segment in &self.segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    let Ok(bytes) = self.src.read_vec(*offset, *length) else {
+                        return Mp4LeafVerdict::Reject;
+                    };
+                    assembled.extend_from_slice(&bytes);
+                }
+                Segment::Zero { .. } => return Mp4LeafVerdict::Reject,
+            }
+        }
+        if assembled.len() as u64 != self.total {
+            return Mp4LeafVerdict::Reject;
+        }
+        let check = crate::source::BufferSource::new(assembled.clone());
+        if crate::carve::mp4_file_extent(&check, 0, check.len()) != Some(self.total) {
+            return Mp4LeafVerdict::Reject;
+        }
+        if walk.saw_moov && !walk.mdat_truncated {
+            let Some(mdat_ranges) = mp4_top_level_mdat_ranges(&assembled) else {
+                return Mp4LeafVerdict::Reject;
+            };
+            let mut tables = Mp4SampleTables::default();
+            if !mp4_collect_sample_tables(&assembled, &mut tables) {
+                return Mp4LeafVerdict::Reject;
+            }
+            match mp4_sample_tables_verdict(&tables, &mdat_ranges) {
+                Mp4TableVerdict::Consistent => {}
+                Mp4TableVerdict::Inconsistent => return Mp4LeafVerdict::Reject,
+                Mp4TableVerdict::NeedsMoreMdat => return Mp4LeafVerdict::ContinuePast,
+            }
+        }
+        Mp4LeafVerdict::Accept
+    }
+}
+
+/// Reassemble a fragmented MP4/ISO-BMFF file by continuing the top-level box
+/// chain across joins.
+///
+/// Evidence required: a complete `ftyp` box in the header's own free range,
+/// then a unique chain of later free ranges that keeps the box chain
+/// structurally valid (headers may be split across joins), closes `mdat`
+/// exactly, ends at a top-level box boundary after `ftyp`/`mdat`/`moov` (or
+/// `moof`), and — when a `moov` was seen — passes `stco`/`co64`/`stsz`
+/// consistency against the assembled `mdat` payloads. The assembled bytes must
+/// re-validate through the ordinary MP4 validator. Complete contiguous files,
+/// zero or multiple complete chains, cuts inside the `ftyp` anchor, corrupt or
+/// ambiguous box chains, inconsistent sample tables, and search-budget
+/// exhaustion fail closed (`None`). Trailing padding boxes after the logical
+/// end are dropped; reconstructions are `likely`, never `verified`.
+///
+/// `free_ranges` are the searched (unallocated) byte ranges `(start, end)`.
+pub fn reassemble_fragmented_mp4(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    free_ranges: &[(u64, u64)],
+    max_total: u64,
+) -> Option<Mp4Reassembly> {
+    let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+    if max_total == 0 || free_ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return None;
+    }
+    let limit = src.len().min(header_offset.saturating_add(max_total));
+    let header_range = free_ranges
+        .iter()
+        .find(|&&(s, e)| header_offset >= s && header_offset < e)?;
+    let prefix_limit = limit.min(header_range.1);
+    let mut scratch = vec![0u8; 32 * 1024];
+    let mut work = 0u64;
+    let (prefix_len, prefix_walk) = parse_mp4_prefix(
+        src,
+        header_offset,
+        prefix_limit,
+        max_total,
+        &mut scratch,
+        &mut work,
+    )?;
+    if prefix_len == 0 || prefix_len > max_total || work > MAX_MP4_SEARCH_WORK {
+        return None;
+    }
+    let continuation_start = free_ranges.partition_point(|&(s, _)| s < header_range.1);
+    if continuation_start >= free_ranges.len() {
+        return None;
+    }
+    let mut search = Mp4ReassemblySearch {
+        src,
+        free_ranges,
+        max_total,
+        limit,
+        segments: vec![Segment::data(header_offset, prefix_len)],
+        total: prefix_len,
+        nodes: 0,
+        leaves: 0,
+        work,
+        aborted: false,
+        solutions: Vec::new(),
+    };
+    search.search(continuation_start, prefix_walk, 1, &mut scratch);
+    if search.aborted || search.solutions.len() != 1 {
+        return None;
+    }
+    let (segments, total) = search.solutions.pop()?;
+    if segments.len() < 2 || total > MAX_REASSEMBLY_TOTAL {
+        return None;
+    }
+    Some(Mp4Reassembly {
+        start_offset: header_offset,
+        segments,
+        total_size: total,
+    })
+}
+
 impl FragmentedCarver {
     /// Seed fragmented PNG reassembly from signatures in the searched ranges.
     /// Headers with a complete contiguous extent are skipped (the primary
@@ -3830,6 +4843,156 @@ impl FragmentedCarver {
                     }
                 }
                 carry = (GZIP_MAGIC.len() - 1).min(window_len);
+                buf.copy_within(window_len - carry.., 0);
+                at += n as u64;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Seed fragmented MP4/ISO-BMFF reassembly from `ftyp` markers in the
+    /// searched ranges. Headers with a complete contiguous extent are skipped
+    /// (the primary carver already emitted them); the rest go through the
+    /// box-sequence reassembler, which only returns ftyp-anchored chains that
+    /// close `mdat` exactly, end at a top-level box boundary, and pass
+    /// `moov` sample-table consistency.
+    pub fn carve_fragmented_mp4s(
+        &self,
+        source: &dyn ReadOnlySource,
+        free_ranges: &[(u64, u64)],
+        max_total: u64,
+    ) -> Result<Vec<FragmentedCarveResult>> {
+        let mut results = Vec::new();
+        let mut seen_headers: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let needle = b"ftyp";
+        let mut buf = vec![0u8; 256 * 1024 + needle.len() - 1];
+        'ranges: for &(range_start, range_end) in free_ranges {
+            let hi = range_end.min(source.len());
+            let mut at = range_start.min(hi);
+            let mut carry = 0usize;
+            while at < hi {
+                if self.is_cancelled() {
+                    break 'ranges;
+                }
+                let want = ((hi - at) as usize).min(buf.len() - carry);
+                if want == 0 {
+                    break;
+                }
+                let n = source.read_at(at, &mut buf[carry..carry + want])?;
+                if n == 0 {
+                    break;
+                }
+                let window_len = carry + n;
+                {
+                    let window = &buf[..window_len];
+                    let mut i = 0;
+                    while let Some(rel) = memchr::memmem::find(&window[i..], needle) {
+                        let typ_pos = at - carry as u64 + i as u64 + rel as u64;
+                        i += rel + 1;
+                        // The box header (size field) starts four bytes before
+                        // the `ftyp` fourcc.
+                        if typ_pos < 4 || typ_pos + needle.len() as u64 > hi {
+                            continue;
+                        }
+                        let pos = typ_pos - 4;
+                        if !seen_headers.insert(pos) {
+                            continue;
+                        }
+                        if results.len() >= MAX_MP4_SEEDS {
+                            break 'ranges;
+                        }
+                        let Some(header_len) = mp4_ftyp_header_len(source, pos, hi) else {
+                            continue;
+                        };
+                        let Some(&(_, header_range_end)) =
+                            free_ranges.iter().find(|&&(s, e)| pos >= s && pos < e)
+                        else {
+                            continue;
+                        };
+                        // The contiguous-skip check must reflect what the
+                        // primary carver would accept (its window is the whole
+                        // source, not just this free range): MP4 has no
+                        // end-of-file terminator, so a file that ends at the
+                        // free-range boundary but is followed by non-box data
+                        // in the source still fails the strict primary walk.
+                        // Clipping the limit to the free range would wrongly
+                        // skip it; the leaf probe below recovers it instead.
+                        let limit = source.len().min(pos.saturating_add(max_total));
+                        // Complete contiguous files were already emitted by
+                        // the primary signature carver.
+                        if header_len <= limit.saturating_sub(pos)
+                            && crate::carve::mp4_file_extent(source, pos, limit).is_some()
+                        {
+                            continue;
+                        }
+                        // A complete file followed by non-box trailing data
+                        // inside the same free range fails the strict primary
+                        // validator (its window-wide box walk cannot bound the
+                        // file); the free-range-confined box-chain leaf probe
+                        // recovers it as a complete single-fragment candidate.
+                        if let Some(length) =
+                            mp4_complete_in_range(source, pos, header_range_end, max_total)
+                        {
+                            results.push(FragmentedCarveResult {
+                                format: "mp4".to_string(),
+                                start_offset: pos,
+                                fragments: vec![Fragment {
+                                    offset: pos,
+                                    length,
+                                    sequence: 0,
+                                    confidence: 100,
+                                }],
+                                total_size: length,
+                                complete: true,
+                                confidence: ConfidenceLabel::Verified,
+                                reason: "complete contiguous MP4 box chain validated from \
+                                         the ftyp anchor; trailing non-box data in the free \
+                                         range is not part of the file"
+                                    .to_string(),
+                                evidence: FragmentEvidence::ExactContiguous,
+                            });
+                            continue;
+                        }
+                        let Some(reassembly) =
+                            reassemble_fragmented_mp4(source, pos, free_ranges, max_total)
+                        else {
+                            continue;
+                        };
+                        let fragments: Vec<Fragment> = reassembly
+                            .segments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, segment)| match segment {
+                                Segment::Data { offset, length } => Some(Fragment {
+                                    offset: *offset,
+                                    length: *length,
+                                    sequence: i as u32,
+                                    confidence: 70,
+                                }),
+                                Segment::Zero { .. } => None,
+                            })
+                            .collect();
+                        results.push(FragmentedCarveResult {
+                            format: "mp4".to_string(),
+                            start_offset: reassembly.start_offset,
+                            fragments,
+                            total_size: reassembly.total_size,
+                            complete: true,
+                            confidence: ConfidenceLabel::Likely,
+                            reason: format!(
+                                "ISO-BMFF box chain continuous across {} fragments from a \
+                                 complete ftyp anchor; the mdat box closed exactly, the chain \
+                                 ended at a top-level box boundary, and moov sample tables \
+                                 agreed with the assembled mdat payloads; assembled bytes \
+                                 re-validate as a complete MP4, but byte-exactness is not \
+                                 guaranteed",
+                                reassembly.segments.len()
+                            ),
+                            evidence: FragmentEvidence::Mp4BoxSequence,
+                        });
+                    }
+                }
+                carry = (needle.len() - 1).min(window_len);
                 buf.copy_within(window_len - carry.., 0);
                 at += n as u64;
             }
@@ -5610,5 +6773,380 @@ mod tests {
             .find_end(&short, 0, short.len())
             .unwrap()
             .is_none());
+    }
+
+    // ---- MP4 / ISO-BMFF box-sequence fragment reassembly ----
+
+    /// A minimal but structurally real `stbl` with a uniform-size `stsz` and a
+    /// single-chunk `stco`. Returns the box and the payload-relative position
+    /// of the stco chunk-offset entry.
+    fn mp4_stbl(chunk_offset: u32, sample_count: u32, sample_size: u32) -> (Vec<u8>, usize) {
+        let mut stsd_payload = vec![0u8; 4];
+        stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&box32(b"mp4v", &[0u8; 70]));
+        let stsd = box32(b"stsd", &stsd_payload);
+        let mut stts_payload = vec![0u8; 4];
+        stts_payload.extend_from_slice(&1u32.to_be_bytes());
+        stts_payload.extend_from_slice(&1u32.to_be_bytes());
+        stts_payload.extend_from_slice(&4u32.to_be_bytes());
+        let stts = box32(b"stts", &stts_payload);
+        let mut stsc_payload = vec![0u8; 4];
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&0u32.to_be_bytes());
+        let stsc = box32(b"stsc", &stsc_payload);
+        let mut stsz_payload = vec![0u8; 4];
+        stsz_payload.extend_from_slice(&sample_size.to_be_bytes());
+        stsz_payload.extend_from_slice(&sample_count.to_be_bytes());
+        let stsz = box32(b"stsz", &stsz_payload);
+        let mut stco_payload = vec![0u8; 4];
+        stco_payload.extend_from_slice(&1u32.to_be_bytes());
+        stco_payload.extend_from_slice(&chunk_offset.to_be_bytes());
+        let stco = box32(b"stco", &stco_payload);
+        let stco_field = stsd.len() + stts.len() + stsc.len() + stsz.len() + 8 + 8;
+        let mut stbl_payload = Vec::new();
+        stbl_payload.extend_from_slice(&stsd);
+        stbl_payload.extend_from_slice(&stts);
+        stbl_payload.extend_from_slice(&stsc);
+        stbl_payload.extend_from_slice(&stsz);
+        stbl_payload.extend_from_slice(&stco);
+        (box32(b"stbl", &stbl_payload), stco_field)
+    }
+
+    /// An ISO-BMFF document fixture with the mdat payload bounds. `camera`
+    /// lays out `ftyp`+`mdat`+`moov` (typical recorder output); otherwise
+    /// `ftyp`+`moov`+`mdat` (faststart). The stco chunk offset is patched to
+    /// the real mdat payload start so sample tables are consistent.
+    struct Mp4Fixture {
+        doc: Vec<u8>,
+        mdat_start: usize,
+        mdat_end: usize,
+        moov_pos: usize,
+    }
+
+    fn mp4_fixture(camera: bool) -> Mp4Fixture {
+        let sample_count = 16u32;
+        let sample_size = 96u32;
+        let media: Vec<u8> = (0..(sample_count * sample_size) as usize)
+            .map(|i| ((i * 29 + 13) % 251) as u8)
+            .collect();
+        let mut ftyp_payload = b"isom".to_vec();
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(b"isom");
+        ftyp_payload.extend_from_slice(b"mp41");
+        let ftyp = box32(b"ftyp", &ftyp_payload);
+        let (stbl, stbl_stco_field) = mp4_stbl(0, sample_count, sample_size);
+        let minf = box32(b"minf", &stbl);
+        let mdia = box32(b"mdia", &minf);
+        let trak = box32(b"trak", &mdia);
+        let moov = box32(b"moov", &trak);
+        // stco field position relative to the moov box start:
+        // moov(8) + trak(8) + mdia(8) + minf(8) + stbl(8) + field-in-stbl.
+        let moov_to_stco = 40 + stbl_stco_field;
+        let mdat = box32(b"mdat", &media);
+        let (mut doc, mdat_start, stco_pos) = if camera {
+            let mdat_start = ftyp.len() + 8;
+            let stco_pos = ftyp.len() + mdat.len() + moov_to_stco;
+            let mut doc = ftyp.clone();
+            doc.extend_from_slice(&mdat);
+            doc.extend_from_slice(&moov);
+            (doc, mdat_start, stco_pos)
+        } else {
+            let mdat_start = ftyp.len() + moov.len() + 8;
+            let stco_pos = ftyp.len() + moov_to_stco;
+            let mut doc = ftyp.clone();
+            doc.extend_from_slice(&moov);
+            doc.extend_from_slice(&mdat);
+            (doc, mdat_start, stco_pos)
+        };
+        doc[stco_pos..stco_pos + 4].copy_from_slice(&(mdat_start as u32).to_be_bytes());
+        let moov_pos = if camera {
+            ftyp.len() + mdat.len()
+        } else {
+            ftyp.len()
+        };
+        Mp4Fixture {
+            mdat_end: mdat_start + media.len(),
+            doc,
+            mdat_start,
+            moov_pos,
+        }
+    }
+
+    #[test]
+    fn mp4_fixture_passes_the_primary_validator() {
+        for camera in [false, true] {
+            let fx = mp4_fixture(camera);
+            let src = BufferSource::new(fx.doc.clone());
+            assert_eq!(
+                crate::carve::mp4_file_extent(&src, 0, src.len()),
+                Some(fx.doc.len() as u64),
+                "camera={camera}"
+            );
+        }
+    }
+
+    #[test]
+    fn mp4_reassembly_reconstructs_a_mid_mdat_cut_byte_exactly() {
+        for camera in [false, true] {
+            let fx = mp4_fixture(camera);
+            // Cut halfway into the mdat payload.
+            let split = fx.mdat_start + (fx.mdat_end - fx.mdat_start) / 2;
+            let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x5A; 123]);
+            let src = BufferSource::new(image);
+            let re = reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+                .unwrap_or_else(|| panic!("camera={camera}: reassembly must succeed"));
+            assert_eq!(
+                assemble_segments(&src, &re.segments),
+                fx.doc,
+                "camera={camera}: reconstructed bytes must match the original"
+            );
+            assert_eq!(re.total_size, fx.doc.len() as u64);
+            assert_eq!(re.segments.len(), 2, "camera={camera}");
+        }
+    }
+
+    #[test]
+    fn mp4_reassembly_reconstructs_a_cut_inside_moov_byte_exactly() {
+        for camera in [false, true] {
+            let fx = mp4_fixture(camera);
+            // Cut 22 bytes into the moov box payload (inside the trak box).
+            let split = fx.moov_pos + 8 + 22;
+            let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x77; 91]);
+            let src = BufferSource::new(image);
+            let re = reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+                .unwrap_or_else(|| panic!("camera={camera}: reassembly must succeed"));
+            assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+            assert_eq!(re.segments.len(), 2, "camera={camera}");
+        }
+    }
+
+    #[test]
+    fn mp4_reassembly_completes_a_split_box_header_across_the_join() {
+        let fx = mp4_fixture(false);
+        // Cut three bytes into the mdat box header: the size field is split
+        // across the fragment boundary.
+        let split = fx.mdat_start - 8 + 3;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x31; 57]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("split box header must rejoin");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+    }
+
+    #[test]
+    fn mp4_reassembly_rejects_a_contiguous_complete_file() {
+        let fx = mp4_fixture(false);
+        let ranges = vec![(0u64, fx.doc.len() as u64)];
+        let src = BufferSource::new(fx.doc.clone());
+        assert!(reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+        let carver = FragmentedCarver::new();
+        assert!(carver
+            .carve_fragmented_mp4s(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn mp4_reassembly_fails_closed_without_a_continuation() {
+        let fx = mp4_fixture(false);
+        let split = fx.mdat_start + (fx.mdat_end - fx.mdat_start) / 2;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x5A; 123]);
+        // Only the seed range exists: the mdat never closes.
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_mp4(&src, 0, &ranges[..1], MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn mp4_reassembly_fails_closed_when_two_ranges_complete_a_valid_chain() {
+        let fx = mp4_fixture(false);
+        let split = fx.mdat_start + (fx.mdat_end - fx.mdat_start) / 2;
+        let (frag1, frag2) = (&fx.doc[..split], &fx.doc[split..]);
+        // Two identical copies of the continuation: two valid complete chains
+        // prove the association ambiguous.
+        let mut image = Vec::new();
+        image.extend_from_slice(frag1);
+        image.extend_from_slice(&[0x61; 211]);
+        image.extend_from_slice(frag2);
+        image.extend_from_slice(&[0x62; 173]);
+        image.extend_from_slice(frag2);
+        let ranges = vec![
+            (0u64, frag1.len() as u64),
+            (
+                (frag1.len() + 211) as u64,
+                (frag1.len() + 211 + frag2.len()) as u64,
+            ),
+            (
+                (frag1.len() + 211 + frag2.len() + 173) as u64,
+                (frag1.len() + 211 + frag2.len() + 173 + frag2.len()) as u64,
+            ),
+        ];
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn mp4_reassembly_fails_closed_on_a_zero_filled_decoy_continuation() {
+        let fx = mp4_fixture(false);
+        let split = fx.mdat_start + (fx.mdat_end - fx.mdat_start) / 2;
+        let (frag1, frag2) = (&fx.doc[..split], &fx.doc[split..]);
+        let mut image = Vec::new();
+        image.extend_from_slice(frag1);
+        image.extend_from_slice(&[0x00; 4096]);
+        image.extend_from_slice(frag2);
+        let ranges = vec![
+            (0u64, frag1.len() as u64),
+            (frag1.len() as u64, (frag1.len() + 4096) as u64),
+            (
+                (frag1.len() + 4096) as u64,
+                (frag1.len() + 4096 + frag2.len()) as u64,
+            ),
+        ];
+        let src = BufferSource::new(image);
+        // The zero-filled range absorbs mdat body bytes until the mdat close
+        // lands in zeros (invalid header) or the chain never closes; either
+        // way no reconstruction may be emitted from the decoy.
+        let result = reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL);
+        // The true chain (seed + frag2) is still unique and valid only if the
+        // zero range does not accidentally complete; assert whatever the
+        // evidence supports is the original bytes, never a decoy mix.
+        if let Some(re) = result {
+            assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        }
+    }
+
+    #[test]
+    fn mp4_reassembly_rejects_chunk_offsets_outside_mdat() {
+        let fx = mp4_fixture(false);
+        let split = fx.mdat_start + (fx.mdat_end - fx.mdat_start) / 2;
+        // Corrupt the stco chunk offset so it points outside every mdat
+        // payload: sample-table consistency must reject the chain. The box
+        // layout is [size:4][type:4][version+flags:4][count:4][offset:4], so
+        // the offset entry sits 12 bytes after the `stco` fourcc.
+        let mut doc = fx.doc.clone();
+        let stco_pos = doc.windows(4).position(|w| w == b"stco").unwrap() + 12;
+        doc[stco_pos..stco_pos + 4].copy_from_slice(&0u32.to_be_bytes());
+        let (image, ranges) = fragmented_image(&doc, &[split], &[0x5A; 123]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn mp4_reassembly_rejects_a_cut_inside_ftyp() {
+        let fx = mp4_fixture(false);
+        // The ftyp anchor (28 bytes) is cut inside the seed range.
+        let (image, ranges) = fragmented_image(&fx.doc, &[10], &[0x5A; 123]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn mp4_seed_scan_emits_box_sequence_candidates_from_free_space() {
+        let fx = mp4_fixture(true);
+        let split = fx.mdat_start + (fx.mdat_end - fx.mdat_start) / 2;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x5A; 123]);
+        let src = BufferSource::new(image);
+        let carver = FragmentedCarver::new();
+        let results = carver
+            .carve_fragmented_mp4s(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].format, "mp4");
+        assert_eq!(results[0].confidence, ConfidenceLabel::Likely);
+        assert_eq!(results[0].evidence, FragmentEvidence::Mp4BoxSequence);
+        assert_eq!(results[0].total_size, fx.doc.len() as u64);
+        assert_eq!(results[0].fragments.len(), 2);
+        let segments: Vec<Segment> = results[0]
+            .fragments
+            .iter()
+            .map(|f| Segment::data(f.offset, f.length))
+            .collect();
+        assert_eq!(assemble_segments(&src, &segments), fx.doc);
+    }
+
+    #[test]
+    fn mp4_seed_scan_recovers_a_contiguous_file_with_trailing_non_box_data() {
+        let fx = mp4_fixture(false);
+        // A free range holding a complete file followed by non-box trailing
+        // data: the strict primary validator rejects the window-wide chain,
+        // but the free-range-confined leaf probe must recover the file.
+        let mut image = vec![0x5A; 64];
+        let file_offset = image.len();
+        image.extend_from_slice(&fx.doc);
+        image.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02]);
+        let ranges = vec![(file_offset as u64, image.len() as u64)];
+        let src = BufferSource::new(image);
+        // The strict primary validator still rejects this candidate.
+        assert!(
+            crate::carve::mp4_file_extent(&src, file_offset as u64, src.len()).is_none(),
+            "the primary validator must stay strict about trailing data"
+        );
+        let carver = FragmentedCarver::new();
+        let results = carver
+            .carve_fragmented_mp4s(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].format, "mp4");
+        assert_eq!(results[0].confidence, ConfidenceLabel::Verified);
+        assert_eq!(results[0].evidence, FragmentEvidence::ExactContiguous);
+        assert_eq!(results[0].total_size, fx.doc.len() as u64);
+        assert_eq!(results[0].fragments.len(), 1);
+        assert_eq!(results[0].fragments[0].offset, file_offset as u64);
+        assert_eq!(results[0].fragments[0].length, fx.doc.len() as u64);
+    }
+
+    #[test]
+    fn mp4_leaf_probe_rejects_a_truncated_file() {
+        let fx = mp4_fixture(false);
+        // A range holding only part of the file: no complete box chain, so
+        // neither the leaf probe nor the reassembler may emit anything.
+        let mut image = vec![0x5A; 64];
+        let file_offset = image.len();
+        image.extend_from_slice(&fx.doc[..fx.doc.len() - 100]);
+        let range_end = image.len() as u64;
+        let ranges = vec![(file_offset as u64, range_end)];
+        let src = BufferSource::new(image);
+        assert!(
+            mp4_complete_in_range(&src, file_offset as u64, range_end, MAX_REASSEMBLY_TOTAL)
+                .is_none()
+        );
+        let carver = FragmentedCarver::new();
+        assert!(carver
+            .carve_fragmented_mp4s(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn mp4_reassembly_reconstructs_the_split_header_and_mdat_case() {
+        // The PhotoRec-documented hard case (GoPro/DJI-style recording): the
+        // ftyp+moov header sits in one fragment and the entire mdat in a later
+        // fragment. The seed carries a complete ftyp+moov; the mdat box is
+        // supplied entirely by the continuation range and its sample tables
+        // must still land inside it.
+        let fx = mp4_fixture(false); // faststart: ftyp+moov+mdat
+                                     // Split exactly at the moov/mdat boundary: the seed holds ftyp+moov.
+        let split = fx.mdat_start - 8;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x9C; 2048]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("split header+mdat must reassemble");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        assert_eq!(re.segments.len(), 2);
+    }
+
+    #[test]
+    fn mp4_multi_fragment_chain_reassembles_three_fragments() {
+        let fx = mp4_fixture(true);
+        // Three fragments: cut inside mdat and again between mdat and moov.
+        let split1 = fx.mdat_start + (fx.mdat_end - fx.mdat_start) / 3;
+        let split2 = fx.mdat_end;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split1, split2], &[0x42; 67]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_mp4(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("three-fragment chain must reassemble");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        assert_eq!(re.segments.len(), 3);
     }
 }

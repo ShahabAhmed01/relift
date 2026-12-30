@@ -86,6 +86,46 @@ normal-support claims.
 
 ## Recent additions (2026-12-30)
 
+- **MP4/ISO-BMFF box-sequence fragment reassembly**
+  (`fragmented_carve.rs`, `scan --fragmented`): fragmented MP4/MOV/M4A files
+  are now reconstructed conservatively alongside JPEG, PNG, ZIP, Ogg, and GZIP
+  reassembly. A seed requires a complete `ftyp` box in the header's free range;
+  a bounded backtracking search then continues the top-level ISO-BMFF box walk
+  across a unique chain of later free ranges (box headers may be split across
+  joins). Every box must declare a valid size, the chain must close `mdat`
+  exactly, and it must end at a top-level box boundary after `ftyp`, `mdat`,
+  and `moov` (or `moof`) have all closed. When a `moov` was seen, its sample
+  tables are cross-checked: every `stco`/`co64` chunk offset must land inside
+  an assembled `mdat` payload and the declared `stsz` sample bytes must fit the
+  `mdat` payloads (multi-`mdat` files keep searching until their offsets are
+  covered). The assembled bytes must re-validate through the primary MP4
+  validator. Complete contiguous files, zero or multiple complete chains, cuts
+  inside the `ftyp` anchor, corrupt or ambiguous box chains, inconsistent
+  sample tables, and search-budget exhaustion fail closed. Trailing padding
+  boxes after the logical end are dropped. Reconstructions are `likely`, with
+  segment provenance and `Mp4BoxSequence` evidence; same-size wrong fragments
+  are formally indistinguishable, so byte-exactness is never claimed. A
+  free-range-confined box-chain leaf probe (`mp4_complete_in_range`) also
+  recovers a *complete contiguous* MP4 followed by non-box trailing data inside
+  the same free range — the case the strict primary validator rejects because
+  its window-wide box walk cannot bound the file — as a `verified`
+  single-fragment `ExactContiguous` candidate. The primary MP4 validator is
+  deliberately left strict: ISO-BMFF has no end-of-file terminator and box size
+  arithmetic alone cannot distinguish a real continuation from gap bytes a
+  declared `mdat` happens to span, so relaxing it would let the primary carver
+  emit fragmented files as wrong contiguous candidates. The leaf probe is
+  confined to one free range and can never span a gap. Unit tests cover
+  mid-`mdat`, inside-`moov`, and split-box-header cuts in both faststart and
+  camera layouts, the PhotoRec-documented GoPro/DJI split header-and-mdat
+  case, three-fragment chains, contiguous rejection, the
+  contiguous-with-trailing-data leaf probe, truncated-file rejection,
+  missing/ambiguous/zero-filled continuations, corrupted `stco` offsets, and
+  `ftyp`-internal cuts; a FAT32 scan integration test and benchmark corpus
+  cases (contiguous, non-aligned, and two-fragment faststart/camera) cover the
+  wiring. The independent fragment corpus now has sixteen cases / 17 expected
+  files and scores 14 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected
+  outputs from 19 candidates under `--jobs 1` and `--jobs 2` with manifest
+  SHA-256 `A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02`.
 - **GZIP streaming-deflate/CRC-32/ISIZE fragment reassembly**
   (`fragmented_carve.rs`, `scan --fragmented`): a seed requires the `1F 8B 08`
   magic/method bytes and a complete gzip header (including optional fields) in
@@ -101,10 +141,10 @@ normal-support claims.
   synthetic fragment corpus now has twelve cases / 13 expected files (a
   two-fragment gzip case was added) and scores 10 exact, 0 partial, 3 missed,
   1 duplicate, and 4 unexpected outputs from 15 candidates under `--jobs 1`
-  and `--jobs 2`. Remaining fragmentation gaps are unchanged: general
-  multi-format stitching, fragmented MP4/MOV chains, PDF reassembly, braided
-  chains that are formally ambiguous, and real-media fragmented
-  JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented.
+  and `--jobs 2`. Remaining fragmentation gaps: general multi-format stitching,
+  PDF reassembly, braided chains that are formally ambiguous, and real-media
+  fragmented JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented. Fragmented
+  MP4/MOV box-chain stitching has since been added (see the MP4 entry above).
 - **Ogg page-CRC/serial-sequence fragment reassembly** (`fragmented_carve.rs`,
   `scan --fragmented`): a seed requires `OggS` in its free range and a complete
   CRC-verified BOS page; a bounded backtracking search finds a unique chain of
@@ -596,9 +636,18 @@ unit/fixture tested:
   and whole-file module semantics are not guaranteed across blocks.
 - **File preview engine** (`relift preview`): bounded read-only image
   thumbnails, text, PDF info, video/audio head, hex dump.
-- **Browser URL triage** (`relift browser`): best-effort HTTP/HTTPS string
-  extraction from SQLite-looking data with absolute offsets. Schema-aware
-  Chrome/Firefox history, cookie, and download recovery is not implemented.
+- **Browser artifact recovery** (`relift browser`, MCP `relift_browser`):
+  schema-aware deep recovery (`--mode deep`, default `auto` falls back to the
+  legacy scanner) identifies Chromium-family databases (`urls`/`visits`/
+  `downloads`/`cookies`) and Firefox databases (`moz_places`/
+  `moz_historyvisits`/`moz_bookmarks`/`moz_cookies`/`moz_formhistories`) by
+  their `sqlite_schema` tables and maps decoded rows — including rows recovered
+  from freeblocks, unallocated page gaps, and freelist pages (deleted history) —
+  onto structured entries with Chromium/Firefox timestamp conversion, resolved
+  URL foreign keys, and Chrome `Bookmarks` JSON parsing. Cookie values are
+  reported exactly as stored; Chromium-encrypted blobs are flagged `encrypted`
+  and never decrypted. The legacy HTTP/HTTPS string scanner remains as the
+  fallback for databases too damaged to parse structurally.
 - **Local HTTP API** (`relift serve`): read-only JSON API over a session.
 - **Session merge & diff** (`relift session-merge`, `relift session-diff`):
   merge sessions deduplicating by content hash; diff by path+offset.

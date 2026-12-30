@@ -6843,6 +6843,14 @@ fn validate_mp4(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
     let mut saw_moov = false;
     let mut saw_moof = false;
     let mut saw_mdat = false;
+    // ISO-BMFF has no end-of-file terminator, and box size arithmetic alone
+    // cannot tell a real continuation from unrelated bytes a declared box
+    // happens to span (a fragmented file's mdat can be "completed" by gap
+    // bytes). The chain must therefore consume the validation window exactly;
+    // a complete file followed by non-box data inside a free range is instead
+    // recovered by the fragmented carver's box-chain leaf probe
+    // (`mp4_complete_in_range`), which is confined to the free range and can
+    // never span a gap.
     while pos + 8 <= limit {
         let h = read_bounded(src, pos, 8, limit)?;
         let size32 = u32_be(&h, 0)?;
