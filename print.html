@@ -360,13 +360,13 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--length &lt;BYTES&gt;</code></td><td>Manual volume length in bytes (requires <code>--offset</code>)</td></tr>
 <tr><td><code>--max-candidates &lt;N&gt;</code></td><td>Stop after this many candidates (default: config value or 1,000,000)</td></tr>
 <tr><td><code>--carve-format &lt;FORMAT&gt;</code></td><td>Restrict carving to this format (repeatable); see <code>relift formats</code>. Overrides config <code>scan.carve_formats</code>. Default: all registered formats</td></tr>
-<tr><td><code>--custom-carver &lt;JSON&gt;</code></td><td>Add a user-defined custom carver from a JSON spec (repeatable)</td></tr>
+<tr><td><code>--custom-carver &lt;JSON&gt;</code></td><td>Add a user-defined custom carver from a JSON spec (repeatable). Uses the same <code>name</code>, <code>ext</code>, <code>magic</code>, <code>max_size</code>, and <code>length</code> strategy shape as MCP <code>relift_scan.custom_carvers</code></td></tr>
 <tr><td><code>--signature-db &lt;PATH&gt;</code></td><td>Import a foremost-style signature database (.conf) and carve with its formats (repeatable). Invalid lines are reported as warnings</td></tr>
 <tr><td><code>--signature-db-export &lt;PATH&gt;</code></td><td>Export all registered carve formats as a foremost-style signature database (.conf) and exit. The source is opened read-only for identity checks; output is create-new, alias-rejecting, and destination-validated</td></tr>
 <tr><td><code>--jobs &lt;N&gt;</code></td><td>Worker threads for the signature scan (<code>1</code> is sequential). Default: config <code>scan.jobs</code> or <code>1</code>.</td></tr>
 <tr><td><code>--recursive-depth &lt;N&gt;</code></td><td>Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. <code>0</code> disables. Default: config <code>scan.recursive_depth</code> or <code>0</code>.</td></tr>
 <tr><td><code>--unallocated</code></td><td>Only carve unallocated (free) space, skipping blocks the filesystem's allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext.</td></tr>
-<tr><td><code>--fragmented</code></td><td>Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/MP4 extents plus RST-sequence JPEG reassembly, labeled <code>likely</code>).</td></tr>
+<tr><td><code>--fragmented</code></td><td>Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/PNG/ZIP/Ogg/GZIP/MP4 extents plus RST-sequence JPEG, chunk-CRC PNG, entry-CRC/central-directory ZIP, page-CRC/serial-sequence Ogg, and streaming-deflate/CRC-32/ISIZE gzip reassembly across free-space ranges, labeled <code>likely</code>).</td></tr>
 <tr><td><code>--dedup</code></td><td>Skip carved candidates whose content SHA-256 was already emitted.</td></tr>
 <tr><td><code>--no-journal</code></td><td>Disable jbd2 journal recovery for ext3/ext4. By default the journal is scanned: journaled inode-table copies rebuild deleted inodes whose extent tree was zeroed on deletion, and journaled directory blocks restore names and parent paths of deleted inodes whose directory entries were cleared (reported as <code>likely</code> with transaction provenance).</td></tr>
 <tr><td><code>--journal-after &lt;EPOCH&gt;</code></td><td>ext4magic-style journal time window (lower bound, Unix epoch seconds). The newest-first search of journaled inode copies stops at a journaled deletion older than this, skipping inode-reuse cycles from before the window. Opt-in.</td></tr>
@@ -477,8 +477,8 @@ image volume and fails closed if it cannot identify either volume.</p>
 <tr><td><code>--selection-file &lt;FILE&gt;</code></td><td>Recover IDs from <code>list --selection-out</code>; revalidates session ID, source identity, and every candidate's metadata. Conflicts with <code>--id</code></td></tr>
 <tr><td><code>--mapfile &lt;FILE&gt;</code></td><td>Enforce a ddrescue map for this exact source. Bad and untried/unfinished ranges are never read; affected candidates are skipped by default</td></tr>
 <tr><td><code>--allow-map-partial</code></td><td>With <code>--mapfile</code>, write rescued portions and zero-fill bad/untried gaps. Output is always <code>partial</code> and <code>verified=false</code>; requires <code>--mapfile</code></td></tr>
-<tr><td><code>--readback-manifest &lt;PATH&gt;</code></td><td>After recovery, re-read every written output from disk, hash it, and write a JSON read-back manifest (session, source identity, per-file size/SHA-256 match, <code>all_matched</code> verdict). Create-new; never overwrites; must be on a volume separate from the evidence. Ignored for <code>--dry-run</code></td></tr>
-<tr><td><code>--name-from-metadata</code></td><td>Rename <strong>carved</strong> outputs from metadata embedded in their bytes: Office <code>dc:title</code>, MP3 ID3v2 <code>TIT2</code>, PDF Info <code>/Title</code>, and JPEG EXIF capture date (e.g. <code>2024-06-15_14-30-22.jpg</code>) — replacing the opaque <code>carved_&lt;offset&gt;</code> name. Best effort; never overwrites (collisions get a <code>-1</code>, <code>-2</code>, ... suffix); files over 8 MiB are skipped; metadata-recovered files keep their real name</td></tr>
+<tr><td><code>--readback-manifest &lt;PATH&gt;</code></td><td>After recovery, re-read every written output from disk, hash it, and write a JSON read-back manifest (session, source identity, per-file size/SHA-256 match, and <code>matched</code>/<code>incomplete</code>/<code>mismatched</code>/<code>unreadable</code> counts). <code>all_matched</code> is true only when every output is complete and still matches its recorded size and SHA-256; a partial output can match the bytes written while remaining incomplete. Create-new; never overwrites; must be on a volume separate from the evidence. Ignored for <code>--dry-run</code></td></tr>
+<tr><td><code>--name-from-metadata</code></td><td>Rename <strong>carved</strong> outputs from metadata embedded in their bytes: Office <code>dc:title</code>, MP3 ID3v2 <code>TIT2</code>, PDF Info <code>/Title</code>, FLAC/Ogg-Vorbis Comments <code>TITLE</code>, PNG <code>tEXt</code>/<code>iTXt</code>/<code>zTXt</code> Title/Description, and JPEG EXIF capture date (e.g. <code>2024-06-15_14-30-22.jpg</code>) — replacing the opaque <code>carved_&lt;offset&gt;</code> name. Best effort; never overwrites (collisions get a <code>-1</code>, <code>-2</code>, ... suffix); files over 8 MiB are skipped; metadata-recovered files keep their real name</td></tr>
 <tr><td><code>--json</code></td><td>Machine-readable JSON output, including per-file <code>source_coverage</code> and summary <code>map_incomplete</code> when a map is used, and <code>readback_manifest</code> when one is written</td></tr>
 </tbody></table>
 </div>
@@ -1326,47 +1326,67 @@ requested version falls back to the newest supported one.</p>
 <tr><td><code>relift_devices</code></td><td>optional <code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Metadata-only enumeration by default; exact-path raw probe only with confirmation</td></tr>
 <tr><td><code>relift_doctor</code></td><td>optional <code>raw_device</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Local self-tests without physical access by default; opt-in exact-path raw read</td></tr>
 <tr><td><code>relift_formats</code></td><td><code>cursor</code>, <code>page_size</code></td><td>Every registered carve format</td></tr>
-<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>include_live</code>, <code>journal</code>, <code>journal_after</code>, <code>journal_before</code>, <code>ntfs_extra_found</code>, <code>fat_table</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>carve_formats</code>, <code>jobs</code>, <code>recursive_depth</code>, <code>allow_raw_device</code>, <code>unlock</code>, <code>unlock_cred</code>, <code>unlock_cred_file</code>, <code>unlock_cred_type</code></td><td>Read-only scan into a session; optional credential unlock before scanning. <code>ntfs_extra_found</code> runs the opt-in NTFS orphan-MFT-record pass; <code>journal_after</code>/<code>journal_before</code> (epoch seconds) apply the opt-in ext4magic-style jbd2 time window; <code>fat_table</code> (fat1/fat2/both) selects the FAT allocation-table copy for chain recovery</td></tr>
-<tr><td><code>relift_list</code></td><td><code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code>, <code>cursor</code>, <code>page_size</code></td><td>Filter and page candidates</td></tr>
-<tr><td><code>relift_session_info</code></td><td><code>session</code>, <code>cursor</code>, <code>page_size</code></td><td>Session header and candidate count</td></tr>
-<tr><td><code>relift_recover</code></td><td><code>session</code>, <code>dest</code>, <code>source</code>, <code>dry_run</code>, <code>confirm</code>, <code>verify</code>, <code>ids</code>, <code>min_confidence</code>, <code>filter</code>, <code>mapfile</code>, <code>allow_map_partial</code>, <code>allow_raw_device</code></td><td>Plan or perform recovery, optionally enforcing ddrescue map coverage</td></tr>
-<tr><td><code>relift_image</code></td><td><code>source</code>, <code>dest</code>, <code>verify</code>, <code>retries</code>, <code>retry_passes</code>, <code>mapfile</code>, <code>allow_raw_device</code>, <code>confirm</code></td><td>Create a verified image</td></tr>
-<tr><td><code>relift_partitions</code></td><td><code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read MBR/GPT/APM and probe filesystems</td></tr>
-<tr><td><code>relift_strings</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_length</code>, <code>max_length</code>, <code>ascii_only</code>, <code>utf16_only</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract ASCII and UTF-16LE strings</td></tr>
-<tr><td><code>relift_find</code></td><td><code>source</code>, <code>known_file</code>, <code>formats</code>, <code>offset</code>, <code>length</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Find exact occurrences of a non-empty reference file (max 16 MiB) or validator-approved files of selected formats; returns absolute byte offsets</td></tr>
-<tr><td><code>relift_artifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>types</code>, <code>min_length</code>, <code>limit</code>, <code>histogram</code>, <code>top</code>, <code>wordlist</code>, <code>word_min</code>, <code>word_max</code>, <code>word_limit</code>, <code>word_lowercase</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract indicators (emails, URLs, cards, keys, etc.)</td></tr>
-<tr><td><code>relift_exif</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>format</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Read EXIF metadata from JPEG/TIFF, optionally exporting GPX or GeoJSON</td></tr>
-<tr><td><code>relift_timeline</code></td><td><code>session</code>, <code>include_undated</code>, <code>format</code>, <code>cursor</code>, <code>page_size</code></td><td>Build a forensic timeline from a session (JSON, JSONL, CSV, bodyfile, mactime)</td></tr>
-<tr><td><code>relift_hash</code></td><td><code>paths</code>, <code>algorithm</code>, <code>recursive</code>, <code>nsrl</code>, <code>cursor</code>, <code>page_size</code></td><td>Hash files and match against NSRL</td></tr>
-<tr><td><code>relift_identify</code></td><td><code>paths</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Identify file type from contents</td></tr>
-<tr><td><code>relift_triage</code></td><td><code>dir</code>, <code>cursor</code>, <code>page_size</code></td><td>Summarize a directory of recovered files</td></tr>
-<tr><td><code>relift_dedup</code></td><td><code>paths</code>, <code>recursive</code>, <code>min_size</code>, <code>max_files</code>, <code>cursor</code>, <code>page_size</code></td><td>Group byte-identical files by SHA-256 and report duplicate groups and reclaimable bytes (read-only)</td></tr>
-<tr><td><code>relift_fuzzy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>algorithm</code>, <code>compare</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compute or compare ssdeep/sdhash fuzzy hashes</td></tr>
-<tr><td><code>relift_sqlite</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>include_live</code>, <code>include_schema</code>, <code>include_wal</code>, <code>include_journal</code>, <code>tables</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve deleted SQLite rows</td></tr>
-<tr><td><code>relift_salvage</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>require_crc</code>, <code>max_entry_bytes</code>, <code>max_entries</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>List salvageable ZIP entries without writing them</td></tr>
-<tr><td><code>relift_entropy</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>block_size</code>, <code>max_blocks</code>, <code>include_blocks</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Map block-level Shannon entropy</td></tr>
-<tr><td><code>relift_repair</code></td><td><code>source</code>, <code>format</code>, <code>max_input</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Structurally repair a damaged image/audio/video/PDF/ZIP file; read-only dry run reports what would change</td></tr>
-<tr><td><code>relift_photo_forensics</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>ela_quality</code>, <code>max_input</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Analyze a JPEG/PNG for ELA, LSB chi-square, EXIF thumbnail mismatch, quantization quality, Benford DCT deviation, and trailing data (heuristics)</td></tr>
-<tr><td><code>relift_winartifacts</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Carve Windows artifacts ($Recycle.Bin, USN journal)</td></tr>
-<tr><td><code>relift_verify</code></td><td><code>session</code>, <code>all_zero_check</code>, <code>cursor</code>, <code>page_size</code></td><td>Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files</td></tr>
-<tr><td><code>relift_fs_check</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>volume</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS including the last-sector backup boot copy, ext2/3/4, Btrfs, HFS+, XFS, APFS)</td></tr>
-<tr><td><code>relift_partitions_scan</code></td><td><code>source</code>, <code>max_bytes</code>, <code>session</code>, <code>deep</code>, <code>carve</code>, <code>carve_formats</code>, <code>allow_raw_device</code></td><td>Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions (writes sessions)</td></tr>
-<tr><td><code>relift_partitions_repair</code></td><td><code>source</code>, <code>out_dir</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (<code>out_dir</code>)</td></tr>
-<tr><td><code>relift_report</code></td><td><code>session</code>, <code>dest</code>, <code>format</code>, <code>limit</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Write a JSON, HTML, CSV or DFXML session report; requires <code>confirm: true</code></td></tr>
-<tr><td><code>relift_preview</code></td><td><code>path</code>, <code>max_bytes</code></td><td>Bounded read-only preview of a recovered/host file (text, hex, metadata)</td></tr>
-<tr><td><code>relift_case</code></td><td><code>session</code>, <code>action</code>, <code>actor</code>, <code>limit</code>, <code>text</code>, <code>tag</code>, <code>remove</code>, <code>candidate_id</code>, <code>decision</code>, <code>rationale</code>, <code>out</code>, <code>confirm</code>, <code>allow_raw_device</code></td><td>Read or append the hash-linked case journal (<code>show</code>/<code>verify</code> read-only; mutations and export require <code>confirm: true</code>)</td></tr>
-<tr><td><code>relift_mapfile</code></td><td><code>path</code>, <code>validate</code>, <code>size</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage</td></tr>
-<tr><td><code>relift_health</code></td><td><code>source</code>, <code>consent</code>, <code>session</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Drive health readout (smartctl only with <code>consent: true</code>), drive-reported solid-state/TRIM capability (not OS enablement), plus optional recoverability hints</td></tr>
-<tr><td><code>relift_mobile</code></td><td><code>dir</code>, <code>limit</code>, <code>cursor</code>, <code>page_size</code></td><td>Read-only scan of an iPhone/iPad backup (<code>Manifest.db</code> live and carved SQLite rows plus WAL/journal, hashed blobs, missing-blob name-only entries) or Android <code>.trashed-*</code> storage tree; never exports or writes files</td></tr>
-<tr><td><code>relift_evtx</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse Windows EVTX records from a bounded window (max 64 MiB)</td></tr>
-<tr><td><code>relift_yara</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>rule_files</code>, <code>max_matches</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Scan a bounded window with embedded plus user YARA rules (max 64 MiB)</td></tr>
-<tr><td><code>relift_browser</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>max_hits</code>, <code>mode</code>, <code>deleted_only</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Extract browser history/visits/cookies/downloads/bookmarks/form history from SQLite or Chromium Bookmarks regions in a bounded window (max 64 MiB)</td></tr>
-<tr><td><code>relift_email</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>max_messages</code>, <code>max_message_bytes</code>, <code>max_body_preview_chars</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse EML/MBOX messages or carve RFC 822 headers/attachments from a bounded window (max 64 MiB)</td></tr>
-<tr><td><code>relift_docmeta</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Inspect OOXML, OpenDocument, and OLE SummaryInformation document metadata inside a bounded window (max 64 MiB)</td></tr>
-<tr><td><code>relift_registry</code></td><td><code>source</code>, <code>offset</code>, <code>length</code>, <code>max_keys</code>, <code>max_values</code>, <code>max_value_bytes</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code></td><td>Parse a Windows Registry hive (regf base block, hbin cells, keys and values) inside a bounded window (max 64 MiB)</td></tr>
-<tr><td><code>relift_engines</code></td><td><code>cursor</code>, <code>page_size</code></td><td>List optional external engines detected on PATH and package hints (never executes them)</td></tr>
+<tr><td><code>relift_scan</code></td><td><code>source</code>, <code>session</code>, <code>mode</code>, <code>carve</code>, <code>carve_formats</code>, <code>custom_carvers</code>, <code>include_live</code>, <code>journal</code>, <code>journal_after</code>, <code>journal_before</code>, <code>ntfs_extra_found</code>, <code>fat_table</code>, <code>max_candidates</code>, <code>offset</code>, <code>length</code>, <code>resume</code>, <code>jobs</code>, <code>recursive_depth</code>, <code>allow_raw_device</code>, <code>unlock</code>, <code>unlock_cred</code>, <code>unlock_cred_file</code>, <code>unlock_cred_type</code></td><td>Read-only scan into a session; optional credential unlock before scanning. <code>custom_carvers</code> adds up to 32 declarative, validator-gated carvers and enables carving when non-empty. Each uses <code>name</code>, <code>ext</code>, <code>magic</code> (hex), <code>max_size</code>, and a <code>length</code> object with <code>strategy: &quot;fixed&quot;</code> (<code>size</code>), <code>&quot;size_field&quot;</code> (<code>offset</code>, <code>width</code>, <code>endian</code>, <code>mul</code>, <code>add</code>), or <code>&quot;footer&quot;</code> (<code>marker</code>, <code>trailing</code>). <code>ntfs_extra_found</code> runs the opt-in NTFS orphan-MFT-record pass; <code>journal_after</code>/<code>journal_before</code> (epoch seconds) apply the opt-in ext4magic-style jbd2 time window; <code>fat_table</code> (fat1/fat2/both) selects the FAT allocation-table copy for chain recovery</td></tr>
 </tbody></table>
 </div>
+<h3 id="agent-defined-carvers"><a class="header" href="#agent-defined-carvers">Agent-defined carvers</a></h3>
+<p><code>relift_scan.custom_carvers</code> accepts at most 32 JSON objects. The same shape is
+available to the CLI as repeatable <code>--custom-carver &lt;JSON&gt;</code> arguments. The
+magic, optional secondary bytes, and footer marker are hex. A non-empty list
+enables carving, and each rule is retained in the session so a resumed scan
+uses the same definitions.</p>
+<pre><code class="language-json">{
+  &quot;name&quot;: &quot;Example container&quot;,
+  &quot;ext&quot;: &quot;exm&quot;,
+  &quot;magic&quot;: &quot;45 58 41 4D&quot;,
+  &quot;max_size&quot;: 1048576,
+  &quot;length&quot;: { &quot;strategy&quot;: &quot;fixed&quot;, &quot;size&quot;: 4096 },
+  &quot;secondary&quot;: { &quot;offset&quot;: 4, &quot;bytes&quot;: &quot;01 00&quot; }
+}
+</code></pre>
+<p>Length strategies are <code>fixed</code> with <code>size</code>, <code>size_field</code> with <code>offset</code>, <code>width</code>
+(<code>8</code>, <code>16</code>, <code>32</code>, or <code>64</code> bits), <code>endian</code> (<code>le</code> or <code>be</code>), <code>mul</code>, and <code>add</code>, or
+<code>footer</code> with a hex <code>marker</code> and <code>trailing</code> byte count. Definitions must pass
+the core bounds and extension checks. MCP rejects invalid definitions before it
+opens the scan source; the CLI uses the same core checks.
+| <code>relift_list</code> | <code>session</code>, <code>limit</code>, <code>offset</code>, <code>min_confidence</code>, <code>filter</code>, <code>cursor</code>, <code>page_size</code> | Filter and page candidates |
+| <code>relift_session_info</code> | <code>session</code>, <code>cursor</code>, <code>page_size</code> | Session header and candidate count |
+| <code>relift_recover</code> | <code>session</code>, <code>dest</code>, <code>source</code>, <code>dry_run</code>, <code>confirm</code>, <code>verify</code>, <code>ids</code>, <code>min_confidence</code>, <code>filter</code>, <code>mapfile</code>, <code>allow_map_partial</code>, <code>allow_raw_device</code> | Plan or perform recovery, optionally enforcing ddrescue map coverage |
+| <code>relift_image</code> | <code>source</code>, <code>dest</code>, <code>verify</code>, <code>retries</code>, <code>retry_passes</code>, <code>mapfile</code>, <code>allow_raw_device</code>, <code>confirm</code> | Create a verified image |
+| <code>relift_partitions</code> | <code>source</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Read MBR/GPT/APM and probe filesystems |
+| <code>relift_strings</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>min_length</code>, <code>max_length</code>, <code>ascii_only</code>, <code>utf16_only</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Extract ASCII and UTF-16LE strings |
+| <code>relift_find</code> | <code>source</code>, <code>known_file</code>, <code>formats</code>, <code>offset</code>, <code>length</code>, <code>limit</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Find exact occurrences of a non-empty reference file (max 16 MiB) or validator-approved files of selected formats; returns absolute byte offsets |
+| <code>relift_artifacts</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>types</code>, <code>min_length</code>, <code>limit</code>, <code>histogram</code>, <code>top</code>, <code>wordlist</code>, <code>word_min</code>, <code>word_max</code>, <code>word_limit</code>, <code>word_lowercase</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Extract indicators (emails, URLs, cards, keys, etc.) |
+| <code>relift_exif</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>format</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Read EXIF metadata from JPEG/TIFF, optionally exporting GPX or GeoJSON |
+| <code>relift_timeline</code> | <code>session</code>, <code>include_undated</code>, <code>format</code>, <code>cursor</code>, <code>page_size</code> | Build a forensic timeline from a session (JSON, JSONL, CSV, bodyfile, mactime) |
+| <code>relift_hash</code> | <code>paths</code>, <code>algorithm</code>, <code>recursive</code>, <code>nsrl</code>, <code>cursor</code>, <code>page_size</code> | Hash files and match against NSRL |
+| <code>relift_identify</code> | <code>paths</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Identify file type from contents |
+| <code>relift_triage</code> | <code>dir</code>, <code>cursor</code>, <code>page_size</code> | Summarize a directory of recovered files |
+| <code>relift_dedup</code> | <code>paths</code>, <code>recursive</code>, <code>min_size</code>, <code>max_files</code>, <code>cursor</code>, <code>page_size</code> | Group byte-identical files by SHA-256 and report duplicate groups and reclaimable bytes (read-only) |
+| <code>relift_fuzzy</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>algorithm</code>, <code>compare</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Compute or compare ssdeep/sdhash fuzzy hashes |
+| <code>relift_sqlite</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>include_live</code>, <code>include_schema</code>, <code>include_wal</code>, <code>include_journal</code>, <code>tables</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Carve deleted SQLite rows |
+| <code>relift_salvage</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>require_crc</code>, <code>max_entry_bytes</code>, <code>max_entries</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | List salvageable ZIP entries without writing them |
+| <code>relift_entropy</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>block_size</code>, <code>max_blocks</code>, <code>include_blocks</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Map block-level Shannon entropy |
+| <code>relift_repair</code> | <code>source</code>, <code>format</code>, <code>max_input</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Structurally repair a damaged image/audio/video/PDF/ZIP file; read-only dry run reports what would change |
+| <code>relift_photo_forensics</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>ela_quality</code>, <code>max_input</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Analyze a JPEG/PNG for ELA, LSB chi-square, EXIF thumbnail mismatch, quantization quality, Benford DCT deviation, and trailing data (heuristics) |
+| <code>relift_winartifacts</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>min_year</code>, <code>max_year</code>, <code>max_records</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Carve Windows artifacts ($Recycle.Bin, USN journal) |
+| <code>relift_verify</code> | <code>session</code>, <code>all_zero_check</code>, <code>cursor</code>, <code>page_size</code> | Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files |
+| <code>relift_fs_check</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>volume</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS including the last-sector backup boot copy, ext2/3/4, Btrfs, HFS+, XFS, APFS) |
+| <code>relift_partitions_scan</code> | <code>source</code>, <code>max_bytes</code>, <code>session</code>, <code>deep</code>, <code>carve</code>, <code>carve_formats</code>, <code>allow_raw_device</code> | Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions (writes sessions) |
+| <code>relift_partitions_repair</code> | <code>source</code>, <code>out_dir</code>, <code>confirm</code>, <code>allow_raw_device</code> | Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (<code>out_dir</code>) |
+| <code>relift_report</code> | <code>session</code>, <code>dest</code>, <code>format</code>, <code>limit</code>, <code>confirm</code>, <code>allow_raw_device</code> | Write a JSON, HTML, CSV or DFXML session report; requires <code>confirm: true</code> |
+| <code>relift_preview</code> | <code>path</code>, <code>max_bytes</code> | Bounded read-only preview of a recovered/host file (text, hex, metadata) |
+| <code>relift_case</code> | <code>session</code>, <code>action</code>, <code>actor</code>, <code>limit</code>, <code>text</code>, <code>tag</code>, <code>remove</code>, <code>candidate_id</code>, <code>decision</code>, <code>rationale</code>, <code>out</code>, <code>confirm</code>, <code>allow_raw_device</code> | Read or append the hash-linked case journal (<code>show</code>/<code>verify</code> read-only; mutations and export require <code>confirm: true</code>) |
+| <code>relift_mapfile</code> | <code>path</code>, <code>validate</code>, <code>size</code>, <code>cursor</code>, <code>page_size</code> | Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage |
+| <code>relift_health</code> | <code>source</code>, <code>consent</code>, <code>session</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Drive health readout (smartctl only with <code>consent: true</code>), drive-reported solid-state/TRIM capability (not OS enablement), plus optional recoverability hints |
+| <code>relift_mobile</code> | <code>dir</code>, <code>limit</code>, <code>cursor</code>, <code>page_size</code> | Read-only scan of an iPhone/iPad backup (<code>Manifest.db</code> live and carved SQLite rows plus WAL/journal, hashed blobs, missing-blob name-only entries) or Android <code>.trashed-*</code> storage tree; never exports or writes files |
+| <code>relift_evtx</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Parse Windows EVTX records from a bounded window (max 64 MiB) |
+| <code>relift_yara</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>rule_files</code>, <code>max_matches</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Scan a bounded window with embedded plus user YARA rules (max 64 MiB) |
+| <code>relift_browser</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>max_hits</code>, <code>mode</code>, <code>deleted_only</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Extract browser history/visits/cookies/downloads/bookmarks/form history from SQLite or Chromium Bookmarks regions in a bounded window (max 64 MiB) |
+| <code>relift_email</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>max_messages</code>, <code>max_message_bytes</code>, <code>max_body_preview_chars</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Parse EML/MBOX messages or carve RFC 822 headers/attachments from a bounded window (max 64 MiB) |
+| <code>relift_docmeta</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Inspect OOXML, OpenDocument, and OLE SummaryInformation document metadata inside a bounded window (max 64 MiB) |
+| <code>relift_registry</code> | <code>source</code>, <code>offset</code>, <code>length</code>, <code>max_keys</code>, <code>max_values</code>, <code>max_value_bytes</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Parse a Windows Registry hive (regf base block, hbin cells, keys and values) inside a bounded window (max 64 MiB) |
+| <code>relift_engines</code> | <code>cursor</code>, <code>page_size</code> | List optional external engines detected on PATH and package hints (never executes them) |</p>
 <p>Two resources are also available: <code>relift://capabilities</code> and
 <code>relift://formats</code>. Every tool accepts optional <code>cursor</code> and <code>page_size</code> for
 result pagination except <code>relift_scan</code>, <code>relift_recover</code>, <code>relift_image</code>,
@@ -1941,7 +1961,7 @@ the encrypted source.</p>
 <tr><td><code>relift entropy</code> (Shannon heatmap)</td><td>✓</td><td>✗</td><td><code>--summary</code>, <code>--html</code>, JSON</td></tr>
 <tr><td><code>relift win-artifacts</code> ($Recycle.Bin / USN)</td><td>✓</td><td>✗</td><td><code>--min-year</code>, JSON; MS-FSCC <code>USN_RECORD_V2</code> layout; streaming 16 MiB-window scans so full disk images run with constant memory; ReFS 128-bit-id V3 records fail closed</td></tr>
 <tr><td><code>relift lvm</code> / <code>relift raid</code></td><td>LVM: detection only (assembly/scan quarantined); RAID: <code>detect</code>/<code>assemble</code>/<code>image</code> implemented</td><td>✗</td><td>RAID supports member images for linear/0/1/4/5/6/10-near with <code>--blind</code>, <code>--level</code>, <code>--layout</code>, <code>--chunk</code>, <code>--rebuild-parity</code>, and create-new <code>image --dest</code> with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet</td></tr>
-<tr><td>Signature DB import (<code>--signature-db</code>)</td><td>✓</td><td>✗</td><td>Foremost-style .conf parsing, custom carver compilation</td></tr>
+<tr><td>Signature DB and custom carver input</td><td>✓</td><td>✓</td><td>CLI imports Foremost-style <code>.conf</code> files or accepts repeatable <code>--custom-carver</code> JSON; MCP <code>relift_scan.custom_carvers</code> accepts up to 32 declarative rules per scan</td></tr>
 <tr><td>Signature DB export (<code>--signature-db-export</code>)</td><td>✓</td><td>✗</td><td>Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks</td></tr>
 <tr><td><code>relift fs-check</code> (boot-sector/superblock redundancy)</td><td>✓</td><td>✓</td><td>Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS last-sector backup boot + <code>$MFTMirr</code> with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (<code>sparse_super</code>/<code>sparse_super2</code>, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies. <code>--repair-plan</code> additionally proposes a read-only FAT32/exFAT/NTFS boot-sector restore-from-validated-backup plus FAT32 FSInfo restoration from the validated backup FSInfo (geometry recovered by trial over standard sector sizes × standard backup locations, strict-validated, SHA-256 per action); <code>--out-dir</code> exports it as hash-verified patch files + manifest into a separate-volume create-new directory; nothing is written to the source</td></tr>
 <tr><td>Partition repair plan (<code>partitions --repair-plan</code>) and bundle export (<code>--out-dir</code>)</td><td>✓</td><td>✗</td><td>Read-only GPT header/entry restoration, protective MBR, overlap reports; SHA-256 per proposed byte range and verified patch files + manifest written create-new only into a separate destination directory; nothing written to source or applied automatically</td></tr>
@@ -2556,6 +2576,48 @@ continue the sequence and end at a real EOI. All plausible chains are
 explored; competing complete reconstructions, broken sequences, or missing
 EOI produce no output. Reassembled files are labeled <code>likely</code>, never
 <code>verified</code>, because bytes lost inside a gap cannot be proven absent.</li>
+<li>PNG chunk-CRC reassembly requires a complete CRC-verified IHDR in the
+header's free range, then a unique chain of later free ranges in which every
+chunk verifies its CRC-32 and any chunk cut at a fragment boundary verifies
+across the join, ending at a zero-length IEND; the assembled bytes must
+re-validate through the primary PNG validator. A cut inside a chunk header,
+a chunk spanning more than one fragment boundary, a corrupt or missing
+continuation, budget exhaustion, or competing complete chains fail closed
+with no output. Reassembled PNGs are labeled <code>likely</code> with segment
+provenance, never <code>verified</code>.</li>
+<li>ZIP entry-CRC reassembly is limited to non-ZIP64 archives whose first local
+header is in a free range and whose entries use stored (0) or deflate (8)
+with unencrypted data and no data descriptor. Every local entry's compressed
+stream must decompress to its declared size and CRC-32, total verified output
+is bounded at 64 MiB, central-directory records must agree with local entries
+and EOCD offsets, and the assembled bytes must re-validate through the primary
+ZIP validator. Cuts inside fixed headers, archives spanning more than one
+boundary per record, unsupported flags/methods/placeholders, corrupt or
+missing continuations, budget exhaustion, or competing complete chains fail
+closed with no output. Reassembled archives are labeled <code>likely</code> with segment
+provenance, never <code>verified</code>.</li>
+<li>Ogg page-CRC reassembly requires an <code>OggS</code> capture pattern and a complete
+CRC-verified BOS page in the header's free range, then a unique chain of later
+free ranges whose pages keep one serial number, advance the page sequence by
+one, verify their stored page CRC-32 (including a page cut at a fragment
+boundary, which must be completed within the next range), and end at an EOS
+page; the assembled bytes must re-validate through the primary Ogg validator.
+Cuts inside the fixed 27-byte page header or lacing table, pages spanning more
+than one fragment boundary, corrupt or missing continuations, budget
+exhaustion, or competing complete chains fail closed with no output.
+Reassembled streams are labeled <code>likely</code> with segment provenance, never
+<code>verified</code>.</li>
+<li>GZIP reassembly requires the <code>1F 8B 08</code> magic/method bytes and a complete
+gzip header (including optional fields) in the header's free range, then a
+unique chain of later free ranges that continues one raw-deflate stream to
+its final block and supplies an 8-byte trailer whose CRC-32 and ISIZE match
+the decoded output (the trailer may itself be split across range bounds).
+The assembled bytes must re-validate through the primary gzip validator.
+Complete contiguous members, cuts inside the gzip header, invalid streams,
+bad CRC-32/ISIZE, missing trailer bytes, decoded output above 64 MiB, search
+budget exhaustion, or competing complete chains fail closed with no output.
+Reassembled members are labeled <code>likely</code> with segment provenance, never
+<code>verified</code>.</li>
 <li>JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
 over-extend.</li>
 </ul>
@@ -3006,8 +3068,9 @@ the Git Bash structure script passed; the shell list now covers the imaging and
 rescue routes.</p>
 <p>New coverage includes enforced normal-parser quarantine, NTFS <code>$I30</code> and split
 attribute/MFT reconstruction, GPT CRC validation, ext/confidence consistency,
-adjusted-signature boundaries, bounded RST-JPEG reassembly with ambiguity
-fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
+adjusted-signature boundaries, bounded RST-JPEG, chunk-CRC PNG, entry-CRC ZIP,
+page-CRC/serial-sequence Ogg reassembly, and streaming-deflate/CRC-32/ISIZE
+gzip reassembly with ambiguity fail-closed, QCOW ancestry/cycle/depth handling, DFXML logical offsets, EWF
 compressed-chunk Adler checks, native domain-restricted identity and acquisition
 reads, checkpoint-matched mapfile resume, ordered rescue-plan execution and
 plan-bound resume with cumulative read-once phases, reverse phase traversal
@@ -3020,9 +3083,12 @@ schema/paging/worker cancellation, HTTP/HEAD/form decoding, GUI
 imaging/recovery/rescue plans, benchmark process timeouts, and
 release-secret/publication ordering. The full engineering review is
 <a href="../research/HARDENING_2026-12-16.html"><code>../research/HARDENING_2026-12-16.md</code></a>.</p>
-<p>An independent nine-case fragment corpus over 10 expected files measured 6 exact,
-0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs. It is a small
-synthetic regression corpus, not a general recovery rate.</p>
+<p>An independent twelve-case fragment corpus over 13 expected files measured 10
+exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 15
+candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory,
+Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE
+reassembly were added. It is a small synthetic regression corpus, not a
+general recovery rate.</p>
 <p>An operator-authorized TESTS-volume run additionally verified a byte-exact native
 priority-domain image, raw NTFS primary/<code>$MFTMirr</code> checks, and same-disk session
 refusal with exit 3 and no output. Direct <code>PhysicalDrive</code> access was denied by
@@ -3154,8 +3220,9 @@ physical device was accessed.</p>
 completed all 12 cases with source hashes unchanged and a complete raw JSON
 artifact. Relift quick scans recovered 10/10 baseline files on every filesystem
 and 11/11 fragmented-case files on ext4, exFAT, and NTFS; FAT32 fragmented was
-10/11, missing only the large fragmented PNG. FAT32, exFAT, and NTFS preserved
-all original paths. PhotoRec recovered 4–6 exact files per non-empty case with
+10/11, missing only the large fragmented PNG (that run predates the later
+synthetic PNG chunk-CRC, ZIP entry-CRC, Ogg page-CRC, and GZIP reassembly, and
+the OS-created case has not been re-run). FAT32, exFAT, and NTFS preserved all original paths. PhotoRec recovered 4–6 exact files per non-empty case with
 hundreds to thousands of separately counted unexpected outputs. Deep-scan
 precision and the FAT32 fragmented miss remain open. These are disposable
 loopback images, not physical-media or statistical accuracy evidence.</p>
@@ -3252,7 +3319,7 @@ unverified.</p>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>Requirement</th><th>Status</th><th>Evidence or remaining work</th></tr></thead><tbody>
 <tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>FAIL ON COMMITTED MAIN; FIX AWAITS CI</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/47729869660">Run 47729869660</a> was the last fully green run at <code>9367332</code>. Current <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47990217697">run 47990217697</a> fails non-Windows Clippy/tests on an unused <code>ensure_raw_path_confirmed</code> import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred.</td></tr>
 <tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47973692384">Current-code OS-created run 47973692384</a> completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. One physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records; TRIM erased the deleted content. No representative real-media corpus or comparative accuracy study exists.</td></tr>
-<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A nine-case independent fragment corpus (10 expected files) measured 6 exact, 0 partial, 4 missed, 1 duplicate, and 4 unexpected outputs; contiguous and non-aligned JPEG/PNG, the RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists.</td></tr>
+<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A twelve-case independent fragment corpus (13 expected files) measured 10 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 15 candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE reassembly were added; contiguous and non-aligned JPEG/PNG, the sequential two-fragment PNG/ZIP/Ogg/GZIP and RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists.</td></tr>
 <tr><td>G4</td><td>No source writes</td><td>PARTIAL</td><td>Read-only source abstraction and synthetic image hash checks, plus read-only physical scans/recoveries from a raw NTFS volume. A full-device before/after hash was not performed, so this is not proof against every firmware or platform write path.</td></tr>
 <tr><td>G5</td><td>Refuse destination on source device</td><td>PARTIAL</td><td>Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes. One physical cross-device recovery (raw <code>\\.\E:</code> source to internal <code>D:</code> destination) succeeded; physical same-device rejection was not exercised.</td></tr>
 <tr><td>G6</td><td>Throughput targets</td><td>PARTIAL</td><td>Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet.</td></tr>
@@ -3378,6 +3445,78 @@ per-file hints add a TRIM-risk note when the drive advertises TRIM. This is
 capability only: OS TRIM enablement and per-block state are not probed, and
 <code>query_trim_state</code> remains explicitly unknown. Unit-tested with synthetic
 IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.</li>
+</ul>
+<h2 id="recent-additions-2026-12-30"><a class="header" href="#recent-additions-2026-12-30">Recent additions (2026-12-30)</a></h2>
+<ul>
+<li><strong>GZIP streaming-deflate/CRC-32/ISIZE fragment reassembly</strong>
+(<code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): a seed requires the <code>1F 8B 08</code>
+magic/method bytes and a complete gzip header (including optional fields) in
+its free range; a bounded backtracking search continues a cloned raw-deflate
+inflater state across a unique chain of later free ranges until the final
+block, then matches the trailing 8-byte CRC-32/ISIZE against the decoded
+output (the trailer may be split across range bounds). The assembled bytes
+must re-validate through the primary gzip validator. Complete contiguous
+members, cuts inside the gzip header, corrupt streams or trailer fields,
+truncation, decoding above 64 MiB, search-budget exhaustion, and competing
+complete chains produce no output. Reconstructions are <code>likely</code>, with
+segment provenance and <code>GzipStreamCrcIsize</code> evidence. The independent
+synthetic fragment corpus now has twelve cases / 13 expected files (a
+two-fragment gzip case was added) and scores 10 exact, 0 partial, 3 missed,
+1 duplicate, and 4 unexpected outputs from 15 candidates under <code>--jobs 1</code>
+and <code>--jobs 2</code>. Remaining fragmentation gaps are unchanged: general
+multi-format stitching, fragmented MP4/MOV chains, PDF reassembly, braided
+chains that are formally ambiguous, and real-media fragmented
+JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented.</li>
+<li><strong>Ogg page-CRC/serial-sequence fragment reassembly</strong> (<code>fragmented_carve.rs</code>,
+<code>scan --fragmented</code>): a seed requires <code>OggS</code> in its free range and a complete
+CRC-verified BOS page; a bounded backtracking search finds a unique chain of
+later free ranges whose pages keep one serial number, advance the page
+sequence by one, verify each stored page CRC-32 (including a page cut at a
+fragment boundary, completed within the next range), and end at an EOS page.
+The assembled bytes must re-validate through the primary Ogg validator.
+Zero/multiple complete chains, corrupt CRC/serial/sequence continuations,
+missing EOS, cuts inside fixed page headers or lacing tables, pages spanning
+more than one boundary, and budget exhaustion produce no output.
+Reconstructions are <code>likely</code>, with segment provenance and
+<code>OggPageCrcSequence</code> evidence. At that point the independent synthetic
+fragment corpus had eleven cases / 12 expected files (a two-fragment Ogg case
+was added) and scores 9 exact, 0 partial, 3 missed, 1 duplicate, and 4
+unexpected outputs from 14 candidates under <code>--jobs 1</code> and <code>--jobs 2</code>.
+Remaining fragmentation gaps are unchanged: general multi-format stitching,
+fragmented MP4/MOV chains, PDF reassembly, braided chains that are formally
+ambiguous, and real-media fragmented JPEG/PNG/ZIP/Ogg/GZIP validation are not
+implemented.</li>
+<li><strong>ZIP entry-CRC/central-directory fragment reassembly</strong> (<code>fragmented_carve.rs</code>,
+<code>scan --fragmented</code>): a seed requires a local file header in its free range;
+a bounded backtracking search finds a unique chain of later free ranges
+completing local entries, central-directory records, and EOCD. Only
+non-ZIP64 stored/deflate entries with supported flags are considered;
+encryption, data descriptors, unsupported methods/flags/placeholders, and
+cuts inside fixed headers fail closed. Every local entry's decompressed or
+stored bytes must match its declared size and CRC-32 within a 64 MiB total
+verification cap, central-directory records must agree with local entries
+and EOCD offsets, and the assembled bytes must re-validate through the
+primary ZIP validator. Reconstructions are <code>likely</code>, with segment provenance
+and <code>ZipCrcSequence</code> evidence. Zero/multiple complete chains, corrupt or
+missing continuations, records spanning more than one boundary, and budget
+exhaustion produce no output. At that point the independent synthetic
+fragment corpus had ten cases / 11 expected files (a two-fragment stored ZIP
+was added) and scored 8 exact, 0 partial, 3 missed, 1 duplicate, and 4
+unexpected outputs from 13 candidates under <code>--jobs 1</code> and <code>--jobs 2</code>.</li>
+<li><strong>PNG chunk-CRC-32 fragment reassembly</strong> (<code>fragmented_carve.rs</code>,
+<code>scan --fragmented</code>): seeds require the PNG signature and a complete
+CRC-verified IHDR in the header's free range, then a bounded backtracking
+search finds a unique chain of later free ranges where every chunk CRC-32
+verifies (including chunks cut across a fragment boundary) and ends at a
+zero-length IEND; assembled bytes must re-validate through the primary PNG
+validator. Reconstructions are <code>likely</code>, with segment provenance and
+<code>ChunkCrcSequence</code> evidence. Zero/multiple complete chains, corrupt or
+missing continuations, cuts inside chunk headers, chunks spanning more than
+one boundary, and budget exhaustion fail closed. With PNG added, the corpus
+at that point scored 7/10 exact (previously 6/10). Remaining fragmentation
+gaps at that point were unchanged: general multi-format stitching, fragmented
+MP4/MOV chains, PDF reassembly, braided chains that are formally ambiguous,
+and real-media fragmented PNG/ZIP validation are not implemented.</li>
 </ul>
 <h2 id="filesystem-parsing-gaps"><a class="header" href="#filesystem-parsing-gaps">Filesystem parsing gaps</a></h2>
 <h3 id="fat121632-1"><a class="header" href="#fat121632-1">FAT12/16/32</a></h3>

@@ -277,6 +277,48 @@ continue the sequence and end at a real EOI. All plausible chains are
 explored; competing complete reconstructions, broken sequences, or missing
 EOI produce no output. Reassembled files are labeled <code>likely</code>, never
 <code>verified</code>, because bytes lost inside a gap cannot be proven absent.</li>
+<li>PNG chunk-CRC reassembly requires a complete CRC-verified IHDR in the
+header's free range, then a unique chain of later free ranges in which every
+chunk verifies its CRC-32 and any chunk cut at a fragment boundary verifies
+across the join, ending at a zero-length IEND; the assembled bytes must
+re-validate through the primary PNG validator. A cut inside a chunk header,
+a chunk spanning more than one fragment boundary, a corrupt or missing
+continuation, budget exhaustion, or competing complete chains fail closed
+with no output. Reassembled PNGs are labeled <code>likely</code> with segment
+provenance, never <code>verified</code>.</li>
+<li>ZIP entry-CRC reassembly is limited to non-ZIP64 archives whose first local
+header is in a free range and whose entries use stored (0) or deflate (8)
+with unencrypted data and no data descriptor. Every local entry's compressed
+stream must decompress to its declared size and CRC-32, total verified output
+is bounded at 64 MiB, central-directory records must agree with local entries
+and EOCD offsets, and the assembled bytes must re-validate through the primary
+ZIP validator. Cuts inside fixed headers, archives spanning more than one
+boundary per record, unsupported flags/methods/placeholders, corrupt or
+missing continuations, budget exhaustion, or competing complete chains fail
+closed with no output. Reassembled archives are labeled <code>likely</code> with segment
+provenance, never <code>verified</code>.</li>
+<li>Ogg page-CRC reassembly requires an <code>OggS</code> capture pattern and a complete
+CRC-verified BOS page in the header's free range, then a unique chain of later
+free ranges whose pages keep one serial number, advance the page sequence by
+one, verify their stored page CRC-32 (including a page cut at a fragment
+boundary, which must be completed within the next range), and end at an EOS
+page; the assembled bytes must re-validate through the primary Ogg validator.
+Cuts inside the fixed 27-byte page header or lacing table, pages spanning more
+than one fragment boundary, corrupt or missing continuations, budget
+exhaustion, or competing complete chains fail closed with no output.
+Reassembled streams are labeled <code>likely</code> with segment provenance, never
+<code>verified</code>.</li>
+<li>GZIP reassembly requires the <code>1F 8B 08</code> magic/method bytes and a complete
+gzip header (including optional fields) in the header's free range, then a
+unique chain of later free ranges that continues one raw-deflate stream to
+its final block and supplies an 8-byte trailer whose CRC-32 and ISIZE match
+the decoded output (the trailer may itself be split across range bounds).
+The assembled bytes must re-validate through the primary gzip validator.
+Complete contiguous members, cuts inside the gzip header, invalid streams,
+bad CRC-32/ISIZE, missing trailer bytes, decoded output above 64 MiB, search
+budget exhaustion, or competing complete chains fail closed with no output.
+Reassembled members are labeled <code>likely</code> with segment provenance, never
+<code>verified</code>.</li>
 <li>JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
 over-extend.</li>
 </ul>
