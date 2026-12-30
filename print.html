@@ -2618,6 +2618,26 @@ bad CRC-32/ISIZE, missing trailer bytes, decoded output above 64 MiB, search
 budget exhaustion, or competing complete chains fail closed with no output.
 Reassembled members are labeled <code>likely</code> with segment provenance, never
 <code>verified</code>.</li>
+<li>MP4/ISO-BMFF box-sequence reassembly requires a complete <code>ftyp</code> box in the
+header's free range, then a unique chain of later free ranges that keeps the
+top-level box chain structurally valid (box headers may be split across
+joins), closes <code>mdat</code> exactly, and ends at a top-level box boundary after
+<code>ftyp</code>, <code>mdat</code>, and <code>moov</code> (or <code>moof</code>) have all closed. When a <code>moov</code> was
+seen, every <code>stco</code>/<code>co64</code> chunk offset must land inside an assembled <code>mdat</code>
+payload and the declared <code>stsz</code> sample bytes must fit the <code>mdat</code> payloads;
+the assembled bytes must re-validate through the primary MP4 validator.
+ISO-BMFF has no end-of-file terminator and box size arithmetic alone cannot
+distinguish a real continuation from gap bytes a declared <code>mdat</code> happens to
+span, so the primary MP4 validator stays strict (its window-wide box walk
+must consume the window exactly); a complete contiguous file followed by
+non-box trailing data inside one free range is instead recovered by a
+free-range-confined box-chain leaf probe and emitted as <code>verified</code>. Cuts
+inside the <code>ftyp</code> anchor, zero or multiple complete chains, corrupt or
+ambiguous box chains, inconsistent sample tables, and search-budget
+exhaustion fail closed with no output. Trailing padding boxes after the
+logical end are dropped, and chains whose media bytes were replaced by
+same-size wrong fragments are formally indistinguishable, so reconstructions
+are labeled <code>likely</code> with segment provenance, never <code>verified</code>.</li>
 <li>JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
 over-extend.</li>
 </ul>
@@ -3083,12 +3103,12 @@ schema/paging/worker cancellation, HTTP/HEAD/form decoding, GUI
 imaging/recovery/rescue plans, benchmark process timeouts, and
 release-secret/publication ordering. The full engineering review is
 <a href="../research/HARDENING_2026-12-16.html"><code>../research/HARDENING_2026-12-16.md</code></a>.</p>
-<p>An independent twelve-case fragment corpus over 13 expected files measured 10
-exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 15
+<p>An independent sixteen-case fragment corpus over 17 expected files measured 14
+exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 19
 candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory,
-Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE
-reassembly were added. It is a small synthetic regression corpus, not a
-general recovery rate.</p>
+Ogg page-CRC/serial-sequence, GZIP streaming-deflate/CRC-32/ISIZE, and
+MP4/ISO-BMFF box-sequence reassembly were added. It is a small synthetic
+regression corpus, not a general recovery rate.</p>
 <p>An operator-authorized TESTS-volume run additionally verified a byte-exact native
 priority-domain image, raw NTFS primary/<code>$MFTMirr</code> checks, and same-disk session
 refusal with exit 3 and no output. Direct <code>PhysicalDrive</code> access was denied by
@@ -3319,7 +3339,7 @@ unverified.</p>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>Requirement</th><th>Status</th><th>Evidence or remaining work</th></tr></thead><tbody>
 <tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>FAIL ON COMMITTED MAIN; FIX AWAITS CI</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/47729869660">Run 47729869660</a> was the last fully green run at <code>9367332</code>. Current <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47990217697">run 47990217697</a> fails non-Windows Clippy/tests on an unused <code>ensure_raw_path_confirmed</code> import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred.</td></tr>
 <tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47973692384">Current-code OS-created run 47973692384</a> completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. One physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records; TRIM erased the deleted content. No representative real-media corpus or comparative accuracy study exists.</td></tr>
-<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A twelve-case independent fragment corpus (13 expected files) measured 10 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 15 candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/serial-sequence, and GZIP streaming-deflate/CRC-32/ISIZE reassembly were added; contiguous and non-aligned JPEG/PNG, the sequential two-fragment PNG/ZIP/Ogg/GZIP and RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists.</td></tr>
+<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A sixteen-case independent fragment corpus (17 expected files) measured 14 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 19 candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/serial-sequence, GZIP streaming-deflate/CRC-32/ISIZE, and MP4/ISO-BMFF box-sequence reassembly were added; contiguous and non-aligned JPEG/PNG, the sequential two-fragment PNG/ZIP/Ogg/GZIP/MP4 and RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists.</td></tr>
 <tr><td>G4</td><td>No source writes</td><td>PARTIAL</td><td>Read-only source abstraction and synthetic image hash checks, plus read-only physical scans/recoveries from a raw NTFS volume. A full-device before/after hash was not performed, so this is not proof against every firmware or platform write path.</td></tr>
 <tr><td>G5</td><td>Refuse destination on source device</td><td>PARTIAL</td><td>Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes. One physical cross-device recovery (raw <code>\\.\E:</code> source to internal <code>D:</code> destination) succeeded; physical same-device rejection was not exercised.</td></tr>
 <tr><td>G6</td><td>Throughput targets</td><td>PARTIAL</td><td>Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet.</td></tr>
@@ -3448,6 +3468,46 @@ IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.</li>
 </ul>
 <h2 id="recent-additions-2026-12-30"><a class="header" href="#recent-additions-2026-12-30">Recent additions (2026-12-30)</a></h2>
 <ul>
+<li><strong>MP4/ISO-BMFF box-sequence fragment reassembly</strong>
+(<code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): fragmented MP4/MOV/M4A files
+are now reconstructed conservatively alongside JPEG, PNG, ZIP, Ogg, and GZIP
+reassembly. A seed requires a complete <code>ftyp</code> box in the header's free range;
+a bounded backtracking search then continues the top-level ISO-BMFF box walk
+across a unique chain of later free ranges (box headers may be split across
+joins). Every box must declare a valid size, the chain must close <code>mdat</code>
+exactly, and it must end at a top-level box boundary after <code>ftyp</code>, <code>mdat</code>,
+and <code>moov</code> (or <code>moof</code>) have all closed. When a <code>moov</code> was seen, its sample
+tables are cross-checked: every <code>stco</code>/<code>co64</code> chunk offset must land inside
+an assembled <code>mdat</code> payload and the declared <code>stsz</code> sample bytes must fit the
+<code>mdat</code> payloads (multi-<code>mdat</code> files keep searching until their offsets are
+covered). The assembled bytes must re-validate through the primary MP4
+validator. Complete contiguous files, zero or multiple complete chains, cuts
+inside the <code>ftyp</code> anchor, corrupt or ambiguous box chains, inconsistent
+sample tables, and search-budget exhaustion fail closed. Trailing padding
+boxes after the logical end are dropped. Reconstructions are <code>likely</code>, with
+segment provenance and <code>Mp4BoxSequence</code> evidence; same-size wrong fragments
+are formally indistinguishable, so byte-exactness is never claimed. A
+free-range-confined box-chain leaf probe (<code>mp4_complete_in_range</code>) also
+recovers a <em>complete contiguous</em> MP4 followed by non-box trailing data inside
+the same free range — the case the strict primary validator rejects because
+its window-wide box walk cannot bound the file — as a <code>verified</code>
+single-fragment <code>ExactContiguous</code> candidate. The primary MP4 validator is
+deliberately left strict: ISO-BMFF has no end-of-file terminator and box size
+arithmetic alone cannot distinguish a real continuation from gap bytes a
+declared <code>mdat</code> happens to span, so relaxing it would let the primary carver
+emit fragmented files as wrong contiguous candidates. The leaf probe is
+confined to one free range and can never span a gap. Unit tests cover
+mid-<code>mdat</code>, inside-<code>moov</code>, and split-box-header cuts in both faststart and
+camera layouts, the PhotoRec-documented GoPro/DJI split header-and-mdat
+case, three-fragment chains, contiguous rejection, the
+contiguous-with-trailing-data leaf probe, truncated-file rejection,
+missing/ambiguous/zero-filled continuations, corrupted <code>stco</code> offsets, and
+<code>ftyp</code>-internal cuts; a FAT32 scan integration test and benchmark corpus
+cases (contiguous, non-aligned, and two-fragment faststart/camera) cover the
+wiring. The independent fragment corpus now has sixteen cases / 17 expected
+files and scores 14 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected
+outputs from 19 candidates under <code>--jobs 1</code> and <code>--jobs 2</code> with manifest
+SHA-256 <code>A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02</code>.</li>
 <li><strong>GZIP streaming-deflate/CRC-32/ISIZE fragment reassembly</strong>
 (<code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): a seed requires the <code>1F 8B 08</code>
 magic/method bytes and a complete gzip header (including optional fields) in
@@ -3463,10 +3523,10 @@ segment provenance and <code>GzipStreamCrcIsize</code> evidence. The independent
 synthetic fragment corpus now has twelve cases / 13 expected files (a
 two-fragment gzip case was added) and scores 10 exact, 0 partial, 3 missed,
 1 duplicate, and 4 unexpected outputs from 15 candidates under <code>--jobs 1</code>
-and <code>--jobs 2</code>. Remaining fragmentation gaps are unchanged: general
-multi-format stitching, fragmented MP4/MOV chains, PDF reassembly, braided
-chains that are formally ambiguous, and real-media fragmented
-JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented.</li>
+and <code>--jobs 2</code>. Remaining fragmentation gaps: general multi-format stitching,
+PDF reassembly, braided chains that are formally ambiguous, and real-media
+fragmented JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented. Fragmented
+MP4/MOV box-chain stitching has since been added (see the MP4 entry above).</li>
 <li><strong>Ogg page-CRC/serial-sequence fragment reassembly</strong> (<code>fragmented_carve.rs</code>,
 <code>scan --fragmented</code>): a seed requires <code>OggS</code> in its free range and a complete
 CRC-verified BOS page; a bounded backtracking search finds a unique chain of
@@ -3958,9 +4018,18 @@ carries 64 KiB overlap with global deduplicated caps; longer/unbounded patterns
 and whole-file module semantics are not guaranteed across blocks.</li>
 <li><strong>File preview engine</strong> (<code>relift preview</code>): bounded read-only image
 thumbnails, text, PDF info, video/audio head, hex dump.</li>
-<li><strong>Browser URL triage</strong> (<code>relift browser</code>): best-effort HTTP/HTTPS string
-extraction from SQLite-looking data with absolute offsets. Schema-aware
-Chrome/Firefox history, cookie, and download recovery is not implemented.</li>
+<li><strong>Browser artifact recovery</strong> (<code>relift browser</code>, MCP <code>relift_browser</code>):
+schema-aware deep recovery (<code>--mode deep</code>, default <code>auto</code> falls back to the
+legacy scanner) identifies Chromium-family databases (<code>urls</code>/<code>visits</code>/
+<code>downloads</code>/<code>cookies</code>) and Firefox databases (<code>moz_places</code>/
+<code>moz_historyvisits</code>/<code>moz_bookmarks</code>/<code>moz_cookies</code>/<code>moz_formhistories</code>) by
+their <code>sqlite_schema</code> tables and maps decoded rows — including rows recovered
+from freeblocks, unallocated page gaps, and freelist pages (deleted history) —
+onto structured entries with Chromium/Firefox timestamp conversion, resolved
+URL foreign keys, and Chrome <code>Bookmarks</code> JSON parsing. Cookie values are
+reported exactly as stored; Chromium-encrypted blobs are flagged <code>encrypted</code>
+and never decrypted. The legacy HTTP/HTTPS string scanner remains as the
+fallback for databases too damaged to parse structurally.</li>
 <li><strong>Local HTTP API</strong> (<code>relift serve</code>): read-only JSON API over a session.</li>
 <li><strong>Session merge &amp; diff</strong> (<code>relift session-merge</code>, <code>relift session-diff</code>):
 merge sessions deduplicating by content hash; diff by path+offset.</li>
