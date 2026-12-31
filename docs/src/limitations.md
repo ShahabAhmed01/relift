@@ -92,7 +92,6 @@ tracked work list.
 
 ### Fragmentation
 - Bifragment gap carving is not implemented for most formats.
-- Fragmented MP4/MOV (`moof`/`mdat`) chains are not reassembled.
 - JPEG restart-marker reassembly requires a DRI interval, a contiguous
   non-EOI prefix, and a unique chain of later ranges whose restart numbers
   continue the sequence and end at a real EOI. All plausible chains are
@@ -161,6 +160,19 @@ tracked work list.
   logical end are dropped, and chains whose media bytes were replaced by
   same-size wrong fragments are formally indistinguishable, so reconstructions
   are labeled `likely` with segment provenance, never `verified`.
+- PDF xref-chain reassembly requires a `%PDF-d.d` header in a free range and a
+  unique chain of later free ranges ending in a terminal range whose prefix
+  contains the final `startxref` keyword/value and reaches `%%EOF` (plus any
+  trailing CR/LF). Every non-final fragment is consumed through the end of its
+  free range; the xref section may start in the terminal fragment or in any
+  earlier selected fragment. The assembled bytes must re-validate through the
+  primary PDF validator: classic `xref` table or FlateDecode cross-reference
+  stream (None/PNG/TIFF predictor, direct `/Length`), `/Prev` and `/XRefStm`
+  chains, trailer `/Size` bounds, and every in-use `N G obj` header at its
+  declared offset. Complete contiguous PDFs, cuts between `startxref` and
+  `%%EOF`, corrupt or ambiguous chains, unsupported filters, and search-budget
+  exhaustion fail closed with no output. Reassembled PDFs are labeled `likely`
+  with segment provenance and `PdfXrefSequence` evidence, never `verified`.
 - JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
   over-extend.
 

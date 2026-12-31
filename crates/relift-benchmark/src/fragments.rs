@@ -369,6 +369,141 @@ pub fn ogg_document() -> Vec<u8> {
     out
 }
 
+/// Build a structurally valid classic-xref PDF: four indirect objects, a
+/// deterministic content stream of `content_len` bytes, an exact xref table,
+/// trailer `/Size`, and a `startxref`/`%%EOF` tail. `seed` changes the content
+/// bytes so two same-length documents are not byte-identical.
+fn pdf_document_variant(seed: u16, content_len: usize) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offsets = vec![0usize];
+    offsets.push(out.len());
+    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offsets.push(out.len());
+    out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+    offsets.push(out.len());
+    out.extend_from_slice(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n",
+    );
+    offsets.push(out.len());
+    let content: Vec<u8> = (0..content_len)
+        .map(|index| {
+            let value = (index as u16).wrapping_mul(17).wrapping_add(seed * 13);
+            b'A' + (value % 26) as u8
+        })
+        .collect();
+    out.extend_from_slice(format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes());
+    out.extend_from_slice(&content);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+    let xref_at = out.len();
+    out.extend_from_slice(b"xref\n0 5\n");
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets[1..] {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(b"trailer\n<< /Size 5 /Root 1 0 R >>\n");
+    out.extend_from_slice(format!("startxref\n{xref_at}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// A classic-xref PDF with a deterministic content stream, comfortably larger
+/// than the default 512-byte carving floor.
+pub fn pdf_document() -> Vec<u8> {
+    pdf_document_variant(1, 1400)
+}
+
+/// Byte range of the content stream between `stream\n` and `\nendstream`.
+fn pdf_content_span(document: &[u8]) -> (usize, usize) {
+    let marker = b"stream\n";
+    let start = document
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("pdf fixture must contain a stream")
+        + marker.len();
+    let end = document[start..]
+        .windows(10)
+        .position(|w| w == b"\nendstream")
+        .expect("pdf fixture must terminate its stream")
+        + start;
+    (start, end)
+}
+
+/// A classic-xref PDF with a second incremental revision (`/Prev` chain): a
+/// new object plus a second xref/trailer and `startxref`/`%%EOF`. The final
+/// `%%EOF` is the revision the validator must retain.
+pub fn pdf_incremental_document() -> Vec<u8> {
+    let mut out = pdf_document_variant(9, 1200);
+    let base_xref = out
+        .windows(9)
+        .position(|w| w == b"startxref")
+        .map(|pos| {
+            let mut cursor = pos + 9;
+            while out[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            let start = cursor;
+            while out[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            std::str::from_utf8(&out[start..cursor])
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .unwrap();
+    let obj5 = out.len();
+    out.extend_from_slice(b"5 0 obj\n<< /Type /Metadata /Subtype /XML >>\nendobj\n");
+    let xref2 = out.len();
+    out.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n5 1\n");
+    out.extend_from_slice(format!("{obj5:010} 00000 n \n").as_bytes());
+    out.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R /Prev {base_xref} >>\n").as_bytes(),
+    );
+    out.extend_from_slice(format!("startxref\n{xref2}\n%%EOF\n").as_bytes());
+    out
+}
+
+/// Lay out `original` as several fragments separated by gaps. Returns the
+/// image, each fragment's free range, and its ground-truth extent.
+fn fragmented_image_multi(
+    original: &[u8],
+    splits: &[usize],
+    gap: usize,
+) -> (Vec<u8>, Vec<(u64, u64)>, Vec<ExpectedExtent>) {
+    let mut image = vec![0xCC; 4096];
+    let mut ranges = Vec::new();
+    let mut extents = Vec::new();
+    let mut cursor = 0usize;
+    let mut boundaries: Vec<usize> = splits.to_vec();
+    boundaries.push(original.len());
+    for (index, end) in boundaries.iter().enumerate() {
+        let piece = &original[cursor..*end];
+        let start = image.len();
+        image.extend_from_slice(piece);
+        let stop = image.len();
+        ranges.push((start as u64, stop as u64));
+        extents.push(extent(start, piece.len()));
+        cursor = *end;
+        if index + 1 < boundaries.len() {
+            image.resize(stop + gap, 0x33);
+        }
+    }
+    (image, ranges, extents)
+}
+
+fn pdf_two_fragment_case() -> FragmentCase {
+    let original = pdf_document();
+    let (start, end) = pdf_content_span(&original);
+    let (image, ranges, extents) = fragmented_image_multi(&original, &[(start + end) / 2], 509);
+    FragmentCase {
+        id: "pdf-sequential-two-fragments".into(),
+        format: "pdf".into(),
+        layout: FragmentLayout::SequentialFragments,
+        image,
+        expected: vec![ExpectedFile::new("original.pdf", "pdf", original, extents)],
+        free_ranges: ranges,
+    }
+}
+
 fn mp4_box32(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
     out.extend_from_slice(kind);
@@ -785,6 +920,150 @@ pub fn build_corpus() -> Vec<FragmentCase> {
             }
         },
         contiguous_case(
+            "pdf-contiguous",
+            "pdf",
+            FragmentLayout::Contiguous,
+            pdf_document(),
+        ),
+        contiguous_case(
+            "pdf-non-aligned",
+            "pdf",
+            FragmentLayout::NonAligned,
+            pdf_document(),
+        ),
+        pdf_two_fragment_case(),
+        {
+            let original = pdf_document();
+            let (start, end) = pdf_content_span(&original);
+            let third = (end - start) / 3;
+            let splits = [start + third, start + 2 * third];
+            let (image, ranges, extents) = fragmented_image_multi(&original, &splits, 509);
+            FragmentCase {
+                id: "pdf-three-fragments".into(),
+                format: "pdf".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.pdf", "pdf", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        {
+            let original = pdf_incremental_document();
+            let (start, end) = pdf_content_span(&original);
+            let (image, ranges, extents) =
+                fragmented_image_multi(&original, &[(start + end) / 2], 509);
+            FragmentCase {
+                id: "pdf-incremental-two-fragments".into(),
+                format: "pdf".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.pdf", "pdf", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        {
+            let original = pdf_document();
+            let (start, end) = pdf_content_span(&original);
+            let third = (end - start) / 3;
+            let split = start + third;
+            let skip_to = start + 2 * third;
+            let first = &original[..split];
+            let last = &original[skip_to..];
+            let mut image = vec![0xEE; 4096];
+            image.extend_from_slice(first);
+            let second_offset = image.len() + 2096;
+            image.resize(second_offset, 0x44);
+            image.extend_from_slice(last);
+            let ranges = vec![
+                (4096, 4096 + first.len() as u64),
+                (second_offset as u64, (second_offset + last.len()) as u64),
+            ];
+            let extents = vec![extent(4096, first.len()), extent(second_offset, last.len())];
+            FragmentCase {
+                id: "pdf-missing-fragment".into(),
+                format: "pdf".into(),
+                layout: FragmentLayout::MissingFragment,
+                image,
+                expected: vec![ExpectedFile::new(
+                    "missing-fragment.pdf",
+                    "pdf",
+                    original,
+                    extents,
+                )],
+                free_ranges: ranges,
+            }
+        },
+        {
+            let original = pdf_document();
+            let original_len = original.len();
+            let first_offset = 4096usize;
+            let second_offset = first_offset + original_len + 509;
+            let mut image = vec![0xAA; first_offset];
+            image.extend_from_slice(&original);
+            image.resize(second_offset, 0xBB);
+            image.extend_from_slice(&original);
+            let expected = ExpectedFile::new(
+                "duplicate-source.pdf",
+                "pdf",
+                original,
+                vec![extent(first_offset, original_len)],
+            );
+            FragmentCase {
+                id: "pdf-duplicate-content-decoy".into(),
+                format: "pdf".into(),
+                layout: FragmentLayout::DuplicateDecoy,
+                image,
+                expected: vec![expected],
+                free_ranges: vec![
+                    (first_offset as u64, (first_offset + original_len) as u64),
+                    (second_offset as u64, (second_offset + original_len) as u64),
+                ],
+            }
+        },
+        {
+            let a = pdf_document_variant(1, 1400);
+            let b = pdf_document_variant(5, 1750);
+            let (a_start, a_end) = pdf_content_span(&a);
+            let (b_start, b_end) = pdf_content_span(&b);
+            let a_split = (a_start + a_end) / 2;
+            let b_split = (b_start + b_end) / 2;
+            let pieces = [
+                (&a[..a_split], 0x11),
+                (&b[..b_split], 0x22),
+                (&a[a_split..], 0x33),
+                (&b[b_split..], 0x44),
+            ];
+            let mut image = Vec::new();
+            let mut ranges = Vec::new();
+            let mut a_extents = Vec::new();
+            let mut b_extents = Vec::new();
+            let mut cursor = 4096usize;
+            for (index, (piece, fill)) in pieces.into_iter().enumerate() {
+                image.resize(cursor, fill);
+                let start = image.len();
+                image.extend_from_slice(piece);
+                let end = start + piece.len();
+                ranges.push((start as u64, end as u64));
+                if index % 2 == 0 {
+                    a_extents.push(extent(start, piece.len()));
+                } else {
+                    b_extents.push(extent(start, piece.len()));
+                }
+                cursor = end + 373;
+            }
+            FragmentCase {
+                id: "pdf-braided-two-files".into(),
+                format: "pdf".into(),
+                layout: FragmentLayout::BraidedFragments,
+                image,
+                expected: vec![
+                    ExpectedFile::new("a.pdf", "pdf", a, a_extents),
+                    ExpectedFile::new("b.pdf", "pdf", b, b_extents),
+                ],
+                free_ranges: ranges,
+            }
+        },
+        contiguous_case(
             "mp4-contiguous",
             "mp4",
             FragmentLayout::Contiguous,
@@ -916,7 +1195,7 @@ pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseRep
 
     if matches!(
         case.format.as_str(),
-        "jpg" | "png" | "zip" | "ogg" | "gz" | "mp4"
+        "jpg" | "png" | "zip" | "ogg" | "gz" | "mp4" | "pdf"
     ) {
         let carver = FragmentedCarver::new();
         let results = match case.format.as_str() {
@@ -937,6 +1216,9 @@ pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseRep
             }
             "mp4" => {
                 carver.carve_fragmented_mp4s(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+            }
+            "pdf" => {
+                carver.carve_fragmented_pdfs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
             }
             _ => unreachable!(),
         };
@@ -1273,6 +1555,57 @@ mod tests {
                 assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
             }
         }
+    }
+
+    fn corpus_case(id: &str) -> FragmentCase {
+        build_corpus()
+            .into_iter()
+            .find(|case| case.id == id)
+            .unwrap_or_else(|| panic!("missing corpus case {id}"))
+    }
+
+    #[test]
+    fn pdf_builder_validates_and_fragment_reassembly_is_byte_exact() {
+        for id in [
+            "pdf-contiguous",
+            "pdf-non-aligned",
+            "pdf-sequential-two-fragments",
+            "pdf-three-fragments",
+            "pdf-incremental-two-fragments",
+        ] {
+            let case = corpus_case(id);
+            for jobs in [1, 2] {
+                let report = evaluate_case(&case, jobs).unwrap();
+                assert_eq!(
+                    report.score.exact_matches, 1,
+                    "{id} jobs={jobs}: {report:?}"
+                );
+                assert_eq!(report.score.missed_files, 0, "{id}: {report:?}");
+                assert_eq!(report.score.unexpected_outputs, 0, "{id}: {report:?}");
+            }
+        }
+
+        let braided = corpus_case("pdf-braided-two-files");
+        let report = evaluate_case(&braided, 1).unwrap();
+        assert_eq!(report.score.expected_files, 2);
+        assert_eq!(report.score.exact_matches, 2, "{report:?}");
+        assert_eq!(report.score.missed_files, 0, "{report:?}");
+        assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+
+        let missing = corpus_case("pdf-missing-fragment");
+        let report = evaluate_case(&missing, 1).unwrap();
+        assert_eq!(report.score.exact_matches, 0, "{report:?}");
+        assert_eq!(report.score.missed_files, 1, "{report:?}");
+        assert!(report
+            .outputs
+            .iter()
+            .all(|output| output.classification != "exact"));
+
+        let duplicate = corpus_case("pdf-duplicate-content-decoy");
+        let report = evaluate_case(&duplicate, 1).unwrap();
+        assert_eq!(report.score.exact_matches, 1, "{report:?}");
+        assert!(report.score.duplicate_matches >= 1, "{report:?}");
+        assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
     }
 
     #[test]

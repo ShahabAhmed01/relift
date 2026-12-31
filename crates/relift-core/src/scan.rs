@@ -41,14 +41,16 @@ pub struct ScanRequest {
     /// Skip carved candidates whose content SHA-256 was already emitted.
     pub dedup: bool,
     /// Also run the conservative fragmented-carving pass for JPEG, PNG, ZIP,
-    /// Ogg, GZIP, and MP4 after signature carving. Opt-in; only
+    /// Ogg, GZIP, MP4, and PDF after signature carving. Opt-in; only
     /// reconstructions with independent structural evidence (complete
     /// contiguous extent, a continuous JPEG restart-marker sequence, PNG
     /// chunk CRC-32s, ZIP entry CRC-32s and central-directory structure, Ogg
     /// page CRC-32s with one serial and consecutive page sequence numbers, a
     /// gzip raw-deflate stream continued to a matching CRC-32/ISIZE trailer,
-    /// or an ISO-BMFF box chain from a complete ftyp anchor that closes mdat
-    /// exactly and passes moov sample-table consistency) are emitted.
+    /// an ISO-BMFF box chain from a complete ftyp anchor that closes mdat
+    /// exactly and passes moov sample-table consistency, or a PDF
+    /// startxref/xref chain whose in-use object offsets all resolve inside the
+    /// reconstructed bytes) are emitted.
     pub fragmented: bool,
     /// Worker threads used for the signature scan; `0` and `1` are sequential.
     pub jobs: usize,
@@ -614,12 +616,13 @@ fn resolve_volumes(
 /// Collects the JPEG/MP4 headers carved during signature carving, derives the
 /// unallocated (free) byte ranges from the filesystem allocation bitmap, and
 /// asks the fragmented carver for evidence-based reconstructions. JPEG, PNG,
-/// ZIP, Ogg, GZIP, and MP4 fragments are also seeded directly from free space
-/// so restart-marker, chunk-CRC, entry-CRC/central-directory, page-CRC/serial,
-/// streaming-deflate/CRC-32/ISIZE, and ISO-BMFF box-chain chains that never
-/// produce a contiguous candidate are found. Work is bounded and fails
-/// closed: it never stitches unrelated free-space markers into a file. New
-/// candidates are emitted directly into the session.
+/// ZIP, Ogg, GZIP, MP4, and PDF fragments are also seeded directly from free
+/// space so restart-marker, chunk-CRC, entry-CRC/central-directory,
+/// page-CRC/serial, streaming-deflate/CRC-32/ISIZE, ISO-BMFF box-chain, and
+/// startxref/xref-chain reconstructions that never produce a contiguous
+/// candidate are found. Work is bounded and fails closed: it never stitches
+/// unrelated free-space markers into a file. New candidates are emitted
+/// directly into the session.
 fn run_fragmented_carving(
     src: &dyn ReadOnlySource,
     vol_ref: &VolumeRef,
@@ -716,6 +719,15 @@ fn run_fragmented_carving(
     // top-level box boundary, and pass moov sample-table consistency come
     // back.
     results.extend(carver.carve_fragmented_mp4s(
+        src,
+        &unallocated_ranges,
+        crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+    )?);
+    // PDF files split across free ranges fail the contiguous validator, so
+    // seed the startxref/xref-chain reassembler directly from free space. Only
+    // reconstructions whose assembled bytes re-validate as a complete PDF with
+    // every in-use object header matching its xref offset come back.
+    results.extend(carver.carve_fragmented_pdfs(
         src,
         &unallocated_ranges,
         crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
@@ -1983,6 +1995,123 @@ mod tests {
             }
         }
         assert_eq!(recovered, mp4, "reconstructed MP4 must match the original");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Build a structurally valid classic-xref PDF with a deterministic content
+    /// stream and split it mid-content into two fragments.
+    fn pdf_two_fragments() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut doc = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = vec![0usize];
+        offsets.push(doc.len());
+        doc.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets.push(doc.len());
+        doc.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offsets.push(doc.len());
+        doc.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n",
+        );
+        offsets.push(doc.len());
+        let content: Vec<u8> = (0u16..800)
+            .map(|i| b'A' + ((i * 13 + 7) % 26) as u8)
+            .collect();
+        doc.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        let content_start = doc.len();
+        doc.extend_from_slice(&content);
+        let content_end = doc.len();
+        doc.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_pos = doc.len();
+        doc.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+        for offset in &offsets[1..] {
+            doc.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        doc.extend_from_slice(b"trailer\n<< /Size 5 /Root 1 0 R >>\n");
+        doc.extend_from_slice(format!("startxref\n{xref_pos}\n%%EOF\n").as_bytes());
+        let split = (content_start + content_end) / 2;
+        let frag1 = doc[..split].to_vec();
+        let frag2 = doc[split..].to_vec();
+        (doc, frag1, frag2)
+    }
+
+    #[test]
+    fn fragmented_pass_emits_pdf_xref_sequence_candidate_in_free_ranges() {
+        let dir = std::env::temp_dir().join(format!("relift-scan-frag-pdf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = fat32_image();
+        let mut image = fixture.image().to_vec();
+        let len = image.len() as u64;
+        let image_path = dir.join("fat32.img");
+        std::fs::write(&image_path, &image).unwrap();
+        let src = open_test_source(&image_path);
+        let vol = VolumeRef::new(0, len);
+        let (bitmap, block_size, block_offset) =
+            crate::fs::allocation_bitmap(&src, &vol, crate::fs::FsKind::Fat32)
+                .unwrap()
+                .expect("fat32 fixture must expose an allocation bitmap");
+        let ranges = bitmap_free_ranges(&bitmap, block_size, block_offset, 0, len);
+        let usable: Vec<(u64, u64)> = ranges.into_iter().filter(|&(s, e)| e - s >= 1400).collect();
+        assert!(
+            usable.len() >= 2,
+            "fixture needs two free ranges of >=1400 bytes for this test"
+        );
+        let (pdf, frag1, frag2) = pdf_two_fragments();
+        let (a_start, a_end) = usable[0];
+        let (b_start, b_end) = usable[1];
+        assert!(a_end - a_start >= frag1.len() as u64);
+        assert!(b_end - b_start >= frag2.len() as u64);
+        image[a_start as usize..a_end as usize].fill(0);
+        image[b_start as usize..b_end as usize].fill(0);
+        let frag1_start = (a_end - frag1.len() as u64) as usize;
+        image[frag1_start..a_end as usize].copy_from_slice(&frag1);
+        image[b_start as usize..b_start as usize + frag2.len()].copy_from_slice(&frag2);
+        std::fs::write(&image_path, &image).unwrap();
+
+        let src = open_test_source(&image_path);
+        let session_dir = dir.join("session");
+        let mut request = ScanRequest::new(&session_dir);
+        request.carve = true;
+        request.fragmented = true;
+        let mut progress = |_p: ScanProgress| {};
+        let header = run_scan(&src, &request, &mut progress).unwrap();
+        assert_eq!(header.status, SessionStatus::Complete);
+        let candidates = crate::session::load_candidates(&session_dir).unwrap();
+        let frag = candidates
+            .iter()
+            .find(|c| c.name.starts_with("fragmented_pdf_"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a fragmented_pdf_* candidate; got {:?}",
+                    candidates
+                        .iter()
+                        .map(|c| (&c.name, &c.format))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(frag.format, "pdf");
+        assert_eq!(
+            frag.confidence.label,
+            crate::candidate::ConfidenceLabel::Likely
+        );
+        let DataLocation::Segments { segments } = &frag.data else {
+            panic!("expected segments, got {:?}", frag.data);
+        };
+        assert!(
+            segments.len() >= 2,
+            "expected multiple segments: {segments:?}"
+        );
+        let mut recovered = Vec::new();
+        for segment in segments {
+            match segment {
+                crate::candidate::Segment::Data { offset, length } => {
+                    recovered.extend_from_slice(&src.read_vec(*offset, *length).unwrap());
+                }
+                crate::candidate::Segment::Zero { .. } => panic!("no zero segments expected"),
+            }
+        }
+        assert_eq!(recovered, pdf, "reconstructed PDF must match the original");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

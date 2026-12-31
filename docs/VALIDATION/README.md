@@ -66,19 +66,20 @@ misleading metrics. They must not be cited.
 ### Independent fragment corpus — 2026-12-16
 
 `cargo run -p relift-benchmark --locked -- fragments --output DIR --jobs N`
-materializes twelve byte-built cases and thirteen expected files, each with an
-independent image and original SHA-256. Exact recovery requires complete
-byte equality; partial prefixes, duplicates, unexpected outputs, and unusable
-(zero/sparse-only) outputs are counted separately. Reports retain every
-output's hash, size, physical source runs, and classification.
+materializes twenty-four byte-built cases and twenty-six expected files, each
+with an independent image and original SHA-256. Exact recovery requires
+complete byte equality; partial prefixes, duplicates, unexpected outputs, and
+unusable (zero/sparse-only) outputs are counted separately. Reports retain
+every output's hash, size, physical source runs, and classification.
 
 The run was executed with `--jobs 1` and `--jobs 2` into separate new
 directories, first on 2026-12-16 and re-executed on 2026-12-30 after adding
 PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/
 serial-sequence, gzip streaming-deflate/CRC-32/ISIZE, and MP4/ISO-BMFF
-box-sequence reassembly. Both runs produced the same deterministic corpus
-manifest (SHA-256
-`A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02`) and the
+box-sequence reassembly, and again on 2026-12-31 after adding PDF
+`startxref`/xref-chain reassembly. Both runs produced the same deterministic
+corpus manifest (SHA-256
+`D2ACC54FD28420CCE3308BB33F35EA06526224854D103D1053C8460E16A4774F`) and the
 same scores:
 
 | Case | Expected | Exact | Missed | Duplicate | Unexpected |
@@ -89,6 +90,14 @@ same scores:
 | zip-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
 | ogg-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
 | gzip-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
+| pdf-contiguous | 1 | 1 | 0 | 0 | 0 |
+| pdf-non-aligned | 1 | 1 | 0 | 0 | 0 |
+| pdf-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
+| pdf-three-fragments | 1 | 1 | 0 | 0 | 0 |
+| pdf-incremental-two-fragments | 1 | 1 | 0 | 0 | 0 |
+| pdf-missing-fragment | 1 | 0 | 1 | 0 | 0 |
+| pdf-duplicate-content-decoy | 1 | 1 | 0 | 1 | 0 |
+| pdf-braided-two-files | 2 | 2 | 0 | 0 | 0 |
 | mp4-contiguous | 1 | 1 | 0 | 0 | 0 |
 | mp4-non-aligned | 1 | 1 | 0 | 0 | 0 |
 | mp4-sequential-two-fragments | 1 | 1 | 0 | 0 | 0 |
@@ -99,9 +108,9 @@ same scores:
 | jpeg-braided-two-files | 2 | 0 | 2 | 0 | 1 |
 | jpeg-missing-restart-fragment | 1 | 0 | 1 | 0 | 2 |
 | jpeg-duplicate-content-decoy | 1 | 1 | 0 | 1 | 0 |
-| **Total** | **17** | **14** | **3** | **1** | **4** |
+| **Total** | **26** | **22** | **4** | **2** | **4** |
 
-There were 19 candidates; every case classified all candidates, with no
+There were 28 candidates; every case classified all candidates, with no
 unusable outputs. The braided pair is deliberately ambiguous at the
 restart-marker layer: both files' continuations begin with the same expected
 RST number and each yields a complete, validator-approved chain, so Relift
@@ -117,11 +126,20 @@ join, one serial number, consecutive page sequence numbers, and an EOS page;
 it is emitted as `likely` with two source segments. The sequential
 two-fragment gzip member is reassembled byte-exactly by continuing one
 raw-deflate inflater state across the join and matching the trailer CRC-32 and
-ISIZE; it is emitted as `likely` with two source segments. The missing-fragment
-case still cannot complete. The duplicate decoy's second copy is classified as
-a duplicate, not exact or unexpected output. These counts are from one small
-synthetic corpus and do not establish a general recovery rate or a competitor
-ranking.
+ISIZE; it is emitted as `likely` with two source segments. The sequential
+two-fragment, three-fragment, and incremental-update PDFs are reassembled
+byte-exactly by joining the `%PDF-` prefix, any intermediate ranges, and the
+`%%EOF` tail and validating `startxref`/xref tables (or cross-reference stream),
+`/Prev` revision chains, and every in-use object header against the assembled
+bytes; they are emitted as `likely` with the contributing segments. The
+braided two-PDF case is recovered byte-exactly for both files because each
+file's distinct xref offsets and object headers disambiguate the cross-range
+chains; the missing-fragment PDF cannot complete, and the duplicate PDF
+decoy's second copy is classified as a duplicate. Every PDF case had zero
+unexpected outputs. The missing-fragment JPEG case still cannot complete, and
+the JPEG duplicate decoy's second copy is classified as a duplicate, not exact
+or unexpected output. These counts are from one small synthetic corpus and do
+not establish a general recovery rate or a competitor ranking.
 
 ## Operating-system recovery lab
 

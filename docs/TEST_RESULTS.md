@@ -58,12 +58,12 @@ contracts, GUI imaging/recovery/rescue plans, benchmark timeouts, and
 release-secret/publication safety. The authorized TESTS-volume run verified a
 byte-exact native domain image, raw NTFS `fs-check`, and same-disk session
 refusal with exit 3; it is safety evidence, not a recovery-rate study. A separate
-sixteen-case fragment corpus over 17 expected files measured 14 exact, 0
-partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 19 candidates
-after MP4/ISO-BMFF box-sequence, GZIP streaming-deflate/CRC-32/ISIZE, Ogg
-page-CRC/serial-sequence, ZIP entry-CRC/central-directory, and PNG chunk-CRC-32
-reassembly were added; that is small synthetic regression evidence, not a
-general recovery rate.
+24-case fragment corpus over 26 expected files measured 22 exact, 0 partial, 4
+missed, 2 duplicates, and 4 unexpected outputs from 28 candidates after
+PDF `startxref`/xref-chain, MP4/ISO-BMFF box-sequence, GZIP
+streaming-deflate/CRC-32/ISIZE, Ogg page-CRC/serial-sequence, ZIP
+entry-CRC/central-directory, and PNG chunk-CRC-32 reassembly were added; that
+is small synthetic regression evidence, not a general recovery rate.
 See [`research/HARDENING_2026-12-16.md`](research/HARDENING_2026-12-16.md),
 [`VERIFICATION.md`](src/VERIFICATION.md), and
 [`VALIDATION/README.md`](VALIDATION/README.md).

@@ -6268,49 +6268,21 @@ fn validate_png(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Vali
 }
 
 fn validate_pdf(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {
-    let head = read_bounded(src, start, 8, limit)?;
-    if !head.starts_with(b"%PDF-") {
-        return None;
-    }
-    if !head[5].is_ascii_digit() || head[6] != b'.' || !head[7].is_ascii_digit() {
-        return None;
-    }
-    let mut search = start + 5;
-    let mut eof = None;
-    for _ in 0..8 {
-        let p = find_from(src, search, limit, b"%%EOF")?;
-        if p + 5 <= limit {
-            eof = Some(p + 5);
-            break;
-        }
-        search = p + 5;
-    }
-    let mut end = eof?;
-    if end < start + 64 {
-        return None;
-    }
-    // Include conventional trailing newline bytes but no arbitrary data.
-    while end < limit {
-        let b = read_bounded(src, end, 1, limit)?;
-        if b[0] == b'\r' || b[0] == b'\n' {
-            end += 1;
-        } else {
-            break;
-        }
-    }
-    if end - start > MAX_PDF {
-        return None;
-    }
-    find_from(src, start, end, b" obj")?;
-    let has_cross_reference = find_from(src, start, end, b"xref").is_some()
-        || find_from(src, start, end, b"startxref").is_some()
-        || find_from(src, start, end, b"trailer").is_some();
-    if !has_cross_reference {
-        return None;
-    }
-    let mut v = Validated::new(end - start, 92);
+    let bounded = limit.min(start.saturating_add(MAX_PDF));
+    let info = crate::pdf_structure::validate_pdf_file(src, start, bounded)?;
+    let mut v = Validated::new(info.length, 94).note(format!(
+        "PDF startxref/xref chain validated: {} object offset(s) across {} section(s)",
+        info.objects_verified, info.sections
+    ));
     v = v.note("PDF header, cross-reference data and %%EOF validated");
     Some(v)
+}
+
+/// Exact PDF extent for the conservative fragmented-carving coordinator.
+/// Keeping this wrapper on the primary validator prevents the two scan paths
+/// from disagreeing about where a contiguous PDF ends.
+pub(crate) fn pdf_file_extent(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<u64> {
+    validate_pdf(src, start, limit).map(|validated| validated.length)
 }
 
 fn validate_zip(src: &dyn ReadOnlySource, start: u64, limit: u64) -> Option<Validated> {

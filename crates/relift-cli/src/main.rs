@@ -343,20 +343,23 @@ struct ScanArgs {
     unallocated: bool,
 
     /// Also run conservative fragmented-carving validation after signature
-    /// carving. Emits complete contiguous JPEG/PNG/ZIP/Ogg/GZIP/MP4 extents,
-    /// plus JPEGs whose fragments are ordered by a continuous restart-marker
-    /// (RSTn) sequence across free-space ranges, PNGs whose chunk CRC-32s
-    /// verify across free-space joins and re-validate as one complete PNG,
-    /// non-ZIP64 archives whose entry CRC-32s, decompressed sizes, and
-    /// central-directory/EOCD records verify across joins, Ogg streams whose
-    /// page CRC-32s, one serial number, and consecutive page sequence numbers
-    /// verify across joins up to an EOS page, gzip members whose raw-deflate
-    /// stream continues across joins to a matching CRC-32/ISIZE trailer, and
-    /// MP4/ISO-BMFF files whose top-level box chain continues from a complete
-    /// ftyp anchor across joins, closes mdat exactly, ends at a box boundary,
-    /// and passes moov sample-table consistency. Such reconstructions are
-    /// labeled "likely": fragment order is proven, but bytes lost inside gaps
-    /// are absent and byte-exactness is not guaranteed.
+    /// carving. Emits complete contiguous JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF
+    /// extents, plus JPEGs whose fragments are ordered by a continuous
+    /// restart-marker (RSTn) sequence across free-space ranges, PNGs whose
+    /// chunk CRC-32s verify across free-space joins and re-validate as one
+    /// complete PNG, non-ZIP64 archives whose entry CRC-32s, decompressed
+    /// sizes, and central-directory/EOCD records verify across joins, Ogg
+    /// streams whose page CRC-32s, one serial number, and consecutive page
+    /// sequence numbers verify across joins up to an EOS page, gzip members
+    /// whose raw-deflate stream continues across joins to a matching
+    /// CRC-32/ISIZE trailer, MP4/ISO-BMFF files whose top-level box chain
+    /// continues from a complete ftyp anchor across joins, closes mdat
+    /// exactly, ends at a box boundary, and passes moov sample-table
+    /// consistency, and PDFs whose terminal startxref/xref table or
+    /// cross-reference stream, /Prev chain, and in-use object offsets all
+    /// validate on the assembled bytes. Such reconstructions are labeled
+    /// "likely": fragment order is proven, but bytes lost inside gaps are
+    /// absent and byte-exactness is not guaranteed.
     #[arg(long)]
     fragmented: bool,
 

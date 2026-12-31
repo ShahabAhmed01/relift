@@ -84,8 +84,49 @@ normal-support claims.
   `query_trim_state` remains explicitly unknown. Unit-tested with synthetic
   IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.
 
-## Recent additions (2026-12-30)
+## Recent additions (2026-12-31)
 
+- **PDF/ISO-32000 structural validation and fragment reassembly**
+  (`pdf_structure.rs`, `fragmented_carve.rs`, `scan --fragmented`): the
+  primary PDF validator no longer accepts a `%PDF-` header plus token hits.
+  It now reads the trailing `startxref`, decodes the referenced classic `xref`
+  table or cross-reference stream (FlateDecode with None/PNG/TIFF predictor and
+  direct `/Length`; `/DecodeParms /Columns` must match the `/W` row sum),
+  follows `/Prev` and `/XRefStm` chains, enforces trailer `/Size` bounds and
+  monotonic appended revisions, and checks that every in-use `N G obj` header
+  resolves at its declared offset inside the file. Validation retains the last
+  valid revision and counts only conventional trailing CR/LF after `%%EOF`;
+  shifted offsets, bogus headers, unsupported filters, inconsistent tables, and a later
+  revision whose xref target precedes the previous valid revision fail closed.
+  Fragmented reassembly seeds from `%PDF-d.d` headers in free ranges and
+  requires a terminal free range whose prefix ends at `%%EOF` with the final
+  `startxref` keyword and value inside the same range. A bounded backtracking
+  search joins the seed prefix, whole intermediate free ranges, and the tail;
+  the xref section may live in the terminal fragment (checked against the
+  segment mapping before assembly) or start in any selected prefix (verified on
+  the assembled bytes). The assembled bytes must re-validate through the
+  primary validator at exactly the reconstructed length. Complete contiguous
+  PDFs, zero or multiple valid chains, cuts between `startxref` and `%%EOF`,
+  corrupt or inconsistent xref data, unsupported filters, misordered/overlapping
+  ranges, and search-budget exhaustion fail closed. Reconstructions are
+  `likely`, with segment provenance and `PdfXrefSequence` evidence. Unit tests
+  cover classic and xref-stream validation, `/Prev` revision chains, predictor
+  modes, mismatched `/Columns`, shifted offsets, bogus headers, trailing
+  CR/LF/junk, appended duplicate copies, mid-content, three-fragment, split-xref
+  and xref-stream reassembly, contiguous rejection, missing/duplicate tails,
+  corrupted tails, decoys and trailing bytes, size/order limits, and seed
+  scanning; a FAT32 scan integration test covers the wiring. The independent
+  fragment corpus now has 24 cases / 26 expected files (eight PDF cases were
+  added: contiguous, non-aligned, sequential two- and three-fragment,
+  incremental-update two-fragment, missing-fragment, duplicate-content decoy,
+  and braided two-file) and scores 22 exact, 0 partial, 4 missed, 2 duplicates,
+  4 unexpected outputs from 28 candidates under `--jobs 1` and `--jobs 2` with
+  manifest SHA-256
+  `D2ACC54FD28420CCE3308BB33F35EA06526224854D103D1053C8460E16A4774F`.
+  The PDF cases account for 8 exact, 1 missed, 1 duplicate, and 0 unexpected:
+  the braided two-file case is recovered byte-exactly because the two files'
+  distinct xref offsets and object headers make each chain unique, while the
+  missing-fragment case fails closed.
 - **MP4/ISO-BMFF box-sequence fragment reassembly**
   (`fragmented_carve.rs`, `scan --fragmented`): fragmented MP4/MOV/M4A files
   are now reconstructed conservatively alongside JPEG, PNG, ZIP, Ogg, and GZIP
@@ -122,10 +163,13 @@ normal-support claims.
   missing/ambiguous/zero-filled continuations, corrupted `stco` offsets, and
   `ftyp`-internal cuts; a FAT32 scan integration test and benchmark corpus
   cases (contiguous, non-aligned, and two-fragment faststart/camera) cover the
-  wiring. The independent fragment corpus now has sixteen cases / 17 expected
-  files and scores 14 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected
-  outputs from 19 candidates under `--jobs 1` and `--jobs 2` with manifest
-  SHA-256 `A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02`.
+  wiring. At that point the independent fragment corpus had sixteen cases / 17
+  expected files and scored 14 exact, 0 partial, 3 missed, 1 duplicate, and 4
+  unexpected outputs from 19 candidates under `--jobs 1` and `--jobs 2` with
+  manifest SHA-256
+  `A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02`. PDF
+  reassembly and eight PDF corpus cases have since been added (see the PDF
+  entry above), superseding these totals.
 - **GZIP streaming-deflate/CRC-32/ISIZE fragment reassembly**
   (`fragmented_carve.rs`, `scan --fragmented`): a seed requires the `1F 8B 08`
   magic/method bytes and a complete gzip header (including optional fields) in
@@ -144,7 +188,8 @@ normal-support claims.
   and `--jobs 2`. Remaining fragmentation gaps: general multi-format stitching,
   PDF reassembly, braided chains that are formally ambiguous, and real-media
   fragmented JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented. Fragmented
-  MP4/MOV box-chain stitching has since been added (see the MP4 entry above).
+  MP4/MOV box-chain stitching and PDF xref-chain reassembly have since been
+  added (see the MP4 and PDF entries above).
 - **Ogg page-CRC/serial-sequence fragment reassembly** (`fragmented_carve.rs`,
   `scan --fragmented`): a seed requires `OggS` in its free range and a complete
   CRC-verified BOS page; a bounded backtracking search finds a unique chain of

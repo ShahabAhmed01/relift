@@ -52,6 +52,7 @@ pub mod metadata_naming;
 pub mod mobile_backup;
 pub mod parallels;
 pub mod partitions;
+pub mod pdf_structure;
 pub mod photo_forensics;
 pub mod preview;
 pub mod raid;

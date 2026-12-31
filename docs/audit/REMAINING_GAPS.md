@@ -33,10 +33,10 @@ bypass encryption.
 
 ---
 
-## 2. Fragmented carving: narrow JPEG/PNG/ZIP/Ogg/GZIP exceptions, general stitching absent
+## 2. Fragmented carving: narrow JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF exceptions, general stitching absent
 
 **Gap:** General IntelliRAW-style fragment stitching (reassembling arbitrary
-non-contiguous fragments of JPEG/PNG/PDF/ZIP/Ogg/GZIP/MP4) is NOT implemented. Relift
+non-contiguous fragments of any file type) is NOT implemented. Relift
 reassembles JPEGs across separate free-space ranges when a DRI segment and a
 continuous RST0–RST7 restart-marker sequence prove fragment order, each range
 is claimed once, and a real EOI plus full-stream validation close the file. It
@@ -47,18 +47,25 @@ central-directory records, and EOCD offsets verify across joins (stored/deflate
 only; encryption and data descriptors fail closed), Ogg streams when a
 CRC-verified BOS anchor is followed by pages that keep one serial number,
 advance the page sequence by one, verify each stored page CRC-32 across joins,
-and end at an EOS page before primary Ogg re-validation, and gzip members when
+and end at an EOS page before primary Ogg re-validation, gzip members when
 one raw-deflate stream continues across joins to its final block and the
 trailing CRC-32/ISIZE matches the decoded output before primary gzip
-re-validation. Those multi-fragment results are labeled `likely`, never
-`verified`; bytes missing from gaps are not restored. PDF, MP4, JPEGs without
-restart markers, and other fragmented formats remain contiguous-only, and
-ambiguous associations or budget exhaustion fail closed.
+re-validation, MP4/ISO-BMFF files when a complete `ftyp` anchor is followed by
+a top-level box chain that closes `mdat` exactly, ends at a box boundary, and
+passes `moov` sample-table offset/size consistency before primary MP4
+re-validation, and PDFs when a `%PDF-` header plus a terminal `startxref`/
+`%%EOF` tail yields a unique chain whose xref table or FlateDecode
+cross-reference stream, `/Prev` chain, `/Size`, and every in-use object header
+validate on the assembled bytes. Those multi-fragment results are labeled
+`likely`, never `verified`; bytes missing from gaps are not restored. JPEGs
+without restart markers and other fragmented formats remain contiguous-only,
+and ambiguous associations or budget exhaustion fail closed.
 
-**Status:** Narrow multi-fragment JPEG/PNG/ZIP/Ogg/GZIP support; general
-stitching unsupported (deliberate, conservative fail-closed).
+**Status:** Narrow multi-fragment JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF support;
+general stitching unsupported (deliberate, conservative fail-closed).
 
-**Evidence:** `crates/relift-core/src/fragmented_carve.rs` —
+**Evidence:** `crates/relift-core/src/fragmented_carve.rs` and
+`crates/relift-core/src/pdf_structure.rs` —
 `reassemble_fragmented_jpeg` requires DRI+SOF, RST sequence continuity, unique
 range claims, EOI, and a final `jpeg_file_extent` validation;
 `reassemble_fragmented_png` requires a complete CRC-verified IHDR and chunk
@@ -70,25 +77,33 @@ serial number, consecutive page sequence numbers, per-page CRC-32 verification
 across joins to an EOS page, and primary Ogg validation;
 `reassemble_fragmented_gzip` requires a complete gzip header, a continued
 raw-deflate stream, a trailer CRC-32/ISIZE matching decoded output, and primary
-gzip validation; `to_candidates` still rejects any other multi-fragment guess.
-Tests: `rst_reassembly_reconstructs_a_fragmented_jpeg_byte_exactly`,
+gzip validation; `reassemble_fragmented_mp4` requires a complete `ftyp` anchor,
+a closed box chain ending at a top-level boundary, `moov` sample-table
+consistency, and primary MP4 validation; `reassemble_fragmented_pdf` requires a
+terminal `startxref`/`%%EOF` tail and full `validate_pdf_file` re-validation of
+the assembled bytes; `to_candidates` still rejects any other multi-fragment
+guess. Tests: `rst_reassembly_reconstructs_a_fragmented_jpeg_byte_exactly`,
 `rst_reassembly_fails_closed_on_broken_sequence_or_missing_eoi`,
 `png_reassembly_reconstructs_mid_chunk_cut_byte_exactly`,
 `zip_reassembly_reconstructs_mid_data_cut_byte_exactly`,
 `ogg_reassembly_reconstructs_boundary_mid_page_and_crc_cuts_byte_exactly`,
-`gzip_reassembly_reconstructs_mid_stream_and_trailer_cuts_byte_exactly`, the
-FAT32 integration tests
+`gzip_reassembly_reconstructs_mid_stream_and_trailer_cuts_byte_exactly`,
+`mp4_reassembly_reconstructs_mid_mdat_cut_byte_exactly`,
+`pdf_reassembly_reconstructs_a_mid_content_cut_byte_exactly`, the FAT32
+integration tests
 `fragmented_pass_emits_rst_proven_jpeg_in_free_ranges`,
 `fragmented_pass_emits_png_chunk_crc_candidate_in_free_ranges`,
 `fragmented_pass_emits_zip_entry_crc_candidate_in_free_ranges`,
-`fragmented_pass_emits_ogg_page_crc_candidate_in_free_ranges`, and
-`fragmented_pass_emits_gzip_stream_crc_candidate_in_free_ranges`, and the
-two-fragment independent corpus cases.
+`fragmented_pass_emits_ogg_page_crc_candidate_in_free_ranges`,
+`fragmented_pass_emits_gzip_stream_crc_candidate_in_free_ranges`,
+`fragmented_pass_emits_mp4_box_sequence_candidate_in_free_ranges`, and
+`fragmented_pass_emits_pdf_xref_sequence_candidate_in_free_ranges`, and the
+independent corpus cases for each format.
 
 **Impact:** Recall improves for deleted JPEGs written with restart markers and
-for deleted PNG/ZIP/Ogg/GZIP files whose checksums complete across fragments;
-other fragmented formats still recover only when contiguous. Evidence is
-synthetic/loopback, not real fragmented camera media.
+for deleted PNG/ZIP/Ogg/GZIP/MP4/PDF files whose structural checks complete
+across fragments; other fragmented formats still recover only when contiguous.
+Evidence is synthetic/loopback, not real fragmented camera media.
 
 **Workaround:** Use a stitching-capable tool for other heavily fragmented
 media, or accept partial/contiguous recovery from Relift.

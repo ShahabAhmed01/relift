@@ -6,6 +6,39 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **PDF/ISO-32000 conservative fragment reassembly (`scan --fragmented`)**:
+  fragmented PDFs are now reconstructed conservatively alongside JPEG, PNG,
+  ZIP, Ogg, GZIP, and MP4 reassembly, and the primary PDF validator now verifies
+  real cross-reference structure instead of token presence. A seed requires a
+  `%PDF-d.d` header in a free range (the prefix runs from that header to the end
+  of its range); the terminal fragment must contain `startxref` and `%%EOF`,
+  and its referenced xref section is parsed either in the terminal fragment
+  (classic `xref` table or FlateDecode cross-reference stream with
+  None/PNG/TIFF predictor and direct `/Length`) or in the selected prefix. The
+  assembled bytes must pass the primary validator: trailer `/Size`, `/Prev` and
+  `/XRefStm` chains, and every in-use `N G obj` header offset resolve inside
+  the assembled length, and the last valid revision must end at the
+  reconstructed tail (trailing CR/LF only). Complete contiguous files, zero or
+  multiple valid chains, cuts between `startxref` and `%%EOF`, corrupt or
+  inconsistent xref data, unsupported filters, and search-budget exhaustion
+  fail closed. Reconstructions are labeled `likely` (never `verified`) with
+  segment provenance and `PdfXrefSequence` evidence. The independent fragment
+  corpus now has 24 cases / 26 expected files (eight PDF cases were added:
+  contiguous, non-aligned, sequential two- and three-fragment,
+  incremental-update two-fragment, missing-fragment, duplicate-content decoy,
+  and braided two-file) and scores 22 exact, 0 partial, 4 missed, 2 duplicates,
+  and 4 unexpected outputs from 28 candidates under `--jobs 1` and `--jobs 2`
+  with manifest SHA-256
+  `D2ACC54FD28420CCE3308BB33F35EA06526224854D103D1053C8460E16A4774F`. Unit
+  tests cover classic/xref-stream validation, `/Prev` chains, predictor modes,
+  mismatched `/Columns`, shifted offsets, bogus headers, trailing junk,
+  appended duplicate copies, mid-content/three-fragment/xref-split/xref-stream
+  reassembly, contiguous rejection, duplicate tails, corrupted tails, decoys
+  and trailing bytes, size/order limits, seed scanning, and a free-range FAT32
+  integration test; the braided PDF pair is recovered byte-exactly because
+  each file's distinct xref offsets and object headers disambiguate the two
+  chains, while the missing-fragment case fails closed.
+
 - **MP4/ISO-BMFF box-sequence fragment reassembly (`scan --fragmented`)**:
   fragmented MP4/MOV/M4A files are now reconstructed conservatively alongside
   JPEG, PNG, ZIP, Ogg, and GZIP reassembly. A seed requires a complete `ftyp`
@@ -31,8 +64,8 @@ Notable changes to Relift are recorded here.
   candidate; the primary MP4 validator is deliberately left strict so it can
   never emit a fragmented file as a wrong contiguous candidate (box size
   arithmetic alone cannot tell a real continuation from gap bytes a declared
-  `mdat` spans). The independent fragment corpus now has sixteen cases / 17
-  expected files (four MP4 cases were added) and scores 14 exact, 0 partial, 3
+  `mdat` spans). The independent fragment corpus then had sixteen cases / 17
+  expected files (four MP4 cases were added) and scored 14 exact, 0 partial, 3
   missed, 1 duplicate, and 4 unexpected outputs from 19 candidates under
   `--jobs 1` and `--jobs 2` with manifest SHA-256
   `A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02`. Unit

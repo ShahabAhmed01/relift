@@ -2,11 +2,12 @@
 //! reassemblers for JPEG (restart markers), PNG (chunk CRC-32s), ZIP
 //! (entry CRC-32s plus EOCD/central-directory structure), Ogg (page CRC-32s
 //! plus serial/sequence continuity), GZIP (streaming raw deflate state
-//! continued across joins plus trailer CRC-32/ISIZE), and MP4/ISO-BMFF
+//! continued across joins plus trailer CRC-32/ISIZE), MP4/ISO-BMFF
 //! (top-level box-chain continuity across joins, exact `mdat` closure, and
-//! `moov` sample-table consistency).
+//! `moov` sample-table consistency), and PDF (ISO 32000 `startxref`/xref chain
+//! plus in-use object header validation across joins).
 //!
-//! JPEG, PNG, ZIP, Ogg, GZIP, and MP4 candidates are bounded with the same
+//! JPEG, PNG, ZIP, Ogg, GZIP, MP4, and PDF candidates are bounded with the same
 //! structural validators used by normal signature carving. Offsets are absolute
 //! bytes in the opened source.
 //!
@@ -60,6 +61,19 @@
 //! Trailing padding boxes after the logical end are dropped, and chains whose
 //! media bytes were replaced by same-size wrong fragments are formally
 //! indistinguishable; reconstructions stay `likely`, never `verified`.
+//!
+//! PDF reassembly is anchored by the cross-reference structure at the end of
+//! the file: the terminal fragment's `startxref` target, classic `xref` table
+//! or cross-reference stream, trailer `/Size`, and every in-use object offset
+//! must line up after joining the seed prefix, any middle free ranges, and the
+//! `%%EOF` tail. The xref `/Prev` chain and object headers are re-validated on
+//! the assembled bytes. Complete contiguous PDFs inside the seed range are
+//! declined (the primary carver emits them). Ambiguous, inconsistent, or
+//! budget-exhausted searches fail closed. Reassembly is xref-tail-guided: the
+//! terminal fragment must end at `%%EOF` and contain the final `startxref`
+//! keyword and value, while the referenced xref section may start in any
+//! earlier selected fragment (its full structure is then verified on the
+//! assembled bytes).
 //!
 //! Every plausible chain is explored; zero complete chains or multiple complete
 //! valid chains produce no reconstruction. No fragment association is invented
@@ -138,6 +152,16 @@ pub enum FragmentEvidence {
     /// byte-exactness guarantee: data lost inside a gap is simply absent from
     /// the output, and trailing padding boxes are dropped.
     Mp4BoxSequence,
+    /// Multi-fragment reconstruction of a PDF whose fragment order and extent
+    /// are proven by a complete cross-reference structure continued across
+    /// joins: the terminal fragment's `startxref` points at a parseable classic
+    /// xref table or cross-reference stream (FlateDecode with optional PNG/TIFF
+    /// predictor), every in-use object offset in that section lands on its
+    /// matching `N G obj` header in the assembled bytes, and the assembled
+    /// bytes re-validate through the strict PDF structural verifier including
+    /// the `/Prev` chain, trailer `/Size`, and `%%EOF`. Not a byte-exactness
+    /// guarantee: data lost inside a gap is simply absent from the output.
+    PdfXrefSequence,
 }
 
 /// Result of fragmented carving for a single file.
@@ -327,6 +351,43 @@ impl FragmentedFormat for OggFormat {
     }
 }
 
+/// PDF structural probing shared with the normal carver.
+#[derive(Debug, Clone)]
+pub struct PdfFormat;
+
+impl FragmentedFormat for PdfFormat {
+    fn name(&self) -> &'static str {
+        "pdf"
+    }
+
+    fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
+        let head = source.read_vec(offset, 8)?;
+        if head.len() == 8
+            && head.starts_with(b"%PDF-")
+            && head[5].is_ascii_digit()
+            && head[6] == b'.'
+            && head[7].is_ascii_digit()
+        {
+            return Ok(Some(8));
+        }
+        Ok(None)
+    }
+
+    fn find_end(
+        &self,
+        source: &dyn ReadOnlySource,
+        start: u64,
+        max_len: u64,
+    ) -> Result<Option<u64>> {
+        let limit = start.saturating_add(max_len).min(source.len());
+        Ok(crate::carve::pdf_file_extent(source, start, limit))
+    }
+
+    fn max_size(&self) -> u64 {
+        4 * 1024 * 1024 * 1024
+    }
+}
+
 /// GZIP structural probing shared with the normal carver.
 #[derive(Debug, Clone)]
 pub struct GzipFormat;
@@ -417,6 +478,7 @@ impl FragmentedCarver {
                 Box::new(ZipFormat),
                 Box::new(OggFormat),
                 Box::new(GzipFormat),
+                Box::new(PdfFormat),
             ],
             cancelled: Arc::new(AtomicBool::new(false)),
         }
@@ -504,11 +566,14 @@ impl FragmentedCarver {
     /// [`FragmentEvidence::GzipStreamCrcIsize`] ending at a gzip trailer whose
     /// CRC-32/ISIZE matches the continued deflate stream, or
     /// [`FragmentEvidence::Mp4BoxSequence`] ending at a complete ISO-BMFF box
-    /// chain with consistent sample tables),
+    /// chain with consistent sample tables, or
+    /// [`FragmentEvidence::PdfXrefSequence`] ending at a validated PDF
+    /// cross-reference chain),
     /// and are labeled `likely` (never `verified`): restart-marker, chunk-CRC,
-    /// ZIP CRC/structure, Ogg page-CRC/sequence, gzip deflate/CRC-32/ISIZE, or
-    /// MP4 box-chain/sample-table continuity proves fragment order, not
-    /// byte-exactness of the logical file. Anything else fails closed.
+    /// ZIP CRC/structure, Ogg page-CRC/sequence, gzip deflate/CRC-32/ISIZE,
+    /// MP4 box-chain/sample-table, or PDF xref-trailer continuity proves
+    /// fragment order, not byte-exactness of the logical file. Anything else
+    /// fails closed.
     pub fn to_candidates(
         &self,
         results: &[FragmentedCarveResult],
@@ -531,6 +596,7 @@ impl FragmentedCarver {
                         | FragmentEvidence::OggPageCrcSequence
                         | FragmentEvidence::GzipStreamCrcIsize
                         | FragmentEvidence::Mp4BoxSequence
+                        | FragmentEvidence::PdfXrefSequence
                 )
             {
                 continue;
@@ -4437,6 +4503,521 @@ pub fn reassemble_fragmented_mp4(
     })
 }
 
+// ---------------------------------------------------------------------------
+// PDF (ISO 32000) xref-sequence fragment reassembly
+// ---------------------------------------------------------------------------
+
+/// Maximum PDF headers offered to the reassembler per volume.
+const MAX_PDF_SEEDS: usize = 256;
+/// Maximum candidate associations explored for one PDF header. Exceeding the
+/// budget fails closed rather than trusting a partially explored search.
+const MAX_PDF_SEARCH_NODES: u32 = 4096;
+/// Maximum assembled candidates re-validated for one PDF header.
+const MAX_PDF_SEARCH_LEAVES: u32 = 8;
+/// Maximum accumulated work (entries checked plus assembled bytes) for one PDF
+/// header.
+const MAX_PDF_SEARCH_WORK: u64 = 256 * 1024 * 1024;
+/// Maximum `%%EOF` markers considered inside one free range.
+const MAX_PDF_TAIL_PROBES: usize = 16;
+/// Maximum tail candidates retained across the searched ranges.
+const MAX_PDF_TAIL_CANDIDATES: usize = 256;
+/// Minimum bytes available in a segment before an unverified object header is
+/// assumed to cross a fragment boundary and deferred to leaf validation.
+const PDF_HEADER_PROBE: u64 = 48;
+
+/// A structurally complete PDF reconstructed from fragments.
+#[derive(Debug, Clone)]
+pub struct PdfReassembly {
+    /// Absolute offset of the `%PDF-` header.
+    pub start_offset: u64,
+    /// Source segments in file order; concatenating them yields the logical PDF.
+    pub segments: Vec<Segment>,
+    /// Total reconstructed length (also the logical file size).
+    pub total_size: u64,
+    /// In-use object offsets verified across the xref chain.
+    pub objects_verified: u64,
+    /// Number of xref sections validated (including `/Prev` revisions).
+    pub sections: u32,
+}
+
+/// One potential file tail: a free range whose prefix ends at a `%%EOF` with a
+/// parseable `startxref` inside the same range.
+#[derive(Debug, Clone, Copy)]
+struct PdfTailCandidate {
+    range_index: usize,
+    range_start: u64,
+    eof_pos: u64,
+    /// Absolute end of `%%EOF` plus conventional trailing CR/LF, within the
+    /// free range and source.
+    end: u64,
+    /// `startxref` target offset relative to the logical file start.
+    startxref: u64,
+    /// Bytes consumed from the free range start through `end`.
+    segment_len: u64,
+}
+
+/// Find tail candidates in the free ranges. Sorted by range index, and within
+/// one range by descending `%%EOF` position so later revisions are evaluated
+/// first.
+fn index_pdf_tails(
+    src: &dyn ReadOnlySource,
+    free_ranges: &[(u64, u64)],
+    max_total: u64,
+) -> Vec<PdfTailCandidate> {
+    let needle = b"%%EOF";
+    let mut tails = Vec::new();
+    let mut buf = vec![0u8; 256 * 1024 + needle.len() - 1];
+    'ranges: for (range_index, &(range_start, range_end)) in free_ranges.iter().enumerate() {
+        let hi = range_end.min(src.len());
+        if range_start >= hi {
+            continue;
+        }
+        let mut at = range_start;
+        let mut carry = 0usize;
+        let mut per_range = 0usize;
+        while at < hi {
+            if per_range >= MAX_PDF_TAIL_PROBES {
+                break;
+            }
+            let want = ((hi - at) as usize).min(buf.len() - carry);
+            if want == 0 {
+                break;
+            }
+            let n = match src.read_at(at, &mut buf[carry..carry + want]) {
+                Ok(n) if n > 0 => n,
+                _ => break,
+            };
+            let window_len = carry + n;
+            {
+                let window = &buf[..window_len];
+                let mut i = 0usize;
+                while let Some(rel) = memchr::memmem::find(&window[i..], needle) {
+                    let pos = at - carry as u64 + i as u64 + rel as u64;
+                    i += rel + 1;
+                    if pos + needle.len() as u64 > hi {
+                        continue;
+                    }
+                    if per_range >= MAX_PDF_TAIL_PROBES {
+                        break;
+                    }
+                    per_range += 1;
+                    let Some(end) =
+                        crate::pdf_structure::trailing_eol_end(src, pos + needle.len() as u64, hi)
+                    else {
+                        continue;
+                    };
+                    let segment_len = end.saturating_sub(range_start);
+                    if segment_len == 0 || segment_len > max_total {
+                        continue;
+                    }
+                    let Some(startxref) =
+                        crate::pdf_structure::tail_startxref_offset(src, range_start, pos)
+                    else {
+                        continue;
+                    };
+                    if startxref == 0 {
+                        continue;
+                    }
+                    tails.push(PdfTailCandidate {
+                        range_index,
+                        range_start,
+                        eof_pos: pos,
+                        end,
+                        startxref,
+                        segment_len,
+                    });
+                    if tails.len() >= MAX_PDF_TAIL_CANDIDATES {
+                        break 'ranges;
+                    }
+                }
+            }
+            carry = (needle.len() - 1).min(window_len);
+            buf.copy_within(window_len - carry.., 0);
+            at += n as u64;
+        }
+    }
+    tails.sort_by(|a, b| {
+        a.range_index
+            .cmp(&b.range_index)
+            .then_with(|| b.eof_pos.cmp(&a.eof_pos))
+    });
+    tails
+}
+
+struct PdfSolution {
+    segments: Vec<Segment>,
+    total: u64,
+    objects_verified: u64,
+    sections: u32,
+}
+
+struct PdfReassemblySearch<'a> {
+    src: &'a dyn ReadOnlySource,
+    free_ranges: &'a [(u64, u64)],
+    tails: &'a [PdfTailCandidate],
+    max_total: u64,
+    segments: Vec<Segment>,
+    total: u64,
+    nodes: u32,
+    leaves: u32,
+    work: u64,
+    aborted: bool,
+    solutions: Vec<PdfSolution>,
+}
+
+impl PdfReassemblySearch<'_> {
+    fn search(&mut self, next_range_index: usize, fragments: usize) {
+        if self.aborted || self.solutions.len() > 1 || fragments as u32 >= MAX_FRAGMENTS {
+            return;
+        }
+        // Try each later free range as the terminal fragment. Tails are sorted
+        // by range index and then descending %%EOF position; the first valid
+        // revision within one range is the last valid revision, matching the
+        // strict validator's semantics.
+        let tail_start = self
+            .tails
+            .partition_point(|tail| tail.range_index < next_range_index);
+        let mut i = tail_start;
+        while i < self.tails.len() {
+            if self.aborted || self.solutions.len() > 1 {
+                return;
+            }
+            let range_index = self.tails[i].range_index;
+            let mut j = i;
+            while j < self.tails.len() && self.tails[j].range_index == range_index {
+                j += 1;
+            }
+            for k in i..j {
+                if self.aborted || self.solutions.len() > 1 {
+                    return;
+                }
+                self.nodes += 1;
+                if self.nodes > MAX_PDF_SEARCH_NODES {
+                    self.aborted = true;
+                    return;
+                }
+                let tail = self.tails[k];
+                if let Some(solution) = self.evaluate_tail(tail) {
+                    self.solutions.push(solution);
+                    // A later valid revision in this same range supersedes
+                    // earlier ones; do not count them as separate solutions.
+                    break;
+                }
+            }
+            i = j;
+        }
+        if fragments + 1 >= MAX_FRAGMENTS as usize {
+            return;
+        }
+        let ranges_len = self.free_ranges.len();
+        let last_tail_range = self.tails.last().map(|tail| tail.range_index);
+        for range_index in next_range_index..ranges_len {
+            if self.aborted || self.solutions.len() > 1 {
+                return;
+            }
+            let (rs, re) = self.free_ranges[range_index];
+            let hi = re.min(self.src.len());
+            if hi <= rs {
+                continue;
+            }
+            if !last_tail_range.is_some_and(|last| last > range_index) {
+                continue;
+            }
+            let Some(segment_len) = hi.checked_sub(rs) else {
+                continue;
+            };
+            if segment_len > self.max_total.saturating_sub(self.total) {
+                continue;
+            }
+            let Some(new_total) = self.total.checked_add(segment_len) else {
+                continue;
+            };
+            if new_total >= self.max_total {
+                continue;
+            }
+            self.nodes += 1;
+            if self.nodes > MAX_PDF_SEARCH_NODES {
+                self.aborted = true;
+                return;
+            }
+            self.segments.push(Segment::data(rs, segment_len));
+            self.total = new_total;
+            self.search(range_index + 1, fragments + 1);
+            self.total -= segment_len;
+            self.segments.pop();
+        }
+    }
+
+    /// Cheap check that a logical offset inside the already-selected prefix
+    /// maps to a plausible `N G obj` header. `logical_offset` is `< total`.
+    fn prefix_object_header_ok(
+        &self,
+        logical_offset: u64,
+        expected_num: u64,
+        expected_generation: u64,
+    ) -> bool {
+        let mut logical = 0u64;
+        for segment in &self.segments {
+            let Segment::Data { offset, length } = *segment else {
+                return false;
+            };
+            let Some(end_logical) = logical.checked_add(length) else {
+                return false;
+            };
+            if logical_offset >= logical && logical_offset < end_logical {
+                let local = logical_offset - logical;
+                let available = length - local;
+                if available < PDF_HEADER_PROBE {
+                    // The header may cross a fragment boundary; defer the exact
+                    // check to assembled-bytes validation.
+                    return true;
+                }
+                let Some(abs) = offset.checked_add(local) else {
+                    return false;
+                };
+                let Some(source_limit) = offset.checked_add(length) else {
+                    return false;
+                };
+                return crate::pdf_structure::object_header_matches(
+                    self.src,
+                    abs,
+                    expected_num,
+                    expected_generation,
+                    source_limit,
+                );
+            }
+            logical = end_logical;
+        }
+        false
+    }
+
+    fn logical_prefix_byte(&self, logical_offset: u64) -> Option<u8> {
+        let mut logical = 0u64;
+        for segment in &self.segments {
+            let Segment::Data { offset, length } = *segment else {
+                return None;
+            };
+            let end_logical = logical.checked_add(length)?;
+            if logical_offset >= logical && logical_offset < end_logical {
+                let local = logical_offset - logical;
+                let bytes = self.src.read_vec(offset.checked_add(local)?, 1).ok()?;
+                return bytes.first().copied();
+            }
+            logical = end_logical;
+        }
+        None
+    }
+
+    fn evaluate_tail(&mut self, tail: PdfTailCandidate) -> Option<PdfSolution> {
+        let tail_total = self
+            .total
+            .checked_add(tail.segment_len)
+            .filter(|&total| total <= self.max_total && total <= MAX_REASSEMBLY_TOTAL)?;
+        if tail.startxref == 0 || tail.startxref >= tail_total {
+            return None;
+        }
+        if tail.startxref >= self.total {
+            // The xref section starts inside the terminal fragment. Parse and
+            // check its in-use entries against the current prefix mapping so
+            // wrong range combinations die before assembly.
+            let rel = tail.startxref - self.total;
+            if rel >= tail.segment_len {
+                return None;
+            }
+            let xs = tail.range_start.checked_add(rel)?;
+            if xs >= tail.eof_pos {
+                return None;
+            }
+            let section = crate::pdf_structure::parse_xref_section_at(self.src, xs, tail.end)?;
+            self.work = self.work.saturating_add(section.in_use.len() as u64 + 1);
+            if self.work > MAX_PDF_SEARCH_WORK {
+                self.aborted = true;
+                return None;
+            }
+            for entry in &section.in_use {
+                if entry.offset >= tail_total {
+                    return None;
+                }
+                if entry.offset < self.total {
+                    if !self.prefix_object_header_ok(entry.offset, entry.number, entry.generation) {
+                        return None;
+                    }
+                } else {
+                    let local = entry.offset - self.total;
+                    if local >= tail.segment_len {
+                        return None;
+                    }
+                    let abs = tail.range_start.checked_add(local)?;
+                    if !crate::pdf_structure::object_header_matches(
+                        self.src,
+                        abs,
+                        entry.number,
+                        entry.generation,
+                        tail.end,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+        } else {
+            // The xref section begins in the selected prefix (for example a
+            // split between the xref table and its trailer). Only a cheap
+            // leading-byte check is possible before assembly; the leaf
+            // validator checks the full xref chain.
+            let byte = self.logical_prefix_byte(tail.startxref)?;
+            if byte != b'x' && !byte.is_ascii_digit() {
+                return None;
+            }
+        }
+
+        self.leaves += 1;
+        if self.leaves > MAX_PDF_SEARCH_LEAVES {
+            self.aborted = true;
+            return None;
+        }
+        self.work = self.work.saturating_add(tail_total);
+        if self.work > MAX_PDF_SEARCH_WORK {
+            self.aborted = true;
+            return None;
+        }
+        let mut assembled = Vec::with_capacity(tail_total as usize);
+        for segment in &self.segments {
+            match segment {
+                Segment::Data { offset, length } => {
+                    let bytes = self.src.read_vec(*offset, *length).ok()?;
+                    assembled.extend_from_slice(&bytes);
+                }
+                Segment::Zero { .. } => return None,
+            }
+        }
+        let tail_bytes = self.src.read_vec(tail.range_start, tail.segment_len).ok()?;
+        assembled.extend_from_slice(&tail_bytes);
+        if assembled.len() as u64 != tail_total {
+            return None;
+        }
+        let check = crate::source::BufferSource::new(assembled);
+        let info = crate::pdf_structure::validate_pdf_file(&check, 0, check.len() as u64)?;
+        if info.length != tail_total {
+            return None;
+        }
+        let mut segments = self.segments.clone();
+        segments.push(Segment::data(tail.range_start, tail.segment_len));
+        Some(PdfSolution {
+            segments,
+            total: tail_total,
+            objects_verified: info.objects_verified,
+            sections: info.sections,
+        })
+    }
+}
+
+fn reassemble_fragmented_pdf_with_tails(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    free_ranges: &[(u64, u64)],
+    tails: &[PdfTailCandidate],
+    max_total: u64,
+) -> Option<PdfReassembly> {
+    let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+    if max_total == 0 || free_ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return None;
+    }
+    let head = src.read_vec(header_offset, 8).ok()?;
+    if head.len() != 8
+        || !head.starts_with(b"%PDF-")
+        || !head[5].is_ascii_digit()
+        || head[6] != b'.'
+        || !head[7].is_ascii_digit()
+    {
+        return None;
+    }
+    let header_index = free_ranges
+        .iter()
+        .position(|&(start, end)| header_offset >= start && header_offset < end)?;
+    let (_, header_range_end) = free_ranges[header_index];
+    let prefix_end = header_range_end.min(src.len());
+    if prefix_end <= header_offset {
+        return None;
+    }
+    let prefix_len = prefix_end - header_offset;
+    if prefix_len >= max_total {
+        return None;
+    }
+    let probe_limit = prefix_end.min(header_offset.saturating_add(max_total));
+    // A complete contiguous PDF inside the seed range is owned by the primary
+    // carver and is declined here.
+    if crate::pdf_structure::validate_pdf_file(src, header_offset, probe_limit).is_some() {
+        return None;
+    }
+    let continuation_start = header_index + 1;
+    if continuation_start >= free_ranges.len()
+        || !tails
+            .iter()
+            .any(|tail| tail.range_index >= continuation_start)
+    {
+        return None;
+    }
+    let mut search = PdfReassemblySearch {
+        src,
+        free_ranges,
+        tails,
+        max_total,
+        segments: vec![Segment::data(header_offset, prefix_len)],
+        total: prefix_len,
+        nodes: 0,
+        leaves: 0,
+        work: 0,
+        aborted: false,
+        solutions: Vec::new(),
+    };
+    search.search(continuation_start, 1);
+    if search.aborted || search.solutions.len() != 1 {
+        return None;
+    }
+    let solution = search.solutions.pop()?;
+    if solution.segments.len() < 2 || solution.total > MAX_REASSEMBLY_TOTAL {
+        return None;
+    }
+    Some(PdfReassembly {
+        start_offset: header_offset,
+        segments: solution.segments,
+        total_size: solution.total,
+        objects_verified: solution.objects_verified,
+        sections: solution.sections,
+    })
+}
+
+/// Reassemble a fragmented PDF by joining the seed prefix, a unique ordered
+/// sequence of later free ranges, and a terminal free-range prefix ending at a
+/// structurally validated `%%EOF`.
+///
+/// Evidence required: the `%PDF-` header at the start of the seed range's
+/// prefix, and a terminal fragment whose `startxref` target, classic xref table
+/// or cross-reference stream (FlateDecode with optional PNG/TIFF predictor),
+/// trailer `/Size`, `/Prev` chain, and every in-use object offset all validate
+/// on the assembled bytes. Every non-final fragment consumes its whole free
+/// range; the terminal fragment ends at `%%EOF` plus conventional trailing
+/// CR/LF. Complete contiguous PDFs inside the seed range, zero or multiple
+/// complete chains, cuts inside the `%%EOF` tail (`startxref` not fully inside
+/// the terminal range), corrupt or inconsistent xref structures, and
+/// search-budget exhaustion fail closed (`None`). Reconstructions are `likely`,
+/// never `verified`.
+///
+/// `free_ranges` are the searched (unallocated) byte ranges `(start, end)`.
+pub fn reassemble_fragmented_pdf(
+    src: &dyn ReadOnlySource,
+    header_offset: u64,
+    free_ranges: &[(u64, u64)],
+    max_total: u64,
+) -> Option<PdfReassembly> {
+    let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+    if max_total == 0 || free_ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return None;
+    }
+    let tails = index_pdf_tails(src, free_ranges, max_total);
+    reassemble_fragmented_pdf_with_tails(src, header_offset, free_ranges, &tails, max_total)
+}
+
 impl FragmentedCarver {
     /// Seed fragmented PNG reassembly from signatures in the searched ranges.
     /// Headers with a complete contiguous extent are skipped (the primary
@@ -4989,6 +5570,125 @@ impl FragmentedCarver {
                                 reassembly.segments.len()
                             ),
                             evidence: FragmentEvidence::Mp4BoxSequence,
+                        });
+                    }
+                }
+                carry = (needle.len() - 1).min(window_len);
+                buf.copy_within(window_len - carry.., 0);
+                at += n as u64;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Seed fragmented PDF reassembly from `%PDF-` headers in the searched
+    /// ranges. Headers with a complete contiguous extent are skipped (the
+    /// primary carver already emitted them); the rest go through the
+    /// xref-tail-guided reassembler, which only returns reconstructions whose
+    /// assembled bytes re-validate through the strict PDF structural verifier.
+    pub fn carve_fragmented_pdfs(
+        &self,
+        source: &dyn ReadOnlySource,
+        free_ranges: &[(u64, u64)],
+        max_total: u64,
+    ) -> Result<Vec<FragmentedCarveResult>> {
+        let max_total = max_total.min(MAX_REASSEMBLY_TOTAL);
+        let mut results = Vec::new();
+        if max_total == 0 {
+            return Ok(results);
+        }
+        let mut seen_headers: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let needle = b"%PDF-";
+        let mut buf = vec![0u8; 256 * 1024 + needle.len() - 1];
+        let mut tails: Option<Vec<PdfTailCandidate>> = None;
+        'ranges: for &(range_start, range_end) in free_ranges {
+            let hi = range_end.min(source.len());
+            let mut at = range_start.min(hi);
+            let mut carry = 0usize;
+            while at < hi {
+                if self.is_cancelled() {
+                    break 'ranges;
+                }
+                let want = ((hi - at) as usize).min(buf.len() - carry);
+                if want == 0 {
+                    break;
+                }
+                let n = source.read_at(at, &mut buf[carry..carry + want])?;
+                if n == 0 {
+                    break;
+                }
+                let window_len = carry + n;
+                {
+                    let window = &buf[..window_len];
+                    let mut i = 0;
+                    while let Some(rel) = memchr::memmem::find(&window[i..], needle) {
+                        let pos = at - carry as u64 + i as u64 + rel as u64;
+                        i += rel + 1;
+                        if pos + 8 > hi || !seen_headers.insert(pos) {
+                            continue;
+                        }
+                        if !free_ranges.iter().any(|&(s, e)| pos >= s && pos < e) {
+                            continue;
+                        }
+                        if results.len() >= MAX_PDF_SEEDS {
+                            break 'ranges;
+                        }
+                        let head = source.read_vec(pos, 8)?;
+                        if head.len() != 8
+                            || !head.starts_with(b"%PDF-")
+                            || !head[5].is_ascii_digit()
+                            || head[6] != b'.'
+                            || !head[7].is_ascii_digit()
+                        {
+                            continue;
+                        }
+                        // Complete contiguous PDFs were already emitted by the
+                        // primary signature carver; skip them here.
+                        let limit = source.len().min(pos.saturating_add(max_total));
+                        if crate::carve::pdf_file_extent(source, pos, limit).is_some() {
+                            continue;
+                        }
+                        let tails_ref = tails
+                            .get_or_insert_with(|| index_pdf_tails(source, free_ranges, max_total));
+                        let Some(reassembly) = reassemble_fragmented_pdf_with_tails(
+                            source,
+                            pos,
+                            free_ranges,
+                            tails_ref,
+                            max_total,
+                        ) else {
+                            continue;
+                        };
+                        let fragments: Vec<Fragment> = reassembly
+                            .segments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, segment)| match segment {
+                                Segment::Data { offset, length } => Some(Fragment {
+                                    offset: *offset,
+                                    length: *length,
+                                    sequence: i as u32,
+                                    confidence: 70,
+                                }),
+                                Segment::Zero { .. } => None,
+                            })
+                            .collect();
+                        results.push(FragmentedCarveResult {
+                            format: "pdf".to_string(),
+                            start_offset: reassembly.start_offset,
+                            fragments,
+                            total_size: reassembly.total_size,
+                            complete: true,
+                            confidence: ConfidenceLabel::Likely,
+                            reason: format!(
+                                "PDF cross-reference chain validated across {} fragments ({} \
+                                 object offset(s), {} section(s)); assembled bytes re-validate \
+                                 as a complete PDF, but byte-exactness is not guaranteed",
+                                reassembly.segments.len(),
+                                reassembly.objects_verified,
+                                reassembly.sections
+                            ),
+                            evidence: FragmentEvidence::PdfXrefSequence,
                         });
                     }
                 }
@@ -7148,5 +7848,350 @@ mod tests {
             .expect("three-fragment chain must reassemble");
         assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
         assert_eq!(re.segments.len(), 3);
+    }
+
+    struct PdfFixture {
+        doc: Vec<u8>,
+        xref_pos: usize,
+        content_start: usize,
+        content_end: usize,
+    }
+
+    /// Build a structurally valid classic-xref PDF with a deterministic
+    /// content stream large enough to cut in several places.
+    fn pdf_fixture() -> PdfFixture {
+        let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = vec![0usize];
+        offsets.push(out.len());
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets.push(out.len());
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offsets.push(out.len());
+        out.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n",
+        );
+        offsets.push(out.len());
+        let content: Vec<u8> = (0u16..900)
+            .map(|i| b'A' + ((i * 7 + 3) % 26) as u8)
+            .collect();
+        out.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        let content_start = out.len();
+        out.extend_from_slice(&content);
+        let content_end = out.len();
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_pos = out.len();
+        out.extend_from_slice(b"xref\n0 5\n");
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in &offsets[1..] {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(b"trailer\n<< /Size 5 /Root 1 0 R >>\n");
+        out.extend_from_slice(format!("startxref\n{xref_pos}\n%%EOF\n").as_bytes());
+        PdfFixture {
+            doc: out,
+            xref_pos,
+            content_start,
+            content_end,
+        }
+    }
+
+    /// Build a PDF whose cross-reference section is an uncompressed xref
+    /// stream (object 5).
+    fn pdf_xref_stream_fixture() -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = vec![0usize];
+        offsets.push(out.len());
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets.push(out.len());
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        offsets.push(out.len());
+        out.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>\nendobj\n",
+        );
+        offsets.push(out.len());
+        let content: Vec<u8> = (0u16..700)
+            .map(|i| b'a' + ((i * 11 + 5) % 26) as u8)
+            .collect();
+        out.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        out.extend_from_slice(&content);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let xref_obj_offset = out.len();
+        let mut rows = Vec::new();
+        rows.extend_from_slice(&[0, 0, 0, 0]);
+        for offset in &offsets[1..] {
+            let offset = *offset as u16;
+            rows.extend_from_slice(&[1, (offset >> 8) as u8, offset as u8, 0]);
+        }
+        let self_offset = xref_obj_offset as u16;
+        rows.extend_from_slice(&[1, (self_offset >> 8) as u8, self_offset as u8, 0]);
+        let length = rows.len();
+        out.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XRef /Size 6 /Root 1 0 R /W [1 2 1] /Length {length} >>\nstream\n"
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(&rows);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        out.extend_from_slice(format!("startxref\n{xref_obj_offset}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    #[test]
+    fn pdf_fixture_passes_the_primary_validator() {
+        let fx = pdf_fixture();
+        let src = BufferSource::new(fx.doc.clone());
+        assert_eq!(
+            crate::carve::pdf_file_extent(&src, 0, src.len()),
+            Some(fx.doc.len() as u64)
+        );
+        let stream_doc = pdf_xref_stream_fixture();
+        let src = BufferSource::new(stream_doc.clone());
+        assert_eq!(
+            crate::carve::pdf_file_extent(&src, 0, src.len()),
+            Some(stream_doc.len() as u64)
+        );
+    }
+
+    #[test]
+    fn pdf_reassembly_reconstructs_a_mid_content_cut_byte_exactly() {
+        let fx = pdf_fixture();
+        let split = (fx.content_start + fx.content_end) / 2;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x5A; 117]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("mid-content cut must reassemble");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        assert_eq!(re.total_size, fx.doc.len() as u64);
+        assert_eq!(re.segments.len(), 2);
+        assert_eq!(re.objects_verified, 4);
+        assert_eq!(re.sections, 1);
+    }
+
+    #[test]
+    fn pdf_reassembly_reconstructs_three_fragments_including_a_split_object() {
+        let fx = pdf_fixture();
+        // Split inside object 2's indirect header/dictionary and again inside
+        // the content stream.
+        let obj2 = fx.doc.windows(7).position(|w| w == b"2 0 obj").unwrap();
+        let split1 = obj2 + 3;
+        let split2 = (fx.content_start + fx.content_end) / 2;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split1, split2], &[0x7C; 41]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("three-fragment chain must reassemble");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        assert_eq!(re.segments.len(), 3);
+        assert_eq!(re.objects_verified, 4);
+    }
+
+    #[test]
+    fn pdf_reassembly_reconstructs_when_the_xref_table_is_split_or_starts_the_tail() {
+        let fx = pdf_fixture();
+        // Cut inside the classic xref table: startxref points into the prefix.
+        let split = fx.xref_pos + b"xref\n0 5\n0000000000 65535 f \n".len() + 5;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x66; 29]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("xref-table cut must reassemble");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        assert_eq!(re.segments.len(), 2);
+
+        // Cut exactly before `xref`: the xref table starts the terminal range
+        // and the prefilter validates the section at the tail range start.
+        let (image, ranges) = fragmented_image(&fx.doc, &[fx.xref_pos], &[0x66; 29]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("xref-at-tail cut must reassemble");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        assert_eq!(re.segments.len(), 2);
+    }
+
+    #[test]
+    fn pdf_reassembly_reconstructs_xref_split_across_a_middle_fragment() {
+        let fx = pdf_fixture();
+        let content_split = (fx.content_start + fx.content_end) / 2;
+        let xref_split = fx.xref_pos + b"xref\n0 5\n0000000000 65535 f \n".len() + 5;
+        let (image, ranges) = fragmented_image(&fx.doc, &[content_split, xref_split], &[0x55; 37]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("xref split across a middle fragment must reassemble");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        assert_eq!(re.segments.len(), 3);
+        assert_eq!(re.objects_verified, 4);
+    }
+
+    #[test]
+    fn pdf_reassembly_reconstructs_an_xref_stream_file() {
+        let doc = pdf_xref_stream_fixture();
+        let split = doc.len() - 40;
+        let (image, ranges) = fragmented_image(&doc, &[split], &[0x44; 63]);
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("xref-stream cut must reassemble");
+        assert_eq!(assemble_segments(&src, &re.segments), doc);
+        assert_eq!(re.segments.len(), 2);
+        assert_eq!(re.objects_verified, 5);
+    }
+
+    #[test]
+    fn pdf_reassembly_rejects_a_contiguous_complete_file() {
+        let fx = pdf_fixture();
+        let ranges = vec![(0u64, fx.doc.len() as u64)];
+        let src = BufferSource::new(fx.doc.clone());
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+        let carver = FragmentedCarver::new();
+        assert!(carver
+            .carve_fragmented_pdfs(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn pdf_reassembly_fails_closed_without_a_terminal_tail() {
+        let fx = pdf_fixture();
+        let split = (fx.content_start + fx.content_end) / 2;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x5A; 117]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges[..1], MAX_REASSEMBLY_TOTAL).is_none());
+        // Truncating the tail after startxref leaves no %%EOF in the range.
+        let cut = fx.doc.windows(5).rposition(|w| w == b"%%EOF").unwrap();
+        let (image, ranges) = fragmented_image(&fx.doc[..cut], &[split], &[0x5A; 117]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+        // A cut between startxref and %%EOF removes the startxref keyword from
+        // the terminal range; the reassembler must fail closed.
+        let eof_pos = fx.doc.windows(5).rposition(|w| w == b"%%EOF").unwrap();
+        let (image, ranges) = fragmented_image(&fx.doc, &[eof_pos], &[0x5A; 117]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn pdf_reassembly_fails_closed_on_two_matching_tails() {
+        let fx = pdf_fixture();
+        let split = (fx.content_start + fx.content_end) / 2;
+        let (prefix, tail) = (&fx.doc[..split], &fx.doc[split..]);
+        let mut image = Vec::new();
+        image.extend_from_slice(prefix);
+        image.extend_from_slice(&[0x61; 123]);
+        let second = image.len() as u64;
+        image.extend_from_slice(tail);
+        image.extend_from_slice(&[0x62; 77]);
+        let third = image.len() as u64;
+        image.extend_from_slice(tail);
+        let ranges = vec![
+            (0u64, prefix.len() as u64),
+            (second, second + tail.len() as u64),
+            (third, third + tail.len() as u64),
+        ];
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn pdf_reassembly_rejects_a_corrupted_tail_fragment() {
+        let fx = pdf_fixture();
+        let split = (fx.content_start + fx.content_end) / 2;
+        let mut bad_tail = fx.doc[split..].to_vec();
+        // Corrupt one byte of the first xref entry offset (inside the tail).
+        let xref_in_tail = fx.xref_pos - split + b"xref\n0 5\n0000000000 65535 f \n".len();
+        bad_tail[xref_in_tail] = if bad_tail[xref_in_tail] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        let mut image = Vec::new();
+        image.extend_from_slice(&fx.doc[..split]);
+        image.extend_from_slice(&[0x61; 50]);
+        let second = image.len() as u64;
+        image.extend_from_slice(&bad_tail);
+        let ranges = vec![
+            (0u64, split as u64),
+            (second, second + bad_tail.len() as u64),
+        ];
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn pdf_reassembly_skips_an_unrelated_middle_range_and_ignores_trailing_bytes() {
+        let fx = pdf_fixture();
+        let split = (fx.content_start + fx.content_end) / 2;
+        let (prefix, tail) = (&fx.doc[..split], &fx.doc[split..]);
+        let mut image = Vec::new();
+        image.extend_from_slice(prefix);
+        image.extend_from_slice(&[0x33; 71]);
+        let middle = image.len() as u64;
+        image.extend_from_slice(&[0xAB; 900]); // unrelated free range (no %%EOF)
+        image.extend_from_slice(&[0x44; 53]);
+        let tail_start = image.len() as u64;
+        image.extend_from_slice(tail);
+        image.extend_from_slice(b"\xEF\xBE\xAD\xDENOT-PDF"); // trailing bytes in the free range
+        let tail_end = tail_start + tail.len() as u64;
+        let ranges = vec![
+            (0u64, prefix.len() as u64),
+            (middle, middle + 900),
+            (tail_start, tail_end + 12),
+        ];
+        let src = BufferSource::new(image);
+        let re = reassemble_fragmented_pdf(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL)
+            .expect("unique prefix+tail chain must be found past the decoy range");
+        assert_eq!(assemble_segments(&src, &re.segments), fx.doc);
+        assert_eq!(re.segments.len(), 2);
+    }
+
+    #[test]
+    fn pdf_reassembly_enforces_size_limits_and_range_order() {
+        let fx = pdf_fixture();
+        let split = (fx.content_start + fx.content_end) / 2;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x5A; 117]);
+        let src = BufferSource::new(image);
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges, fx.doc.len() as u64).is_some());
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges, fx.doc.len() as u64 - 1).is_none());
+        assert!(reassemble_fragmented_pdf(&src, 0, &ranges, 0).is_none());
+        let mut reversed = ranges.clone();
+        reversed.reverse();
+        assert!(reassemble_fragmented_pdf(&src, 0, &reversed, MAX_REASSEMBLY_TOTAL).is_none());
+        // The seed header is not at the claimed offset.
+        assert!(reassemble_fragmented_pdf(&src, 1, &ranges, MAX_REASSEMBLY_TOTAL).is_none());
+    }
+
+    #[test]
+    fn pdf_seed_scan_emits_xref_sequence_candidates_from_free_space() {
+        let fx = pdf_fixture();
+        let split = (fx.content_start + fx.content_end) / 2;
+        let (image, ranges) = fragmented_image(&fx.doc, &[split], &[0x5A; 117]);
+        let src = BufferSource::new(image);
+        let carver = FragmentedCarver::new();
+        let results = carver
+            .carve_fragmented_pdfs(&src, &ranges, MAX_REASSEMBLY_TOTAL)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].format, "pdf");
+        assert_eq!(results[0].confidence, ConfidenceLabel::Likely);
+        assert_eq!(results[0].evidence, FragmentEvidence::PdfXrefSequence);
+        assert_eq!(results[0].total_size, fx.doc.len() as u64);
+        assert_eq!(results[0].fragments.len(), 2);
+        let segments: Vec<Segment> = results[0]
+            .fragments
+            .iter()
+            .map(|f| Segment::data(f.offset, f.length))
+            .collect();
+        assert_eq!(assemble_segments(&src, &segments), fx.doc);
+        // A complete contiguous PDF is left to the primary carver.
+        let contiguous = BufferSource::new(fx.doc.clone());
+        assert!(carver
+            .carve_fragmented_pdfs(
+                &contiguous,
+                &[(0, fx.doc.len() as u64)],
+                MAX_REASSEMBLY_TOTAL
+            )
+            .unwrap()
+            .is_empty());
     }
 }
