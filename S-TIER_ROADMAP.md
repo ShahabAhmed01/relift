@@ -15,7 +15,7 @@
 | Encryption | LUKS1/LUKS2 and BitLocker unlock implemented (passphrase/keyfile; recovery key/password/BEK/clear key; `relift unlock --out`, `scan --unlock`) | No APFS FileVault/VeraCrypt; no OS-produced validation media yet |
 | RAID/Storage | MD RAID detect + read-only assembly/image of linear/0/1/4/5/6/10-near, one-missing parity rebuild, mirror fallback, blind geometry; LVM detect only | No DDF/Storage Spaces/VMFS/NAS; no mdadm/physical validation; no RAID10 far/offset; no encrypted members |
 | Imaging/rescue | ddrescue maps, rescue state machine, domain rescue | No reverse/fill/generate; no real-ddrescue interop validation; no bootable media |
-| Forensic triage | YARA, EVTX, WinArt, SQLite, browser, email, docmeta, registry, artifacts, exif, entropy, mobile backup host-directory scan/export (iOS Manifest.db + Android trash) | No VSS/shadow-copy browsing; no live-phone acquisition or encrypted-backup decryption; no case-journal/PDF-report integration |
+| Forensic triage | YARA, EVTX, WinArt, SQLite, browser, email, docmeta, registry, artifacts, exif, entropy, mobile backup host-directory scan/export (iOS Manifest.db + Android trash), VSS shadow-copy listing/reconstruction (`relift vss`) | No live-phone acquisition or encrypted-backup decryption; VSS not yet validated against real Windows-created shadow copies; no case-journal/PDF-report integration |
 | UX/Automation | CLI, Tauri GUI, HTTP API, 43 MCP tools | No TUI; no live pause; GUI accessibility unmeasured; no bootable media |
 | Validation | Synthetic fixtures + 12-case loopback + 1 RELIC run + 1 SSD lab | No public-corpus scorecard; no independent reruns; unsigned releases |
 | Distribution | MSM/Deb/RPM/AppImage/MSI/NSIS + packaging dirs | Unsigned/notarized; no accepted package-manager submissions |
@@ -53,6 +53,8 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 | P0-11 | **Phase 2: directories** — directory entries and paths | Named file recovery possible before bulk data |
 | P0-12 | **Phase 3: user-selected files** then remaining allocated extents | Domain maps from parsed metadata, not re-reads |
 | P0-13 | **Reverse/fill/generate/domain modes** — ddrescue interoperability | Round-trip with real ddrescue 1.30 maps |
+| P0-13a | **DONE.** **ddrescue fill-mode parity (`relift fill`)** — marks bad/untried ranges in a copy with cyclic pattern restarting per run; dry-run, create-new output, map validation | Round-trip with ddrescue 1.30 fill maps; 8 unit tests |
+| P0-13b | **DONE.** **Terminal UI (`relift tui`)** — headless/SSH recovery with safety state machine matching CLI; explicit mode, dry-run plan, typed RECOVER confirmation | 13 unit tests covering consent, confirmation, cancellation, pagination |
 
 ### P0 — Platform & Distribution
 
@@ -83,7 +85,16 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 
 | Item | Description |
 |---|---|
-| P1-8 | **VSS / Shadow Copy browsing** — via libvshadow adapter; Previous Versions as separate read-only source |
+| P1-8 | **DONE (2026-12-31).** **VSS / Shadow Copy browsing** — pure-Rust decoder
+  (`crates/relift-core/src/vss.rs`) for the VSS volume header at offset
+  `0x1e00`, the linked snapshot catalog, store block lists with forwarders/
+  overlays, block-range lists, and current/previous unused-block bitmaps.
+  `relift vss <source>` lists snapshots (GUIDs, creation times, machine names,
+  store locations); `--store N --out FILE` reconstructs one snapshot to a new
+  image on a separate volume, refused when reconstruction metadata has any
+  problem. The reconstructed view is a `ReadOnlySource`. 25 fixture unit tests;
+  not yet validated against real Windows-created shadow copies. No libvshadow
+  dependency; no AGPL code. |
 | P1-9 | **Chain-of-custody case report** — PDF + HTML evidence inventory, source hashes, tool version, timestamps, operator notes, read-back manifest. **PDF evidence report DONE (2026-12-26: `relift report --format pdf`, dependency-free PDF 1.4 writer, PyPDF2-validated); read-back manifest DONE (2026-12-29: `relift recover --readback-manifest`, `relift-core::readback` re-reads every output and records size/SHA-256 match); case-journal operator-note integration remains** |
 | P1-10 | **Read-only partition-table export + virtual mount** — export MBR/GPT/APM map; mount reconstructed volumes read-only (FUSE) |
 
@@ -101,7 +112,7 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 |---|---|
 | P2-1 | **Plugin/carver marketplace** — signed plugins, validator tests, provenance, revocation |
 | P2-2 | **Network recovery** — authenticated encrypted remote session, read-only source, opt-in |
-| P2-3 | **TUI** — only if user demand justifies; lower value than fragment correctness and validation |
+| P2-3 | **TUI** — **DONE (2026-12-31):** safety-first state machine with explicit mode selection, dry-run plan, typed RECOVER confirmation, single-worker guard, core cancellation, 13 unit tests |
 
 ---
 
@@ -110,7 +121,7 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 | Capability | Relift (after S-Tier) | PhotoRec | R-Studio/UFS | TestDisk | ddrescue |
 |---|---|---|---|---|---|
 | Free / open source | Yes (GPLv3) | Yes | No | Yes | Yes |
-| Cross-platform CLI+GUI+MCP | Yes | TUI only | GUI only | TUI/GUI | CLI |
+| Cross-platform CLI+GUI+MCP+TUI | Yes | TUI only | GUI only | TUI/GUI | CLI |
 | Read-only by construction | Yes | Yes | Partial | Partial | Yes |
 | Destination safety enforcement | Yes | No | No | No | N/A |
 | Validator-gated carving | Yes | Paranoid mode | Yes | N/A | N/A |
@@ -134,6 +145,8 @@ Commercial tools (R-Studio, UFS Explorer, Stellar, DMDE) recover from BitLocker,
 4. **Week 4:** Woodblock validation corpus + public-corpus scorecard harness
 5. **Week 5:** Btrfs/XFS extent mapping; APFS snapshots
 6. **Week 6:** Block-graph fragment reconstruction; VSS shadow-copy browsing
+   (**DONE ahead of schedule, 2026-12-31**: pure-Rust `relift vss` implemented
+   and fixture-tested).
 7. **Week 7:** Chain-of-custody case reporting (PDF); read-only virtual mount
 8. **Week 8:** Code signing/notarization; package-manager submissions; bootable media
 

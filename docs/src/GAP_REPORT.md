@@ -556,12 +556,40 @@ normal-support claims.
 
 ## Interface gaps
 
-- `relift tui` is temporarily disabled and returns an explicit unsupported
-  error. The previous implementation had broken menu/progress state and lacked
-  dry-run/raw-consent recovery gates; it must not be used for real recovery.
-  The CLI, Tauri desktop GUI, and read-only local HTTP API (`relift serve`)
-  remain the supported interfaces. Re-enabling requires terminal interaction
-  tests and an end-to-end safety review.
+- GUI candidate results use keyset pagination with a 100-row page and a
+  250-candidate backend heap cap. Search, type/confidence filters, and all
+  supported sort columns apply globally; bulk selections use compact query
+  rules, streamed summaries, and IDs only for manual additions/exclusions. A
+  generated 500,000-row Criterion run measured 585 ms for a global page query
+  and 542 ms for a global selection summary on this Windows host. Each operation
+  still scans the full JSONL session; process RSS, full GUI response time, and
+  memory for large sets of manual exceptions have not been measured. See
+  [`TEST_RESULTS.md`](../TEST_RESULTS.md) for the benchmark setup and limits.
+- The GUI exposes stop/cancel but not live pause for a running scan. Cancelled,
+  failed, or crashed sessions can resume through **Resume scan**, using the same
+  volume checkpoints as `relift scan --resume`. Cancel releases the operation
+  slot only when the worker returns, so a second scan cannot start mid-cancel.
+- The GUI previews candidate content read-only straight from the source
+  extents (`candidate_preview_cmd`, 1 MiB default request, 16 MiB hard cap,
+  strict image-decoder limits); the CLI `relift preview` and `serve`
+  `/preview` endpoint only preview files already on disk.
+- The GUI always runs a dry-run recovery plan before writing and refuses raw
+  physical devices unless the user explicitly confirmed them
+  (`allow_raw_device`); the session folder is validated against the source
+  volume before a scan starts, so the temp-dir default fails fast and clearly
+  when it shares the image's volume.
+- The GUI exports JSON/CSV/HTML/DFXML reports through the same streaming,
+  destination-validated engine as `relift report`. `relift serve` exposes the
+  session over a local read-only HTTP API and includes an embedded single-file web UI
+  at `GET /` (no network assets, no telemetry), HTTP `Range` request support on
+  `GET /candidates/:id/content` and `GET /raw?path=`, `HEAD` method support,
+  per-connection threading, and `Content-Type` sniffing that serves recovered
+  HTML/JS as `text/plain` to prevent active-content execution in the local API
+  origin. Endpoints: `GET /`, `GET /api`, `GET /session`,
+  `GET /candidates[?limit=&cursor=&q=&state=&min_confidence=&sort=&order=]`,
+  `GET /candidates/:id`, `GET /candidates/:id/content`, `GET /raw?path=`,
+  `GET /preview?path=&max_bytes=`, `GET /evtx?source=&offset=&length=`,
+  `GET /yara?source=&rule_file=&max_matches=`.
 - GUI candidate results use keyset pagination with a 100-row page and a
   250-candidate backend heap cap. Search, type/confidence filters, and all
   supported sort columns apply globally; bulk selections use compact query
@@ -602,6 +630,23 @@ normal-support claims.
 The following capabilities were added since the last gap report and are
 unit/fixture tested:
 
+- **Terminal UI (`relift tui`)**: the interactive terminal interface has been
+  completely rewritten with a safety-first state machine. It enforces the same
+  safety gates as the CLI: raw devices require `--allow-raw-device`, recovery
+  always goes through a reviewed dry-run plan, and writes only occur after
+  typing `RECOVER` as explicit confirmation. The new implementation features
+  explicit scan mode selection, candidate marking with Space/`a`, single-worker
+  guard, cancellation through core flags, polled event loop (progress updates
+  without keypresses), and proper terminal restoration. 13 unit tests cover
+  consent gates, typed confirmation, single-worker guard, cancellation flag,
+  pagination, and mode explicitness.
+- **ddrescue fill-mode parity (`relift fill`)**: marks bad/untried mapfile
+  ranges in a copy of an acquired image using a cyclic pattern that restarts
+  per run (e.g., `BAD-SECTOR_`). The input image is never modified; output is
+  create-new with destination separation enforced; mapfile must cover the image
+  exactly. Dry-run mode reports planned fills without creating output. 8 unit
+  tests cover status selection, pattern restart, dry-run, refusal of existing
+  output, map validation, and raw-device refusal.
 - **FAT allocation-table awareness (`relift scan --fat-table`, config
   `scan.fat_table`, MCP `relift_scan.fat_table`)**: the FAT scan now compares
   the two allocation-table copies and warns with the differing-byte count when
@@ -808,7 +853,7 @@ unit/fixture tested:
   writes require `confirm: true`; pagination is advertised only on read-only
   tools.
 
-**Current MCP inventory (2026-12-29):** the server exposes 43 tools. `relift_find`
+**Current MCP inventory (2026-12-31):** the server exposes 44 tools. `relift_find`
 searches exact known-file bytes or validator-approved files of selected formats
 using streamed source reads, supports pagination and cooperative cancellation,
 and keeps the same raw-device consent gate as other source-reading tools.
@@ -862,6 +907,25 @@ mobile-backup scanning.
   fixed-document evidence and exact `_rels/.rels` relationship URIs; each
   rejects the opposite family. ASF/WMA/WMV use parsed Stream Properties Object
   GUIDs with size ≥72; extent stays partial (header only).
+
+- **Windows Volume Shadow Copy inspection (`crates/relift-core/src/vss.rs`,
+  CLI `relift vss`, MCP `relift_vss`)**: read-only decoder for the VSS volume
+  header at offset `0x1e00`, the linked catalog of snapshots, store block lists
+  with forwarders/overlays, block-range lists, and current/previous unused-block
+  bitmaps. `VssCatalog::read` lists snapshots (GUIDs, creation times, machine
+  names, store locations) and `VssCatalog::open_snapshot` reconstructs one
+  snapshot's view of the volume as a `ReadOnlySource` layering the selected
+  store and every newer store over the current volume, following forwarders,
+  unioning overlay sectors, and zeroing blocks the newest bitmap(s) mark unused.
+  `write_snapshot_to` streams the reconstruction to a new file with a SHA-256.
+  The CLI lists stores (`relift vss <source>`) and exports a snapshot to a new
+  image on a separate volume (`--store N --out FILE`); export is refused when
+  reconstruction metadata has any problem. Synthetic fixture tests cover the
+  volume header, catalog, store info, block lists, forwarders, overlays,
+  bitmaps, sorted snapshot chain, truncated/loop/invalid metadata, out-of-range
+  volumes, and oversized source declarations (25 unit tests). Not yet validated
+  against real Windows-created shadow copies; damage is reported, never
+  silently ignored.
 
 ## Release gaps
 

@@ -3990,9 +3990,286 @@ pub fn apfs_image() -> ApfsFixture {
     ApfsFixture { bytes }
 }
 
+// ---------------------------------------------------------------------------
+// Windows Volume Shadow Copy (VSS) fixture
+// ---------------------------------------------------------------------------
+
+/// Size of one VSS metadata/store block (16 KiB).
+pub const VSS_BLOCK_SIZE: u64 = 0x4000;
+
+/// The 16-byte VSS identifier (`_VSP_DIFF_AREA_FILE_GUID`).
+pub const VSS_IDENTIFIER: [u8; 16] = [
+    0x6b, 0x87, 0x08, 0x38, 0x76, 0xc1, 0x48, 0x4e, 0xb7, 0xae, 0x04, 0x04, 0x6e, 0x6c, 0xc7, 0x52,
+];
+
+/// Deterministic VSS volume image plus the exact expected views of its two
+/// shadow copies (oldest = 0, newest = 1).
+///
+/// Layout (1 MiB, 64 blocks of 16 KiB):
+/// - blocks 0..48 carry a per-block/per-sector fill pattern; the VSS volume
+///   header sits at `0x1e00` inside block 0;
+/// - catalog (block 48) lists snapshot B before snapshot A and store B before
+///   store A, so the fixture exercises pairing by store GUID and chronological
+///   sorting;
+/// - store A (oldest): saves block 5, forwards block 9 to store B's copy, and
+///   overlays the first two 512-byte sectors of block 10;
+/// - store B (newest): saves block 9 and marks block 16 unused in both its
+///   current and inherited previous bitmaps.
+#[derive(Debug, Clone)]
+pub struct VssShadowCopyFixture {
+    pub bytes: Vec<u8>,
+    /// Reconstructed view of shadow copy 0: block 5 = saved copy, block 9 =
+    /// forwarded copy from store B, block 10 = first 1024 bytes from the
+    /// overlay and the remainder from the live volume, all other blocks live.
+    pub snapshot_oldest: Vec<u8>,
+    /// Reconstructed view of shadow copy 1: block 9 = saved copy, block 16 =
+    /// zeroes (unused), every other block live.
+    pub snapshot_newest: Vec<u8>,
+}
+
+impl VssShadowCopyFixture {
+    pub fn image(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn vss_put_u16(buf: &mut [u8], off: usize, value: u16) {
+    buf[off..off + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn vss_put_u32(buf: &mut [u8], off: usize, value: u32) {
+    buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn vss_put_u64(buf: &mut [u8], off: usize, value: u64) {
+    buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn vss_metadata_block(record_type: u32) -> Vec<u8> {
+    let mut block = vec![0u8; VSS_BLOCK_SIZE as usize];
+    block[..16].copy_from_slice(&VSS_IDENTIFIER);
+    vss_put_u32(&mut block, 16, 1);
+    vss_put_u32(&mut block, 20, record_type);
+    block
+}
+
+fn vss_store_header(copy_id: &[u8; 16], machine: &str) -> Vec<u8> {
+    let mut block = vss_metadata_block(4);
+    let info = 128usize;
+    block[info..info + 16].fill(0x77);
+    block[info + 16..info + 32].copy_from_slice(copy_id);
+    block[info + 32..info + 48].fill(0x88);
+    vss_put_u32(&mut block, info + 48, 9);
+    vss_put_u32(&mut block, info + 52, 1);
+    vss_put_u32(&mut block, info + 56, 0x0002_0001);
+    let mut at = info + 64;
+    for name in [machine, "service-host"] {
+        let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        vss_put_u16(&mut block, at, utf16.len() as u16);
+        at += 2;
+        block[at..at + utf16.len()].copy_from_slice(&utf16);
+        at += utf16.len();
+    }
+    block
+}
+
+fn vss_snapshot_entry(store: &[u8; 16], volume_size: u64, filetime: u64, sequence: u64) -> Vec<u8> {
+    let mut entry = vec![0u8; 128];
+    vss_put_u64(&mut entry, 0, 2);
+    vss_put_u64(&mut entry, 8, volume_size);
+    entry[16..32].copy_from_slice(store);
+    vss_put_u64(&mut entry, 32, sequence);
+    vss_put_u64(&mut entry, 40, 0x440);
+    vss_put_u64(&mut entry, 48, filetime);
+    entry
+}
+
+fn vss_store_entry(
+    store: &[u8; 16],
+    block_list_block: u64,
+    header_block: u64,
+    bitmap_block: u64,
+    previous_bitmap_block: u64,
+) -> Vec<u8> {
+    let mut entry = vec![0u8; 128];
+    vss_put_u64(&mut entry, 0, 3);
+    vss_put_u64(&mut entry, 8, block_list_block * VSS_BLOCK_SIZE);
+    entry[16..32].copy_from_slice(store);
+    vss_put_u64(&mut entry, 32, header_block * VSS_BLOCK_SIZE);
+    vss_put_u64(&mut entry, 48, bitmap_block * VSS_BLOCK_SIZE);
+    vss_put_u64(&mut entry, 56, 0x1234);
+    vss_put_u64(&mut entry, 64, 0x4000);
+    vss_put_u64(&mut entry, 72, previous_bitmap_block * VSS_BLOCK_SIZE);
+    entry
+}
+
+fn vss_descriptor(
+    original_block: u64,
+    relative_block: u64,
+    store_block: u64,
+    flags: u32,
+    bitmap: u32,
+) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    vss_put_u64(&mut bytes, 0, original_block * VSS_BLOCK_SIZE);
+    vss_put_u64(&mut bytes, 8, relative_block * VSS_BLOCK_SIZE);
+    vss_put_u64(&mut bytes, 16, store_block * VSS_BLOCK_SIZE);
+    vss_put_u32(&mut bytes, 24, flags);
+    vss_put_u32(&mut bytes, 28, bitmap);
+    bytes
+}
+
+fn vss_write_block(image: &mut [u8], block: u64, data: &[u8]) {
+    let at = (block * VSS_BLOCK_SIZE) as usize;
+    image[at..at + VSS_BLOCK_SIZE as usize].copy_from_slice(data);
+}
+
+/// Build the deterministic two-snapshot VSS fixture described on
+/// [`VssShadowCopyFixture`].
+pub fn vss_image() -> VssShadowCopyFixture {
+    const VOLUME_BLOCKS: u64 = 64;
+    const CATALOG: u64 = 48;
+    let (a_list, a_header, a_bitmap, a_copy5, a_overlay10) = (49, 50, 51, 52, 53);
+    let (b_list, b_header, b_bitmap, b_prev_bitmap, b_copy9) = (54, 55, 56, 57, 58);
+    let guid_a: [u8; 16] = [
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
+        0x01,
+    ];
+    let guid_b: [u8; 16] = [
+        0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+        0x12,
+    ];
+    let copy_a = [0xaa_u8; 16];
+    let copy_b = [0xbb_u8; 16];
+    let time_a: u64 = 133_485_408_000_000_000; // 2024-01-01T00:00:00Z
+    let time_b: u64 = time_a + 36_000_000_000; // one hour later
+
+    let mut image = vec![0u8; (VOLUME_BLOCKS * VSS_BLOCK_SIZE) as usize];
+    for block in 0..48u64 {
+        for sector in 0..32u64 {
+            let byte = (block as u8)
+                .wrapping_mul(13)
+                .wrapping_add(sector as u8)
+                .wrapping_add(0x40);
+            let at = (block * VSS_BLOCK_SIZE + sector * 512) as usize;
+            image[at..at + 512].fill(byte);
+        }
+    }
+
+    let h = 0x1e00usize;
+    image[h..h + 16].copy_from_slice(&VSS_IDENTIFIER);
+    vss_put_u32(&mut image, h + 16, 2);
+    vss_put_u32(&mut image, h + 20, 1);
+    vss_put_u64(&mut image, h + 48, CATALOG * VSS_BLOCK_SIZE);
+    vss_put_u64(&mut image, h + 56, 0);
+    image[h + 64..h + 80].fill(0x01);
+    image[h + 80..h + 96].fill(0x02);
+
+    let mut catalog = vss_metadata_block(2);
+    let entries = [
+        vss_snapshot_entry(&guid_b, VOLUME_BLOCKS * VSS_BLOCK_SIZE, time_b, 2),
+        vss_snapshot_entry(&guid_a, VOLUME_BLOCKS * VSS_BLOCK_SIZE, time_a, 1),
+        vss_store_entry(&guid_b, b_list, b_header, b_bitmap, b_prev_bitmap),
+        vss_store_entry(&guid_a, a_list, a_header, a_bitmap, 0),
+    ];
+    for (slot, entry) in entries.iter().enumerate() {
+        let at = 128 + slot * 128;
+        catalog[at..at + 128].copy_from_slice(entry);
+    }
+    vss_write_block(&mut image, CATALOG, &catalog);
+
+    vss_write_block(&mut image, a_header, &vss_store_header(&copy_a, "host-a"));
+    let mut a_list_block = vss_metadata_block(3);
+    let a_descriptors = [
+        vss_descriptor(5, 0, a_copy5, 0, 0),
+        vss_descriptor(9, 9, 0, 1, 0),
+        vss_descriptor(10, 0, a_overlay10, 2, 0b11),
+    ];
+    for (slot, descriptor) in a_descriptors.iter().enumerate() {
+        let at = 128 + slot * 32;
+        a_list_block[at..at + 32].copy_from_slice(descriptor);
+    }
+    vss_write_block(&mut image, a_list, &a_list_block);
+    vss_write_block(&mut image, a_bitmap, &vss_metadata_block(6));
+    vss_write_block(&mut image, a_copy5, &[0x11; VSS_BLOCK_SIZE as usize]);
+    vss_write_block(&mut image, a_overlay10, &[0x33; VSS_BLOCK_SIZE as usize]);
+
+    vss_write_block(&mut image, b_header, &vss_store_header(&copy_b, "host-b"));
+    let mut b_list_block = vss_metadata_block(3);
+    let b_descriptor = vss_descriptor(9, 0, b_copy9, 0, 0);
+    b_list_block[128..160].copy_from_slice(&b_descriptor);
+    vss_write_block(&mut image, b_list, &b_list_block);
+    let mut current = vss_metadata_block(6);
+    let mut previous = vss_metadata_block(6);
+    current[128 + 2] = 1; // block 16
+    previous[128 + 2] = 1;
+    vss_write_block(&mut image, b_bitmap, &current);
+    vss_write_block(&mut image, b_prev_bitmap, &previous);
+    vss_write_block(&mut image, b_copy9, &[0x22; VSS_BLOCK_SIZE as usize]);
+
+    let block_range = |index: u64| -> std::ops::Range<usize> {
+        let at = (index * VSS_BLOCK_SIZE) as usize;
+        at..at + VSS_BLOCK_SIZE as usize
+    };
+    let mut snapshot_oldest = image.clone();
+    snapshot_oldest[block_range(5)].fill(0x11);
+    snapshot_oldest[block_range(9)].fill(0x22);
+    let overlay_start = 10 * VSS_BLOCK_SIZE as usize;
+    snapshot_oldest[overlay_start..overlay_start + 1024].fill(0x33);
+
+    let mut snapshot_newest = image.clone();
+    snapshot_newest[block_range(9)].fill(0x22);
+    snapshot_newest[block_range(16)].fill(0);
+
+    VssShadowCopyFixture {
+        bytes: image,
+        snapshot_oldest,
+        snapshot_newest,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vss_fixture_declares_two_snapshots_and_distinct_views() {
+        let fixture = vss_image();
+        assert_eq!(fixture.bytes.len(), 64 * VSS_BLOCK_SIZE as usize);
+        assert_eq!(&fixture.bytes[0x1e00..0x1e10], &VSS_IDENTIFIER);
+        let catalog = 48 * VSS_BLOCK_SIZE as usize;
+        let entries: Vec<u64> = (0..4)
+            .map(|slot| {
+                let at = catalog + 128 + slot * 128;
+                u64::from_le_bytes(fixture.bytes[at..at + 8].try_into().unwrap())
+            })
+            .collect();
+        assert_eq!(entries, vec![2, 2, 3, 3]);
+        let b = VSS_BLOCK_SIZE as usize;
+        assert!(fixture.snapshot_oldest[5 * b..6 * b]
+            .iter()
+            .all(|&x| x == 0x11));
+        assert!(fixture.snapshot_oldest[9 * b..10 * b]
+            .iter()
+            .all(|&x| x == 0x22));
+        assert!(fixture.snapshot_oldest[10 * b..10 * b + 1024]
+            .iter()
+            .all(|&x| x == 0x33));
+        assert_eq!(
+            &fixture.snapshot_oldest[10 * b + 1024..11 * b],
+            &fixture.bytes[10 * b + 1024..11 * b]
+        );
+        assert!(!fixture.snapshot_newest[5 * b..6 * b]
+            .iter()
+            .all(|&x| x == 0x11));
+        assert!(fixture.snapshot_newest[9 * b..10 * b]
+            .iter()
+            .all(|&x| x == 0x22));
+        assert!(fixture.snapshot_newest[16 * b..17 * b]
+            .iter()
+            .all(|&x| x == 0));
+        assert_ne!(fixture.snapshot_oldest, fixture.snapshot_newest);
+    }
 
     #[test]
     fn fixture_boot_sector_is_fat32() {

@@ -265,6 +265,25 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
 - An "intact" copy means the signature and structural markers are present; it
   does not guarantee the filesystem is fully consistent or recoverable.
 
+## Windows Volume Shadow Copy (`relift vss`, MCP `relift_vss`)
+
+- VSS decoding is fixture-tested against a synthetic two-snapshot volume and is
+  **not yet validated against real Windows-created shadow copies**. Treat
+  reconstructions as best-effort until real-media validation exists.
+- Damage is reported, never silently ignored: `VssCatalog::problems` and
+  `VssSnapshotSource::problems` record unreadable or inconsistent structures,
+  and the CLI refuses to export a snapshot whose reconstruction metadata has any
+  problem.
+- `relift_vss` (MCP) is read-only and reports whether a store can be
+  reconstructed; it does not export images. Use the CLI `relift vss --store N
+  --out FILE` to export a snapshot image to a separate storage volume.
+- The exported image is a snapshot view: candidate offsets inside it refer to
+  the snapshot, not to the original volume. Scan and recover must run against
+  the exported copy, not the source.
+- VSS is a separate read-only source wrapper, like `DecryptedSource`; it does
+  not grant write access to shadow-store internals and never modifies the
+  evidence volume.
+
 ## Lost-partition deep scan (`partitions-scan --deep`)
 
 - Ranges are estimates from signature matching, not a repaired partition table.

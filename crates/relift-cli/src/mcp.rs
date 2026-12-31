@@ -873,6 +873,7 @@ fn result_pagination_supported(name: &str) -> bool {
             | "relift_winartifacts"
             | "relift_verify"
             | "relift_fs_check"
+            | "relift_vss"
             | "relift_mapfile"
             | "relift_health"
             | "relift_mobile"
@@ -1172,6 +1173,7 @@ fn dispatch_tool_with_cancellation(
         "relift_winartifacts" => tool_winartifacts(args),
         "relift_verify" => tool_verify(args),
         "relift_fs_check" => tool_fs_check(args),
+        "relift_vss" => tool_vss(args),
         "relift_partitions_scan" => tool_partitions_scan(args, cancelled),
         "relift_partitions_repair" => tool_partitions_repair(args),
         "relift_report" => tool_report(args),
@@ -1258,6 +1260,7 @@ fn capabilities() -> Value {
             "SSD TRIM normally makes deleted content unrecoverable",
             "full-format or overwritten sectors cannot be recovered",
             "BitLocker credential unlock is implemented for clear-key, startup key (.BEK), user password, and recovery password protectors; LUKS1/LUKS2 credential unlock is also implemented. VeraCrypt credential unlock is implemented for non-system file-based volumes (V1/V2 normal and hidden layouts, XTS mode, all registered ciphers/cascades, HMAC and Argon2id PRFs). APFS FileVault credential unlock is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy. Relift does not crack or bypass encryption",
+            "Windows VSS shadow-copy inspection is read-only and reconstructs a snapshot view from the volume header, catalog, store block lists, forwarders, overlays, and bitmaps. It is fixture-tested and not yet validated against real Windows-created shadow copies; the MCP tool does not export images (use `relift vss --store N --out FILE` on the CLI, which requires a separate storage volume)",
             "fragmented files may be partial; confidence reflects the evidence",
             "validation evidence includes deterministic fixtures, a 12-case OS-created loopback run, and one user-authorized physical USB SSD run; these are not statistical recovery rates"
         ]
@@ -2350,6 +2353,70 @@ fn tool_fs_check(args: &Value) -> anyhow::Result<Value> {
     };
     let report = fscheck::check_volume(src.as_ref(), &volume)?;
     Ok(serde_json::to_value(report)?)
+}
+
+/// List VSS shadow copies and validate one store's reconstruction metadata.
+fn tool_vss(args: &Value) -> anyhow::Result<Value> {
+    let source = required_str(args, "source")?;
+    let src = open_mcp_source(source, args, "vss")?;
+    let volume = if let Some(index) = optional_u64(args, "volume") {
+        if optional_str(args, "offset").is_some() || optional_str(args, "length").is_some() {
+            bail!("volume cannot be combined with offset/length");
+        }
+        let table = read_partition_table(src.as_ref())?;
+        let vol = table
+            .volumes
+            .iter()
+            .find(|vol| vol.index as u64 == index)
+            .ok_or_else(|| anyhow::anyhow!("volume {index} does not exist"))?;
+        VolumeRef::new(vol.offset, vol.length)
+    } else {
+        let (has_offset, has_length) = (
+            optional_str(args, "offset").is_some(),
+            optional_str(args, "length").is_some(),
+        );
+        if has_offset != has_length {
+            bail!("offset and length must be supplied together");
+        }
+        let offset = optional_str(args, "offset")
+            .map(|value| parse_bytes(value, "offset"))
+            .transpose()?
+            .unwrap_or(0);
+        if offset > src.len() {
+            bail!(
+                "offset {offset} is beyond the end of the source ({} bytes)",
+                src.len()
+            );
+        }
+        let length = optional_str(args, "length")
+            .map(|value| parse_bytes(value, "length"))
+            .transpose()?
+            .unwrap_or(src.len() - offset)
+            .min(src.len() - offset);
+        VolumeRef::new(offset, length)
+    };
+    let catalog = relift_core::vss::VssCatalog::read(src.as_ref(), &volume)?;
+    let Some(store) = optional_u64(args, "store") else {
+        let mut value = serde_json::to_value(&catalog)?;
+        value["source"] = json!(source);
+        value["volume_offset"] = json!(volume.offset);
+        value["volume_length"] = json!(volume.length);
+        return Ok(value);
+    };
+    let index = usize::try_from(store).map_err(|_| anyhow::anyhow!("store index is too large"))?;
+    let snapshot = catalog.open_snapshot(src, &volume, index)?;
+    Ok(json!({
+        "source": source,
+        "volume_offset": volume.offset,
+        "volume_length": volume.length,
+        "store": index,
+        "snapshot": catalog.snapshots.get(index),
+        "volume_size": snapshot.len(),
+        "block_descriptors": snapshot.block_descriptor_count(),
+        "complete": snapshot.is_complete(),
+        "problems": snapshot.problems(),
+        "note": "Read-only metadata report. Export a reconstructed snapshot with the CLI (`relift vss ... --store N --out FILE`) to a separate storage volume before scanning or recovering from it.",
+    }))
 }
 
 /// Signature-scan for lost partitions; optional catalog session and deep
@@ -3919,6 +3986,23 @@ fn tool_definitions() -> Vec<Value> {
             }),
         ),
         tool(
+            "relift_vss",
+            "List Windows Volume Shadow Copy (VSS) snapshots inside an NTFS volume (creation time, GUIDs, store locations, machine names) and report whether a selected store can be reconstructed from its documented block lists, forwarders, overlays, and bitmaps. Read-only; never writes or exports an image.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length and cannot be combined with volume." },
+                    "length": { "type": "string", "description": "Manual volume length, for example 512MiB. Requires offset." },
+                    "volume": { "type": "integer", "minimum": 0, "description": "Volume index from the partition table; omit to inspect the whole source or manual offset/length." },
+                    "store": { "type": "integer", "minimum": 0, "description": "Shadow-copy index to validate (0 is the oldest). Omit to list snapshots only." },
+                    "allow_raw_device": { "type": "boolean", "default": false }
+                },
+                "required": ["source"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "relift_partitions_scan",
             "Signature-scan a disk image or device for lost partitions. Read-only unless session (catalog) and/or deep (per-range sub-session scans) writes session directories.",
             json!({
@@ -4469,6 +4553,7 @@ mod tests {
             "relift_winartifacts",
             "relift_verify",
             "relift_fs_check",
+            "relift_vss",
             "relift_partitions_scan",
             "relift_partitions_repair",
             "relift_report",
@@ -5160,6 +5245,7 @@ mod tests {
         for name in [
             "relift_verify",
             "relift_fs_check",
+            "relift_vss",
             "relift_mapfile",
             "relift_health",
             "relift_mobile",

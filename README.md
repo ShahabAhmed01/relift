@@ -116,7 +116,7 @@ the safety of the evidence over the speed of the recovery.
 | Sparse files | Holes and unwritten extents keep byte offsets | Fixture-tested |
 | Map-aware damaged-media recovery | Strict ddrescue map validation, per-candidate good/bad/untried coverage, blocked non-rescued reads, optional zero-filled partial output | Unit and recovery tests; no physical failing-drive validation |
 | Native priority-domain rescue | `rescue-domain` plus `image --rescue --domain-mapfile`; raw identity samples and copy/trim/sweep/scrape/retry reads stay inside selected ranges, with excluded bytes explicitly unknown | Unit-tested read boundaries, source-size rejection, output offsets, and map accounting; no physical failing-drive validation |
-| CLI | scan (--deep/--carve/--fragmented/--unallocated/--ntfs-extra-found), recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exact known-content `find`, exif, timeline, hash, fuzzy, sqlite, salvage, repair, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, health, mobile, mount, unlock, session, self-update, completions, mcp; `tui` is disabled pending safety repair | Process-level contract tests |
+| CLI | scan (--deep/--carve/--fragmented/--unallocated/--ntfs-extra-found), recover, image, partitions, partitions-scan, fs-check, strings, artifacts, hex, exact known-content `find`, exif, timeline, hash, fuzzy, sqlite, salvage, repair, entropy, win-artifacts, lvm, mapfile, raid, virtual-disk, forensic-image, info, verify, health, mobile, mount, unlock, session, self-update, completions, mcp, **tui** (interactive terminal UI), **fill** (mark bad sectors in rescued images) | Process-level contract tests |
 | Boot-sector redundancy (`fs-check`) | FAT32 backup boot + FSInfo, exFAT backup boot region, NTFS last-sector backup boot + `$MFTMirr`, ext2/3/4 backup superblocks, Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, APFS checkpoint NXSB; `--repair-plan` proposes read-only FAT32/exFAT/NTFS boot-sector restores plus FAT32 FSInfo restoration from validated backups (SHA-256 per action) with optional patch-bundle export; nothing written to media | Fixture-tested |
 | Lost-partition deep scan (`partitions-scan --deep`) | Signature-found ranges scanned into `{session}/lost-NN` sub-sessions; read-only | Fixture-tested end-to-end |
 | Recovery-chance scoring | FAT/exFAT/ext deleted files downgraded to Partial when clusters/blocks were reallocated | Fixture-tested |
@@ -271,6 +271,12 @@ relift mount --session ./session --mountpoint /mnt/recovery-view --foreground
 # Session management
 relift session-merge ./session-a ./session-b --out ./merged
 relift session-diff ./session-a ./session-b --format text
+
+# Terminal UI (headless/SSH-capable)
+relift tui --source image.dd --session ./session --allow-raw-device
+
+# Mark bad/untried sectors in a rescued image copy (ddrescue fill-mode equivalent)
+relift fill rescue.dd --mapfile rescue.map --out marked.dd --statuses "?-" --pattern "BAD-SECTOR_"
 ```
 
 The CLI accepts a TOML config file with `--config FILE`, or searches for
@@ -319,6 +325,15 @@ The desktop app uses Tauri 2 and Svelte 5. Its start screen explains Quick metad
 Legacy images under `docs/assets/screenshots/` have not been verified as captures
 of the application. The separate `verified-2026-11-28/` capture set is documented
 above, but it still needs refreshing after major UI changes.
+
+## Terminal UI (TUI)
+
+The `relift tui` command provides a full-screen terminal interface for headless
+or SSH-based recovery workflows. It implements the same safety model as the CLI:
+raw devices require `--allow-raw-device`, recovery always goes through a
+reviewed dry-run plan, and writes only occur after typing `RECOVER` as
+confirmation. Features include device listing, scan mode selection (quick/deep/fragmented),
+candidate browsing with marking (Space/`a`), and strict recovery confirmation.
 
 ## Evidence and limitations
 

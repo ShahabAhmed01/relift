@@ -722,6 +722,41 @@ relift fs-check image.dd --repair-plan --json   # {check, repair_plan} JSON
 relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 ```
 
+### `relift vss`
+
+List Windows Volume Shadow Copy (VSS) snapshots inside an NTFS volume and
+reconstruct one to a new image. Everything is read-only; nothing is ever written
+to the evidence source.
+
+`relift vss <source>` reads the VSS volume header at offset `0x1e00`, walks the
+linked catalog of snapshots, and lists each snapshot (creation time, GUIDs,
+volume size, store locations, machine names, attribute flags). Volumes without a
+VSS header are reported as absent — not an error. `--volume N`, `--offset` /
+`--length`, and `--allow-raw-device` behave like `fs-check`.
+
+`relift vss <source> --store N` validates snapshot `N` (0 is the oldest) and
+reports whether its reconstruction metadata is complete: block descriptors,
+forwarders, overlays, and the newest store's current/previous bitmaps. Any
+inconsistency is listed as a problem and the snapshot is marked incomplete.
+
+`relift vss <source> --store N --out FILE` reconstructs snapshot `N` by
+layering its store and every newer store over the current volume (following
+forwarders, unioning overlay 512-byte sectors, and zeroing blocks the newest
+bitmap(s) mark unused) and writes the full view to `FILE`, a new image on a
+separate storage volume. The write is create-new and is refused when
+reconstruction metadata has any problem or when `FILE` would share the source's
+volume. The exported image is the snapshot view: candidate offsets inside it
+refer to the snapshot, not to the original volume, so scan and recover must run
+against the exported copy. This is fixture-tested and not yet validated against
+real Windows-created shadow copies; damage is reported, never silently ignored.
+
+```sh
+relift vss image.dd
+relift vss /dev/sdX1 --allow-raw-device --volume 2 --json
+relift vss image.dd --store 0 --json
+relift vss image.dd --store 0 --out /mnt/recovery/snapshot-0.img
+```
+
 | Option | Description |
 |--------|-------------|
 | `<SOURCE>` | Disk image path or raw device |

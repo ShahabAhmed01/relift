@@ -1240,6 +1240,121 @@ fn fs_check_reports_ntfs_backup_boot_and_repair_plan() {
 }
 
 #[test]
+fn vss_lists_shadow_copies_and_reconstructs_selected_store() {
+    let output = run_cli(&["vss", "--help"]);
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--store"), "vss help was:\n{help}");
+    assert!(help.contains("--out"), "vss help was:\n{help}");
+    assert!(help.contains("--volume"), "vss help was:\n{help}");
+
+    let temp = TestDirectory::new();
+    let source = temp.path().join("vss-volume.img");
+    let fixture = relift_testkit::vss_image();
+    fs::write(&source, &fixture.bytes).unwrap();
+
+    // Listing is read-only and reports snapshots oldest first.
+    let output = run_cli(&["--json", "vss", source.to_str().unwrap()]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("vss JSON");
+    assert_eq!(value["present"], true);
+    assert_eq!(value["volume_offset"], 0);
+    assert_eq!(
+        value["volume_length"].as_u64(),
+        Some(fixture.bytes.len() as u64)
+    );
+    assert_eq!(value["header"]["version"], 2);
+    let snapshots = value["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0]["index"], 0);
+    assert_eq!(snapshots[0]["creation_time"], "2024-01-01T00:00:00Z");
+    assert_eq!(snapshots[1]["index"], 1);
+    assert_eq!(snapshots[1]["creation_time"], "2024-01-01T01:00:00Z");
+    assert_eq!(snapshots[0]["info"]["operating_machine"], "host-a");
+    assert_eq!(
+        snapshots[0]["info"]["copy_id"],
+        "{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"
+    );
+    assert_eq!(value["problems"].as_array().unwrap().len(), 0);
+
+    // Reconstructing a store without --out reports metadata and completeness
+    // without writing anything.
+    let output = run_cli(&["--json", "vss", source.to_str().unwrap(), "--store", "0"]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("vss store JSON");
+    assert_eq!(value["store"], 0);
+    assert_eq!(value["complete"], true);
+    assert_eq!(value["block_descriptors"], 3);
+    assert_eq!(
+        value["volume_size"].as_u64(),
+        Some(fixture.bytes.len() as u64)
+    );
+    assert!(value["output"].is_null());
+    assert_eq!(value["problems"].as_array().unwrap().len(), 0);
+
+    // Unknown store index is a runtime error.
+    let output = run_cli(&["vss", source.to_str().unwrap(), "--store", "9"]);
+    assert_eq!(output.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("does not exist"), "stderr was:\n{err}");
+
+    // A volume without a VSS header is reported as absent, not an error.
+    let plain = temp.path().join("plain.img");
+    fs::write(&plain, vec![0u8; 64 * 1024]).unwrap();
+    let output = run_cli(&["--json", "vss", plain.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("vss absent JSON");
+    assert_eq!(value["present"], false);
+    assert_eq!(value["snapshots"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn vss_export_needs_a_separate_volume_and_never_overwrites() {
+    let temp = TestDirectory::new();
+    let source = temp.path().join("vss-volume.img");
+    fs::write(&source, relift_testkit::vss_image().image()).unwrap();
+
+    // --out requires --store at the argument parser.
+    let output = run_cli(&[
+        "vss",
+        source.to_str().unwrap(),
+        "--out",
+        temp.path().join("out.img").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+
+    // The test directory is on the same storage volume as the source, so the
+    // export is refused before a file is created.
+    let out = temp.path().join("exported.img");
+    let output = run_cli(&[
+        "vss",
+        source.to_str().unwrap(),
+        "--store",
+        "1",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!out.exists(), "refused export created an output file");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("separate storage volume"),
+        "stderr was:\n{err}"
+    );
+}
+
+#[test]
 fn artifacts_help_exposes_histogram_and_wordlist() {
     let output = run_cli(&["artifacts", "--help"]);
     assert_eq!(output.status.code(), Some(0));

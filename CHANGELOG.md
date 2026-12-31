@@ -6,6 +6,31 @@ Notable changes to Relift are recorded here.
 
 ### Added
 
+- **Terminal UI (`relift tui`)**: Complete rewrite of the interactive terminal interface with a safety-first state machine matching the CLI. Features explicit scan mode selection (quick/deep/fragmented), candidate marking (Space/`a`), mandatory dry-run plan review before recovery, typed `RECOVER` confirmation, single-worker guard, core cancellation flag, polled event loop (progress without keypresses), and proper terminal restoration. Raw devices require `--allow-raw-device`; destination separation validated before writes. 13 unit tests cover consent gates, typed confirmation, single-worker guard, cancellation, pagination, and mode explicitness.
+- **ddrescue fill-mode parity (`relift fill`)**: Marks bad/untried mapfile ranges in a copy of an acquired image using a cyclic pattern (default `BAD-SECTOR_`) that restarts at each run. Input image never modified; output is create-new with destination separation enforced; mapfile must cover image exactly. Dry-run mode reports planned fills without creating output. 8 unit tests cover status selection, pattern restart, dry-run, refusal of existing output, map validation, and raw-device refusal.
+- **Public validation scorecard publisher (`scripts/validation/scorecard.py`)**: Aggregates `relift-realfs-v3` bakeoff reports into a Markdown scorecard (`docs/VALIDATION/SCORECARD.md`), append-only JSONL history (`docs/VALIDATION/scorecard-history.jsonl`), and machine-readable JSON summary. Honesty rules: only complete matrices in headlines, failed runs shown as failures, counts with denominators, no winner language. CI workflow step publishes scorecard after each recovery-lab run. 9 unit tests passing.
+- **Recovery-lab CI integration**: The `recovery-lab.yml` workflow now publishes the running scorecard as an artifact after each run.
+
+### Changed
+
+- **TUI re-enabled**: The experimental TUI is no longer disabled; it now implements the same safety model as the CLI with explicit consent gates and recovery confirmation.
+- **Gap report updated**: TUI and fill command moved from "Interface gaps" to "Recently closed gaps".
+
+### Documentation
+
+- README updated with TUI and fill command examples.
+- S-TIER_ROADMAP.md updated: TUI and fill command marked as DONE.
+- GAP_REPORT.md updated with TUI and fill command in recently closed gaps.
+
+- **Windows Volume Shadow Copy inspection (`relift vss`, MCP `relift_vss`)**:
+  read-only decoder for the VSS volume header at offset `0x1e00`, the linked
+  catalog of snapshots, store block lists with forwarders/overlays, block-range
+  lists, and current/previous unused-block bitmaps. `relift vss <source>` lists
+  snapshots (GUIDs, creation times, machine names, store locations) and
+  `--store N --out FILE` reconstructs one snapshot to a new image on a separate
+  volume, refused when reconstruction metadata has any problem. The view is a
+  `ReadOnlySource` so existing parsers can read it directly. 25 fixture unit
+  tests; not yet validated against real Windows-created shadow copies.
 - **PDF/ISO-32000 conservative fragment reassembly (`scan --fragmented`)**:
   fragmented PDFs are now reconstructed conservatively alongside JPEG, PNG,
   ZIP, Ogg, GZIP, and MP4 reassembly, and the primary PDF validator now verifies

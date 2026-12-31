@@ -81,6 +81,7 @@ use serde::Serialize;
 mod case_cmd;
 mod config;
 mod mcp;
+mod tui;
 
 /// Stable process exit codes. These are part of the CLI contract and are
 /// documented in `docs/CLI.md`.
@@ -136,7 +137,7 @@ enum Command {
     Doctor(DoctorArgs),
     /// List the registered carve formats usable with --carve-format.
     Formats,
-    /// Experimental TUI placeholder (currently disabled pending safety repair).
+    /// Interactive terminal UI for recovery (headless/SSH-capable; raw devices need --allow-raw-device).
     Tui(TuiArgs),
     /// Extract printable strings from a source (ASCII and UTF-16LE).
     Strings(StringsArgs),
@@ -198,6 +199,8 @@ enum Command {
     Mcp(McpArgs),
     /// Inspect or import a ddrescue-compatible bad-sector mapfile.
     Mapfile(MapfileArgs),
+    /// Mark bad/untried mapfile ranges in a copy of an acquired image (ddrescue fill-mode equivalent).
+    Fill(FillArgs),
     /// Export selected candidate extents as a ddrescue priority domain.
     RescueDomain(RescueDomainArgs),
     /// Plan ordered NTFS boot, metadata, candidate, and remainder rescue maps.
@@ -221,6 +224,9 @@ enum Command {
     /// Check boot-sector / superblock redundancy across all documented
     /// copies (read-only; nothing is written to media).
     FsCheck(FsCheckArgs),
+    /// List Windows Volume Shadow Copy (VSS) snapshots inside an NTFS volume
+    /// and reconstruct one to a new image on a separate volume (read-only).
+    Vss(VssArgs),
     /// Map block-level entropy (compressed/encrypted vs text/zero regions).
     Entropy(EntropyArgs),
     /// Read device health (SMART/NVMe) and emit per-file recoverability hints.
@@ -686,6 +692,27 @@ struct MapfileArgs {
 }
 
 #[derive(Debug, Args)]
+struct FillArgs {
+    /// Acquired image file to copy and mark (never modified; raw devices refused).
+    image: PathBuf,
+    /// ddrescue-compatible mapfile covering the image exactly.
+    #[arg(long, value_name = "FILE")]
+    mapfile: PathBuf,
+    /// New output file (create-new; refused if it exists or aliases the source).
+    #[arg(long, value_name = "FILE")]
+    out: Option<PathBuf>,
+    /// Statuses to fill: any of + - ? (aliases * / F G). Default "?-".
+    #[arg(long, default_value = "?-", value_name = "STATUSES")]
+    statuses: String,
+    /// Pattern repeated inside each selected run (restarts per run).
+    #[arg(long, default_value = "BAD-SECTOR_", value_name = "TEXT")]
+    pattern: String,
+    /// Report what would be filled without creating any file.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Args)]
 struct RescueDomainArgs {
     /// Session directory produced by `relift scan`.
     session: PathBuf,
@@ -1140,6 +1167,38 @@ struct FsCheckArgs {
     /// (requires --repair-plan). Relift never applies the bundle to the source.
     #[arg(long, value_name = "DIR", requires = "repair_plan")]
     out_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct VssArgs {
+    /// Disk image, raw device, or NTFS volume file that may contain VSS shadow copies.
+    source: PathBuf,
+
+    /// Manual volume offset in bytes (requires --length). Without any volume
+    /// selector the whole source is treated as the volume.
+    #[arg(long, value_name = "BYTES", requires = "length")]
+    offset: Option<String>,
+
+    /// Manual volume length in bytes (requires --offset).
+    #[arg(long, value_name = "BYTES", requires = "offset")]
+    length: Option<String>,
+
+    /// Volume index to inspect when the source has a partition table.
+    #[arg(long, value_name = "INDEX")]
+    volume: Option<u32>,
+
+    /// Reconstruct this shadow copy (0 is the oldest) as a read-only snapshot
+    /// view. Without --out, only its metadata and reconstruction completeness
+    /// are reported.
+    #[arg(long, value_name = "INDEX")]
+    store: Option<usize>,
+
+    /// Write the reconstructed shadow copy to this new image file on a separate
+    /// storage volume (create-new; never overwrites; requires --store).
+    /// Recovery must run against the exported image, because candidate offsets
+    /// inside a session refer to the snapshot view.
+    #[arg(long, value_name = "FILE", requires = "store")]
+    out: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -2036,6 +2095,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::SelfUpdate(args) => cmd_self_update(args, cli.json),
         Command::Mcp(args) => cmd_mcp(args, cli.json),
         Command::Mapfile(args) => cmd_mapfile(args, cli.json),
+        Command::Fill(args) => cmd_fill(args, cli.json),
         Command::RescueDomain(args) => {
             let config = config::load_config(cli.config.as_deref())?;
             cmd_rescue_domain(args, cli.json, &config)
@@ -2055,6 +2115,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Health(args) => cmd_health(args, cli.json),
         Command::Mobile(args) => cmd_mobile(args, cli.json),
         Command::FsCheck(args) => cmd_fs_check(args, cli.json),
+        Command::Vss(args) => cmd_vss(args, cli.json),
         Command::WinArtifacts(args) => cmd_winartifacts(args, cli.json),
         Command::Serve(args) => cmd_serve(args, cli.json),
         Command::SessionMerge(args) => cmd_session_merge(args, cli.json),
@@ -2833,6 +2894,30 @@ fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
+fn cmd_fill(args: FillArgs, json: bool) -> anyhow::Result<u8> {
+    let options = relift_core::fill::FillOptions {
+        statuses: relift_core::fill::parse_status_selection(&args.statuses)?,
+        pattern: args.pattern.as_bytes().to_vec(),
+        dry_run: args.dry_run,
+    };
+    let summary =
+        relift_core::fill::fill_image(&args.image, &args.mapfile, args.out.as_deref(), &options)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("Image: {} ({} bytes)", summary.image, summary.image_size);
+        println!(
+            "Runs: {} total, {} filled, {} bytes",
+            summary.runs_total, summary.runs_filled, summary.bytes_filled
+        );
+        match &summary.output {
+            Some(out) => println!("Output: {out}"),
+            None => println!("Dry run: no output created"),
+        }
+    }
+    Ok(EXIT_OK)
+}
+
 fn cmd_rescue_domain(
     args: RescueDomainArgs,
     json: bool,
@@ -3509,12 +3594,15 @@ fn cmd_formats(json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
-fn cmd_tui(_args: TuiArgs, _json: bool) -> anyhow::Result<u8> {
-    Err(Error::Unsupported(
-        "the experimental TUI is temporarily disabled pending repair of its navigation, progress, and recovery-confirmation state machine; use the documented CLI commands or desktop GUI"
-            .into(),
-    )
-    .into())
+fn cmd_tui(args: TuiArgs, json: bool) -> anyhow::Result<u8> {
+    if json {
+        return Err(Error::Unsupported(
+            "the TUI is interactive; --json is not supported for tui".into(),
+        )
+        .into());
+    }
+    tui::run(args.source, args.session, cli.allow_raw_device)?;
+    Ok(EXIT_OK)
 }
 
 fn cmd_strings(args: StringsArgs, json: bool) -> anyhow::Result<u8> {
@@ -8440,6 +8528,221 @@ fn print_boot_repair_plan(plan: &relift_core::fscheck::BootRepairPlan) {
     }
     println!(
         "  review the plan, verify the source identity and the SHA-256 above, then apply the copy with a validated external tool only to a separate copy — never in place on original evidence."
+    );
+}
+
+fn cmd_vss(args: VssArgs, json: bool) -> anyhow::Result<u8> {
+    let src = open_source_cli(&args.source)
+        .with_context(|| format!("could not open source {}", args.source.display()))?;
+    let (offset, length) = source_window(&*src, args.offset.as_deref(), args.length.as_deref())?;
+    let volume = if let Some(index) = args.volume {
+        let table = relift_core::partitions::read_partition_table(&*src)?;
+        let vol = table
+            .volumes
+            .iter()
+            .find(|v| v.index == index)
+            .ok_or_else(|| anyhow::anyhow!("volume {index} does not exist"))?;
+        VolumeRef::new(vol.offset, vol.length)
+    } else {
+        VolumeRef::new(offset, length)
+    };
+
+    let catalog = relift_core::vss::VssCatalog::read(&*src, &volume)?;
+
+    let Some(store_index) = args.store else {
+        if json {
+            let mut value = serde_json::to_value(&catalog)?;
+            value["source"] = serde_json::json!(args.source.display().to_string());
+            value["volume_offset"] = serde_json::json!(volume.offset);
+            value["volume_length"] = serde_json::json!(volume.length);
+            print_json(&value)?;
+        } else {
+            print_vss_catalog(&catalog, volume.offset, volume.length);
+        }
+        return Ok(EXIT_OK);
+    };
+
+    let source_identity = src.identity();
+    let snapshot = catalog.open_snapshot(src, &volume, store_index)?;
+    let complete = snapshot.is_complete();
+    let problems = snapshot.problems().to_vec();
+    if args.out.is_some() && !complete {
+        let details: Vec<String> = problems
+            .iter()
+            .map(|problem| {
+                format!(
+                    "{} at {:#x}: {}",
+                    problem.kind, problem.offset, problem.detail
+                )
+            })
+            .collect();
+        bail!(
+            "refusing to export shadow copy {store_index}: its reconstruction metadata is incomplete or inconsistent ({}); {}",
+            details.join("; "),
+            "nothing was written"
+        );
+    }
+
+    let mut output = None;
+    if let Some(out_path) = &args.out {
+        let created = relift_core::safety::create_auxiliary_file(&source_identity, out_path)
+            .with_context(|| {
+                format!(
+                    "refusing to write reconstructed snapshot to {} (use a new path on a separate storage volume)",
+                    out_path.display()
+                )
+            })?;
+        let mut file = created.file;
+        let (written, digest) = match relift_core::vss::write_snapshot_to(&snapshot, &mut file) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = std::fs::remove_file(&created.path);
+                return Err(error).context("could not write reconstructed snapshot");
+            }
+        };
+        if let Err(error) = file.sync_all() {
+            let _ = std::fs::remove_file(&created.path);
+            return Err(error).context("could not sync reconstructed snapshot");
+        }
+        output = Some(serde_json::json!({
+            "path": created.path,
+            "bytes_written": written,
+            "sha256": digest,
+        }));
+    }
+
+    let snapshot_info = catalog.snapshots.get(store_index);
+    if json {
+        print_json(&serde_json::json!({
+            "source": args.source.display().to_string(),
+            "volume_offset": volume.offset,
+            "volume_length": volume.length,
+            "store": store_index,
+            "snapshot": snapshot_info,
+            "volume_size": snapshot.len(),
+            "block_descriptors": snapshot.block_descriptor_count(),
+            "complete": complete,
+            "problems": problems,
+            "output": output,
+        }))?;
+        return Ok(EXIT_OK);
+    }
+
+    println!(
+        "vss shadow copy {store_index}: {} bytes, {} block descriptor(s) from its own store",
+        snapshot.len(),
+        snapshot.block_descriptor_count()
+    );
+    if let Some(info) = snapshot_info {
+        if let Some(time) = &info.creation_time {
+            println!("  creation time: {time}");
+        }
+        println!("  store id:      {}", info.store_id);
+        if let Some(details) = &info.info {
+            println!("  copy id:       {}", details.copy_id);
+            println!(
+                "  machine:       {} (service host {})",
+                details.operating_machine, details.service_machine
+            );
+        }
+    }
+    if complete {
+        println!("  reconstruction metadata: complete");
+    } else {
+        println!(
+            "  reconstruction metadata: INCOMPLETE ({} problem(s))",
+            problems.len()
+        );
+        for problem in &problems {
+            println!(
+                "    [{}] at {:#x}: {}",
+                problem.kind, problem.offset, problem.detail
+            );
+        }
+    }
+    if let Some(out) = &output {
+        println!(
+            "  written:       {} ({} bytes, sha256 {})",
+            out["path"].as_str().unwrap_or(""),
+            out["bytes_written"].as_u64().unwrap_or(0),
+            out["sha256"].as_str().unwrap_or("")
+        );
+        println!(
+            "  next: scan the exported image (it is the snapshot view; the original source was not modified)"
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn print_vss_catalog(catalog: &relift_core::vss::VssCatalog, offset: u64, length: u64) {
+    if !catalog.present {
+        println!(
+            "no VSS volume header found at offset {:#x} (relative to the volume at {offset:#x}, length {length} bytes)",
+            relift_core::vss::VOLUME_HEADER_OFFSET
+        );
+        return;
+    }
+    let Some(header) = &catalog.header else {
+        return;
+    };
+    println!(
+        "vss: volume at offset {offset:#x} (length {length} bytes), header version {}, catalog at {:#x}",
+        header.version, header.catalog_offset
+    );
+    println!(
+        "  volume id:  {} (storage volume {})",
+        header.volume_id, header.storage_volume_id
+    );
+    println!(
+        "  snapshots:  {} (index 0 is the oldest)",
+        catalog.snapshots.len()
+    );
+    for snapshot in &catalog.snapshots {
+        let when = snapshot
+            .creation_time
+            .as_deref()
+            .unwrap_or("(unknown creation time)");
+        println!(
+            "  [{}] {when}  volume {} bytes  store {}",
+            snapshot.index, snapshot.volume_size, snapshot.store_id
+        );
+        if let Some(store) = &snapshot.store {
+            println!(
+                "      block list {:#x}, header {:#x}, bitmap {:#x}{}",
+                store.block_list_offset,
+                store.header_offset,
+                store.bitmap_offset,
+                store
+                    .previous_bitmap_offset
+                    .map(|value| format!(", previous bitmap {value:#x}"))
+                    .unwrap_or_default()
+            );
+        } else {
+            println!("      no store entry in the catalog");
+        }
+        if let Some(info) = &snapshot.info {
+            println!(
+                "      copy id {}  context {}  provider {}  flags {:#x} ({})",
+                info.copy_id,
+                info.context,
+                info.provider,
+                info.attribute_flags,
+                info.attribute_names.join(", ")
+            );
+            println!(
+                "      machine: {} (service host {})",
+                info.operating_machine, info.service_machine
+            );
+        }
+    }
+    for problem in &catalog.problems {
+        println!(
+            "  problem [{}] at {:#x}: {}",
+            problem.kind, problem.offset, problem.detail
+        );
+    }
+    println!(
+        "use `relift vss <source> [--volume N | --offset B --length B] --store INDEX --out <snapshot.img>` to export a shadow copy"
     );
 }
 

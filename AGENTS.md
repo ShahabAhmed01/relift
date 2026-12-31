@@ -38,6 +38,17 @@ SD). It uses:
   backup locations, strict-validated, SHA-256 per action), plus FAT32 FSInfo
   restoration from the validated backup FSInfo when the primary FSInfo is
   damaged; Relift never writes the repair to the source.
+- **Windows Volume Shadow Copy inspection** (`relift vss <source>`): read-only
+  decoder for the VSS volume header at offset `0x1e00`, the linked snapshot
+  catalog, store block lists with forwarders/overlays, block-range lists, and
+  current/previous unused-block bitmaps. `relift vss <source>` lists snapshots
+  (GUIDs, creation times, machine names, store locations); `--store N`
+  validates reconstruction metadata; `--store N --out FILE` reconstructs one
+  snapshot to a new image on a separate volume, refused when reconstruction
+  metadata has any problem. The view is a `ReadOnlySource`; candidate offsets
+  inside the exported image refer to the snapshot view, so scan/recover run
+  against the exported copy. Fixture-tested; not yet validated against real
+  Windows-created shadow copies.
 - **Lost-partition deep scan** (`relift partitions-scan --deep`): finds lost
   partitions by filesystem signature and deep-scans each found range into its
   own sub-session, read-only.
@@ -260,6 +271,28 @@ drive-advertised TRIM capability (support/DRAT/RZAT) and solid-state
 classification, which is not proof that the OS issues TRIM or that any block
 was trimmed.
 
+### 13. Windows Volume Shadow Copy inspection
+
+```bash
+# List shadow copies inside an NTFS volume (read-only)
+relift vss /mnt/evidence/ntfs-image.dd --json
+# With a raw device (human confirmation required first)
+relift vss /dev/sdX1 --allow-raw-device --volume 1 --json
+# Validate one store's reconstruction metadata
+relift vss /mnt/evidence/ntfs-image.dd --store 0 --json
+# Reconstruct snapshot 0 to a new image on a separate volume (refused if metadata
+# is incomplete or the destination shares the source's volume)
+relift vss /mnt/evidence/ntfs-image.dd --store 0 --out /mnt/recovery/snapshot-0.img
+# Then scan the exported snapshot image (candidate offsets refer to the snapshot view)
+relift scan /mnt/recovery/snapshot-0.img --session ./snap-session --mode deep
+```
+
+`relift vss` never writes to the source. Export is create-new and is refused when
+the snapshot's store/block-list/bitmap metadata has any recorded problem or when
+`--out` would share the source's storage volume. The reconstruction is
+fixture-tested but not yet validated against real Windows-created shadow copies,
+so treat exported snapshots as best-effort until real-media validation exists.
+
 Default device enumeration and `relift doctor` do not open raw devices. Raw
 probing/doctor checks require an exact path plus `--allow-raw-device` after human
 confirmation.
@@ -413,6 +446,7 @@ Tools:
 | `relift_winartifacts` | Carve Windows artifacts ($Recycle.Bin, USN journal) |
 | `relift_verify` | Verify recovered outputs against stored SHA-256 hashes; optionally flag all-zero files |
 | `relift_fs_check` | Compare primary and redundant boot-sector/superblock copies (FAT32, exFAT, NTFS, ext2/3/4, Btrfs, HFS+, XFS, APFS) |
+| `relift_vss` | List Windows Volume Shadow Copy snapshots inside an NTFS volume and validate one store's reconstruction metadata (read-only; export via the CLI `relift vss --store N --out FILE`) |
 | `relift_partitions_scan` | Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions |
 | `relift_partitions_repair` | Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (`out_dir`) |
 | `relift_report` | Write a JSON, HTML, CSV, DFXML or PDF session report; requires `confirm: true` |
