@@ -366,7 +366,7 @@ identifier that can be checked again during resume and recovery.</p>
 <tr><td><code>--jobs &lt;N&gt;</code></td><td>Worker threads for the signature scan (<code>1</code> is sequential). Default: config <code>scan.jobs</code> or <code>1</code>.</td></tr>
 <tr><td><code>--recursive-depth &lt;N&gt;</code></td><td>Recurse into container candidates (ZIP, gzip, tar, etc.) this many levels deep during carving. <code>0</code> disables. Default: config <code>scan.recursive_depth</code> or <code>0</code>.</td></tr>
 <tr><td><code>--unallocated</code></td><td>Only carve unallocated (free) space, skipping blocks the filesystem's allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext.</td></tr>
-<tr><td><code>--fragmented</code></td><td>Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/PNG/ZIP/Ogg/GZIP/MP4 extents plus RST-sequence JPEG, chunk-CRC PNG, entry-CRC/central-directory ZIP, page-CRC/serial-sequence Ogg, and streaming-deflate/CRC-32/ISIZE gzip reassembly across free-space ranges, labeled <code>likely</code>).</td></tr>
+<tr><td><code>--fragmented</code></td><td>Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF extents plus RST-sequence JPEG, chunk-CRC PNG, entry-CRC/central-directory ZIP, page-CRC/serial-sequence Ogg, streaming-deflate/CRC-32/ISIZE gzip, ISO-BMFF box-sequence MP4, and <code>startxref</code>/xref-chain PDF reassembly across free-space ranges, labeled <code>likely</code>).</td></tr>
 <tr><td><code>--dedup</code></td><td>Skip carved candidates whose content SHA-256 was already emitted.</td></tr>
 <tr><td><code>--no-journal</code></td><td>Disable jbd2 journal recovery for ext3/ext4. By default the journal is scanned: journaled inode-table copies rebuild deleted inodes whose extent tree was zeroed on deletion, and journaled directory blocks restore names and parent paths of deleted inodes whose directory entries were cleared (reported as <code>likely</code> with transaction provenance).</td></tr>
 <tr><td><code>--journal-after &lt;EPOCH&gt;</code></td><td>ext4magic-style journal time window (lower bound, Unix epoch seconds). The newest-first search of journaled inode copies stops at a journaled deletion older than this, skipping inode-reuse cycles from before the window. Opt-in.</td></tr>
@@ -2569,7 +2569,6 @@ maturity vary by format.</li>
 <h3 id="fragmentation"><a class="header" href="#fragmentation">Fragmentation</a></h3>
 <ul>
 <li>Bifragment gap carving is not implemented for most formats.</li>
-<li>Fragmented MP4/MOV (<code>moof</code>/<code>mdat</code>) chains are not reassembled.</li>
 <li>JPEG restart-marker reassembly requires a DRI interval, a contiguous
 non-EOI prefix, and a unique chain of later ranges whose restart numbers
 continue the sequence and end at a real EOI. All plausible chains are
@@ -2638,6 +2637,19 @@ exhaustion fail closed with no output. Trailing padding boxes after the
 logical end are dropped, and chains whose media bytes were replaced by
 same-size wrong fragments are formally indistinguishable, so reconstructions
 are labeled <code>likely</code> with segment provenance, never <code>verified</code>.</li>
+<li>PDF xref-chain reassembly requires a <code>%PDF-d.d</code> header in a free range and a
+unique chain of later free ranges ending in a terminal range whose prefix
+contains the final <code>startxref</code> keyword/value and reaches <code>%%EOF</code> (plus any
+trailing CR/LF). Every non-final fragment is consumed through the end of its
+free range; the xref section may start in the terminal fragment or in any
+earlier selected fragment. The assembled bytes must re-validate through the
+primary PDF validator: classic <code>xref</code> table or FlateDecode cross-reference
+stream (None/PNG/TIFF predictor, direct <code>/Length</code>), <code>/Prev</code> and <code>/XRefStm</code>
+chains, trailer <code>/Size</code> bounds, and every in-use <code>N G obj</code> header at its
+declared offset. Complete contiguous PDFs, cuts between <code>startxref</code> and
+<code>%%EOF</code>, corrupt or ambiguous chains, unsupported filters, and search-budget
+exhaustion fail closed with no output. Reassembled PDFs are labeled <code>likely</code>
+with segment provenance and <code>PdfXrefSequence</code> evidence, never <code>verified</code>.</li>
 <li>JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
 over-extend.</li>
 </ul>
@@ -3103,12 +3115,12 @@ schema/paging/worker cancellation, HTTP/HEAD/form decoding, GUI
 imaging/recovery/rescue plans, benchmark process timeouts, and
 release-secret/publication ordering. The full engineering review is
 <a href="../research/HARDENING_2026-12-16.html"><code>../research/HARDENING_2026-12-16.md</code></a>.</p>
-<p>An independent sixteen-case fragment corpus over 17 expected files measured 14
-exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 19
+<p>An independent 24-case fragment corpus over 26 expected files measured 22
+exact, 0 partial, 4 missed, 2 duplicates, and 4 unexpected outputs from 28
 candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory,
-Ogg page-CRC/serial-sequence, GZIP streaming-deflate/CRC-32/ISIZE, and
-MP4/ISO-BMFF box-sequence reassembly were added. It is a small synthetic
-regression corpus, not a general recovery rate.</p>
+Ogg page-CRC/serial-sequence, GZIP streaming-deflate/CRC-32/ISIZE, MP4/ISO-BMFF
+box-sequence, and PDF <code>startxref</code>/xref-chain reassembly were added. It is a
+small synthetic regression corpus, not a general recovery rate.</p>
 <p>An operator-authorized TESTS-volume run additionally verified a byte-exact native
 priority-domain image, raw NTFS primary/<code>$MFTMirr</code> checks, and same-disk session
 refusal with exit 3 and no output. Direct <code>PhysicalDrive</code> access was denied by
@@ -3339,7 +3351,7 @@ unverified.</p>
 <div class="table-wrapper"><table><thead><tr><th>Gate</th><th>Requirement</th><th>Status</th><th>Evidence or remaining work</th></tr></thead><tbody>
 <tr><td>G1</td><td>Linux, macOS, and Windows CI</td><td>FAIL ON COMMITTED MAIN; FIX AWAITS CI</td><td><a href="https://github.com/ShahabAhmed01/relift/actions/runs/47729869660">Run 47729869660</a> was the last fully green run at <code>9367332</code>. Current <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47990217697">run 47990217697</a> fails non-Windows Clippy/tests on an unused <code>ensure_raw_path_confirmed</code> import. The working tree adds Unix raw-path coverage for that import and passes local Windows compilation, but no new cross-platform run has occurred.</td></tr>
 <tr><td>G2</td><td>Metadata recall and precision targets</td><td>PARTIAL</td><td>Normal recovery uses deterministic FAT32/exFAT/NTFS/ext4 fixtures with byte-exact SHA-256 verification; FAT12/16 and ext2/3 need separate variant fixtures. HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal scans pending real-format conformance media. <a href="https://github.com/ShahabAhmed01/relift/actions/runs/47973692384">Current-code OS-created run 47973692384</a> completed 12 cases: 40/40 simple-delete, 43/44 fragmented, and 0/44 quick-format targets in Quick mode; Deep recovered 10/44 quick-format targets and emitted duplicates/unexpected outputs. One physical NTFS USB SSD lab (2026-12-11) recovered 8/8 deleted metadata records; TRIM erased the deleted content. No representative real-media corpus or comparative accuracy study exists.</td></tr>
-<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A sixteen-case independent fragment corpus (17 expected files) measured 14 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected outputs from 19 candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/serial-sequence, GZIP streaming-deflate/CRC-32/ISIZE, and MP4/ISO-BMFF box-sequence reassembly were added; contiguous and non-aligned JPEG/PNG, the sequential two-fragment PNG/ZIP/Ogg/GZIP/MP4 and RST-sequenced JPEG, and the duplicate-decoy first copy were byte-exact. No representative labeled corpus or general precision/recall rate exists.</td></tr>
+<tr><td>G3</td><td>Carving recall and precision targets</td><td>PARTIAL</td><td>480 identifiers are registered, including marker-only entries; only a subset has structural validators and fixture tests. Validators vary in maturity. A 24-case independent fragment corpus (26 expected files) measured 22 exact, 0 partial, 4 missed, 2 duplicates, and 4 unexpected outputs from 28 candidates after RST-JPEG, PNG chunk-CRC-32, ZIP entry-CRC/central-directory, Ogg page-CRC/serial-sequence, GZIP streaming-deflate/CRC-32/ISIZE, MP4/ISO-BMFF box-sequence, and PDF <code>startxref</code>/xref-chain reassembly were added; contiguous and non-aligned JPEG/PNG/PDF, the sequential two-fragment PNG/ZIP/Ogg/GZIP/MP4/PDF, three-fragment PDF, incremental-update PDF, braided PDF pair, RST-sequenced JPEG, and duplicate-decoy first copies were byte-exact; missing-fragment cases and the deliberately ambiguous braided JPEG pair were not recovered. No representative labeled corpus or general precision/recall rate exists.</td></tr>
 <tr><td>G4</td><td>No source writes</td><td>PARTIAL</td><td>Read-only source abstraction and synthetic image hash checks, plus read-only physical scans/recoveries from a raw NTFS volume. A full-device before/after hash was not performed, so this is not proof against every firmware or platform write path.</td></tr>
 <tr><td>G5</td><td>Refuse destination on source device</td><td>PARTIAL</td><td>Raw-device physical ancestry and image-file volume checks have synthetic tests, including fail-closed same-volume writes. One physical cross-device recovery (raw <code>\\.\E:</code> source to internal <code>D:</code> destination) succeeded; physical same-device rejection was not exercised.</td></tr>
 <tr><td>G6</td><td>Throughput targets</td><td>PARTIAL</td><td>Criterion baselines measured on Windows 11 x86_64, Rust 1.100: signature sweep 4.10-4.48 GiB/s (64 MiB buffer); JPEG carver validation 6.6-6.8 ms / 1 MiB; ZIP carver validation 6.3-6.5 ms / 1 MiB; NTFS metadata scan ~1.05 ms; ext4 metadata scan ~0.8 ms; FAT32 metadata scan ~0.17 ms; filesystem probes 37-64 µs. A full-format debug carve of the 35 MiB synthetic FAT32 fixture dropped from 159.9 s to 2.38 s after removing all-zero UFS/E57 scan markers and adding the MPEG-TS precheck; this is a regression smoke number, not a release throughput claim. No published hardware baseline or 1 TB device measurement yet.</td></tr>
@@ -3466,8 +3478,49 @@ capability only: OS TRIM enablement and per-block state are not probed, and
 <code>query_trim_state</code> remains explicitly unknown. Unit-tested with synthetic
 IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.</li>
 </ul>
-<h2 id="recent-additions-2026-12-30"><a class="header" href="#recent-additions-2026-12-30">Recent additions (2026-12-30)</a></h2>
+<h2 id="recent-additions-2026-12-31"><a class="header" href="#recent-additions-2026-12-31">Recent additions (2026-12-31)</a></h2>
 <ul>
+<li><strong>PDF/ISO-32000 structural validation and fragment reassembly</strong>
+(<code>pdf_structure.rs</code>, <code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): the
+primary PDF validator no longer accepts a <code>%PDF-</code> header plus token hits.
+It now reads the trailing <code>startxref</code>, decodes the referenced classic <code>xref</code>
+table or cross-reference stream (FlateDecode with None/PNG/TIFF predictor and
+direct <code>/Length</code>; <code>/DecodeParms /Columns</code> must match the <code>/W</code> row sum),
+follows <code>/Prev</code> and <code>/XRefStm</code> chains, enforces trailer <code>/Size</code> bounds and
+monotonic appended revisions, and checks that every in-use <code>N G obj</code> header
+resolves at its declared offset inside the file. Validation retains the last
+valid revision and counts only conventional trailing CR/LF after <code>%%EOF</code>;
+shifted offsets, bogus headers, unsupported filters, inconsistent tables, and a later
+revision whose xref target precedes the previous valid revision fail closed.
+Fragmented reassembly seeds from <code>%PDF-d.d</code> headers in free ranges and
+requires a terminal free range whose prefix ends at <code>%%EOF</code> with the final
+<code>startxref</code> keyword and value inside the same range. A bounded backtracking
+search joins the seed prefix, whole intermediate free ranges, and the tail;
+the xref section may live in the terminal fragment (checked against the
+segment mapping before assembly) or start in any selected prefix (verified on
+the assembled bytes). The assembled bytes must re-validate through the
+primary validator at exactly the reconstructed length. Complete contiguous
+PDFs, zero or multiple valid chains, cuts between <code>startxref</code> and <code>%%EOF</code>,
+corrupt or inconsistent xref data, unsupported filters, misordered/overlapping
+ranges, and search-budget exhaustion fail closed. Reconstructions are
+<code>likely</code>, with segment provenance and <code>PdfXrefSequence</code> evidence. Unit tests
+cover classic and xref-stream validation, <code>/Prev</code> revision chains, predictor
+modes, mismatched <code>/Columns</code>, shifted offsets, bogus headers, trailing
+CR/LF/junk, appended duplicate copies, mid-content, three-fragment, split-xref
+and xref-stream reassembly, contiguous rejection, missing/duplicate tails,
+corrupted tails, decoys and trailing bytes, size/order limits, and seed
+scanning; a FAT32 scan integration test covers the wiring. The independent
+fragment corpus now has 24 cases / 26 expected files (eight PDF cases were
+added: contiguous, non-aligned, sequential two- and three-fragment,
+incremental-update two-fragment, missing-fragment, duplicate-content decoy,
+and braided two-file) and scores 22 exact, 0 partial, 4 missed, 2 duplicates,
+4 unexpected outputs from 28 candidates under <code>--jobs 1</code> and <code>--jobs 2</code> with
+manifest SHA-256
+<code>D2ACC54FD28420CCE3308BB33F35EA06526224854D103D1053C8460E16A4774F</code>.
+The PDF cases account for 8 exact, 1 missed, 1 duplicate, and 0 unexpected:
+the braided two-file case is recovered byte-exactly because the two files'
+distinct xref offsets and object headers make each chain unique, while the
+missing-fragment case fails closed.</li>
 <li><strong>MP4/ISO-BMFF box-sequence fragment reassembly</strong>
 (<code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): fragmented MP4/MOV/M4A files
 are now reconstructed conservatively alongside JPEG, PNG, ZIP, Ogg, and GZIP
@@ -3504,10 +3557,13 @@ contiguous-with-trailing-data leaf probe, truncated-file rejection,
 missing/ambiguous/zero-filled continuations, corrupted <code>stco</code> offsets, and
 <code>ftyp</code>-internal cuts; a FAT32 scan integration test and benchmark corpus
 cases (contiguous, non-aligned, and two-fragment faststart/camera) cover the
-wiring. The independent fragment corpus now has sixteen cases / 17 expected
-files and scores 14 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected
-outputs from 19 candidates under <code>--jobs 1</code> and <code>--jobs 2</code> with manifest
-SHA-256 <code>A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02</code>.</li>
+wiring. At that point the independent fragment corpus had sixteen cases / 17
+expected files and scored 14 exact, 0 partial, 3 missed, 1 duplicate, and 4
+unexpected outputs from 19 candidates under <code>--jobs 1</code> and <code>--jobs 2</code> with
+manifest SHA-256
+<code>A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02</code>. PDF
+reassembly and eight PDF corpus cases have since been added (see the PDF
+entry above), superseding these totals.</li>
 <li><strong>GZIP streaming-deflate/CRC-32/ISIZE fragment reassembly</strong>
 (<code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): a seed requires the <code>1F 8B 08</code>
 magic/method bytes and a complete gzip header (including optional fields) in
@@ -3526,7 +3582,8 @@ two-fragment gzip case was added) and scores 10 exact, 0 partial, 3 missed,
 and <code>--jobs 2</code>. Remaining fragmentation gaps: general multi-format stitching,
 PDF reassembly, braided chains that are formally ambiguous, and real-media
 fragmented JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented. Fragmented
-MP4/MOV box-chain stitching has since been added (see the MP4 entry above).</li>
+MP4/MOV box-chain stitching and PDF xref-chain reassembly have since been
+added (see the MP4 and PDF entries above).</li>
 <li><strong>Ogg page-CRC/serial-sequence fragment reassembly</strong> (<code>fragmented_carve.rs</code>,
 <code>scan --fragmented</code>): a seed requires <code>OggS</code> in its free range and a complete
 CRC-verified BOS page; a bounded backtracking search finds a unique chain of

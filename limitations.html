@@ -270,7 +270,6 @@ maturity vary by format.</li>
 <h3 id="fragmentation"><a class="header" href="#fragmentation">Fragmentation</a></h3>
 <ul>
 <li>Bifragment gap carving is not implemented for most formats.</li>
-<li>Fragmented MP4/MOV (<code>moof</code>/<code>mdat</code>) chains are not reassembled.</li>
 <li>JPEG restart-marker reassembly requires a DRI interval, a contiguous
 non-EOI prefix, and a unique chain of later ranges whose restart numbers
 continue the sequence and end at a real EOI. All plausible chains are
@@ -339,6 +338,19 @@ exhaustion fail closed with no output. Trailing padding boxes after the
 logical end are dropped, and chains whose media bytes were replaced by
 same-size wrong fragments are formally indistinguishable, so reconstructions
 are labeled <code>likely</code> with segment provenance, never <code>verified</code>.</li>
+<li>PDF xref-chain reassembly requires a <code>%PDF-d.d</code> header in a free range and a
+unique chain of later free ranges ending in a terminal range whose prefix
+contains the final <code>startxref</code> keyword/value and reaches <code>%%EOF</code> (plus any
+trailing CR/LF). Every non-final fragment is consumed through the end of its
+free range; the xref section may start in the terminal fragment or in any
+earlier selected fragment. The assembled bytes must re-validate through the
+primary PDF validator: classic <code>xref</code> table or FlateDecode cross-reference
+stream (None/PNG/TIFF predictor, direct <code>/Length</code>), <code>/Prev</code> and <code>/XRefStm</code>
+chains, trailer <code>/Size</code> bounds, and every in-use <code>N G obj</code> header at its
+declared offset. Complete contiguous PDFs, cuts between <code>startxref</code> and
+<code>%%EOF</code>, corrupt or ambiguous chains, unsupported filters, and search-budget
+exhaustion fail closed with no output. Reassembled PDFs are labeled <code>likely</code>
+with segment provenance and <code>PdfXrefSequence</code> evidence, never <code>verified</code>.</li>
 <li>JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
 over-extend.</li>
 </ul>

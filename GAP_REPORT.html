@@ -251,8 +251,49 @@ capability only: OS TRIM enablement and per-block state are not probed, and
 <code>query_trim_state</code> remains explicitly unknown. Unit-tested with synthetic
 IDENTIFY/smartctl JSON fixtures; no physical-drive validation yet.</li>
 </ul>
-<h2 id="recent-additions-2026-12-30"><a class="header" href="#recent-additions-2026-12-30">Recent additions (2026-12-30)</a></h2>
+<h2 id="recent-additions-2026-12-31"><a class="header" href="#recent-additions-2026-12-31">Recent additions (2026-12-31)</a></h2>
 <ul>
+<li><strong>PDF/ISO-32000 structural validation and fragment reassembly</strong>
+(<code>pdf_structure.rs</code>, <code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): the
+primary PDF validator no longer accepts a <code>%PDF-</code> header plus token hits.
+It now reads the trailing <code>startxref</code>, decodes the referenced classic <code>xref</code>
+table or cross-reference stream (FlateDecode with None/PNG/TIFF predictor and
+direct <code>/Length</code>; <code>/DecodeParms /Columns</code> must match the <code>/W</code> row sum),
+follows <code>/Prev</code> and <code>/XRefStm</code> chains, enforces trailer <code>/Size</code> bounds and
+monotonic appended revisions, and checks that every in-use <code>N G obj</code> header
+resolves at its declared offset inside the file. Validation retains the last
+valid revision and counts only conventional trailing CR/LF after <code>%%EOF</code>;
+shifted offsets, bogus headers, unsupported filters, inconsistent tables, and a later
+revision whose xref target precedes the previous valid revision fail closed.
+Fragmented reassembly seeds from <code>%PDF-d.d</code> headers in free ranges and
+requires a terminal free range whose prefix ends at <code>%%EOF</code> with the final
+<code>startxref</code> keyword and value inside the same range. A bounded backtracking
+search joins the seed prefix, whole intermediate free ranges, and the tail;
+the xref section may live in the terminal fragment (checked against the
+segment mapping before assembly) or start in any selected prefix (verified on
+the assembled bytes). The assembled bytes must re-validate through the
+primary validator at exactly the reconstructed length. Complete contiguous
+PDFs, zero or multiple valid chains, cuts between <code>startxref</code> and <code>%%EOF</code>,
+corrupt or inconsistent xref data, unsupported filters, misordered/overlapping
+ranges, and search-budget exhaustion fail closed. Reconstructions are
+<code>likely</code>, with segment provenance and <code>PdfXrefSequence</code> evidence. Unit tests
+cover classic and xref-stream validation, <code>/Prev</code> revision chains, predictor
+modes, mismatched <code>/Columns</code>, shifted offsets, bogus headers, trailing
+CR/LF/junk, appended duplicate copies, mid-content, three-fragment, split-xref
+and xref-stream reassembly, contiguous rejection, missing/duplicate tails,
+corrupted tails, decoys and trailing bytes, size/order limits, and seed
+scanning; a FAT32 scan integration test covers the wiring. The independent
+fragment corpus now has 24 cases / 26 expected files (eight PDF cases were
+added: contiguous, non-aligned, sequential two- and three-fragment,
+incremental-update two-fragment, missing-fragment, duplicate-content decoy,
+and braided two-file) and scores 22 exact, 0 partial, 4 missed, 2 duplicates,
+4 unexpected outputs from 28 candidates under <code>--jobs 1</code> and <code>--jobs 2</code> with
+manifest SHA-256
+<code>D2ACC54FD28420CCE3308BB33F35EA06526224854D103D1053C8460E16A4774F</code>.
+The PDF cases account for 8 exact, 1 missed, 1 duplicate, and 0 unexpected:
+the braided two-file case is recovered byte-exactly because the two files'
+distinct xref offsets and object headers make each chain unique, while the
+missing-fragment case fails closed.</li>
 <li><strong>MP4/ISO-BMFF box-sequence fragment reassembly</strong>
 (<code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): fragmented MP4/MOV/M4A files
 are now reconstructed conservatively alongside JPEG, PNG, ZIP, Ogg, and GZIP
@@ -289,10 +330,13 @@ contiguous-with-trailing-data leaf probe, truncated-file rejection,
 missing/ambiguous/zero-filled continuations, corrupted <code>stco</code> offsets, and
 <code>ftyp</code>-internal cuts; a FAT32 scan integration test and benchmark corpus
 cases (contiguous, non-aligned, and two-fragment faststart/camera) cover the
-wiring. The independent fragment corpus now has sixteen cases / 17 expected
-files and scores 14 exact, 0 partial, 3 missed, 1 duplicate, and 4 unexpected
-outputs from 19 candidates under <code>--jobs 1</code> and <code>--jobs 2</code> with manifest
-SHA-256 <code>A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02</code>.</li>
+wiring. At that point the independent fragment corpus had sixteen cases / 17
+expected files and scored 14 exact, 0 partial, 3 missed, 1 duplicate, and 4
+unexpected outputs from 19 candidates under <code>--jobs 1</code> and <code>--jobs 2</code> with
+manifest SHA-256
+<code>A7C2B1796CD6EDECC43944A050FCD92CA0FFE400F5E8CCECAECF725504A3EF02</code>. PDF
+reassembly and eight PDF corpus cases have since been added (see the PDF
+entry above), superseding these totals.</li>
 <li><strong>GZIP streaming-deflate/CRC-32/ISIZE fragment reassembly</strong>
 (<code>fragmented_carve.rs</code>, <code>scan --fragmented</code>): a seed requires the <code>1F 8B 08</code>
 magic/method bytes and a complete gzip header (including optional fields) in
@@ -311,7 +355,8 @@ two-fragment gzip case was added) and scores 10 exact, 0 partial, 3 missed,
 and <code>--jobs 2</code>. Remaining fragmentation gaps: general multi-format stitching,
 PDF reassembly, braided chains that are formally ambiguous, and real-media
 fragmented JPEG/PNG/ZIP/Ogg/GZIP validation are not implemented. Fragmented
-MP4/MOV box-chain stitching has since been added (see the MP4 entry above).</li>
+MP4/MOV box-chain stitching and PDF xref-chain reassembly have since been
+added (see the MP4 and PDF entries above).</li>
 <li><strong>Ogg page-CRC/serial-sequence fragment reassembly</strong> (<code>fragmented_carve.rs</code>,
 <code>scan --fragmented</code>): a seed requires <code>OggS</code> in its free range and a complete
 CRC-verified BOS page; a bounded backtracking search finds a unique chain of
