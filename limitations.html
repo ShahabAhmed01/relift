@@ -447,6 +447,24 @@ the primary.</li>
 <li>An &quot;intact&quot; copy means the signature and structural markers are present; it
 does not guarantee the filesystem is fully consistent or recoverable.</li>
 </ul>
+<h2 id="windows-volume-shadow-copy-relift-vss-mcp-relift_vss"><a class="header" href="#windows-volume-shadow-copy-relift-vss-mcp-relift_vss">Windows Volume Shadow Copy (<code>relift vss</code>, MCP <code>relift_vss</code>)</a></h2>
+<ul>
+<li>VSS decoding is fixture-tested against a synthetic two-snapshot volume and is
+<strong>not yet validated against real Windows-created shadow copies</strong>. Treat
+reconstructions as best-effort until real-media validation exists.</li>
+<li>Damage is reported, never silently ignored: <code>VssCatalog::problems</code> and
+<code>VssSnapshotSource::problems</code> record unreadable or inconsistent structures,
+and the CLI refuses to export a snapshot whose reconstruction metadata has any
+problem.</li>
+<li><code>relift_vss</code> (MCP) is read-only and reports whether a store can be
+reconstructed; it does not export images. Use the CLI <code>relift vss --store N --out FILE</code> to export a snapshot image to a separate storage volume.</li>
+<li>The exported image is a snapshot view: candidate offsets inside it refer to
+the snapshot, not to the original volume. Scan and recover must run against
+the exported copy, not the source.</li>
+<li>VSS is a separate read-only source wrapper, like <code>DecryptedSource</code>; it does
+not grant write access to shadow-store internals and never modifies the
+evidence volume.</li>
+</ul>
 <h2 id="lost-partition-deep-scan-partitions-scan---deep"><a class="header" href="#lost-partition-deep-scan-partitions-scan---deep">Lost-partition deep scan (<code>partitions-scan --deep</code>)</a></h2>
 <ul>
 <li>Ranges are estimates from signature matching, not a repaired partition table.

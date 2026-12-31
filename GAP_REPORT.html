@@ -725,12 +725,40 @@ Linux/macOS and more complex raw-device layouts still lack hardware validation.<
 </ul>
 <h2 id="interface-gaps"><a class="header" href="#interface-gaps">Interface gaps</a></h2>
 <ul>
-<li><code>relift tui</code> is temporarily disabled and returns an explicit unsupported
-error. The previous implementation had broken menu/progress state and lacked
-dry-run/raw-consent recovery gates; it must not be used for real recovery.
-The CLI, Tauri desktop GUI, and read-only local HTTP API (<code>relift serve</code>)
-remain the supported interfaces. Re-enabling requires terminal interaction
-tests and an end-to-end safety review.</li>
+<li>GUI candidate results use keyset pagination with a 100-row page and a
+250-candidate backend heap cap. Search, type/confidence filters, and all
+supported sort columns apply globally; bulk selections use compact query
+rules, streamed summaries, and IDs only for manual additions/exclusions. A
+generated 500,000-row Criterion run measured 585 ms for a global page query
+and 542 ms for a global selection summary on this Windows host. Each operation
+still scans the full JSONL session; process RSS, full GUI response time, and
+memory for large sets of manual exceptions have not been measured. See
+<a href="../TEST_RESULTS.html"><code>TEST_RESULTS.md</code></a> for the benchmark setup and limits.</li>
+<li>The GUI exposes stop/cancel but not live pause for a running scan. Cancelled,
+failed, or crashed sessions can resume through <strong>Resume scan</strong>, using the same
+volume checkpoints as <code>relift scan --resume</code>. Cancel releases the operation
+slot only when the worker returns, so a second scan cannot start mid-cancel.</li>
+<li>The GUI previews candidate content read-only straight from the source
+extents (<code>candidate_preview_cmd</code>, 1 MiB default request, 16 MiB hard cap,
+strict image-decoder limits); the CLI <code>relift preview</code> and <code>serve</code>
+<code>/preview</code> endpoint only preview files already on disk.</li>
+<li>The GUI always runs a dry-run recovery plan before writing and refuses raw
+physical devices unless the user explicitly confirmed them
+(<code>allow_raw_device</code>); the session folder is validated against the source
+volume before a scan starts, so the temp-dir default fails fast and clearly
+when it shares the image's volume.</li>
+<li>The GUI exports JSON/CSV/HTML/DFXML reports through the same streaming,
+destination-validated engine as <code>relift report</code>. <code>relift serve</code> exposes the
+session over a local read-only HTTP API and includes an embedded single-file web UI
+at <code>GET /</code> (no network assets, no telemetry), HTTP <code>Range</code> request support on
+<code>GET /candidates/:id/content</code> and <code>GET /raw?path=</code>, <code>HEAD</code> method support,
+per-connection threading, and <code>Content-Type</code> sniffing that serves recovered
+HTML/JS as <code>text/plain</code> to prevent active-content execution in the local API
+origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session</code>,
+<code>GET /candidates[?limit=&amp;cursor=&amp;q=&amp;state=&amp;min_confidence=&amp;sort=&amp;order=]</code>,
+<code>GET /candidates/:id</code>, <code>GET /candidates/:id/content</code>, <code>GET /raw?path=</code>,
+<code>GET /preview?path=&amp;max_bytes=</code>, <code>GET /evtx?source=&amp;offset=&amp;length=</code>,
+<code>GET /yara?source=&amp;rule_file=&amp;max_matches=</code>.</li>
 <li>GUI candidate results use keyset pagination with a 100-row page and a
 250-candidate backend heap cap. Search, type/confidence filters, and all
 supported sort columns apply globally; bulk selections use compact query
@@ -770,6 +798,23 @@ origin. Endpoints: <code>GET /</code>, <code>GET /api</code>, <code>GET /session
 <p>The following capabilities were added since the last gap report and are
 unit/fixture tested:</p>
 <ul>
+<li><strong>Terminal UI (<code>relift tui</code>)</strong>: the interactive terminal interface has been
+completely rewritten with a safety-first state machine. It enforces the same
+safety gates as the CLI: raw devices require <code>--allow-raw-device</code>, recovery
+always goes through a reviewed dry-run plan, and writes only occur after
+typing <code>RECOVER</code> as explicit confirmation. The new implementation features
+explicit scan mode selection, candidate marking with Space/<code>a</code>, single-worker
+guard, cancellation through core flags, polled event loop (progress updates
+without keypresses), and proper terminal restoration. 13 unit tests cover
+consent gates, typed confirmation, single-worker guard, cancellation flag,
+pagination, and mode explicitness.</li>
+<li><strong>ddrescue fill-mode parity (<code>relift fill</code>)</strong>: marks bad/untried mapfile
+ranges in a copy of an acquired image using a cyclic pattern that restarts
+per run (e.g., <code>BAD-SECTOR_</code>). The input image is never modified; output is
+create-new with destination separation enforced; mapfile must cover the image
+exactly. Dry-run mode reports planned fills without creating output. 8 unit
+tests cover status selection, pattern restart, dry-run, refusal of existing
+output, map validation, and raw-device refusal.</li>
 <li><strong>FAT allocation-table awareness (<code>relift scan --fat-table</code>, config
 <code>scan.fat_table</code>, MCP <code>relift_scan.fat_table</code>)</strong>: the FAT scan now compares
 the two allocation-table copies and warns with the differing-byte count when
@@ -974,7 +1019,7 @@ source-opening tools gate raw devices behind <code>allow_raw_device</code>; auxi
 writes require <code>confirm: true</code>; pagination is advertised only on read-only
 tools.</li>
 </ul>
-<p><strong>Current MCP inventory (2026-12-29):</strong> the server exposes 43 tools. <code>relift_find</code>
+<p><strong>Current MCP inventory (2026-12-31):</strong> the server exposes 44 tools. <code>relift_find</code>
 searches exact known-file bytes or validator-approved files of selected formats
 using streamed source reads, supports pagination and cooperative cancellation,
 and keeps the same raw-device consent gate as other source-reading tools.
@@ -1038,6 +1083,26 @@ masked. XPS/OXPS are distinguished via extracted <code>[Content_Types].xml</code
 fixed-document evidence and exact <code>_rels/.rels</code> relationship URIs; each
 rejects the opposite family. ASF/WMA/WMV use parsed Stream Properties Object
 GUIDs with size ≥72; extent stays partial (header only).</p>
+</li>
+<li>
+<p><strong>Windows Volume Shadow Copy inspection (<code>crates/relift-core/src/vss.rs</code>,
+CLI <code>relift vss</code>, MCP <code>relift_vss</code>)</strong>: read-only decoder for the VSS volume
+header at offset <code>0x1e00</code>, the linked catalog of snapshots, store block lists
+with forwarders/overlays, block-range lists, and current/previous unused-block
+bitmaps. <code>VssCatalog::read</code> lists snapshots (GUIDs, creation times, machine
+names, store locations) and <code>VssCatalog::open_snapshot</code> reconstructs one
+snapshot's view of the volume as a <code>ReadOnlySource</code> layering the selected
+store and every newer store over the current volume, following forwarders,
+unioning overlay sectors, and zeroing blocks the newest bitmap(s) mark unused.
+<code>write_snapshot_to</code> streams the reconstruction to a new file with a SHA-256.
+The CLI lists stores (<code>relift vss &lt;source&gt;</code>) and exports a snapshot to a new
+image on a separate volume (<code>--store N --out FILE</code>); export is refused when
+reconstruction metadata has any problem. Synthetic fixture tests cover the
+volume header, catalog, store info, block lists, forwarders, overlays,
+bitmaps, sorted snapshot chain, truncated/loop/invalid metadata, out-of-range
+volumes, and oversized source declarations (25 unit tests). Not yet validated
+against real Windows-created shadow copies; damage is reported, never
+silently ignored.</p>
 </li>
 </ul>
 <h2 id="release-gaps"><a class="header" href="#release-gaps">Release gaps</a></h2>

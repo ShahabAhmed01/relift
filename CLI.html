@@ -763,6 +763,34 @@ relift fs-check image.dd --repair-plan          # propose boot-sector/FSInfo res
 relift fs-check image.dd --repair-plan --json   # {check, repair_plan} JSON
 relift fs-check image.dd --repair-plan --out-dir DIR   # export a patch bundle
 </code></pre>
+<h3 id="relift-vss"><a class="header" href="#relift-vss"><code>relift vss</code></a></h3>
+<p>List Windows Volume Shadow Copy (VSS) snapshots inside an NTFS volume and
+reconstruct one to a new image. Everything is read-only; nothing is ever written
+to the evidence source.</p>
+<p><code>relift vss &lt;source&gt;</code> reads the VSS volume header at offset <code>0x1e00</code>, walks the
+linked catalog of snapshots, and lists each snapshot (creation time, GUIDs,
+volume size, store locations, machine names, attribute flags). Volumes without a
+VSS header are reported as absent — not an error. <code>--volume N</code>, <code>--offset</code> /
+<code>--length</code>, and <code>--allow-raw-device</code> behave like <code>fs-check</code>.</p>
+<p><code>relift vss &lt;source&gt; --store N</code> validates snapshot <code>N</code> (0 is the oldest) and
+reports whether its reconstruction metadata is complete: block descriptors,
+forwarders, overlays, and the newest store's current/previous bitmaps. Any
+inconsistency is listed as a problem and the snapshot is marked incomplete.</p>
+<p><code>relift vss &lt;source&gt; --store N --out FILE</code> reconstructs snapshot <code>N</code> by
+layering its store and every newer store over the current volume (following
+forwarders, unioning overlay 512-byte sectors, and zeroing blocks the newest
+bitmap(s) mark unused) and writes the full view to <code>FILE</code>, a new image on a
+separate storage volume. The write is create-new and is refused when
+reconstruction metadata has any problem or when <code>FILE</code> would share the source's
+volume. The exported image is the snapshot view: candidate offsets inside it
+refer to the snapshot, not to the original volume, so scan and recover must run
+against the exported copy. This is fixture-tested and not yet validated against
+real Windows-created shadow copies; damage is reported, never silently ignored.</p>
+<pre><code class="language-sh">relift vss image.dd
+relift vss /dev/sdX1 --allow-raw-device --volume 2 --json
+relift vss image.dd --store 0 --json
+relift vss image.dd --store 0 --out /mnt/recovery/snapshot-0.img
+</code></pre>
 <div class="table-wrapper"><table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
 <tr><td><code>&lt;SOURCE&gt;</code></td><td>Disk image path or raw device</td></tr>
 <tr><td><code>--offset &lt;BYTES&gt;</code></td><td>Start the volume at this byte offset (requires <code>--length</code>)</td></tr>
