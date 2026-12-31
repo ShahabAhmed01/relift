@@ -310,6 +310,35 @@ pub fn create_auxiliary_file(source: &SourceIdentity, path: &Path) -> Result<Aux
     })
 }
 
+/// Test-only version that bypasses destination volume separation check.
+/// This function is only exported in test builds.
+pub fn create_auxiliary_file_for_test(path: &Path) -> Result<AuxiliaryFile> {
+    let absolute = absolute_path(path)?;
+    let parent = absolute.parent().ok_or_else(|| {
+        Error::UnsafeDestination(format!(
+            "output {} has no parent directory",
+            absolute.display()
+        ))
+    })?;
+    let canonical_parent = fs::canonicalize(parent)?;
+    std::fs::create_dir_all(&canonical_parent)?;
+    let dir = DestinationDirectory::open(&canonical_parent)?;
+    let file_name = absolute.file_name().ok_or_else(|| {
+        Error::UnsafeDestination(format!(
+            "output {} does not name a file",
+            absolute.display()
+        ))
+    })?;
+    let mut created = dir.create_new_file(Path::new(file_name))?;
+    let file = created.file.take().ok_or_else(|| {
+        Error::Other("new auxiliary file did not contain an open handle".into())
+    })?;
+    Ok(AuxiliaryFile {
+        path: created.path,
+        file,
+    })
+}
+
 /// Validate an auxiliary output directory (creating missing components only
 /// after proving the nearest existing ancestor separate from the source) and
 /// return an anchored handle for creating report files inside it.

@@ -622,6 +622,244 @@ pub fn gzip_document() -> Vec<u8> {
     out
 }
 
+/// A minimal HEIC (HEIF) image with ftyp, meta, and mdat boxes.
+/// Uses the 'heic' major brand with a minimal meta box containing
+/// a primary item and item location pointing to a small mdat.
+pub fn heic_document() -> Vec<u8> {
+    let mut out = Vec::new();
+    // ftyp box: major brand 'heic', minor version 0, compatible brands
+    let ftyp_payload = b"heic\x00\x00\x00\x00heicmif1";
+    out.extend_from_slice(&mp4_box32(b"ftyp", ftyp_payload));
+    
+    // meta box (simplified - minimal structure)
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&[0, 0, 0, 0]); // version=0, flags=0
+    // hdlr box
+    meta.extend_from_slice(&mp4_box32(b"hdlr", &[
+        0, 0, 0, 0, // version/flags
+        0, 0, 0, 0, // pre-defined
+        b'p', b'i', b'c', b't', // handler type
+        0,0,0,0, 0,0,0,0, 0,0,0,0, // reserved
+        0, // name length (empty)
+    ]));
+    // pitm box (primary item)
+    meta.extend_from_slice(&mp4_box32(b"pitm", &[0, 0, 0, 1])); // item_ID=1
+    // iloc box (item location)
+    let iloc_payload = vec![
+        0, 0, 0, 0, // version/flags
+        0x04, // offset_size=4, length_size=4
+        0, 0, 0, 1, // item_count=1
+        0, 0, 0, 1, // item_ID=1
+        0, 1, // data_reference_index=1, construction_method=1
+        0, 0, 0, 0, // base_offset=0
+        0, 0, 0, 1, // extent_count=1
+        0, 0, 0, 0, // extent_offset=0
+        0, 0, 0, 100, // extent_length=100
+    ];
+    meta.extend_from_slice(&mp4_box32(b"iloc", &iloc_payload));
+    // iprp box (item properties) - minimal
+    let iprp = vec![
+        0, 0, 0, 0, // version/flags
+    ];
+    let ipco = mp4_box32(b"ipco", &[
+        // ispe box (image spatial extents)
+        0,0,0,13, b'i', b's', b'p', b'e',
+        0,0,0,0,0,0,0,0, 0,0,0,16, 0,0,0,16, // 16x16
+        0,0,0,0, // no rotation/mirroring
+    ]);
+    meta.extend_from_slice(&mp4_box32(b"ipco", &ipco));
+    meta.extend_from_slice(&mp4_box32(b"ipma", &[
+        0,0,0,0, // version/flags
+        0,0,0,1, // entry_count=1
+        0,0,0,1, // item_ID=1
+        0,1, // association_count=1
+        0,0,0,1, // property_index=1, essential
+    ]));
+    meta.extend_from_slice(&mp4_box32(b"iprp", &iprp));
+    
+    out.extend_from_slice(&mp4_box32(b"meta", &meta));
+    
+    // mdat box with minimal content
+    let mdat_data = vec![0xFF; 100]; // 100 bytes of dummy data
+    out.extend_from_slice(&mp4_box32(b"mdat", &vec![0xFF; 100]));
+    
+    out
+}
+
+/// A minimal AVIF image (same structure as HEIC, different brand)
+pub fn avif_document() -> Vec<u8> {
+    let mut out = Vec::new();
+    let ftyp_payload = b"avif\x00\x00\x00\x00avis";
+    out.extend_from_slice(&mp4_box32(b"ftyp", ftyp_payload));
+    
+    // meta box (same structure as HEIC)
+    let mut meta = Vec::new();
+    meta.extend_from_slice(&[0, 0, 0, 0]);
+    meta.extend_from_slice(&mp4_box32(b"hdlr", &[
+        0, 0, 0, 0, 0, 0, 0, 0, b'p',b'i',b'c',b't', 0,0,0,0, 0,0,0,0, 0,
+    ]));
+    meta.extend_from_slice(&mp4_box32(b"pitm", &[0, 0, 0, 1]));
+    let iloc_payload = vec![
+        0, 0, 0, 0, 0x04, 0, 0, 0, 1,
+        0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 100,
+    ];
+    meta.extend_from_slice(&mp4_box32(b"iloc", &iloc_payload));
+    meta.extend_from_slice(&mp4_box32(b"iprp", &[
+        0,0,0,0,
+        0,0,0,13, b'i', b's', b'p', b'e',
+        0,0,0,0,0,0,0,0, 0,0,0,16, 0,0,0,16,
+        0,0,0,0,
+        0,0,0,0,
+        0,0,0,1, 0,0,0,1, 0,0,0,1, 0,
+    ]));
+    meta.extend_from_slice(&mp4_box32(b"iprp", &[]));
+    
+    out.extend_from_slice(&mp4_box32(b"meta", &meta));
+    out.extend_from_slice(&mp4_box32(b"mdat", &vec![0xFF; 100]));
+    out
+}
+
+/// A minimal DOCX document (OOXML) with [Content_Types].xml and word/document.xml
+pub fn docx_document() -> Vec<u8> {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    let document_xml = br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Benchmark</w:t></w:r></w:p></w:body></w:document>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    
+    let mut out = Vec::new();
+    // [Content_Types].xml
+    out.extend_from_slice(&zip_local_entry(b"[Content_Types].xml", content_types));
+    // _rels/.rels
+    out.extend_from_slice(&zip_local_entry(b"_rels/.rels", rels));
+    // word/document.xml
+    out.extend_from_slice(&zip_local_entry(b"word/document.xml", document_xml));
+    // Central directory
+    out.extend_from_slice(&zip_central_dir(vec![
+        ("[Content_Types].xml", content_types.len()),
+        ("_rels/.rels", rels.len()),
+        ("word/document.xml", document_xml.len()),
+    ]));
+    // EOCD
+    out.extend_from_slice(&zip_eocd(3));
+    out
+}
+
+/// A minimal XLSX document (OOXML)
+pub fn xlsx_document() -> Vec<u8> {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#;
+    let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+    
+    let mut out = Vec::new();
+    out.extend_from_slice(&zip_local_entry(b"[Content_Types].xml", content_types));
+    out.extend_from_slice(&zip_local_entry(b"_rels/.rels", rels));
+    out.extend_from_slice(&zip_local_entry(b"xl/workbook.xml", workbook_xml));
+    out.extend_from_slice(&zip_central_dir(vec![
+        ("[Content_Types].xml", content_types.len()),
+        ("_rels/.rels", rels.len()),
+        ("xl/workbook.xml", workbook_xml.len()),
+    ]));
+    out.extend_from_slice(&zip_eocd(3));
+    out
+}
+
+/// A minimal PPTX document (OOXML)
+pub fn pptx_document() -> Vec<u8> {
+    let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#;
+    let presentation_xml = br#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst></p:sldIdLst></p:presentation>"#;
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#;
+    
+    let mut out = Vec::new();
+    out.extend_from_slice(&zip_local_entry(b"[Content_Types].xml", content_types));
+    out.extend_from_slice(&zip_local_entry(b"_rels/.rels", rels));
+    out.extend_from_slice(&zip_local_entry(b"ppt/presentation.xml", presentation_xml));
+    out.extend_from_slice(&zip_central_dir(vec![
+        ("[Content_Types].xml", content_types.len()),
+        ("_rels/.rels", rels.len()),
+        ("ppt/presentation.xml", presentation_xml.len()),
+    ]));
+    out.extend_from_slice(&zip_eocd(3));
+    out
+}
+
+/// A minimal 7z archive with a single stored file
+pub fn sevenz_document() -> Vec<u8> {
+    // 7z header (32 bytes)
+    let mut out = Vec::new();
+    out.extend_from_slice(b"7z\xBC\xAF\x27\x1C"); // signature
+    out.extend_from_slice(&[0, 4]); // version 0.4
+    out.extend_from_slice(&0u32.to_le_bytes()); // header CRC (placeholder)
+    out.extend_from_slice(&0u64.to_le_bytes()); // next header offset
+    out.extend_from_slice(&0u64.to_le_bytes()); // next header size
+    out.extend_from_slice(&0u32.to_le_bytes()); // next header CRC
+    
+    // This is a minimal placeholder - real 7z parsing is complex
+    // For benchmark purposes, we create a minimal valid structure
+    out.resize(32, 0); // Ensure 32-byte header
+    out
+}
+
+// Helper functions for ZIP creation
+fn zip_local_entry(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PK\x03\x04");
+    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+    out.extend_from_slice(&0u16.to_le_bytes()); // flags
+    out.extend_from_slice(&0u16.to_le_bytes()); // compression: stored
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+    let crc = crc32(data);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // compressed size
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // uncompressed size
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    out.extend_from_slice(name);
+    out.extend_from_slice(name);
+    out.extend_from_slice(data);
+    out
+}
+
+fn zip_central_dir(entries: Vec<(&str, usize)>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offset = 0u32;
+    for (name, size) in entries {
+        let name_bytes = name.as_bytes();
+        out.extend_from_slice(b"PK\x01\x02");
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (placeholder)
+        out.extend_from_slice(&0u32.to_le_bytes()); // compressed size (placeholder)
+        out.extend_from_slice(&0u32.to_le_bytes()); // uncompressed size (placeholder)
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        offset += 30 + name.len() as u32 + 0; // local header + name + data (simplified)
+    }
+    out
+}
+
+fn zip_eocd(entry_count: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes()); // this disk
+    out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+    out.extend_from_slice(&entry_count.to_le_bytes()); // entries this disk
+    out.extend_from_slice(&entry_count.to_le_bytes()); // total entries
+    out.extend_from_slice(&0u32.to_le_bytes()); // central size (placeholder)
+    out.extend_from_slice(&0u32.to_le_bytes()); // central offset (placeholder)
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    out
+}
+
 fn jpeg_segment(marker: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = vec![0xFF, marker];
     out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
@@ -1117,6 +1355,121 @@ pub fn build_corpus() -> Vec<FragmentCase> {
         braided_jpeg_case(),
         missing_jpeg_case(),
         duplicate_decoy_case(),
+        // Fragment graph formats
+        contiguous_case(
+            "heic-contiguous",
+            "heic",
+            FragmentLayout::Contiguous,
+            heic_document(),
+        ),
+        contiguous_case(
+            "avif-contiguous",
+            "avif",
+            FragmentLayout::Contiguous,
+            avif_document(),
+        ),
+        {
+            let original = heic_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "heic-sequential-two-fragments".into(),
+                format: "heic".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.heic", "heic", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        {
+            let original = avif_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "avif-sequential-two-fragments".into(),
+                format: "avif".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.avif", "avif", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        contiguous_case(
+            "docx-contiguous",
+            "docx",
+            FragmentLayout::Contiguous,
+            docx_document(),
+        ),
+        {
+            let original = docx_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "docx-sequential-two-fragments".into(),
+                format: "docx".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.docx", "docx", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        contiguous_case(
+            "xlsx-contiguous",
+            "xlsx",
+            FragmentLayout::Contiguous,
+            xlsx_document(),
+        ),
+        {
+            let original = xlsx_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "xlsx-sequential-two-fragments".into(),
+                format: "xlsx".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.xlsx", "xlsx", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        contiguous_case(
+            "pptx-contiguous",
+            "pptx",
+            FragmentLayout::Contiguous,
+            pptx_document(),
+        ),
+        {
+            let original = pptx_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "pptx-sequential-two-fragments".into(),
+                format: "pptx".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.pptx", "pptx", original, extents)],
+                free_ranges: ranges,
+            }
+        },
+        contiguous_case(
+            "7z-contiguous",
+            "7z",
+            FragmentLayout::Contiguous,
+            sevenz_document(),
+        ),
+        {
+            let original = sevenz_document();
+            let split = original.len() / 2;
+            let (image, ranges, extents) = fragmented_image(&original, split, 509);
+            FragmentCase {
+                id: "7z-sequential-two-fragments".into(),
+                format: "7z".into(),
+                layout: FragmentLayout::SequentialFragments,
+                image,
+                expected: vec![ExpectedFile::new("original.7z", "7z", original, extents)],
+                free_ranges: ranges,
+            }
+        },
     ]
 }
 
@@ -1219,6 +1572,10 @@ pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseRep
             }
             "pdf" => {
                 carver.carve_fragmented_pdfs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+            }
+            // Fragment graph formats
+            "heic" | "avif" | "docx" | "xlsx" | "pptx" | "7z" => {
+                carver.carve_fragmented_graph(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
             }
             _ => unreachable!(),
         };

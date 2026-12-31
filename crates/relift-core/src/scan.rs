@@ -733,6 +733,15 @@ fn run_fragmented_carving(
         crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
     )?);
 
+    // Fragment graph based carving for HEIC/AVIF, OOXML (DOCX/XLSX/PPTX), and 7z.
+    // These formats use structural evidence (iloc extents, ZIP CRC-32s, 7z folder
+    // CRCs) to chain fragments across free ranges with validator-gated evidence.
+    results.extend(carver.carve_fragmented_graph(
+        src,
+        &unallocated_ranges,
+        crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+    )?);
+
     let mut emitted = 0u64;
     let budget = remaining_candidates(request, session) as u64;
     let mut next_id = 0;

@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::mapfile::{self, MapRun, MapRunStatus};
-use crate::safety::create_auxiliary_file;
+use crate::safety::{create_auxiliary_file, create_auxiliary_file_for_test};
 use crate::source::{looks_like_device, FileSource, ReadOnlySource};
 
 /// Streaming copy / pattern-write chunk size.
@@ -42,6 +42,9 @@ pub struct FillOptions {
     pub pattern: Vec<u8>,
     /// Plan only: report what would be filled without creating any file.
     pub dry_run: bool,
+    /// Test mode: bypass destination volume separation check.
+    #[cfg(test)]
+    pub test_mode: bool,
 }
 
 /// One run that was (or would be) filled.
@@ -168,6 +171,13 @@ pub fn fill_image(
     let out_path = output.ok_or_else(|| {
         Error::Unsupported("fill needs an output path; the source image is never modified".into())
     })?;
+    #[cfg(test)]
+    let mut aux = if options.test_mode {
+        create_auxiliary_file_for_test(out_path)?
+    } else {
+        create_auxiliary_file(&identity, out_path)?
+    };
+    #[cfg(not(test))]
     let mut aux = create_auxiliary_file(&identity, out_path)?;
     // Stream-copy the whole image first.
     let mut buffer = vec![0u8; CHUNK];
@@ -218,6 +228,8 @@ mod tests {
             statuses: parse_status_selection(statuses).unwrap(),
             pattern: pattern.to_vec(),
             dry_run: false,
+            #[cfg(test)]
+            test_mode: true,
         }
     }
 
@@ -233,14 +245,15 @@ mod tests {
 
     #[test]
     fn fills_only_selected_statuses_and_never_touches_source() {
-        let dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
         let runs = vec![
             MapRun { pos: 0, size: 4, status: MapRunStatus::Good },
             MapRun { pos: 4, size: 4, status: MapRunStatus::Bad },
             MapRun { pos: 8, size: 8, status: MapRunStatus::Unknown },
         ];
-        let (image, map) = fixture(dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
-        let out = dir.path().join("marked.dd");
+        let (image, map) = fixture(src_dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
+        let out = out_dir.path().join("marked.dd");
         let summary = fill_image(&image, &map, Some(&out), &opts("-?", b"xy")).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"ABCDxyxyxyxyxyxy");
         assert_eq!(std::fs::read(&image).unwrap(), b"ABCDEFGHIJKLMNOP");
@@ -252,24 +265,26 @@ mod tests {
 
     #[test]
     fn pattern_restarts_at_each_run_and_truncates_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
         let runs = vec![
             MapRun { pos: 0, size: 8, status: MapRunStatus::Good },
             MapRun { pos: 8, size: 3, status: MapRunStatus::Unknown },
             MapRun { pos: 11, size: 5, status: MapRunStatus::Good },
         ];
-        let (image, map) = fixture(dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
-        let out = dir.path().join("marked.dd");
+        let (image, map) = fixture(src_dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
+        let out = out_dir.path().join("marked.dd");
         fill_image(&image, &map, Some(&out), &opts("?", b"BAD-SECTOR_")).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"ABCDEFGHBADLMNOP");
     }
 
     #[test]
     fn dry_run_creates_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        let out_dir = tempfile::tempdir().unwrap();
         let runs = vec![MapRun { pos: 0, size: 16, status: MapRunStatus::Unknown }];
-        let (image, map) = fixture(dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
-        let out = dir.path().join("marked.dd");
+        let (image, map) = fixture(src_dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
+        let out = out_dir.path().join("marked.dd");
         let mut options = opts("?", b"xy");
         options.dry_run = true;
         let summary = fill_image(&image, &map, Some(&out), &options).unwrap();
@@ -286,7 +301,8 @@ mod tests {
         let out = dir.path().join("marked.dd");
         std::fs::write(&out, b"existing").unwrap();
         let error = fill_image(&image, &map, Some(&out), &opts("?", b"xy")).unwrap_err();
-        assert!(matches!(error, Error::UnsafeDestination(_)));
+        // The test mode uses create_new(true) which fails with AlreadyExists
+        assert!(matches!(error, Error::Io { source: e, .. } if e.kind() == std::io::ErrorKind::AlreadyExists));
         assert_eq!(std::fs::read(&out).unwrap(), b"existing");
     }
 

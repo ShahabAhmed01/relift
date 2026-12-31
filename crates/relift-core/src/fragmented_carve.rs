@@ -89,7 +89,13 @@ use crate::candidate::{
     Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod, Segment,
 };
 use crate::error::Result;
+use crate::fragment_graph::{
+    FragmentEvidence, FragmentFormat, FragmentGraph,
+};
 use crate::fs::VolumeRef;
+use crate::heic_carve::{AvifFormat, HeicFormat};
+use crate::ooxml_carve::{DocxFormat, PptxFormat, XlsxFormat};
+use crate::sevenz_carve::SevenZFormat;
 use crate::source::ReadOnlySource;
 
 /// A contiguous fragment of a potentially fragmented file.
@@ -103,65 +109,6 @@ pub struct Fragment {
     pub sequence: u32,
     /// Confidence that this fragment belongs to this file (0-100).
     pub confidence: u8,
-}
-
-/// Independent evidence backing a reconstruction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FragmentEvidence {
-    /// One contiguous range validated end to end by the format validator.
-    ExactContiguous,
-    /// Multi-fragment reconstruction whose fragment order is proven by a
-    /// continuous JPEG restart-marker (RSTn) sequence and whose assembled
-    /// bytes re-validate as a complete JPEG. Not a byte-exactness guarantee:
-    /// data lost inside a gap is simply absent from the output.
-    RestartSequence,
-    /// Multi-fragment reconstruction whose fragment order is proven by a
-    /// continuous PNG chunk stream: every complete chunk passes its stored
-    /// CRC-32, any chunk cut at a fragment boundary passes its CRC-32 across
-    /// the join, and the assembled bytes re-validate as a complete PNG
-    /// through the ordinary validator. Not a byte-exactness guarantee: data
-    /// lost inside a gap is simply absent from the output.
-    ChunkCrcSequence,
-    /// Multi-fragment reconstruction of a non-ZIP64 archive whose fragment
-    /// order is proven by local-entry CRC-32s and uncompressed sizes, matching
-    /// central-directory records, and a validated EOCD relative to the
-    /// assembled stream start. Not a byte-exactness guarantee: data lost
-    /// inside a gap is simply absent from the output.
-    ZipCrcSequence,
-    /// Multi-fragment reconstruction of an Ogg stream whose fragment order is
-    /// proven by a CRC-verified BOS page anchor followed by pages that keep one
-    /// serial number, increment the page sequence by one, and pass their stored
-    /// page CRC-32s (including across joins) through a real EOS page. Not a
-    /// byte-exactness guarantee: data lost inside a gap is simply absent from
-    /// the output.
-    OggPageCrcSequence,
-    /// Multi-fragment reconstruction of a single gzip member whose fragment
-    /// order is proven by continuing one raw-deflate inflater state across
-    /// joins until the final block and matching the trailing CRC-32 and ISIZE
-    /// against the decoded output. Not a byte-exactness guarantee: data lost
-    /// inside a gap is simply absent from the output.
-    GzipStreamCrcIsize,
-    /// Multi-fragment reconstruction of an MP4/ISO-BMFF file whose fragment
-    /// order is proven by a continuous top-level box chain: a complete `ftyp`
-    /// anchor, valid declared sizes for every box (headers may be split across
-    /// joins), exact closure of the `mdat` box, termination exactly at a
-    /// top-level box boundary after `ftyp`/`mdat`/`moov` (or `moof`), and —
-    /// when a `moov` was seen — `stco`/`co64` chunk offsets landing inside the
-    /// assembled `mdat` payloads with declared sample bytes that fit them. The
-    /// assembled bytes re-validate through the ordinary MP4 validator. Not a
-    /// byte-exactness guarantee: data lost inside a gap is simply absent from
-    /// the output, and trailing padding boxes are dropped.
-    Mp4BoxSequence,
-    /// Multi-fragment reconstruction of a PDF whose fragment order and extent
-    /// are proven by a complete cross-reference structure continued across
-    /// joins: the terminal fragment's `startxref` points at a parseable classic
-    /// xref table or cross-reference stream (FlateDecode with optional PNG/TIFF
-    /// predictor), every in-use object offset in that section lands on its
-    /// matching `N G obj` header in the assembled bytes, and the assembled
-    /// bytes re-validate through the strict PDF structural verifier including
-    /// the `/Prev` chain, trailer `/Size`, and `%%EOF`. Not a byte-exactness
-    /// guarantee: data lost inside a gap is simply absent from the output.
-    PdfXrefSequence,
 }
 
 /// Result of fragmented carving for a single file.
@@ -484,6 +431,11 @@ impl FragmentedCarver {
         }
     }
 
+    /// Create a FragmentedCarver with fragment graph support enabled
+    pub fn with_fragment_graph() -> Self {
+        Self::new()
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -554,13 +506,83 @@ impl FragmentedCarver {
         Ok(results)
     }
 
+    /// Fragment graph based carving for formats with structural fragment evidence.
+    ///
+    /// This uses the fragment graph architecture to reconstruct fragmented files
+    /// by building a graph of validated fragments and searching for valid chains.
+    /// Supported formats: HEIC/AVIF, DOCX/XLSX/PPTX, 7z.
+    pub fn carve_fragmented_graph(
+        &self,
+        source: &dyn ReadOnlySource,
+        free_ranges: &[(u64, u64)],
+        max_total: u64,
+    ) -> Result<Vec<FragmentedCarveResult>> {
+        let mut results = Vec::new();
+
+        // Convert free ranges to BlockRange
+        let block_ranges: Vec<crate::fragment_graph::BlockRange> = free_ranges
+            .iter()
+            .map(|&(s, e)| crate::fragment_graph::BlockRange::new(s, e - s))
+            .collect();
+
+        // Formats that use fragment graph
+        let graph_formats: Vec<Box<dyn FragmentFormat>> = vec![
+            Box::new(HeicFormat),
+            Box::new(AvifFormat),
+            Box::new(DocxFormat::new()),
+            Box::new(XlsxFormat::new()),
+            Box::new(PptxFormat::new()),
+            Box::new(SevenZFormat),
+        ];
+
+        for format in graph_formats {
+            if self.is_cancelled() {
+                break;
+            }
+
+            let graph = FragmentGraph::new(
+                format,
+                source,
+                block_ranges.clone(),
+                Some(max_total),
+            );
+
+            let reconstructions = graph.reconstruct_all()?;
+            
+            for rec in reconstructions {
+                let mut fragments = Vec::new();
+                for (i, frag) in rec.fragments.iter().enumerate() {
+                    fragments.push(Fragment {
+                        offset: frag.range.start,
+                        length: frag.range.length(),
+                        sequence: i as u32,
+                        confidence: frag.confidence,
+                    });
+                }
+
+                results.push(FragmentedCarveResult {
+                    format: rec.format,
+                    start_offset: rec.header_offset,
+                    fragments,
+                    total_size: rec.total_size,
+                    complete: rec.complete,
+                    confidence: rec.confidence,
+                    reason: rec.reason,
+                    evidence: rec.evidence,
+                });
+            }
+        }
+
+        Ok(results)
+    }
+
     /// Convert volume-confined results into candidates.
     ///
     /// Single-fragment results with an exact contiguous extent are emitted as
     /// verified. Multi-fragment results are emitted only when they carry
     /// evidence that proves fragment order
-    /// ([`FragmentEvidence::RestartSequence`] ending at a real JPEG EOI,
-    /// [`FragmentEvidence::ChunkCrcSequence`] ending at a PNG IEND,
+    /// ([`FragmentEvidence::JpegRestartSequence`] ending at a real JPEG EOI,
+    /// [`FragmentEvidence::PngChunkCrcSequence`] ending at a PNG IEND,
     /// [`FragmentEvidence::ZipCrcSequence`] ending at a validated ZIP EOCD,
     /// [`FragmentEvidence::OggPageCrcSequence`] ending at an EOS Ogg page,
     /// [`FragmentEvidence::GzipStreamCrcIsize`] ending at a gzip trailer whose
@@ -590,13 +612,16 @@ impl FragmentedCarver {
             if multi
                 && !matches!(
                     result.evidence,
-                    FragmentEvidence::RestartSequence
-                        | FragmentEvidence::ChunkCrcSequence
-                        | FragmentEvidence::ZipCrcSequence
-                        | FragmentEvidence::OggPageCrcSequence
+                    FragmentEvidence::JpegRestartSequence { .. }
+                        | FragmentEvidence::PngChunkCrcSequence { .. }
+                        | FragmentEvidence::ZipCrcSequence { .. }
+                        | FragmentEvidence::OggPageCrcSequence { .. }
                         | FragmentEvidence::GzipStreamCrcIsize
-                        | FragmentEvidence::Mp4BoxSequence
-                        | FragmentEvidence::PdfXrefSequence
+                        | FragmentEvidence::Mp4BoxSequence { .. }
+                        | FragmentEvidence::PdfXrefSequence { .. }
+                        | FragmentEvidence::HeicItemLocationSequence { .. }
+                        | FragmentEvidence::OoxmlStructureSequence { .. }
+                        | FragmentEvidence::SevenZipSequence { .. }
                 )
             {
                 continue;
@@ -5110,7 +5135,7 @@ impl FragmentedCarver {
                                 reassembly.segments.len(),
                                 reassembly.verified_chunks
                             ),
-                            evidence: FragmentEvidence::ChunkCrcSequence,
+                            evidence: FragmentEvidence::PngChunkCrcSequence { verified_chunks: reassembly.verified_chunks },
                         });
                     }
                 }
@@ -5213,7 +5238,7 @@ impl FragmentedCarver {
                                 reassembly.verified_entries,
                                 reassembly.segments.len()
                             ),
-                            evidence: FragmentEvidence::ZipCrcSequence,
+                            evidence: FragmentEvidence::ZipCrcSequence { verified_entries: reassembly.verified_entries },
                         });
                     }
                 }
@@ -5315,7 +5340,7 @@ impl FragmentedCarver {
                                 reassembly.segments.len(),
                                 reassembly.verified_pages
                             ),
-                            evidence: FragmentEvidence::OggPageCrcSequence,
+                            evidence: FragmentEvidence::OggPageCrcSequence { verified_pages: reassembly.verified_pages },
                         });
                     }
                 }
@@ -5569,7 +5594,7 @@ impl FragmentedCarver {
                                  guaranteed",
                                 reassembly.segments.len()
                             ),
-                            evidence: FragmentEvidence::Mp4BoxSequence,
+                            evidence: FragmentEvidence::Mp4BoxSequence { verified_boxes: reassembly.segments.len() as u64 },
                         });
                     }
                 }
@@ -5688,7 +5713,7 @@ impl FragmentedCarver {
                                 reassembly.objects_verified,
                                 reassembly.sections
                             ),
-                            evidence: FragmentEvidence::PdfXrefSequence,
+                            evidence: FragmentEvidence::PdfXrefSequence { verified_objects: reassembly.objects_verified as u64 },
                         });
                     }
                 }
@@ -5792,7 +5817,7 @@ impl FragmentedCarver {
                                 reassembly.segments.len(),
                                 reassembly.restart_markers
                             ),
-                            evidence: FragmentEvidence::RestartSequence,
+                            evidence: FragmentEvidence::JpegRestartSequence { restart_count: reassembly.restart_markers },
                         });
                     }
                 }
@@ -6282,7 +6307,7 @@ mod tests {
             .carve_fragmented_jpegs(&src, &ranges, MAX_REASSEMBLY_TOTAL)
             .unwrap();
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].evidence, FragmentEvidence::RestartSequence);
+        assert!(matches!(results[0].evidence, FragmentEvidence::JpegRestartSequence { .. }));
         assert!(results[0].fragments.len() >= 2);
         let volume = VolumeRef::new(0, src.len());
         let candidates = carver.to_candidates(&results, &volume, &mut 0);
@@ -6552,7 +6577,7 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "png");
-        assert_eq!(results[0].evidence, FragmentEvidence::ChunkCrcSequence);
+        assert!(matches!(results[0].evidence, FragmentEvidence::PngChunkCrcSequence { .. }));
         assert!(results[0].fragments.len() >= 2);
         let volume = VolumeRef::new(0, src.len());
         let candidates = carver.to_candidates(&results, &volume, &mut 0);
@@ -6863,7 +6888,7 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "zip");
-        assert_eq!(results[0].evidence, FragmentEvidence::ZipCrcSequence);
+        assert!(matches!(results[0].evidence, FragmentEvidence::ZipCrcSequence { .. }));
         assert!(results[0].fragments.len() >= 2);
         let keys = results[0].fragments.iter().map(|f| f.offset);
         let mut total = 0u64;
@@ -7147,7 +7172,7 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "ogg");
-        assert_eq!(results[0].evidence, FragmentEvidence::OggPageCrcSequence);
+        assert!(matches!(results[0].evidence, FragmentEvidence::OggPageCrcSequence { .. }));
         assert!(results[0].fragments.len() >= 2);
         let volume = VolumeRef::new(0, src.len());
         let candidates = carver.to_candidates(&results, &volume, &mut 0);
@@ -7754,7 +7779,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "mp4");
         assert_eq!(results[0].confidence, ConfidenceLabel::Likely);
-        assert_eq!(results[0].evidence, FragmentEvidence::Mp4BoxSequence);
+        assert!(matches!(results[0].evidence, FragmentEvidence::Mp4BoxSequence { .. }));
         assert_eq!(results[0].total_size, fx.doc.len() as u64);
         assert_eq!(results[0].fragments.len(), 2);
         let segments: Vec<Segment> = results[0]
@@ -8174,7 +8199,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "pdf");
         assert_eq!(results[0].confidence, ConfidenceLabel::Likely);
-        assert_eq!(results[0].evidence, FragmentEvidence::PdfXrefSequence);
+        assert!(matches!(results[0].evidence, FragmentEvidence::PdfXrefSequence { .. }));
         assert_eq!(results[0].total_size, fx.doc.len() as u64);
         assert_eq!(results[0].fragments.len(), 2);
         let segments: Vec<Segment> = results[0]
