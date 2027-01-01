@@ -933,7 +933,7 @@ code `3` (`EXIT_UNSAFE`) indicates a destination-safety refusal.
 
 Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions `2024-11-05`, `2025-03-26`, and
-`2025-06-18`, and exposes 43 tools, including `relift_health`, `relift_mobile`,
+`2025-06-18`, and exposes 44 tools, including `relift_health`, `relift_mobile`,
 `relift_verify`, `relift_case`, `relift_report`, `relift_partitions_scan`,
 `relift_partitions_repair`, `relift_browser`, `relift_email`, `relift_docmeta`,
 and `relift_registry`.

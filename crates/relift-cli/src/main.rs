@@ -2025,11 +2025,21 @@ impl std::fmt::Display for RawDeviceConsentRequired {
 
 impl std::error::Error for RawDeviceConsentRequired {}
 
-fn ensure_raw_device_consent(path: &Path) -> anyhow::Result<()> {
-    if relift_core::source::looks_like_device(path) && !raw_device_consent_given() {
+pub(crate) fn ensure_raw_path_consent(
+    path: &Path,
+    explicit_allow_raw_device: bool,
+) -> anyhow::Result<()> {
+    if relift_core::source::looks_like_device(path)
+        && !explicit_allow_raw_device
+        && !raw_device_consent_given()
+    {
         return Err(RawDeviceConsentRequired(path.to_path_buf()).into());
     }
     Ok(())
+}
+
+fn ensure_raw_device_consent(path: &Path) -> anyhow::Result<()> {
+    ensure_raw_path_consent(path, false)
 }
 
 fn open_source_cli(path: impl AsRef<Path>) -> anyhow::Result<Box<dyn ReadOnlySource>> {
@@ -2066,7 +2076,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
         Command::Devices(args) => cmd_devices(args, cli.json),
         Command::Doctor(args) => cmd_doctor(args, cli.json),
         Command::Formats => cmd_formats(cli.json),
-        Command::Tui(args) => cmd_tui(args, cli.json),
+        Command::Tui(args) => cmd_tui(args, cli.json, cli.allow_raw_device),
         Command::Strings(args) => cmd_strings(args, cli.json),
         Command::Artifacts(args) => cmd_artifacts(args, cli.json),
         Command::Hex(args) => cmd_hex(args, cli.json),
@@ -2436,6 +2446,7 @@ fn cmd_recover(args: RecoverArgs, json: bool, config: &config::Config) -> anyhow
         .mapfile
         .as_ref()
         .map(|path| {
+            ensure_raw_device_consent(path)?;
             relift_core::map_recovery::RecoveryMap::load(path, header.source.size).with_context(
                 || {
                     format!(
@@ -2618,6 +2629,7 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
         .domain_mapfile
         .as_ref()
         .map(|path| {
+            ensure_raw_device_consent(path)?;
             load_mapfile(path).with_context(|| {
                 format!(
                     "could not import requested domain mapfile {}",
@@ -2679,6 +2691,7 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
                 .rescue_mapfile
                 .as_ref()
                 .map(|path| {
+                    ensure_raw_device_consent(path)?;
                     load_mapfile(path).with_context(|| {
                         format!(
                             "could not import requested rescue mapfile {}",
@@ -2831,6 +2844,7 @@ fn cmd_image(args: ImageArgs, json: bool) -> anyhow::Result<u8> {
 }
 
 fn cmd_mapfile(args: MapfileArgs, json: bool) -> anyhow::Result<u8> {
+    ensure_raw_device_consent(&args.mapfile)?;
     let mf = relift_core::mapfile::load_mapfile(&args.mapfile)
         .with_context(|| format!("could not read mapfile {}", args.mapfile.display()))?;
     if args.size.is_some() && !args.validate {
@@ -3594,14 +3608,20 @@ fn cmd_formats(json: bool) -> anyhow::Result<u8> {
     Ok(EXIT_OK)
 }
 
-fn cmd_tui(args: TuiArgs, json: bool) -> anyhow::Result<u8> {
+fn cmd_tui(args: TuiArgs, json: bool, allow_raw_device: bool) -> anyhow::Result<u8> {
     if json {
         return Err(Error::Unsupported(
             "the TUI is interactive; --json is not supported for tui".into(),
         )
         .into());
     }
-    tui::run(args.source, args.session, cli.allow_raw_device)?;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(Error::Unsupported(
+            "the interactive TUI requires a real terminal; use --json, the HTTP API, or MCP for non-interactive automation".into(),
+        )
+        .into());
+    }
+    tui::run(args.source, args.session, allow_raw_device)?;
     Ok(EXIT_OK)
 }
 
@@ -5546,8 +5566,12 @@ fn load_unlock_credential_fields(
         );
     }
     if let Some(file) = unlock_cred_file {
-        let metadata = std::fs::metadata(file)
+        ensure_raw_device_consent(file)?;
+        let handle = File::open(file)
             .with_context(|| format!("could not read credential file {}", file.display()))?;
+        let metadata = handle
+            .metadata()
+            .with_context(|| format!("could not stat credential file {}", file.display()))?;
         if metadata.len() > MAX_CREDENTIAL_BYTES {
             bail!(
                 "credential file {} is larger than {} bytes",
@@ -5555,8 +5579,18 @@ fn load_unlock_credential_fields(
                 MAX_CREDENTIAL_BYTES
             );
         }
-        let bytes = std::fs::read(file)
+        let mut bytes = Vec::new();
+        handle
+            .take(MAX_CREDENTIAL_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
             .with_context(|| format!("could not read credential file {}", file.display()))?;
+        if bytes.len() as u64 > MAX_CREDENTIAL_BYTES {
+            bail!(
+                "credential file {} is larger than {} bytes",
+                file.display(),
+                MAX_CREDENTIAL_BYTES
+            );
+        }
         if wants_bek {
             if bytes.len() != 32 {
                 bail!(
@@ -5828,6 +5862,16 @@ fn cmd_mount(_args: MountArgs) -> anyhow::Result<u8> {
 fn cmd_mount(args: MountArgs) -> anyhow::Result<u8> {
     use fuser::{Config, MountOption};
     use relift_core::fuse_mount::open_session;
+
+    // `open_session` can reopen the source recorded in the session header, so
+    // consent must be checked before that helper performs its own open.
+    let session_header = load_header(&args.session)
+        .with_context(|| format!("could not read session {}", args.session.display()))?;
+    let mount_source = args
+        .source
+        .as_deref()
+        .unwrap_or_else(|| Path::new(&session_header.source.path));
+    ensure_raw_device_consent(mount_source)?;
 
     let fs = open_session(&args.session, args.source.as_deref())?;
     let fs = ReliftFuseFs::new(fs);
@@ -10058,6 +10102,7 @@ fn cmd_session_diff(args: SessionDiffArgs, json: bool) -> anyhow::Result<u8> {
 fn cmd_preview(args: PreviewArgs, json: bool) -> anyhow::Result<u8> {
     let max_bytes = parse_size(&args.max_bytes)
         .ok_or_else(|| anyhow::anyhow!("invalid --max-bytes {}", args.max_bytes))?;
+    ensure_raw_device_consent(&args.path)?;
     let preview = preview::preview_file(&args.path, max_bytes)
         .with_context(|| format!("could not preview {}", args.path.display()))?;
     if json {

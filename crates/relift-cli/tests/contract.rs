@@ -198,10 +198,36 @@ fn every_raw_source_command_requires_consent_before_opening() {
 }
 
 #[test]
-fn broken_tui_fails_closed_instead_of_starting_recovery_workflows() {
+fn auxiliary_raw_paths_require_consent_before_opening() {
+    #[cfg(windows)]
+    let raw_path = r"\\.\PhysicalDrive2147483647";
+    #[cfg(not(windows))]
+    let raw_path = "/dev/relift-contract-device-that-does-not-exist";
+
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .args(["preview", raw_path, "--max-bytes", "1K"])
+        .output()
+        .expect("launch raw preview command");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--allow-raw-device"));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_relift"))
+        .args(["mapfile", raw_path])
+        .output()
+        .expect("launch raw mapfile command");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--allow-raw-device"));
+}
+
+#[test]
+fn tui_refuses_non_interactive_piped_stdio() {
     let output = run_cli(&["tui"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("temporarily disabled"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("interactive TUI requires a real terminal"),
+        "unexpected stderr: {stderr}"
+    );
 }
 
 #[test]

@@ -603,6 +603,8 @@ impl Candidate {
         let p = self.path.trim_matches('/');
         if p.is_empty() {
             self.name.clone()
+        } else if self.name.is_empty() {
+            p.to_string()
         } else {
             format!("{p}/{}", self.name)
         }

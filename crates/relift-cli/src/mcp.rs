@@ -1478,9 +1478,18 @@ fn tool_recover(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Valu
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(&header.source.path));
     ensure_mcp_raw_path_confirmed(&source_path, args, "recover")?;
-    let recovery_map = optional_str(args, "mapfile")
-        .map(|path| relift_core::map_recovery::RecoveryMap::load(path, header.source.size))
-        .transpose()?;
+    let recovery_map = if let Some(path) = optional_str(args, "mapfile") {
+        crate::ensure_raw_path_consent(
+            Path::new(path),
+            optional_bool(args, "allow_raw_device").unwrap_or(false),
+        )?;
+        Some(relift_core::map_recovery::RecoveryMap::load(
+            path,
+            header.source.size,
+        )?)
+    } else {
+        None
+    };
     let src = match &recovery_map {
         Some(map) => relift_core::map_recovery::open_source_with_recovery_map(&source_path, map)?,
         None => open_source(&source_path)?,
@@ -2577,6 +2586,8 @@ fn tool_report(args: &Value) -> anyhow::Result<Value> {
 /// the MCP byte limit.
 fn tool_preview(args: &Value) -> anyhow::Result<Value> {
     let path = required_str(args, "path")?;
+    let allow_raw_device = optional_bool(args, "allow_raw_device").unwrap_or(false);
+    crate::ensure_raw_path_consent(Path::new(path), allow_raw_device)?;
     let max_bytes = match optional_str(args, "max_bytes") {
         Some(value) => parse_bytes(value, "max_bytes")?,
         None => 8 * 1024,
@@ -4063,7 +4074,8 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "max_bytes": { "type": "string", "default": "8K", "description": "Preview byte cap; maximum 32768 for the MCP response limit." }
+                    "max_bytes": { "type": "string", "default": "8K", "description": "Preview byte cap; maximum 32768 for the MCP response limit." },
+                    "allow_raw_device": { "type": "boolean", "default": false, "description": "Required when path is a raw device, after explicit human confirmation." }
                 },
                 "required": ["path"],
                 "additionalProperties": false

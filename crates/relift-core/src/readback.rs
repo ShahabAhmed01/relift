@@ -13,7 +13,7 @@
 //! reported honestly and are never counted as matched.
 //!
 //! The module never touches the evidence source. The manifest is written through
-//! [`safety::create_auxiliary_file`], which enforces the same destination
+//! [`crate::safety::create_auxiliary_file`], which enforces the same destination
 //! separation and create-new rules as every other Relift output.
 
 use std::io::Write;

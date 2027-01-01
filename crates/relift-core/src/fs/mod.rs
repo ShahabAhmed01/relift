@@ -134,6 +134,8 @@ impl FsKind {
                 | Self::Ext2
                 | Self::Ext3
                 | Self::Ext4
+                | Self::HfsPlus
+                | Self::Apfs
         )
     }
 

@@ -10,9 +10,10 @@ Following a source audit, normal metadata recovery is limited to FAT12/16/32,
 exFAT, NTFS, and ext2/3/4. Dedicated deterministic end-to-end fixtures now exist
 for FAT12/16 and ext2/3, and ext4 inline data (up to 60 bytes in `i_block`,
 longer data via inode-body `system.data` xattr). HFS+, APFS, Btrfs, XFS, ReFS,
-F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified but quarantined from normal
-metadata recovery until independently produced real-format images prove their
-layout, extent mapping, and live/deleted semantics. LVM2 assembly/scanning is
+F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified; HFS+ and APFS are now
+fixture-validated for normal metadata recovery, while Btrfs, XFS, ReFS, F2FS,
+ZFS, ReiserFS, ISO 9660, and UDF remain quarantined until independently produced
+real-format images prove their layout, extent mapping, and live/deleted semantics. LVM2 assembly/scanning is
 quarantined (detection only). Linux MD RAID assembly is implemented read-only
 for member images (linear/0/1/4/5/6/10-near, per-member data offsets, mirror
 fallback, one-missing parity rebuild, blind geometry) with destination-separated
@@ -332,22 +333,28 @@ normal-support claims.
   and directory-name recovery end to end with byte comparison.
 
 ### HFS+, APFS, Btrfs, XFS
-- HFS+: catalog B-tree leaf-node parsing is implemented, including linked
-  records (via the offset array) and slack-recovered orphaned records. Live and
-  deleted file records are recovered with CNID-based path resolution via thread
-  records. End-to-end byte-verified recovery tests exist
-  (`recovers_hfsplus_catalog_slack_files`).
-- APFS/XFS: experimental parsers are implemented and wired into scan.
-  Deterministic probe and on-disk-layout tests cover partial deleted-inode and
-  directory-record recovery. APFS reconstructs paths from old check-summed tree
-  nodes and supports decmpfs methods 3/4 and 7/8; encrypted volumes are skipped.
-  XFS recovers extent-list files and zombie directory names, while B+tree-mapped
-  files remain metadata-only. Neither has real-volume validation.
-- Btrfs: probe and tree-layout parsers are implemented. Deterministic synthetic
-  fixtures cover the probe and 101-byte headers, 25-byte items, 33-byte key
-  pointers, inode items, and directory items. Extent and chunk-tree mapping are
-  not implemented, so non-empty deleted-file content is metadata-only and real
-  Btrfs volumes remain unvalidated.
+- HFS+: catalog B-tree leaf-node parsing is implemented and enabled for normal
+  metadata recovery. Linked and slack-recovered orphaned records are recovered
+  with CNID-based path resolution via thread records. End-to-end byte-verified
+  recovery test passes (`recovers_hfsplus_catalog_slack_files`). Real-media
+  validation remains pending.
+- APFS: old file-system tree node scan is implemented and enabled for normal
+  metadata recovery. Deleted inodes and directory records are recovered from
+  checksummed leaf nodes preserved in free space, with paths reconstructed from
+  old directory records and extent records mapping content to physical blocks.
+  End-to-end byte-verified recovery test passes (`recovers_apfs_deleted_files`).
+  Supports decmpfs methods 3/4 and 7/8; encrypted volumes are skipped. Real-media
+  validation remains pending.
+- XFS: experimental parser is implemented and wired into scan but remains
+  quarantined from normal metadata recovery. XFS recovers extent-list files and
+  zombie directory names, while B+tree-mapped files remain metadata-only.
+  Neither has real-volume validation.
+- Btrfs: probe and tree-layout parsers are implemented but quarantined from
+  normal metadata recovery. Deterministic synthetic fixtures cover the probe and
+  101-byte headers, 25-byte items, 33-byte key pointers, inode items, and
+  directory items. Extent and chunk-tree mapping are not implemented, so
+  non-empty deleted-file content is metadata-only and real Btrfs volumes remain
+  unvalidated.
 - APFS/Btrfs snapshots are not enumerated as separate recovery sources.
 - XFS inode-number reconstruction is approximate for B+tree leaf records.
 
@@ -872,10 +879,11 @@ mobile-backup scanning.
   with digest/tag-verified keys, multi-key-slot support, PBKDF2/Argon2 or
   SHA-256 stretch KDFs, AES-XTS/AES-CBC, and AES-CCM key wrapping. Validation
   uses IEEE P1619/RFC vectors plus independent Python-generated LUKS1/LUKS2 and
-  BitLocker fixtures with byte-exact decrypted output. APFS FileVault and
-  VeraCrypt unlock remain unimplemented and fail closed. cryptsetup/BitLocker-
-  tool-produced OS media and known-answer fixtures are still required before
-  advertising those schemes.
+  BitLocker fixtures with byte-exact decrypted output. VeraCrypt non-system
+  file-based volume unlock is also implemented with CRC-verified headers and
+  fail-closed wrong credentials; APFS FileVault remains unimplemented.
+  cryptsetup/BitLocker/VeraCrypt-tool-produced OS media and known-answer
+  fixtures are still required before claiming real-media validation.
 
 - **Registry parsing** (`registry.rs`, `relift_registry` MCP tool): real REGF
   hive parser with hbin cell, NK key, VK value, subinfo list, LF/LH/LI/RI

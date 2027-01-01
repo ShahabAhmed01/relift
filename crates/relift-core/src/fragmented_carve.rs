@@ -89,9 +89,7 @@ use crate::candidate::{
     Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod, Segment,
 };
 use crate::error::Result;
-use crate::fragment_graph::{
-    FragmentEvidence, FragmentFormat, FragmentGraph,
-};
+use crate::fragment_graph::{FragmentEvidence, FragmentFormat, FragmentGraph};
 use crate::fs::VolumeRef;
 use crate::heic_carve::{AvifFormat, HeicFormat};
 use crate::ooxml_carve::{DocxFormat, PptxFormat, XlsxFormat};
@@ -515,7 +513,7 @@ impl FragmentedCarver {
         &self,
         source: &dyn ReadOnlySource,
         free_ranges: &[(u64, u64)],
-        max_total: u64,
+        _max_total: u64,
     ) -> Result<Vec<FragmentedCarveResult>> {
         let mut results = Vec::new();
 
@@ -539,15 +537,11 @@ impl FragmentedCarver {
             if self.is_cancelled() {
                 break;
             }
-            let graph = FragmentGraph::new(
-                format,
-                source,
-                block_ranges.clone(),
-                self.cancelled.clone(),
-            );
+            let graph =
+                FragmentGraph::new(format, source, block_ranges.clone(), self.cancelled.clone());
 
             let reconstructions = graph.reconstruct_all()?;
-            
+
             for rec in reconstructions {
                 let mut fragments = Vec::new();
                 for (i, frag) in rec.fragments.iter().enumerate() {
@@ -3472,7 +3466,7 @@ impl GzipReassemblySearch<'_> {
 /// ISIZE, which may itself be cut across range bounds). The assembled bytes
 /// must re-validate through the ordinary gzip validator. Complete contiguous
 /// members, zero or multiple complete chains, cuts inside the gzip header,
-/// corrupt streams, decoded output above [`MAX_GZIP_REASSEMBLY_OUT`], and
+/// corrupt streams, decoded output above `MAX_GZIP_REASSEMBLY_OUT`, and
 /// search-budget exhaustion fail closed (`None`).
 ///
 /// `free_ranges` are the searched (unallocated) byte ranges `(start, end)`.
@@ -5134,7 +5128,9 @@ impl FragmentedCarver {
                                 reassembly.segments.len(),
                                 reassembly.verified_chunks
                             ),
-                            evidence: FragmentEvidence::PngChunkCrcSequence { verified_chunks: reassembly.verified_chunks },
+                            evidence: FragmentEvidence::PngChunkCrcSequence {
+                                verified_chunks: reassembly.verified_chunks,
+                            },
                         });
                     }
                 }
@@ -5237,7 +5233,9 @@ impl FragmentedCarver {
                                 reassembly.verified_entries,
                                 reassembly.segments.len()
                             ),
-                            evidence: FragmentEvidence::ZipCrcSequence { verified_entries: reassembly.verified_entries },
+                            evidence: FragmentEvidence::ZipCrcSequence {
+                                verified_entries: reassembly.verified_entries,
+                            },
                         });
                     }
                 }
@@ -5339,7 +5337,9 @@ impl FragmentedCarver {
                                 reassembly.segments.len(),
                                 reassembly.verified_pages
                             ),
-                            evidence: FragmentEvidence::OggPageCrcSequence { verified_pages: reassembly.verified_pages },
+                            evidence: FragmentEvidence::OggPageCrcSequence {
+                                verified_pages: reassembly.verified_pages,
+                            },
                         });
                     }
                 }
@@ -5593,7 +5593,9 @@ impl FragmentedCarver {
                                  guaranteed",
                                 reassembly.segments.len()
                             ),
-                            evidence: FragmentEvidence::Mp4BoxSequence { verified_boxes: reassembly.segments.len() as u64 },
+                            evidence: FragmentEvidence::Mp4BoxSequence {
+                                verified_boxes: reassembly.segments.len() as u64,
+                            },
                         });
                     }
                 }
@@ -5712,7 +5714,9 @@ impl FragmentedCarver {
                                 reassembly.objects_verified,
                                 reassembly.sections
                             ),
-                            evidence: FragmentEvidence::PdfXrefSequence { verified_objects: reassembly.objects_verified as u64 },
+                            evidence: FragmentEvidence::PdfXrefSequence {
+                                verified_objects: reassembly.objects_verified as u64,
+                            },
                         });
                     }
                 }
@@ -5816,7 +5820,9 @@ impl FragmentedCarver {
                                 reassembly.segments.len(),
                                 reassembly.restart_markers
                             ),
-                            evidence: FragmentEvidence::JpegRestartSequence { restart_count: reassembly.restart_markers },
+                            evidence: FragmentEvidence::JpegRestartSequence {
+                                restart_count: reassembly.restart_markers,
+                            },
                         });
                     }
                 }
@@ -6306,7 +6312,10 @@ mod tests {
             .carve_fragmented_jpegs(&src, &ranges, MAX_REASSEMBLY_TOTAL)
             .unwrap();
         assert_eq!(results.len(), 1);
-        assert!(matches!(results[0].evidence, FragmentEvidence::JpegRestartSequence { .. }));
+        assert!(matches!(
+            results[0].evidence,
+            FragmentEvidence::JpegRestartSequence { .. }
+        ));
         assert!(results[0].fragments.len() >= 2);
         let volume = VolumeRef::new(0, src.len());
         let candidates = carver.to_candidates(&results, &volume, &mut 0);
@@ -6576,7 +6585,10 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "png");
-        assert!(matches!(results[0].evidence, FragmentEvidence::PngChunkCrcSequence { .. }));
+        assert!(matches!(
+            results[0].evidence,
+            FragmentEvidence::PngChunkCrcSequence { .. }
+        ));
         assert!(results[0].fragments.len() >= 2);
         let volume = VolumeRef::new(0, src.len());
         let candidates = carver.to_candidates(&results, &volume, &mut 0);
@@ -6887,7 +6899,10 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "zip");
-        assert!(matches!(results[0].evidence, FragmentEvidence::ZipCrcSequence { .. }));
+        assert!(matches!(
+            results[0].evidence,
+            FragmentEvidence::ZipCrcSequence { .. }
+        ));
         assert!(results[0].fragments.len() >= 2);
         let keys = results[0].fragments.iter().map(|f| f.offset);
         let mut total = 0u64;
@@ -7171,7 +7186,10 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "ogg");
-        assert!(matches!(results[0].evidence, FragmentEvidence::OggPageCrcSequence { .. }));
+        assert!(matches!(
+            results[0].evidence,
+            FragmentEvidence::OggPageCrcSequence { .. }
+        ));
         assert!(results[0].fragments.len() >= 2);
         let volume = VolumeRef::new(0, src.len());
         let candidates = carver.to_candidates(&results, &volume, &mut 0);
@@ -7778,7 +7796,10 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "mp4");
         assert_eq!(results[0].confidence, ConfidenceLabel::Likely);
-        assert!(matches!(results[0].evidence, FragmentEvidence::Mp4BoxSequence { .. }));
+        assert!(matches!(
+            results[0].evidence,
+            FragmentEvidence::Mp4BoxSequence { .. }
+        ));
         assert_eq!(results[0].total_size, fx.doc.len() as u64);
         assert_eq!(results[0].fragments.len(), 2);
         let segments: Vec<Segment> = results[0]
@@ -8198,7 +8219,10 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].format, "pdf");
         assert_eq!(results[0].confidence, ConfidenceLabel::Likely);
-        assert!(matches!(results[0].evidence, FragmentEvidence::PdfXrefSequence { .. }));
+        assert!(matches!(
+            results[0].evidence,
+            FragmentEvidence::PdfXrefSequence { .. }
+        ));
         assert_eq!(results[0].total_size, fx.doc.len() as u64);
         assert_eq!(results[0].fragments.len(), 2);
         let segments: Vec<Segment> = results[0]

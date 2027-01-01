@@ -236,17 +236,16 @@ fn scan_old_records(
 ) -> Result<OldIndex> {
     let block_size = container.block_size as usize;
     let mut index = OldIndex::default();
-    let mut block = 0u64;
+    let mut block_idx = 0u64;
 
-    while block < container.total_blocks {
+    while block_idx < container.total_blocks {
         if options.is_cancelled() {
             return Ok(index);
         }
-        let want = block_size.min((container.total_blocks - block) as usize);
         let buf = read_at(
             src,
-            volume.offset + block * container.block_size,
-            want as u64,
+            volume.offset + block_idx * container.block_size,
+            container.block_size,
         )?;
         // Scan each aligned block within this read for an old leaf node.
         for chunk in buf.chunks(block_size) {
@@ -267,7 +266,7 @@ fn scan_old_records(
                 }
             }
         }
-        block += want as u64;
+        block_idx += 1;
     }
     Ok(index)
 }
@@ -281,7 +280,7 @@ fn parse_leaf_records(buf: &[u8], _block_size: usize) -> Option<Vec<(u64, Vec<u8
     let toc = 56 + toc_off;
     let keys_start = toc + toc_len;
     let leaf = flags & 2 != 0;
-    let vals_end = if flags & 1 != 0 {
+    let mut vals_end = if flags & 1 != 0 {
         buf.len().saturating_sub(40)
     } else {
         buf.len()
@@ -299,7 +298,7 @@ fn parse_leaf_records(buf: &[u8], _block_size: usize) -> Option<Vec<(u64, Vec<u8
         let Some(key) = buf.get(keys_start + k_off..keys_start + k_off + k_len) else {
             continue;
         };
-        let vals_end = vals_end.saturating_sub(v_len);
+        vals_end = vals_end.saturating_sub(v_len);
         let Some(val) = buf.get(vals_end..vals_end + v_len) else {
             continue;
         };
@@ -409,7 +408,7 @@ fn parse_dir_rec_record(key: &[u8], val: &[u8]) -> Option<ApfsDirRec> {
     if val.len() < 8 {
         return None;
     }
-    let parent = u64_le(key, 0).unwrap_or(0);
+    let parent = u64_le(key, 0).unwrap_or(0) & 0x0FFF_FFFF_FFFF_FFFF;
     let ino = u64_le(val, 0)?;
     // Name is in the key after the type field (offset 12 for non-hashed, or
     // after name_len for hashed). Read the key length at key offset 8.
@@ -431,7 +430,7 @@ fn parse_xattr_record(key: &[u8], val: &[u8]) -> Option<ApfsXattr> {
     if val.len() < 4 {
         return None;
     }
-    let owner = u64_le(key, 0).unwrap_or(0);
+    let owner = u64_le(key, 0).unwrap_or(0) & 0x0FFF_FFFF_FFFF_FFFF;
     let name_len = u16_le(key, 8).unwrap_or(0) as usize;
     let name_start: usize = if name_len > 0 { 10 } else { 12 };
     let name = key
@@ -584,16 +583,15 @@ pub fn scan(
     // Find volume superblock(s) by scanning for APSB magic.
     let mut volumes = Vec::new();
     let block_size = container.block_size as usize;
-    let mut scan_block = 0u64;
-    while scan_block < container.total_blocks {
+    let mut block_idx = 0u64;
+    while block_idx < container.total_blocks {
         if options.is_cancelled() {
             break;
         }
-        let want = block_size.min((container.total_blocks - scan_block) as usize);
         let got = read_at(
             src,
-            volume.offset + scan_block * container.block_size,
-            want as u64,
+            volume.offset + block_idx * container.block_size,
+            container.block_size,
         )?;
         for chunk in got.chunks(block_size) {
             if chunk.len() < 4 {
@@ -605,17 +603,8 @@ pub fn scan(
                 }
             }
         }
-        scan_block += want as u64;
+        block_idx += 1;
     }
-
-    if volumes.is_empty() {
-        return Ok(FsSummary {
-            warnings: vec!["no APFS volume superblock found in container".into()],
-            ..Default::default()
-        });
-    }
-
-    // Scan all blocks for old file-system tree leaf nodes (deleted records).
     let old_index = scan_old_records(src, volume, &container, options)?;
 
     // Reconstruct directory paths from old directory records, so deleted
@@ -700,7 +689,10 @@ pub fn scan(
             }
         };
 
-        let name = if !ino.name.is_empty() {
+        let name = if dir_paths.contains_key(&ino.private_id) {
+            // Directory record already provides the full path including filename.
+            String::new()
+        } else if !ino.name.is_empty() {
             ino.name.clone()
         } else {
             format!("inode_{}", ino.private_id)

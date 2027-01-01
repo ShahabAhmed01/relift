@@ -388,7 +388,7 @@ relift completions powershell > relift.ps1
 
 The following are tracked in `docs/src/GAP_REPORT.md`:
 
-- **TUI**: `relift tui` is temporarily disabled and returns an unsupported error. The former implementation had broken navigation/progress state and no safe recovery-confirmation workflow. CLI, GUI, and MCP remain the primary supported interfaces; do not use the TUI for device operations.
+- **TUI**: `relift tui` provides an interactive terminal workflow for device/session selection, scan mode, candidate marking, dry-run planning, and typed `RECOVER` confirmation. Raw-device access still requires the global `--allow-raw-device` flag; non-interactive stdio (piped/CI) is refused with guidance to use the CLI JSON or MCP. State transitions and the non-TTY guard are unit/contract tested, but full PTY rendering is not snapshot-tested. CLI, GUI, and MCP remain the primary automation interfaces.
 - **Self-update** (`relift self-update`): status stub; no update check or install.
 - **Scanning virtual/forensic images**: E01/S01 (EWF1), VHD/VHDX, QCOW/QCOW2,
   and VDI are experimental fixture-tested readers through `VirtualDiskReader`.

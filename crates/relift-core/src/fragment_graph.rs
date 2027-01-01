@@ -19,7 +19,11 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::candidate::{Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod, Segment};
+use memchr::memmem;
+
+use crate::candidate::{
+    Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod, Segment,
+};
 use crate::error::Result;
 use crate::source::ReadOnlySource;
 
@@ -32,7 +36,10 @@ pub struct BlockRange {
 
 impl BlockRange {
     pub fn new(start: u64, length: u64) -> Self {
-        Self { start, end: start.saturating_add(length) }
+        Self {
+            start,
+            end: start.saturating_add(length),
+        }
     }
 
     pub fn length(&self) -> u64 {
@@ -192,6 +199,17 @@ impl Default for SearchBudget {
     }
 }
 
+/// A cheap byte pattern used to locate possible format headers.
+///
+/// `anchor_offset` is the distance from the candidate file header to the start
+/// of `pattern`; for example, ISO-BMFF stores `ftyp` four bytes after the
+/// header start.
+#[derive(Debug, Clone, Copy)]
+pub struct HeaderSignature {
+    pub pattern: &'static [u8],
+    pub anchor_offset: u64,
+}
+
 /// Trait for formats that support fragment graph reconstruction
 pub trait FragmentFormat: Send + Sync + fmt::Debug {
     /// Canonical registry format name
@@ -199,6 +217,12 @@ pub trait FragmentFormat: Send + Sync + fmt::Debug {
 
     /// Maximum file size to consider
     fn max_size(&self) -> u64;
+
+    /// Cheap signature used by the buffered header scanner. Formats without a
+    /// reliable signature retain the slower byte-by-byte fallback.
+    fn header_signature(&self) -> Option<HeaderSignature> {
+        None
+    }
 
     /// Check if offset starts this format, return header length
     fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>>;
@@ -283,16 +307,39 @@ pub enum ContinuationState {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValidationState {
     None,
-    Jpeg { restart_interval: u16, expected_rst: u8, markers_seen: usize },
-    Png { pending_chunk: PngPendingChunk },
-    Zip { current_entry: ZipEntryState },
-    Mp4 { box_stack: Vec<Mp4BoxState> },
-    Heic { item_locations: Vec<HeicItemLocation> },
-    Ooxml { current_part: OoxmlPartState },
-    SevenZip { folder_stack: Vec<SevenZipFolderState> },
-    Pdf { xref_state: PdfXrefState },
-    Ogg { serial: u32, expected_sequence: u64 },
-    Gzip { deflate_state: Vec<u8> },
+    Jpeg {
+        restart_interval: u16,
+        expected_rst: u8,
+        markers_seen: usize,
+    },
+    Png {
+        pending_chunk: PngPendingChunk,
+    },
+    Zip {
+        current_entry: ZipEntryState,
+    },
+    Mp4 {
+        box_stack: Vec<Mp4BoxState>,
+    },
+    Heic {
+        item_locations: Vec<HeicItemLocation>,
+    },
+    Ooxml {
+        current_part: OoxmlPartState,
+    },
+    SevenZip {
+        folder_stack: Vec<SevenZipFolderState>,
+    },
+    Pdf {
+        xref_state: PdfXrefState,
+    },
+    Ogg {
+        serial: u32,
+        expected_sequence: u64,
+    },
+    Gzip {
+        deflate_state: Vec<u8>,
+    },
 }
 
 /// PNG pending chunk across boundary
@@ -456,12 +503,15 @@ impl<'a> FragmentGraph<'a> {
         self.cancelled.load(Ordering::Relaxed)
     }
 
-    /// Find all headers in free ranges using buffered memchr scanning with seed caps.
+    /// Find all headers in free ranges using buffered signature scanning.
     ///
-    /// Reads each free range in 256 KiB chunks and memchr-scans for the first
-    /// byte of the format signature, only calling the format's `find_header`
-    /// at candidate positions. Seeds are capped at `MAX_HEADER_SEEDS` per
-    /// format to prevent runaway exploration on noisy media.
+    /// Formats that expose a [`HeaderSignature`] are located with substring
+    /// search in 256 KiB chunks. The final `signature.len() - 1` bytes of each
+    /// chunk overlap the next chunk so signatures crossing a boundary are
+    /// found. [`FragmentFormat::find_header`] still validates every candidate;
+    /// the signature is only a prefilter. Formats without a signature retain
+    /// the slower byte-by-byte fallback. Seeds are capped per format to keep
+    /// noisy media bounded.
     pub fn find_headers(&self) -> Result<Vec<(u64, BlockRange)>> {
         const MAX_HEADER_SEEDS: usize = 4096;
         const CHUNK: u64 = 256 * 1024;
@@ -471,8 +521,56 @@ impl<'a> FragmentGraph<'a> {
             if headers.len() >= MAX_HEADER_SEEDS {
                 break;
             }
+
+            if let Some(signature) = self.format.header_signature() {
+                let overlap = signature.pattern.len().saturating_sub(1) as u64;
+                let mut chunk_start = range.start;
+
+                while chunk_start < range.end && headers.len() < MAX_HEADER_SEEDS {
+                    if self.is_cancelled() {
+                        return Ok(headers);
+                    }
+
+                    let read_len = CHUNK
+                        .saturating_add(overlap)
+                        .min(range.end.saturating_sub(chunk_start))
+                        as usize;
+                    let data = self.source.read_vec(chunk_start, read_len as u64)?;
+
+                    for relative in memmem::find_iter(&data, signature.pattern) {
+                        if headers.len() >= MAX_HEADER_SEEDS {
+                            break;
+                        }
+                        let signature_offset = chunk_start + relative as u64;
+                        let header_offset =
+                            signature_offset.saturating_sub(signature.anchor_offset);
+
+                        // The anchor may lie before the current chunk when the
+                        // signature is near its start, but it must remain in
+                        // the free range being scanned.
+                        if header_offset < range.start || header_offset >= range.end {
+                            continue;
+                        }
+
+                        if let Some(header_len) =
+                            self.format.find_header(self.source, header_offset)?
+                        {
+                            if header_len > 0 {
+                                headers.push((header_offset, *range));
+                            }
+                        }
+                    }
+
+                    if chunk_start.saturating_add(CHUNK) >= range.end {
+                        break;
+                    }
+                    chunk_start = chunk_start.saturating_add(CHUNK);
+                }
+
+                continue;
+            }
+
             let mut offset = range.start;
-            let mut buf = vec![0u8; CHUNK as usize];
             while offset < range.end && headers.len() < MAX_HEADER_SEEDS {
                 if self.is_cancelled() {
                     return Ok(headers);
@@ -481,11 +579,7 @@ impl<'a> FragmentGraph<'a> {
                 let n = remaining.min(CHUNK) as usize;
                 let data = self.source.read_vec(offset, n as u64)?;
                 let len = data.len();
-                buf[..len].copy_from_slice(&data);
 
-                // Scan for candidate positions: any offset where find_header
-                // might succeed. We scan byte-by-byte within the buffered
-                // chunk but only pay the cost of a source read once per chunk.
                 let mut i = 0usize;
                 while i < len {
                     if headers.len() >= MAX_HEADER_SEEDS {
@@ -524,13 +618,14 @@ impl<'a> FragmentGraph<'a> {
 
             // Check if contiguous (primary carver owns complete files)
             let range_end = header_range.end.min(self.source.len());
-            let max_len = self.max_file_size.min(range_end.saturating_sub(header_offset));
+            let max_len = self
+                .max_file_size
+                .min(range_end.saturating_sub(header_offset));
 
-            if let Some(contiguous_len) = self.format.find_contiguous_end(
-                self.source,
-                header_offset,
-                max_len,
-            )? {
+            if let Some(contiguous_len) =
+                self.format
+                    .find_contiguous_end(self.source, header_offset, max_len)?
+            {
                 if contiguous_len > 0 {
                     let end = header_offset.saturating_add(contiguous_len);
                     if end <= range_end {
@@ -540,7 +635,9 @@ impl<'a> FragmentGraph<'a> {
             }
 
             // Attempt fragment graph reconstruction
-            if let Some(reconstruction) = self.reconstruct_from_header(header_offset, header_range)? {
+            if let Some(reconstruction) =
+                self.reconstruct_from_header(header_offset, header_range)?
+            {
                 candidates.push(reconstruction);
             }
         }
@@ -555,21 +652,14 @@ impl<'a> FragmentGraph<'a> {
         header_range: BlockRange,
     ) -> Result<Option<ReconstructionCandidate>> {
         // Parse header in its range
-        let parse_result = match self.format.parse_header(
-            self.source,
-            header_offset,
-            header_range.end,
-        )? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-
-        if self.format.name() == "7z" {
-            eprintln!("DEBUG 7z rh: header_offset={} header_range={}..{} is_complete={} frags={}", header_offset, header_range.start, header_range.end, parse_result.is_complete, parse_result.fragments.len());
-            for f in &parse_result.fragments {
-                eprintln!("DEBUG 7z rh: fragment {}..{}", f.range.start, f.range.end);
-            }
-        }
+        let parse_result =
+            match self
+                .format
+                .parse_header(self.source, header_offset, header_range.end)?
+            {
+                Some(r) => r,
+                None => return Ok(None),
+            };
 
         if parse_result.is_complete {
             return Ok(None); // Contiguous - primary carver owns it
@@ -605,7 +695,10 @@ impl<'a> FragmentGraph<'a> {
         let chain = complete_chains.into_iter().next().unwrap();
 
         // Final validation of assembled bytes
-        if !self.format.validate_assembled(self.source, &chain.fragments)? {
+        if !self
+            .format
+            .validate_assembled(self.source, &chain.fragments)?
+        {
             return Ok(None);
         }
 
@@ -806,7 +899,11 @@ impl<'a> FragmentSearch<'a> {
                             total_size,
                             complete: true,
                             confidence: ConfidenceLabel::Likely,
-                            reason: format!("{} fragments; evidence: {:?}", fragments.len(), evidence),
+                            reason: format!(
+                                "{} fragments; evidence: {:?}",
+                                fragments.len(),
+                                evidence
+                            ),
                             evidence,
                             alternatives: Vec::new(),
                             covered_blocks: covered.iter().copied().collect(),
@@ -826,7 +923,11 @@ impl<'a> FragmentSearch<'a> {
                         covered.pop();
                         total_size = total_size.saturating_sub(range.length());
                     }
-                    AttachResult::Continue { fragment, new_state, .. } => {
+                    AttachResult::Continue {
+                        fragment,
+                        new_state,
+                        ..
+                    } => {
                         self.nodes_explored += 1;
 
                         // Tentatively apply and push a frame to resume after
@@ -922,7 +1023,6 @@ pub fn reconstruction_to_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::BufferSource;
 
     #[test]
     fn test_block_range() {

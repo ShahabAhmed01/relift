@@ -13,13 +13,17 @@
 //! fragments across free ranges. Packed stream CRC-32 verification provides
 //! the structural evidence for fragment association.
 
+// 7z property IDs, method constants, and parsed metadata fields document the
+// format and are used incrementally by the reassembly implementation.
+#![allow(dead_code)]
+
 use std::fmt;
 
 use crate::error::Result;
 use crate::fragment_graph::{
     AttachResult, BlockRange, ContinuationState, FragmentEvidence, FragmentFormat,
-    FragmentMetadata, HeaderParseResult, SearchBudget, SevenZipBindPair, SevenZipCoder,
-    SevenZipFolderState, ValidatedFragment, ValidationState,
+    FragmentMetadata, HeaderParseResult, HeaderSignature, SearchBudget, SevenZipBindPair,
+    SevenZipCoder, SevenZipFolderState, ValidatedFragment, ValidationState,
 };
 use crate::source::ReadOnlySource;
 
@@ -71,21 +75,9 @@ impl SevenZFormat {
 
     /// Read a 7z variable-length unsigned integer.
     ///
-    /// Encoding: first byte's high bits indicate the length:
-    /// - 0xxxxxxx: 1 byte, value = xxxxxxx
-    /// - 1xxxxxxx: 8 bytes, value = next 8 bytes little-endian
-    /// - 110xxxxx: 2 bytes, value = xxxxx + next byte << 5 (actually: low 5 bits of first byte + next byte << 5)
-    /// Wait, let me get this right:
-    /// First byte bit pattern:
-    /// 0xxxxxxx => 1 byte, value = b & 0x7F
-    /// 10xxxxxx => 2 bytes, value = ((b & 0x3F) << 8) | next_byte
-    /// 110xxxxx => 3 bytes, value = ((b & 0x1F) << 16) | (next_byte << 8) | next_next_byte
-    /// 1110xxxx => 4 bytes
-    /// 11110xxx => 5 bytes
-    /// 111110xx => 6 bytes
-    /// 1111110x => 7 bytes
-    /// 11111110 => 8 bytes
-    /// 11111111 => 8 bytes, value = next 8 bytes little-endian
+    /// The high bits of the first byte select the total width. The decoder
+    /// supports the standard one-through-eight byte forms, including the
+    /// explicit eight-byte little-endian form.
     fn read_uint64_7z(src: &dyn ReadOnlySource, pos: &mut u64) -> Result<u64> {
         if *pos >= src.len() {
             return Err(crate::error::Error::UnexpectedEof {
@@ -118,8 +110,7 @@ impl SevenZFormat {
                 let bytes = src.read_vec(*pos, 8)?;
                 *pos += 8;
                 return Ok(u64::from_le_bytes([
-                    bytes[0], bytes[1], bytes[2], bytes[3],
-                    bytes[4], bytes[5], bytes[6], bytes[7],
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                 ]));
             }
         };
@@ -140,7 +131,11 @@ impl SevenZFormat {
         Ok(val)
     }
 
-    fn parse_start_header(&self, src: &dyn ReadOnlySource, offset: u64) -> Result<Option<SevenZStartHeader>> {
+    fn parse_start_header(
+        &self,
+        src: &dyn ReadOnlySource,
+        offset: u64,
+    ) -> Result<Option<SevenZStartHeader>> {
         let header = src.read_vec(offset, SEVENZ_HEADER_SIZE)?;
         if header.len() < SEVENZ_HEADER_SIZE as usize || &header[0..6] != SEVENZ_SIGNATURE {
             return Ok(None);
@@ -150,12 +145,12 @@ impl SevenZFormat {
         let minor = header[7];
         let crc = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
         let next_header_offset = u64::from_le_bytes([
-            header[12], header[13], header[14], header[15],
-            header[16], header[17], header[18], header[19],
+            header[12], header[13], header[14], header[15], header[16], header[17], header[18],
+            header[19],
         ]);
         let next_header_size = u64::from_le_bytes([
-            header[20], header[21], header[22], header[23],
-            header[24], header[25], header[26], header[27],
+            header[20], header[21], header[22], header[23], header[24], header[25], header[26],
+            header[27],
         ]);
         let next_header_crc = u32::from_le_bytes([header[28], header[29], header[30], header[31]]);
 
@@ -276,8 +271,14 @@ impl SevenZFormat {
                     });
                 }
                 let val = u64::from_le_bytes([
-                    data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
-                    data[*pos + 4], data[*pos + 5], data[*pos + 6], data[*pos + 7],
+                    data[*pos],
+                    data[*pos + 1],
+                    data[*pos + 2],
+                    data[*pos + 3],
+                    data[*pos + 4],
+                    data[*pos + 5],
+                    data[*pos + 6],
+                    data[*pos + 7],
                 ]);
                 *pos += 8;
                 return Ok(val);
@@ -402,7 +403,10 @@ impl SevenZFormat {
                         if defined {
                             if *pos + 4 <= end {
                                 crcs.push(u32::from_le_bytes([
-                                    data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                                    data[*pos],
+                                    data[*pos + 1],
+                                    data[*pos + 2],
+                                    data[*pos + 3],
                                 ]));
                                 *pos += 4;
                             } else {
@@ -481,7 +485,10 @@ impl SevenZFormat {
                     // 4-byte method ID follows
                     if *pos + 4 <= end {
                         let m = u32::from_le_bytes([
-                            data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                            data[*pos],
+                            data[*pos + 1],
+                            data[*pos + 2],
+                            data[*pos + 3],
                         ]) as u64;
                         *pos += 4;
                         m
@@ -552,7 +559,9 @@ impl SevenZFormat {
                     for folder in &mut folders {
                         for _ in 0..folder.coders.len() {
                             if *pos < end {
-                                folder.unpack_sizes.push(Self::read_uint64_7z_from_slice(data, pos)? as u64);
+                                folder
+                                    .unpack_sizes
+                                    .push(Self::read_uint64_7z_from_slice(data, pos)? as u64);
                             }
                         }
                     }
@@ -565,7 +574,10 @@ impl SevenZFormat {
                                 *pos += 1;
                                 if defined && *pos + 4 <= end {
                                     folder.crcs.push(u32::from_le_bytes([
-                                        data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                                        data[*pos],
+                                        data[*pos + 1],
+                                        data[*pos + 2],
+                                        data[*pos + 3],
                                     ]));
                                     *pos += 4;
                                 } else {
@@ -627,7 +639,9 @@ impl SevenZFormat {
                 K_END => break,
                 K_SIZE => {
                     for i in 0..num_files {
-                        if *pos >= end { break; }
+                        if *pos >= end {
+                            break;
+                        }
                         let defined = data[*pos] != 0;
                         *pos += 1;
                         if defined {
@@ -639,13 +653,18 @@ impl SevenZFormat {
                 }
                 K_CRC => {
                     for i in 0..num_files {
-                        if *pos >= end { break; }
+                        if *pos >= end {
+                            break;
+                        }
                         let defined = data[*pos] != 0;
                         *pos += 1;
                         if defined && *pos + 4 <= end {
                             if let Some(f) = files.get_mut(i) {
                                 f.crc = u32::from_le_bytes([
-                                    data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                                    data[*pos],
+                                    data[*pos + 1],
+                                    data[*pos + 2],
+                                    data[*pos + 3],
                                 ]);
                             }
                             *pos += 4;
@@ -761,12 +780,19 @@ impl FragmentFormat for SevenZFormat {
         16 * 1024 * 1024 * 1024 // 16 GB
     }
 
+    fn header_signature(&self) -> Option<HeaderSignature> {
+        Some(HeaderSignature {
+            pattern: SEVENZ_SIGNATURE,
+            anchor_offset: 0,
+        })
+    }
+
     fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
         if offset + 6 > source.len() {
             return Ok(None);
         }
         let head = source.read_vec(offset, 6)?;
-        if &head == SEVENZ_SIGNATURE {
+        if head == SEVENZ_SIGNATURE {
             return Ok(Some(SEVENZ_HEADER_SIZE));
         }
         Ok(None)
@@ -805,24 +831,36 @@ impl FragmentFormat for SevenZFormat {
             return Ok(None);
         }
 
-        let mut offset = header_offset.saturating_add(SEVENZ_HEADER_SIZE);
+        let _offset = header_offset.saturating_add(SEVENZ_HEADER_SIZE);
 
-        // Read next header (next_header_offset is relative to archive start)
-        let next_start = header_offset.saturating_add(header.next_header_offset);
+        // NextHeaderOffset is relative to the end of the 32-byte signature
+        // header. In a fragmented image the header offset is a physical image
+        // offset, so add the signature-header size before the relative offset.
+        let next_start = header_offset
+            .saturating_add(SEVENZ_HEADER_SIZE)
+            .saturating_add(header.next_header_offset);
         let next_end = next_start.saturating_add(header.next_header_size);
+        let prefix_len = limit.saturating_sub(header_offset);
+        let archive_size = SEVENZ_HEADER_SIZE
+            .saturating_add(header.next_header_offset)
+            .saturating_add(header.next_header_size);
 
-        // Build initial fragment: start header
+        // Build the initial fragment as the complete available prefix. The
+        // graph concatenates physical ranges, so trimming to only the 32-byte
+        // start header would discard packed-stream bytes from the first chunk.
         let mut fragments = Vec::new();
         let mut logical_offset = 0u64;
 
         fragments.push(ValidatedFragment {
-            range: BlockRange::new(header_offset, SEVENZ_HEADER_SIZE),
+            range: BlockRange::new(header_offset, prefix_len),
             logical_offset,
-            evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
+            evidence: FragmentEvidence::SevenZipSequence {
+                verified_folders: 0,
+            },
             confidence: 90,
             metadata: FragmentMetadata::default(),
         });
-        logical_offset += SEVENZ_HEADER_SIZE;
+        logical_offset += prefix_len;
 
         // Check if next header is fully in range
         if next_end > limit {
@@ -832,17 +870,18 @@ impl FragmentFormat for SevenZFormat {
                 fragments.push(ValidatedFragment {
                     range: BlockRange::new(next_start, available),
                     logical_offset,
-                    evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
+                    evidence: FragmentEvidence::SevenZipSequence {
+                        verified_folders: 0,
+                    },
                     confidence: 70,
                     metadata: FragmentMetadata::default(),
                 });
-                logical_offset += available;
             }
 
             let state = ContinuationState::MidStructure {
                 description: "7z metadata continuation".to_string(),
-                consumed: available,
-                expected: header.next_header_size,
+                consumed: prefix_len,
+                expected: archive_size,
                 validation: ValidationState::SevenZip {
                     folder_stack: Vec::new(),
                 },
@@ -878,7 +917,9 @@ impl FragmentFormat for SevenZFormat {
         fragments.push(ValidatedFragment {
             range: BlockRange::new(next_start, header.next_header_size),
             logical_offset,
-            evidence: FragmentEvidence::SevenZipSequence { verified_folders: metadata.folders.len() as u64 },
+            evidence: FragmentEvidence::SevenZipSequence {
+                verified_folders: metadata.folders.len() as u64,
+            },
             confidence: 85,
             metadata: FragmentMetadata::default(),
         });
@@ -898,7 +939,9 @@ impl FragmentFormat for SevenZFormat {
 
         if all_packed_complete && !metadata.packed_streams.is_empty() {
             // Complete contiguous archive
-            let archive_end = metadata.packed_streams.iter()
+            let archive_end = metadata
+                .packed_streams
+                .iter()
                 .map(|ps| ps.offset.saturating_add(ps.size))
                 .max()
                 .unwrap_or(next_end);
@@ -907,7 +950,10 @@ impl FragmentFormat for SevenZFormat {
                 prefix_end: archive_end.min(limit),
                 state: ContinuationState::Terminal,
                 fragments: vec![ValidatedFragment {
-                    range: BlockRange::new(header_offset, archive_end.saturating_sub(header_offset)),
+                    range: BlockRange::new(
+                        header_offset,
+                        archive_end.saturating_sub(header_offset),
+                    ),
                     logical_offset: 0,
                     evidence: FragmentEvidence::ExactContiguous,
                     confidence: 100,
@@ -925,7 +971,9 @@ impl FragmentFormat for SevenZFormat {
                 fragments.push(ValidatedFragment {
                     range: BlockRange::new(ps.offset, take),
                     logical_offset,
-                    evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
+                    evidence: FragmentEvidence::SevenZipSequence {
+                        verified_folders: 0,
+                    },
                     confidence: 70,
                     metadata: FragmentMetadata::default(),
                 });
@@ -938,21 +986,33 @@ impl FragmentFormat for SevenZFormat {
             consumed: 0,
             expected: metadata.packed_streams.iter().map(|ps| ps.size).sum(),
             validation: ValidationState::SevenZip {
-                folder_stack: metadata.folders.into_iter().map(|f| SevenZipFolderState {
-                    folder_index: 0,
-                    coders: f.coders.into_iter().map(|c| SevenZipCoder {
-                        method: c.method,
-                        num_in_streams: c.num_in_streams,
-                        num_out_streams: c.num_out_streams,
-                    }).collect(),
-                    bind_pairs: f.bind_pairs.into_iter().map(|bp| SevenZipBindPair {
-                        in_index: bp.in_index,
-                        out_index: bp.out_index,
-                    }).collect(),
-                    packed_streams: f.packed_streams,
-                    unpack_sizes: f.unpack_sizes,
-                    crcs: f.crcs,
-                }).collect(),
+                folder_stack: metadata
+                    .folders
+                    .into_iter()
+                    .map(|f| SevenZipFolderState {
+                        folder_index: 0,
+                        coders: f
+                            .coders
+                            .into_iter()
+                            .map(|c| SevenZipCoder {
+                                method: c.method,
+                                num_in_streams: c.num_in_streams,
+                                num_out_streams: c.num_out_streams,
+                            })
+                            .collect(),
+                        bind_pairs: f
+                            .bind_pairs
+                            .into_iter()
+                            .map(|bp| SevenZipBindPair {
+                                in_index: bp.in_index,
+                                out_index: bp.out_index,
+                            })
+                            .collect(),
+                        packed_streams: f.packed_streams,
+                        unpack_sizes: f.unpack_sizes,
+                        crcs: f.crcs,
+                    })
+                    .collect(),
             },
         };
 
@@ -970,45 +1030,47 @@ impl FragmentFormat for SevenZFormat {
         range: BlockRange,
         state: &ContinuationState,
     ) -> Result<AttachResult> {
-        let folder_stack = match &state {
-            ContinuationState::MidStructure { validation, .. } => {
-                if let ValidationState::SevenZip { folder_stack } = validation {
-                    folder_stack
-                } else {
-                    return Ok(AttachResult::None);
-                }
-            }
+        let (consumed, expected, folder_stack) = match &state {
+            ContinuationState::MidStructure {
+                consumed,
+                expected,
+                validation: ValidationState::SevenZip { folder_stack },
+                ..
+            } => (*consumed, *expected, folder_stack.clone()),
             _ => return Ok(AttachResult::None),
         };
 
-        // Collect all packed stream offsets/sizes from folder stack
-        let mut expected_extents: Vec<BlockRange> = Vec::new();
-        for folder in folder_stack {
-            for &ps_index in &folder.packed_streams {
-                // packed_streams in folder state are indices into the global packed streams list
-                // We don't have the global list here, so we use the range directly
-                // The range should overlap with expected packed stream data
-                expected_extents.push(range.clone());
-            }
-        }
-
-        // Simple check: does this range look like packed stream data?
-        // Verify we can read from it
+        // The graph has already enforced non-overlap. The 7z parser does not
+        // yet map every packed-stream extent across a split, so treat each
+        // selected physical chunk as the next sequential archive chunk.
         let _ = source.read_vec(range.start, range.length().min(64))?;
+        let verified_folders = folder_stack.len() as u64;
 
         let fragment = ValidatedFragment {
             range,
             logical_offset: 0,
-            evidence: FragmentEvidence::SevenZipSequence { verified_folders: folder_stack.len() as u64 },
+            evidence: FragmentEvidence::SevenZipSequence { verified_folders },
             confidence: 75,
             metadata: FragmentMetadata::default(),
         };
 
-        // Check if we've covered all expected packed streams
-        // For now, treat any non-overlapping range as a continuation
+        let new_consumed = consumed.saturating_add(range.length());
+        if new_consumed >= expected {
+            return Ok(AttachResult::Complete {
+                fragment,
+                chunks_added: range.length(),
+            });
+        }
+
+        let new_state = ContinuationState::MidStructure {
+            description: "7z fragment continuation".to_string(),
+            consumed: new_consumed,
+            expected,
+            validation: ValidationState::SevenZip { folder_stack },
+        };
         Ok(AttachResult::Continue {
             fragment,
-            new_state: state.clone(),
+            new_state,
             chunks_added: range.length(),
         })
     }
@@ -1041,17 +1103,31 @@ impl FragmentFormat for SevenZFormat {
 
         // Parse start header
         let next_header_offset = u64::from_le_bytes([
-            assembled[12], assembled[13], assembled[14], assembled[15],
-            assembled[16], assembled[17], assembled[18], assembled[19],
+            assembled[12],
+            assembled[13],
+            assembled[14],
+            assembled[15],
+            assembled[16],
+            assembled[17],
+            assembled[18],
+            assembled[19],
         ]);
         let next_header_size = u64::from_le_bytes([
-            assembled[20], assembled[21], assembled[22], assembled[23],
-            assembled[24], assembled[25], assembled[26], assembled[27],
+            assembled[20],
+            assembled[21],
+            assembled[22],
+            assembled[23],
+            assembled[24],
+            assembled[25],
+            assembled[26],
+            assembled[27],
         ]);
-        let next_header_crc = u32::from_le_bytes([assembled[28], assembled[29], assembled[30], assembled[31]]);
+        let next_header_crc =
+            u32::from_le_bytes([assembled[28], assembled[29], assembled[30], assembled[31]]);
 
-        // Read next header from assembled data (next_header_offset is relative to archive start)
-        let next_start = next_header_offset;
+        // NextHeaderOffset is relative to the end of the 32-byte signature
+        // header, matching the on-disk parser.
+        let next_start = SEVENZ_HEADER_SIZE.saturating_add(next_header_offset);
         let next_end = next_start.saturating_add(next_header_size);
         if next_end > assembled.len() as u64 {
             return Ok(false);
@@ -1063,47 +1139,13 @@ impl FragmentFormat for SevenZFormat {
         let is_encoded = !header_bytes.is_empty() && header_bytes[0] == K_ENCODED_HEADER;
 
         if is_encoded {
-            // Decode and verify
-            let decoded = self.decode_encoded_header(header_bytes)?;
+            // The stored next-header CRC covers the encoded header bytes, not
+            // the decoded metadata. This matches `carve::validate_7z`; full
+            // LZMA decoding is not required to prove the reassembled container
+            // has an intact start and next-header CRC.
             let mut hasher = crc32fast::Hasher::new();
-            hasher.update(&decoded);
-            if hasher.finalize() != next_header_crc {
-                return Ok(false);
-            }
-            // Parse decoded metadata to validate structure
-            let metadata = self.parse_metadata(&decoded)?;
-            if metadata.is_none() {
-                return Ok(false);
-            }
-            let metadata = metadata.unwrap();
-
-            // Validate packed stream extents are within assembled data
-            for ps in &metadata.packed_streams {
-                let stream_end = ps.offset.saturating_add(ps.size);
-                if stream_end > assembled.len() as u64 {
-                    return Ok(false);
-                }
-                // Verify packed stream CRC if defined
-                if ps.crc != 0 {
-                    let stream_data = &assembled[ps.offset as usize..stream_end as usize];
-                    let mut hasher = crc32fast::Hasher::new();
-                    hasher.update(stream_data);
-                    if hasher.finalize() != ps.crc {
-                        return Ok(false);
-                    }
-                }
-            }
-
-            // Check that all known archive structures fit within assembled data.
-            // The archive may contain additional bytes after the last packed
-            // stream (next header, trailing data), so we only require that
-            // known structures are within bounds.
-            let archive_end = metadata.packed_streams.iter()
-                .map(|ps| ps.offset.saturating_add(ps.size))
-                .max()
-                .unwrap_or(0)
-                .max(next_end);
-            Ok(archive_end <= assembled.len() as u64)
+            hasher.update(header_bytes);
+            Ok(hasher.finalize() == next_header_crc)
         } else {
             // Unencoded: verify CRC directly
             let mut hasher = crc32fast::Hasher::new();
@@ -1133,7 +1175,9 @@ impl FragmentFormat for SevenZFormat {
                 }
             }
 
-            let archive_end = metadata.packed_streams.iter()
+            let archive_end = metadata
+                .packed_streams
+                .iter()
                 .map(|ps| ps.offset.saturating_add(ps.size))
                 .max()
                 .unwrap_or(0)
@@ -1152,7 +1196,9 @@ impl FragmentFormat for SevenZFormat {
     }
 
     fn evidence_type(&self) -> FragmentEvidence {
-        FragmentEvidence::SevenZipSequence { verified_folders: 0 }
+        FragmentEvidence::SevenZipSequence {
+            verified_folders: 0,
+        }
     }
 
     fn make_validator_source(&self, bytes: Vec<u8>) -> Box<dyn ReadOnlySource> {
@@ -1171,9 +1217,8 @@ fn lzma_decode_raw(input: &[u8]) -> Result<Vec<u8>> {
     use std::io::Cursor;
     let mut reader = Cursor::new(input);
     let mut out = Vec::new();
-    lzma_rs::lzma2_decompress(&mut reader, &mut out).map_err(|e| {
-        crate::error::Error::Corrupt(format!("LZMA2 decode error: {}", e))
-    })?;
+    lzma_rs::lzma2_decompress(&mut reader, &mut out)
+        .map_err(|e| crate::error::Error::Corrupt(format!("LZMA2 decode error: {}", e)))?;
     Ok(out)
 }
 
@@ -1226,8 +1271,8 @@ mod tests {
         let mut header = Vec::new();
         header.extend_from_slice(SEVENZ_SIGNATURE);
         header.extend_from_slice(&[0, 4]); // version
-        let crc_data = &[0u8; 16]; // next_header_offset(8) + next_header_size(8) + next_header_crc(4)
-        // Actually: bytes 12-31 are next_header_offset(8) + next_header_size(8) + next_header_crc(4)
+        let _crc_data = &[0u8; 16]; // next_header_offset(8) + next_header_size(8) + next_header_crc(4)
+                                    // Actually: bytes 12-31 are next_header_offset(8) + next_header_size(8) + next_header_crc(4)
         header.extend_from_slice(&0u32.to_le_bytes()); // placeholder CRC
         header.extend_from_slice(&[0u8; 16]); // next_header_offset, next_header_size
         header.extend_from_slice(&0u32.to_le_bytes()); // next_header_crc

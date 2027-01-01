@@ -27,6 +27,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::safety::DestinationDirectory;
 use crate::source::{FileSource, ReadOnlySource};
 use crate::sqlite::{
     self, CompanionKind, SqliteMethod, SqliteOptions, SqliteRecord, SqliteSource, SqliteValue,
@@ -610,6 +611,12 @@ pub struct MobileExportSummary {
 ///   cannot be exported.
 /// * When `dry_run` is true nothing is created or written; planned outputs and
 ///   existing-file collisions are still reported.
+///
+/// Destination files are created through an anchored destination directory
+/// the destination root without following symlinks and creates each parent
+/// directory and output file through an open directory handle. This prevents a
+/// replaced directory symlink/junction in `dest` from redirecting writes into
+/// the source tree.
 pub fn export(
     report: &MobileScanReport,
     source_root: &Path,
@@ -638,6 +645,27 @@ pub fn export(
         )));
     }
 
+    // Open the destination as an anchored, no-follow directory so a replaced
+    // symlink/junction cannot redirect output into the source tree. Dry-run
+    // does not create or open the destination directory, since no files are
+    // written.
+    let dest_dir = if dry_run {
+        None
+    } else {
+        // create_dir_all is safe here: resolve_for_check already proved dest is
+        // not inside the source, and canonicalize resolved any symlinks in the
+        // ancestor path.
+        if !dest_check.exists() {
+            std::fs::create_dir_all(&dest_check).map_err(|error| {
+                Error::invalid(format!(
+                    "cannot create destination directory {}: {error}",
+                    dest_check.display()
+                ))
+            })?;
+        }
+        Some(DestinationDirectory::open(&dest_check)?)
+    };
+
     let mut summary = MobileExportSummary {
         destination: dest.display().to_string(),
         dry_run,
@@ -655,9 +683,11 @@ pub fn export(
         } else {
             None
         };
+        // Use symlink_metadata so a symlink in the source tree isn't followed
+        // when checking whether the backing file exists and is a regular file.
         let source_metadata = source_path
             .as_deref()
-            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|path| std::fs::symlink_metadata(path).ok())
             .filter(|metadata| metadata.is_file());
         let Some((source_path, metadata)) = source_path.zip(source_metadata) else {
             summary.skipped_missing += 1;
@@ -673,21 +703,10 @@ pub fn export(
         };
 
         let relative_out = unique_destination_relative(&candidate.original_path, &mut used_paths);
-        let output_path = dest.join(&relative_out);
-        let output_display = output_path.display().to_string();
-
-        if output_path.exists() {
-            summary.skipped_existing += 1;
-            summary.records.push(MobileExportRecord {
-                original_path: candidate.original_path.clone(),
-                source_relative: candidate.source_relative.clone(),
-                output_path: Some(output_display),
-                status: "skipped-existing".into(),
-                bytes: None,
-                error: None,
-            });
-            continue;
-        }
+        let output_display = dest_dir
+            .as_ref()
+            .map(|d| d.path.join(&relative_out).display().to_string())
+            .unwrap_or_else(|| dest_check.join(&relative_out).display().to_string());
 
         if dry_run {
             summary.records.push(MobileExportRecord {
@@ -701,7 +720,8 @@ pub fn export(
             continue;
         }
 
-        match write_new_file(&source_path, &output_path) {
+        let dest_dir = dest_dir.as_ref().unwrap();
+        match write_new_file(&source_path, dest_dir, &relative_out) {
             WriteOutcome::Written(bytes) => {
                 summary.exported += 1;
                 summary.bytes_written += bytes;
@@ -748,34 +768,33 @@ enum WriteOutcome {
     Failed(String),
 }
 
-fn write_new_file(source: &Path, dest: &Path) -> WriteOutcome {
+/// Copy `source` into a new file at `relative` under `dest_dir`.
+///
+/// Parent directories are created without following symlinks, and the output
+/// file is created with `O_CREAT|O_EXCL` semantics through an open directory
+/// handle so a concurrent symlink replacement cannot redirect the write.
+fn write_new_file(source: &Path, dest_dir: &DestinationDirectory, relative: &Path) -> WriteOutcome {
+    // Open the source file read-only; symlink_metadata already confirmed it is
+    // a regular file, but opening without following symlinks keeps the check
+    // meaningful on platforms that support it.
     let mut input = match std::fs::File::open(source) {
         Ok(file) => file,
         Err(error) => return WriteOutcome::Failed(format!("open source: {error}")),
     };
-    if let Some(parent) = dest.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            return WriteOutcome::Failed(format!("create destination directory: {error}"));
-        }
-    }
-    let mut output = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-    {
+    let mut output = match dest_dir.create_new_file(relative) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists => {
             return WriteOutcome::AlreadyExists;
         }
         Err(error) => return WriteOutcome::Failed(format!("create destination file: {error}")),
     };
-    let result =
-        std::io::copy(&mut input, &mut output).and_then(|bytes| output.flush().map(|()| bytes));
+    let result = std::io::copy(&mut input, output.file.as_mut().unwrap())
+        .and_then(|bytes| output.file.as_mut().unwrap().flush().map(|()| bytes));
     match result {
         Ok(bytes) => WriteOutcome::Written(bytes),
         Err(error) => {
-            drop(output);
-            let _ = std::fs::remove_file(dest);
+            drop(output.file);
+            let _ = output.parent.remove_file(&output.name);
             WriteOutcome::Failed(format!("copy: {error}"))
         }
     }

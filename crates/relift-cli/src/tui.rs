@@ -10,7 +10,7 @@
 //! - All writes use create_new and are confined to the destination directory
 
 use anyhow::{Context, Result};
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::ExecutableCommand;
 use ratatui::{
@@ -24,10 +24,10 @@ use ratatui::{
 use relift_core::candidate::{Candidate, ConfidenceLabel};
 use relift_core::devices::{list_devices, DeviceInfo};
 use relift_core::recover::{run_recovery, RecoverOptions};
+use relift_core::safety::validate_destination;
 use relift_core::scan::{run_scan, ScanProgress, ScanRequest};
 use relift_core::session::{load_candidates, load_header};
-use relift_core::source::{looks_like_device, open_source, ReadOnlySource};
-use relift_core::safety::{ensure_destination_directory, validate_destination};
+use relift_core::source::{looks_like_device, open_source};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -60,6 +60,10 @@ enum WorkerMsg {
         message: String,
     },
 }
+
+/// Number of entries in the main menu; must match `draw_main` and
+/// `handle_main_select`.
+const MAIN_MENU_ITEMS: usize = 7;
 
 /// Which screen the TUI is currently showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +112,46 @@ impl CandidateList {
     }
 }
 
+fn align_candidate_page(list: &mut CandidateList) {
+    let page_size = list.page_size.max(1);
+    if list.items.is_empty() {
+        list.selected = 0;
+        list.offset = 0;
+        return;
+    }
+    list.selected = list.selected.min(list.items.len() - 1);
+    list.offset = (list.selected / page_size) * page_size;
+}
+
+fn select_candidate(app: &mut App, index: usize) {
+    app.candidates.selected = index;
+    align_candidate_page(&mut app.candidates);
+}
+
+fn move_candidate_selection(app: &mut App, delta: isize) {
+    if app.candidates.items.is_empty() {
+        return;
+    }
+    let len = app.candidates.items.len() as isize;
+    let current = app.candidates.selected as isize;
+    let next = (current + delta).rem_euclid(len) as usize;
+    select_candidate(app, next);
+}
+
+fn move_candidate_page(app: &mut App, direction: isize) {
+    if app.candidates.items.is_empty() {
+        return;
+    }
+    let page = app.candidates.page_size.max(1);
+    let current = app.candidates.selected;
+    let next = if direction >= 0 {
+        current.saturating_add(page)
+    } else {
+        current.saturating_sub(page)
+    };
+    select_candidate(app, next.min(app.candidates.items.len() - 1));
+}
+
 /// The full TUI application state.
 struct App {
     screen: Screen,
@@ -116,6 +160,7 @@ struct App {
     // devices
     devices: Vec<DeviceInfo>,
     dev_selected: usize,
+    main_selected: usize,
     // scan
     scan_source: String,
     scan_session: PathBuf,
@@ -134,8 +179,6 @@ struct App {
     // recover
     recover_dest: String,
     recover_progress: String,
-    recover_done: bool,
-    recover_ok: bool,
     recover_summary: Option<relift_core::recover::RecoverySummary>,
     plan_confirmed: bool,
     // worker
@@ -160,6 +203,7 @@ impl Default for App {
             allow_raw_device: false,
             devices: Vec::new(),
             dev_selected: 0,
+            main_selected: 0,
             scan_source: String::new(),
             scan_session: PathBuf::from("./relift-session"),
             scan_mode: ScanMode::Quick,
@@ -182,8 +226,6 @@ impl Default for App {
             browse_message: String::new(),
             recover_dest: String::new(),
             recover_progress: String::new(),
-            recover_done: false,
-            recover_ok: false,
             recover_summary: None,
             plan_confirmed: false,
             rx: None,
@@ -195,6 +237,17 @@ impl Default for App {
 }
 
 impl App {
+    fn new(allow_raw_device: bool) -> Self {
+        let mut app = Self::default();
+        app.allow_raw_device = allow_raw_device;
+        app
+    }
+
+    fn show_message(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.screen = Screen::Message;
+    }
+
     fn title() -> String {
         "Relift — Data Recovery TUI".to_string()
     }
@@ -241,7 +294,10 @@ impl App {
                 Screen::Quit => Line::from(""),
                 Screen::RecoverPlan => Line::from(vec![
                     Span::raw("Type "),
-                    Span::styled("RECOVER", Style::default().add_modifier(Modifier::BOLD).fg(Color::Red)),
+                    Span::styled(
+                        "RECOVER",
+                        Style::default().add_modifier(Modifier::BOLD).fg(Color::Red),
+                    ),
                     Span::raw(" to confirm write plan, then Enter to execute. "),
                     Span::styled("Esc", Style::default().add_modifier(Modifier::BOLD)),
                     Span::raw(" to cancel."),
@@ -274,7 +330,7 @@ impl App {
             "Recover from session (select → plan → confirm)",
             "Quit",
         ];
-        self.draw_list(f, area, "Main Menu", &items, 0);
+        self.draw_list(f, area, "Main Menu", &items, self.main_selected);
     }
 
     fn draw_devices(&mut self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
@@ -359,13 +415,18 @@ impl App {
         };
         let mut lines = vec![
             Line::from(format!("Source:  {}", source.display())),
-            Line::from(format!("Type:    {}", if is_raw { "RAW DEVICE" } else { "Image file" })),
+            Line::from(format!(
+                "Type:    {}",
+                if is_raw { "RAW DEVICE" } else { "Image file" }
+            )),
             Line::from(format!("Mode:    {}", mode_str)),
             Line::from(format!("Session: {}", self.scan_session.display())),
             Line::from(""),
         ];
         if is_raw {
-            lines.push(Line::from("⚠ This is a raw device. A mounted filesystem may still write in the background."));
+            lines.push(Line::from(
+                "⚠ This is a raw device. A mounted filesystem may still write in the background.",
+            ));
             lines.push(Line::from("Imaging first is safer."));
             if !self.allow_raw_device {
                 lines.push(Line::from(Span::styled(
@@ -397,7 +458,15 @@ impl App {
             pct
         );
         let lines = vec![
-            Line::from(format!("Phase: {}{}", self.scan_phase, if self.worker_active { " (cancelling...)" } else { "" })),
+            Line::from(format!(
+                "Phase: {}{}",
+                self.scan_phase,
+                if self.worker_active {
+                    " (cancelling...)"
+                } else {
+                    ""
+                }
+            )),
             Line::from(bar),
             Line::from(format!(
                 "{} / {}",
@@ -413,9 +482,16 @@ impl App {
 
     fn draw_scan_result(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         let status = if self.scan_ok { "complete" } else { "failed" };
-        let color = if self.scan_ok { Color::Green } else { Color::Red };
+        let color = if self.scan_ok {
+            Color::Green
+        } else {
+            Color::Red
+        };
         let lines = vec![
-            Line::from(Span::styled(format!("Scan {}", status), Style::default().fg(color))),
+            Line::from(Span::styled(
+                format!("Scan {}", status),
+                Style::default().fg(color),
+            )),
             Line::from(self.scan_message.as_str()),
             Line::from(""),
             Line::from("Enter: browse results  Esc: main menu"),
@@ -433,7 +509,11 @@ impl App {
                 Line::from(Span::styled(text, Style::default().fg(Color::White)))
             },
             Line::from(""),
-            Line::from(if self.message.is_empty() { "Enter: load  Esc: back" } else { self.message.as_str() }),
+            Line::from(if self.message.is_empty() {
+                "Enter: load  Esc: back"
+            } else {
+                self.message.as_str()
+            }),
         ];
         let block = Block::default()
             .borders(Borders::ALL)
@@ -448,8 +528,16 @@ impl App {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let mark = if self.candidates.marked.contains(&c.id) { "[x]" } else { "[ ]" };
-                let selected_mark = if start + i == self.candidates.selected { "► " } else { "  " };
+                let mark = if self.candidates.marked.contains(&c.id) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let selected_mark = if start + i == self.candidates.selected {
+                    "► "
+                } else {
+                    "  "
+                };
                 let conf = match c.confidence.label {
                     ConfidenceLabel::Verified => "✓",
                     ConfidenceLabel::Likely => "~",
@@ -468,10 +556,22 @@ impl App {
                 )
             })
             .collect();
+        let current_page = self
+            .candidates
+            .offset
+            .checked_div(self.candidates.page_size)
+            .map(|page| page + 1)
+            .unwrap_or(1);
         let title = format!(
-            "Candidates ({}/{})  marked: {}  (Space: mark  a: all  Enter: recover)",
-            if self.candidates.items.is_empty() { 0 } else { self.candidates.selected + 1 },
+            "Candidates ({}/{})  page {}/{}  marked: {}  (Space: mark  a: all  Enter: recover)",
+            if self.candidates.items.is_empty() {
+                0
+            } else {
+                self.candidates.selected + 1
+            },
             self.candidates.items.len(),
+            current_page,
+            self.candidates.page_count().max(1),
             self.candidates.marked.len()
         );
         self.draw_list(
@@ -485,7 +585,10 @@ impl App {
 
     fn draw_recover_dest(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         let lines = vec![
-            Line::from(format!("Selected candidates: {}", self.candidates.marked.len())),
+            Line::from(format!(
+                "Selected candidates: {}",
+                self.candidates.marked.len()
+            )),
             Line::from(""),
             Line::from("Recovery destination directory:"),
             Line::from(Span::styled(
@@ -496,7 +599,9 @@ impl App {
             Line::from("Must be on a different volume than the source."),
             Line::from("Enter: dry-run plan  Esc: back"),
         ];
-        let block = Block::default().borders(Borders::ALL).title("Recovery Destination");
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Recovery Destination");
         let paragraph = Paragraph::new(lines).block(block);
         f.render_widget(paragraph, area);
     }
@@ -504,8 +609,18 @@ impl App {
     fn draw_recover_plan(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         let mut lines = vec![];
         if let Some(summary) = &self.recover_summary {
-            lines.push(Line::from(format!("Source:      {}", summary.source.display())));
-            lines.push(Line::from(format!("Destination: {}", summary.dest.display())));
+            lines.push(Line::from(format!(
+                "Session:     {}",
+                self.browse_session.display()
+            )));
+            lines.push(Line::from(format!(
+                "Destination: {}",
+                if self.recover_dest.trim().is_empty() {
+                    summary.destination.as_str()
+                } else {
+                    self.recover_dest.as_str()
+                }
+            )));
             lines.push(Line::from(format!(
                 "Planned: {} files, {} bytes ({} skipped)",
                 summary.attempted,
@@ -525,22 +640,38 @@ impl App {
                 "Type RECOVER to confirm write plan"
             };
             lines.push(Line::from(Span::styled(
-                format!("{}: {}", prompt, if self.plan_confirmed { "READY" } else { "" }),
+                format!(
+                    "{}: {}",
+                    prompt,
+                    if self.plan_confirmed { "READY" } else { "" }
+                ),
                 Style::default().add_modifier(Modifier::BOLD),
             )));
-            lines.push(Line::from("Enter: execute (only after typing RECOVER)  Esc: cancel"));
+            lines.push(Line::from(
+                "Enter: execute (only after typing RECOVER)  Esc: cancel",
+            ));
         } else {
             lines.push(Line::from("Computing read-only dry-run plan..."));
             lines.push(Line::from("Esc: cancel"));
         }
-        let block = Block::default().borders(Borders::ALL).title("Reviewed Write Plan");
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Reviewed Write Plan");
         let paragraph = Paragraph::new(lines).block(block);
         f.render_widget(paragraph, area);
     }
 
     fn draw_recovering(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         let lines = vec![
-            Line::from(format!("{}{}", if self.worker_active { "Cancelling... " } else { "" }, self.recover_progress)),
+            Line::from(format!(
+                "{}{}",
+                if self.worker_active {
+                    "Cancelling... "
+                } else {
+                    ""
+                },
+                self.recover_progress
+            )),
             Line::from(""),
             Line::from("Esc: cancel (already-written outputs remain)"),
         ];
@@ -553,16 +684,27 @@ impl App {
 
     fn draw_recover_result(&self, f: &mut ratatui::Frame, area: ratatui::layout::Rect) {
         let lines = vec![
-            Line::from(self.recover_summary.as_ref().map(|s| {
-                format!(
-                    "Done: {} ok, {} partial, {} failed, {} skipped, {} bytes",
-                    s.succeeded, s.partial, s.failed, s.skipped, human_size(s.bytes_written)
-                )
-            }).unwrap_or_else(|| self.message.clone())),
+            Line::from(
+                self.recover_summary
+                    .as_ref()
+                    .map(|s| {
+                        format!(
+                            "Done: {} ok, {} partial, {} failed, {} skipped, {} bytes",
+                            s.succeeded,
+                            s.partial,
+                            s.failed,
+                            s.skipped,
+                            human_size(s.bytes_written)
+                        )
+                    })
+                    .unwrap_or_else(|| self.message.clone()),
+            ),
             Line::from(""),
             Line::from("Enter/Esc: back to candidates"),
         ];
-        let block = Block::default().borders(Borders::ALL).title("Recovery Result");
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Recovery Result");
         let paragraph = Paragraph::new(lines).block(block);
         f.render_widget(paragraph, area);
     }
@@ -642,8 +784,7 @@ pub fn run(
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut app = App::default();
-    app.allow_raw_device = allow_raw_device;
+    let mut app = App::new(allow_raw_device);
 
     if let Some(source) = source {
         app.scan_source = source.display().to_string();
@@ -689,8 +830,12 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                         app.worker_cancel.store(false, Ordering::Relaxed);
                         app.screen = Screen::ScanResult;
                     }
-                    WorkerMsg::RecoveryProgress { index, total, current } => {
-                        app.recover_progress = current;
+                    WorkerMsg::RecoveryProgress {
+                        index,
+                        total,
+                        current,
+                    } => {
+                        app.recover_progress = format!("{current} ({index}/{total})");
                     }
                     WorkerMsg::PlanDone { ok, message } => {
                         app.worker_active = false;
@@ -758,8 +903,20 @@ fn handle_key(app: &mut App, code: KeyCode) -> Result<()> {
 
     match (app.screen, code) {
         // Main menu
+        (Screen::Main, KeyCode::Down) | (Screen::Main, KeyCode::Char('j')) => {
+            app.main_selected = (app.main_selected + 1) % MAIN_MENU_ITEMS;
+            Ok(())
+        }
+        (Screen::Main, KeyCode::Up) | (Screen::Main, KeyCode::Char('k')) => {
+            app.main_selected = if app.main_selected == 0 {
+                MAIN_MENU_ITEMS - 1
+            } else {
+                app.main_selected - 1
+            };
+            Ok(())
+        }
         (Screen::Main, KeyCode::Enter) => {
-            handle_main_select(app, 0)?;
+            handle_main_select(app, app.main_selected)?;
             Ok(())
         }
         (Screen::Main, KeyCode::Char('1')) => {
@@ -821,7 +978,9 @@ fn handle_key(app: &mut App, code: KeyCode) -> Result<()> {
             Ok(())
         }
         (Screen::ScanSource, KeyCode::Enter) => {
-            if app.scan_source.trim().is_empty() || app.scan_session.to_string_lossy().trim().is_empty() {
+            if app.scan_source.trim().is_empty()
+                || app.scan_session.to_string_lossy().trim().is_empty()
+            {
                 app.message = "please enter both source and session paths".into();
                 app.screen = Screen::Message;
             } else {
@@ -880,46 +1039,44 @@ fn handle_key(app: &mut App, code: KeyCode) -> Result<()> {
         }
         // Browse list navigation
         (Screen::BrowseList, KeyCode::Char('j') | KeyCode::Down) => {
-            if !app.candidates.items.is_empty() {
-                app.candidates.selected =
-                    (app.candidates.selected + 1) % app.candidates.items.len();
-                let (start, end) = app.candidates.visible_range();
-                if app.candidates.selected >= end {
-                    app.candidates.offset += app.candidates.page_size;
-                } else if app.candidates.selected < start {
-                    app.candidates.offset = app
-                        .candidates
-                        .selected
-                        .saturating_sub(app.candidates.page_size);
-                }
-            }
+            move_candidate_selection(app, 1);
             Ok(())
         }
         (Screen::BrowseList, KeyCode::Char('k') | KeyCode::Up) => {
-            if !app.candidates.items.is_empty() {
-                app.candidates.selected = if app.candidates.selected == 0 {
-                    app.candidates.items.len() - 1
-                } else {
-                    app.candidates.selected - 1
-                };
-                let (start, _end) = app.candidates.visible_range();
-                if app.candidates.selected < start {
-                    app.candidates.offset = app.candidates.selected / app.candidates.page_size
-                        * app.candidates.page_size;
-                }
+            move_candidate_selection(app, -1);
+            Ok(())
+        }
+        (Screen::BrowseList, KeyCode::PageDown) => {
+            move_candidate_page(app, 1);
+            Ok(())
+        }
+        (Screen::BrowseList, KeyCode::PageUp) => {
+            move_candidate_page(app, -1);
+            Ok(())
+        }
+        (Screen::BrowseList, KeyCode::Home) => {
+            select_candidate(app, 0);
+            Ok(())
+        }
+        (Screen::BrowseList, KeyCode::End) => {
+            if let Some(last) = app.candidates.items.len().checked_sub(1) {
+                select_candidate(app, last);
             }
             Ok(())
         }
         (Screen::BrowseList, KeyCode::Char(' ')) => {
-            if let Some(c) = app.candidates.selected_item() {
-                if !app.candidates.marked.remove(&c.id) {
-                    app.candidates.marked.insert(c.id);
+            let selected_id = app.candidates.selected_item().map(|candidate| candidate.id);
+            if let Some(id) = selected_id {
+                if !app.candidates.marked.remove(&id) {
+                    app.candidates.marked.insert(id);
                 }
             }
             Ok(())
         }
         (Screen::BrowseList, KeyCode::Char('a')) => {
-            if app.candidates.marked.len() == app.candidates.items.len() && !app.candidates.items.is_empty() {
+            if app.candidates.marked.len() == app.candidates.items.len()
+                && !app.candidates.items.is_empty()
+            {
                 app.candidates.marked.clear();
             } else {
                 app.candidates.marked = app.candidates.items.iter().map(|c| c.id).collect();
@@ -928,7 +1085,8 @@ fn handle_key(app: &mut App, code: KeyCode) -> Result<()> {
         }
         (Screen::BrowseList, KeyCode::Enter) => {
             if app.candidates.marked.is_empty() {
-                app.message = "no candidates marked for recovery (press Space to mark, 'a' for all)".into();
+                app.message =
+                    "no candidates marked for recovery (press Space to mark, 'a' for all)".into();
                 app.screen = Screen::Message;
             } else {
                 app.screen = Screen::RecoverDest;
@@ -1031,7 +1189,8 @@ fn handle_main_select(app: &mut App, index: usize) -> Result<()> {
         5 => {
             app.screen = Screen::BrowseSource;
             app.browse_session = PathBuf::from("./relift-session");
-            app.message = "load a session, then mark candidates with Space and press Enter to recover".into();
+            app.message =
+                "load a session, then mark candidates with Space and press Enter to recover".into();
         }
         6 => {
             if app.worker_active {
@@ -1044,7 +1203,34 @@ fn handle_main_select(app: &mut App, index: usize) -> Result<()> {
     Ok(())
 }
 
+fn ensure_raw_consent(path: &Path, allow_raw_device: bool) -> Result<()> {
+    if looks_like_device(path) && !allow_raw_device {
+        anyhow::bail!("raw device access requires --allow-raw-device");
+    }
+    Ok(())
+}
+
+fn scan_request(app: &App) -> ScanRequest {
+    let mut request = ScanRequest::new(app.scan_session.clone());
+    let (carve, fragmented) = match app.scan_mode {
+        ScanMode::Quick => (false, false),
+        ScanMode::Deep => (true, false),
+        ScanMode::Fragmented => (true, true),
+    };
+    request.carve = carve;
+    request.fragmented = fragmented;
+    request.cancelled = app.worker_cancel.clone();
+    request
+}
+
+fn can_start_recovery(app: &App) -> bool {
+    app.recover_summary.is_some() && app.recover_progress == "RECOVER" && !app.worker_active
+}
+
 fn start_scan(app: &mut App) -> Result<()> {
+    if app.worker_active {
+        anyhow::bail!("another TUI worker is already running");
+    }
     if app.scan_source.trim().is_empty() || app.scan_session.to_string_lossy().trim().is_empty() {
         app.message = "please enter both source and session paths".into();
         app.screen = Screen::Message;
@@ -1053,24 +1239,18 @@ fn start_scan(app: &mut App) -> Result<()> {
     let source = PathBuf::from(app.scan_source.trim());
     let session = app.scan_session.clone();
 
-    // Check raw device consent
-    if looks_like_device(&source) && !app.allow_raw_device {
-        app.message = "this is a raw device; pass --allow-raw-device to confirm".into();
+    // Check raw device consent before spawning the scan worker.
+    if let Err(error) = ensure_raw_consent(&source, app.allow_raw_device) {
+        app.message = error.to_string();
         app.screen = Screen::Message;
         return Ok(());
     }
 
-    let (carve, fragmented) = match app.scan_mode {
-        ScanMode::Quick => (false, false),
-        ScanMode::Deep => (true, false),
-        ScanMode::Fragmented => (true, true),
-    };
+    let request = scan_request(app);
 
     let tx = app.worker_tx.take().context("worker channel missing")?;
     let tx_clone = tx.clone();
     let src_path = source.clone();
-    let session_path = session.clone();
-    let cancel = app.worker_cancel.clone();
     app.worker_cancel.store(false, Ordering::Relaxed);
     app.worker_active = true;
 
@@ -1078,10 +1258,6 @@ fn start_scan(app: &mut App) -> Result<()> {
         let result = (|| -> Result<relift_core::session::SessionHeader> {
             let src = open_source(&src_path)
                 .with_context(|| format!("could not open source {}", src_path.display()))?;
-            let mut request = ScanRequest::new(&session_path);
-            request.carve = carve;
-            request.fragmented = fragmented;
-            request.cancelled = cancel.clone();
             let header = run_scan(src.as_ref(), &request, &mut |progress| {
                 let _ = tx_clone.send(WorkerMsg::ScanProgress {
                     phase: progress.phase.to_string(),
@@ -1134,8 +1310,7 @@ fn load_candidates_for_browse(app: &mut App) -> Result<()> {
 
 fn start_recovery_plan(app: &mut App) -> Result<()> {
     if app.recover_dest.trim().is_empty() {
-        app.message = "please enter a destination path".into();
-        app.screen = Screen::Message;
+        app.show_message("please enter a destination path");
         return Ok(());
     }
     if app.candidates.marked.is_empty() {
@@ -1200,7 +1375,14 @@ fn start_recovery_plan(app: &mut App) -> Result<()> {
             Ok(summary)
         })();
         let (ok, message) = match result {
-            Ok(s) => (true, format!("plan ready: {} files, {} bytes", s.attempted, human_size(s.bytes_planned))),
+            Ok(s) => (
+                true,
+                format!(
+                    "plan ready: {} files, {} bytes",
+                    s.attempted,
+                    human_size(s.bytes_planned)
+                ),
+            ),
             Err(e) => (false, format!("plan failed: {e}")),
         };
         let _ = tx_clone.send(WorkerMsg::PlanDone { ok, message });
@@ -1214,22 +1396,39 @@ fn start_recovery_plan(app: &mut App) -> Result<()> {
 }
 
 fn start_recovery(app: &mut App) -> Result<()> {
-    let plan = match &app.recover_summary {
-        Some(p) => p.clone(),
-        None => {
-            app.message = "no plan available".into();
+    if app.worker_active {
+        anyhow::bail!("another TUI worker is already running");
+    }
+    let plan = app
+        .recover_summary
+        .clone()
+        .context("no recovery plan available")?;
+
+    if !can_start_recovery(app) {
+        app.message = "Type RECOVER exactly, then press Enter to start the write.".into();
+        app.screen = Screen::Message;
+        return Ok(());
+    }
+
+    let session = app.browse_session.clone();
+    let header = match load_header(&session) {
+        Ok(header) => header,
+        Err(error) => {
+            app.message = format!("could not read session: {error}");
             app.screen = Screen::Message;
             return Ok(());
         }
     };
-
-    let session = app.browse_session.clone();
-    let dest = plan.dest.clone();
+    let source_path = PathBuf::from(header.source.path);
+    let dest = if app.recover_dest.trim().is_empty() {
+        PathBuf::from(plan.destination)
+    } else {
+        PathBuf::from(app.recover_dest.trim())
+    };
     let ids: HashSet<u64> = app.candidates.marked.clone();
 
-    // Re-validate source consent
-    if looks_like_device(&plan.source) && !app.allow_raw_device {
-        app.message = "source is a raw device; --allow-raw-device required".into();
+    if let Err(error) = ensure_raw_consent(&source_path, app.allow_raw_device) {
+        app.message = error.to_string();
         app.screen = Screen::Message;
         return Ok(());
     }
@@ -1242,8 +1441,8 @@ fn start_recovery(app: &mut App) -> Result<()> {
 
     thread::spawn(move || {
         let result = (|| -> Result<relift_core::recover::RecoverySummary> {
-            let src = open_source(&plan.source)
-                .with_context(|| format!("could not open source {}", plan.source.display()))?;
+            let src = open_source(&source_path)
+                .with_context(|| format!("could not open source {}", source_path.display()))?;
             let mut options = RecoverOptions::new(&dest);
             options.dry_run = false;
             options.ids = Some(ids);
@@ -1261,7 +1460,11 @@ fn start_recovery(app: &mut App) -> Result<()> {
         let message = match result {
             Ok(s) => format!(
                 "recovery complete: {} ok, {} partial, {} failed, {} skipped, {} bytes",
-                s.succeeded, s.partial, s.failed, s.skipped, human_size(s.bytes_written)
+                s.succeeded,
+                s.partial,
+                s.failed,
+                s.skipped,
+                human_size(s.bytes_written)
             ),
             Err(e) => format!("recovery failed: {e}"),
         };
@@ -1276,50 +1479,52 @@ fn start_recovery(app: &mut App) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use relift_core::candidate::{Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod};
+    use relift_core::candidate::{Candidate, Confidence, DataLocation, EntryState, RecoveryMethod};
     use relift_core::devices::DeviceInfo;
-    use std::collections::HashSet;
+    use relift_core::recover::RecoverySummary;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
-    use std::thread;
+    use std::sync::atomic::Ordering;
 
     fn candidate(id: u64) -> Candidate {
-        Candidate {
-            id,
-            name: format!("f{id}.jpg"),
-            size: 10,
-            format: "jpg".into(),
-            category: "image".into(),
-            data: DataLocation::Raw { offset: 0, length: 10 },
-            method: RecoveryMethod::Carved,
-            confidence: Confidence { label: ConfidenceLabel::Verified, reasons: vec![] },
-            state: EntryState::Carved,
-            complete: true,
-            filesystem: "fat32".into(),
-            path: "".into(),
-            ..Default::default()
-        }
+        let mut candidate = Candidate::new(
+            format!("f{id}.jpg"),
+            10,
+            "jpg",
+            DataLocation::Raw {
+                offset: 0,
+                length: 10,
+            },
+            RecoveryMethod::Carved,
+            Confidence::verified(95, "test fixture"),
+            "fat32",
+        );
+        candidate.id = id;
+        candidate.state = EntryState::Carved;
+        candidate.complete = true;
+        candidate
     }
 
-    fn dummy_worker() -> Worker {
-        Worker {
-            kind: WorkerKind::Scan,
-            cancel: Arc::new(AtomicBool::new(false)),
-            handle: Some(thread::spawn(|| {})),
-        }
-    }
-
-    fn plan() -> PlanInfo {
-        PlanInfo {
-            session: PathBuf::from("./s"),
-            source: PathBuf::from("./img.dd"),
-            dest: PathBuf::from("./out"),
-            ids: [1u64].into_iter().collect(),
-            selected: 1,
-            bytes: 10,
+    fn summary() -> RecoverySummary {
+        RecoverySummary {
+            dry_run: true,
+            considered: 1,
+            attempted: 1,
+            succeeded: 0,
+            partial: 0,
+            failed: 0,
             skipped: 0,
-            warnings: vec![],
+            bytes_written: 0,
+            bytes_planned: 10,
+            destination: "./out".to_string(),
+            results: Vec::new(),
+            results_truncated: false,
+            warnings: Vec::new(),
+            started: "test-start".to_string(),
+            finished: "test-finish".to_string(),
+            mapfile: None,
+            map_incomplete: 0,
+            allow_map_partial: false,
+            readback_manifest: None,
         }
     }
 
@@ -1382,12 +1587,12 @@ mod tests {
     #[test]
     fn typed_confirm_gates_recovery() {
         let mut app = App::new(false);
-        app.recover_summary = Some(plan());
+        app.recover_summary = Some(summary());
         app.recover_progress = "recover".into();
         assert!(!can_start_recovery(&app));
         app.recover_progress = "RECOVER".into();
         assert!(can_start_recovery(&app));
-        app.worker = Some(dummy_worker());
+        app.worker_active = true;
         assert!(!can_start_recovery(&app));
     }
 
@@ -1395,22 +1600,17 @@ mod tests {
     fn single_worker_guard_blocks_a_second_job() {
         let mut app = App::new(false);
         app.scan_source = "./img.dd".into();
-        app.worker = Some(dummy_worker());
+        app.worker_active = true;
         assert!(start_scan(&mut app).is_err());
     }
 
     #[test]
-    fn cancel_confirm_sets_the_core_cancel_flag() {
+    fn escape_on_progress_sets_the_core_cancel_flag() {
         let mut app = App::new(false);
-        let worker = dummy_worker();
-        let flag = worker.cancel.clone();
-        app.worker = Some(worker);
+        app.worker_active = true;
         app.screen = Screen::ScanProgress;
         handle_key(&mut app, KeyCode::Esc).unwrap();
-        assert_eq!(app.screen, Screen::CancelConfirm);
-        handle_key(&mut app, KeyCode::Enter).unwrap();
-        assert!(flag.load(Ordering::Relaxed));
-        assert!(app.cancelling);
+        assert!(app.worker_cancel.load(Ordering::Relaxed));
         assert_eq!(app.screen, Screen::ScanProgress);
     }
 
@@ -1463,7 +1663,7 @@ mod tests {
     #[test]
     fn plan_esc_clears_the_plan_and_returns_to_candidates() {
         let mut app = App::new(false);
-        app.recover_summary = Some(plan());
+        app.recover_summary = Some(summary());
         app.recover_progress = "RECOVER".into();
         app.screen = Screen::RecoverPlan;
         handle_key(&mut app, KeyCode::Esc).unwrap();

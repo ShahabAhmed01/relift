@@ -307,10 +307,11 @@ fn push_rows(rows: &mut Vec<TimelineRow>, candidate: &Candidate) {
 }
 
 fn csv_field(value: &str) -> String {
+    let value = crate::report::csv_safe_cell(value);
     if value.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", value.replace('"', "\"\""))
     } else {
-        value.to_string()
+        value
     }
 }
 

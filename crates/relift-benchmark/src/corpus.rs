@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use jiff::Timestamp;
 use relift_testkit::{
-    exfat_image, ext4_image, hfsplus_full_image, ntfs_image, sha256_hex, Fat32Builder, FixtureFile,
+    apfs_full_image, btrfs_image, exfat_image, ext4_image, hfsplus_full_image, ntfs_image,
+    sha256_hex, Fat32Builder, FixtureFile,
     FAT32_CLUSTER_SIZE, FAT32_DATA_START,
 };
 
@@ -48,6 +49,7 @@ pub enum FilesystemType {
     Ext4,
     HfsPlus,
     Apfs,
+    Btrfs,
 }
 
 impl FilesystemType {
@@ -59,6 +61,7 @@ impl FilesystemType {
             Self::Ext4,
             Self::HfsPlus,
             Self::Apfs,
+            Self::Btrfs,
         ]
     }
 
@@ -70,6 +73,7 @@ impl FilesystemType {
             Self::Ext4 => "ext4",
             Self::HfsPlus => "hfsplus",
             Self::Apfs => "apfs",
+            Self::Btrfs => "btrfs",
         }
     }
 
@@ -77,12 +81,9 @@ impl FilesystemType {
     pub fn supports_scenario(self, scenario: DeletionScenario) -> bool {
         match self {
             Self::Fat32 => !matches!(scenario, DeletionScenario::QuickFormat),
-            Self::ExFat | Self::Ntfs | Self::Ext4 | Self::HfsPlus => {
+            Self::ExFat | Self::Ntfs | Self::Ext4 | Self::HfsPlus | Self::Apfs | Self::Btrfs => {
                 scenario == DeletionScenario::SimpleDelete
             }
-            // APFS is identification-only and therefore has no recovery ground
-            // truth in this corpus.
-            Self::Apfs => false,
         }
     }
 }
@@ -232,7 +233,23 @@ impl CorpusBuilder {
                     &fixture.files,
                 )?
             }
-            FilesystemType::Apfs => unreachable!("APFS combinations are rejected above"),
+            FilesystemType::Apfs => {
+                let fixture = apfs_full_image();
+                generate_reseeded_baseline(
+                    filesystem,
+                    scenario,
+                    seed,
+                    fixture.image().to_vec(),
+                    &fixture.files,
+                )?
+            }
+            FilesystemType::Btrfs => {
+                let fixture = btrfs_image();
+                (
+                    fixture.image().to_vec(),
+                    Vec::new(), // Btrfs is quarantined; no synthetic deleted-file ground truth
+                )
+            }
         };
 
         fs::write(&image_path, &image_bytes).context("write disk image")?;

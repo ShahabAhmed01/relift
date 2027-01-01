@@ -26,6 +26,10 @@ rustix = { version = "=1.1.6", features = ["fs"] }
 windows-sys = { version = "=0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 clap = { version = "4.4", features = ["derive"] }
 clap_complete = "4.5"
+# Terminal UI for the interactive safety-first workflow. Versions are pinned to
+# the Ratatui/Crossterm generation already used by the project's MSRV policy.
+ratatui = "0.30"
+crossterm = "0.29"
 crc32fast = "1"
 # Pure-Rust EVTX (Windows event log) parser. MIT/Apache-2.0; default features
 # (rayon, evtx_dump binary) are off so the CLI stays a single lean binary.

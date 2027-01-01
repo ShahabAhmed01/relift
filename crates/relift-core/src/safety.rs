@@ -330,9 +330,10 @@ pub fn create_auxiliary_file_for_test(path: &Path) -> Result<AuxiliaryFile> {
         ))
     })?;
     let mut created = dir.create_new_file(Path::new(file_name))?;
-    let file = created.file.take().ok_or_else(|| {
-        Error::Other("new auxiliary file did not contain an open handle".into())
-    })?;
+    let file = created
+        .file
+        .take()
+        .ok_or_else(|| Error::Other("new auxiliary file did not contain an open handle".into()))?;
     Ok(AuxiliaryFile {
         path: created.path,
         file,
@@ -487,7 +488,7 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
 /// A handle to a validated output root. Child directories and files are opened
 /// relative to this handle so a changed symlink cannot redirect recovery writes.
 pub(crate) struct DestinationDirectory {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     handle: Dir,
     // Keeping each path component open prevents Windows from moving or
     // replacing an ancestor while path-based no-clobber finalization runs.
@@ -499,9 +500,9 @@ pub(crate) struct DestinationDirectory {
 pub(crate) struct DestinationFile {
     pub(crate) path: PathBuf,
     pub(crate) file: Option<File>,
-    parent: Dir,
+    pub(crate) parent: Dir,
     _parent_ancestors: Vec<Dir>,
-    name: OsString,
+    pub(crate) name: OsString,
 }
 
 impl DestinationDirectory {

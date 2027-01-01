@@ -89,7 +89,7 @@ opens the scan source; the CLI uses the same core checks.
 | `relift_partitions_scan` | `source`, `max_bytes`, `session`, `deep`, `carve`, `carve_formats`, `allow_raw_device` | Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions (writes sessions) |
 | `relift_partitions_repair` | `source`, `out_dir`, `confirm`, `allow_raw_device` | Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (`out_dir`) |
 | `relift_report` | `session`, `dest`, `format`, `limit`, `confirm`, `allow_raw_device` | Write a JSON, HTML, CSV or DFXML session report; requires `confirm: true` |
-| `relift_preview` | `path`, `max_bytes` | Bounded read-only preview of a recovered/host file (text, hex, metadata) |
+| `relift_preview` | `path`, `max_bytes`, `allow_raw_device` | Bounded read-only preview of a recovered/host file (text, hex, metadata); raw paths require explicit consent |
 | `relift_case` | `session`, `action`, `actor`, `limit`, `text`, `tag`, `remove`, `candidate_id`, `decision`, `rationale`, `out`, `confirm`, `allow_raw_device` | Read or append the hash-linked case journal (`show`/`verify` read-only; mutations and export require `confirm: true`) |
 | `relift_mapfile` | `path`, `validate`, `size`, `cursor`, `page_size` | Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage |
 | `relift_health` | `source`, `consent`, `session`, `allow_raw_device`, `cursor`, `page_size` | Drive health readout (smartctl only with `consent: true`), drive-reported solid-state/TRIM capability (not OS enablement), plus optional recoverability hints |

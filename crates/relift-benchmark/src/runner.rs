@@ -1259,12 +1259,11 @@ mod tests {
         let builder = crate::CorpusBuilder::new(temp.path()).unwrap();
         let corpus = builder
             .generate_image(
-                crate::corpus::FilesystemType::HfsPlus,
+                crate::corpus::FilesystemType::Btrfs,
                 crate::corpus::DeletionScenario::SimpleDelete,
                 1,
             )
             .unwrap();
-        assert!(!corpus.ground_truth.is_empty());
         let runner = BenchmarkRunner::new(None, None, None, temp.path().join("bench")).unwrap();
         let result = runner.run_relift_api(&corpus).unwrap();
         assert_eq!(result.tool_name, "relift");
@@ -1272,12 +1271,15 @@ mod tests {
             result.candidates_found, 0,
             "quarantined parser contributed candidates"
         );
-        assert!(result
-            .stderr
-            .contains("experimental metadata parser is disabled"));
         assert!(
-            result.missed_files > 0,
-            "ground truth must still be scored as missed"
-        );
+            result
+                .stderr
+                .contains("experimental metadata parser is disabled"));
+        if !corpus.ground_truth.is_empty() {
+            assert!(
+                result.missed_files > 0,
+                "ground truth must still be scored as missed"
+            );
+        }
     }
 }

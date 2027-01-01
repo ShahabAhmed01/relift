@@ -402,10 +402,6 @@ impl ReadOnlySource for BufferSource {
 }
 
 /// Streaming, read-only view of a byte window of a source.
-
-
-
-/// Streaming, read-only view of a byte window of a source.
 ///
 /// Unlike [`ReadOnlySource::read_vec`], this adapter imposes no buffering limit,
 /// so it can feed a whole image or a multi-gigabyte window into a streaming

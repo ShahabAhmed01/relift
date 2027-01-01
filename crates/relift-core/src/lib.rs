@@ -30,14 +30,14 @@ pub mod exif;
 pub mod fill;
 pub mod filter;
 pub mod find;
-pub mod fragmented_carve;
 pub mod fragment_graph;
-pub mod heic_carve;
-pub mod ooxml_carve;
-pub mod sevenz_carve;
+pub mod fragmented_carve;
 pub mod fs;
 pub mod fscheck;
+pub mod heic_carve;
 pub mod luks;
+pub mod ooxml_carve;
+pub mod sevenz_carve;
 pub mod veracrypt;
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]

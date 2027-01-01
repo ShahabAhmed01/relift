@@ -69,8 +69,10 @@ tracked work list.
   BitLocker clear-key, startup key (.BEK), user password, and recovery password
   unlock are implemented via `relift unlock` and `relift scan --unlock`, validated
   with independent Python-generated fixtures (AES-CCM tag verification enforced;
-  wrong credentials fail closed). APFS FileVault and VeraCrypt unlock are not
-  implemented; use a validated external tool on a separate copy before scanning.
+  wrong credentials fail closed). VeraCrypt non-system file-based volumes are
+  also supported with passphrase/keyfile credentials; APFS FileVault unlock is
+  not implemented, so use a validated external tool on a separate copy before
+  scanning.
 - Btrfs compressed extents (zstd/lzo) are not decompressed.
 - XFS inode numbers from B+tree leaves are approximate.
 

@@ -144,6 +144,9 @@ jobs:
       - name: Audit JavaScript dependencies
         working-directory: crates/relift-gui
         run: npm audit --audit-level=low
+      - name: Run frontend unit tests
+        working-directory: crates/relift-gui
+        run: npm test
 
   repository-checks:
     name: Repository and dependency checks
@@ -172,8 +175,10 @@ jobs:
         run: node scripts/check-workflow-pins.mjs
       - name: Verify project structure
         run: bash verify_structure.sh
+      - name: Check package manifest consistency
+        run: node scripts/check-package-manifests.mjs
       - name: Check recovery-lab helpers
-        run: python -m unittest scripts/validation/test_realfs_bakeoff.py
+        run: python -m unittest scripts/validation/test_realfs_bakeoff.py scripts/validation/test_scorecard.py
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.20.2 --locked
       - name: Check dependencies and licenses
@@ -255,15 +260,64 @@ jobs:
         run: cargo install cargo-tarpaulin --version 0.38.1 --locked
       - name: Generate coverage report
         run: cargo tarpaulin --workspace --all-targets --locked --timeout 300 --out Xml
+      - name: Upload coverage report artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-report
+          path: ./coverage.xml
+          if-no-files-found: error
+          retention-days: 30
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           file: ./coverage.xml
-          fail_ci_if_error: false
+          fail_ci_if_error: true
+
+  benchmark-smoke:
+    name: Benchmark smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [test, clippy]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev pkg-config build-essential
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-09
+        with:
+          toolchain: stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: benchmark-smoke
+      - name: Build benchmark binary
+        run: cargo build --release --locked -p relift-benchmark
+      - name: Generate small corpus
+        run: |
+          mkdir -p ./benchmark-work/corpus ./benchmark-work/output
+          ./target/release/relift-benchmark generate \
+            --output ./benchmark-work/corpus \
+            --filesystems fat32,ntfs \
+            --scenarios simple-delete \
+            --seeds 1
+      - name: Run Relift accuracy smoke test
+        run: |
+          ./target/release/relift-benchmark run \
+            --corpus ./benchmark-work/corpus \
+            --output ./benchmark-work/output \
+            --relift ./target/release/relift
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: benchmark-smoke-results
+          path: ./benchmark-work/output/
+          retention-days: 30
 
   build-cli:
     name: Release CLI (${{ matrix.platform }})
-    needs: [test, clippy, frontend, repository-checks, fuzz]
+    needs: [test, clippy, frontend, repository-checks, fuzz, benchmark-smoke]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:

@@ -12,9 +12,9 @@ use crate::recover::{run_recovery, RecoverOptions, RecoveryStatus};
 use crate::scan::{run_scan, ScanProgress, ScanRequest};
 use crate::source::{FileSource, ReadOnlySource, SyntheticVolumeSource};
 use relift_testkit::{
-    apfs_image, btrfs_image, exfat_image, ext2_image, ext3_image, ext4_image, ext4_inline_image,
-    fat12_image, fat16_image, fat32_image, hfsplus_full_image, hfsplus_image, ntfs_image,
-    sha256_hex,
+    apfs_full_image, apfs_image, btrfs_image, exfat_image, ext2_image, ext3_image, ext4_image,
+    ext4_inline_image, fat12_image, fat16_image, fat32_image, hfsplus_full_image, hfsplus_image,
+    ntfs_image, sha256_hex,
     validation::{
         all_validation_fixtures, measure, summarize, CandidateInfo,
         EntryState as ValidationEntryState,
@@ -30,14 +30,13 @@ fn case_dir(label: &str) -> PathBuf {
 }
 
 fn recover_fixture(label: &str, image: &[u8], files: &[FixtureFile]) {
-    recover_fixture_with_scanner(label, image, files, false);
+    recover_fixture_with_scanner(label, image, files);
 }
 
 fn recover_fixture_with_scanner(
     label: &str,
     image: &[u8],
     files: &[FixtureFile],
-    direct_experimental_hfs: bool,
 ) {
     let base = case_dir(label);
     let image_path = base.join("source.img");
@@ -45,27 +44,9 @@ fn recover_fixture_with_scanner(
     let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
 
     let session = base.join("session");
-    let header = if direct_experimental_hfs {
-        // Exercise the quarantined parser explicitly against its byte-built
-        // fixture. The normal scan path stays disabled pending real HFS+ media.
-        let mut session = crate::session::Session::create(
-            &session,
-            src.identity(),
-            crate::session::SessionOptions::default(),
-        )
-        .unwrap();
-        let volume = crate::fs::VolumeRef::new(0, src.len());
-        let options = crate::fs::FsScanOptions::default();
-        crate::fs::hfs::scan(&src, &volume, &options, &mut session).unwrap();
-        session
-            .finish(crate::session::SessionStatus::Complete)
-            .unwrap();
-        session.header().clone()
-    } else {
-        let request = ScanRequest::new(&session);
-        let mut scan_progress = |_p: ScanProgress| {};
-        run_scan(&src, &request, &mut scan_progress).unwrap()
-    };
+    let request = ScanRequest::new(&session);
+    let mut scan_progress = |_p: ScanProgress| {};
+    let header = run_scan(&src, &request, &mut scan_progress).unwrap();
     assert_eq!(header.status, crate::session::SessionStatus::Complete);
 
     let candidates = crate::session::load_candidates(&session).unwrap();
@@ -596,15 +577,22 @@ fn ext4_journal_dir_disabled_keeps_synthetic_name() {
 /// HFS+ catalog-slack recovery: a deleted file whose catalog record survives
 /// only in the leaf node's slack space (not referenced by the offset array)
 /// must still be recovered, and a linked deleted file must recover too.
+/// HFS+ is now graduated to fixture-validated metadata recovery and runs
+/// through the normal scan path.
 #[test]
 fn recovers_hfsplus_catalog_slack_files() {
     let fixture = hfsplus_full_image();
-    recover_fixture_with_scanner(
-        "hfsplus-catalog-slack",
-        fixture.image(),
-        &fixture.files,
-        true,
-    );
+    recover_fixture("hfsplus", fixture.image(), &fixture.files);
+}
+
+/// APFS deleted-file recovery: deleted inodes whose extent records survive
+/// in old file-system tree nodes must be recovered, and deleted directory
+/// records must restore original paths. APFS is now graduated to
+/// fixture-validated metadata recovery and runs through the normal scan path.
+#[test]
+fn recovers_apfs_deleted_files() {
+    let fixture = apfs_full_image();
+    recover_fixture("apfs", fixture.image(), &fixture.files);
 }
 
 /// HFS+ probe still identifies the full image.
@@ -751,6 +739,8 @@ fn metadata_support_is_limited_to_reviewed_parsers() {
         FsKind::Ext2,
         FsKind::Ext3,
         FsKind::Ext4,
+        FsKind::HfsPlus,
+        FsKind::Apfs,
     ] {
         assert!(
             kind.metadata_supported(),
@@ -758,8 +748,6 @@ fn metadata_support_is_limited_to_reviewed_parsers() {
         );
     }
     for kind in [
-        FsKind::HfsPlus,
-        FsKind::Apfs,
         FsKind::Btrfs,
         FsKind::Xfs,
         FsKind::Zfs,
@@ -777,36 +765,20 @@ fn metadata_support_is_limited_to_reviewed_parsers() {
 }
 
 /// The normal scan gate must suppress a parser even when its research entry
-/// point can recover candidates from the same image.
+/// point exists. APFS remains quarantined: it has a probe but no full fixture
+/// with recoverable records, so the normal scan path must emit nothing and
+// report the quarantine warning.
 #[test]
 fn normal_scan_quarantines_experimental_parser_with_recoverable_fixture() {
-    let fixture = hfsplus_full_image();
-    let base = case_dir("quarantine-hfsplus");
+    let fixture = btrfs_image();
+    let base = case_dir("quarantine-btrfs");
     let image_path = base.join("source.img");
     fs::write(&image_path, fixture.image()).unwrap();
     let src = SyntheticVolumeSource::new(FileSource::open(&image_path).unwrap());
     let vol_ref = crate::fs::VolumeRef::new(0, src.len());
 
-    // Positive control: unlike a signature-only probe image, this fixture is
-    // known to produce deleted candidates when the research parser is called.
-    let mut research_sink = crate::fs::VecSink::default();
-    crate::fs::hfs::scan(
-        &src,
-        &vol_ref,
-        &crate::fs::FsScanOptions::default(),
-        &mut research_sink,
-    )
-    .unwrap();
-    assert!(
-        research_sink
-            .items
-            .iter()
-            .any(|candidate| candidate.state == EntryState::Deleted),
-        "HFS+ positive-control fixture produced no deleted candidates"
-    );
-
-    // The public normal metadata API must enforce the same gate as run_scan;
-    // only the explicitly named research parser above may emit this fixture.
+    // The public normal metadata API must enforce the quarantine: no candidates
+    // emitted, and a quarantine warning recorded.
     let mut gated_sink = crate::fs::VecSink::default();
     let gated = crate::fs::scan_metadata(
         &src,
@@ -829,14 +801,14 @@ fn normal_scan_quarantines_experimental_parser_with_recoverable_fixture() {
     let candidates = crate::session::load_candidates(&session).unwrap();
     assert!(
         candidates.is_empty(),
-        "quarantined HFS+ parser emitted candidates in a normal scan: {candidates:?}"
+        "quarantined Btrfs parser emitted candidates in a normal scan: {candidates:?}"
     );
     assert!(
         header
             .warnings
             .iter()
-            .any(|warning| warning.contains("hfs+") && warning.contains("disabled")),
-        "normal scan did not report the HFS+ quarantine: {:?}",
+            .any(|warning| warning.contains("btrfs") && warning.contains("disabled")),
+        "normal scan did not report the Btrfs quarantine: {:?}",
         header.warnings
     );
     let _ = fs::remove_dir_all(&base);

@@ -27,7 +27,9 @@ use serde::Serialize;
 
 use crate::error::{Error, Result};
 use crate::mapfile::{self, MapRun, MapRunStatus};
-use crate::safety::{create_auxiliary_file, create_auxiliary_file_for_test};
+use crate::safety::create_auxiliary_file;
+#[cfg(test)]
+use crate::safety::create_auxiliary_file_for_test;
 use crate::source::{looks_like_device, FileSource, ReadOnlySource};
 
 /// Streaming copy / pattern-write chunk size.
@@ -152,7 +154,11 @@ pub fn fill_image(
     let bytes_filled: u64 = selected.iter().map(|r| r.size).sum();
     let filled: Vec<FilledRun> = selected
         .iter()
-        .map(|r| FilledRun { pos: r.pos, size: r.size, status: r.status.as_char() })
+        .map(|r| FilledRun {
+            pos: r.pos,
+            size: r.size,
+            status: r.status.as_char(),
+        })
         .collect();
     let mut summary = FillSummary {
         image: image.display().to_string(),
@@ -214,7 +220,11 @@ mod tests {
     use super::*;
     use crate::mapfile::render_mapfile;
 
-    fn fixture(dir: &Path, image: &[u8], runs: &[MapRun]) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn fixture(
+        dir: &Path,
+        image: &[u8],
+        runs: &[MapRun],
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
         let image_path = dir.join("image.dd");
         let map_path = dir.join("image.map");
         std::fs::write(&image_path, image).unwrap();
@@ -248,9 +258,21 @@ mod tests {
         let src_dir = tempfile::tempdir().unwrap();
         let out_dir = tempfile::tempdir().unwrap();
         let runs = vec![
-            MapRun { pos: 0, size: 4, status: MapRunStatus::Good },
-            MapRun { pos: 4, size: 4, status: MapRunStatus::Bad },
-            MapRun { pos: 8, size: 8, status: MapRunStatus::Unknown },
+            MapRun {
+                pos: 0,
+                size: 4,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 4,
+                size: 4,
+                status: MapRunStatus::Bad,
+            },
+            MapRun {
+                pos: 8,
+                size: 8,
+                status: MapRunStatus::Unknown,
+            },
         ];
         let (image, map) = fixture(src_dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
         let out = out_dir.path().join("marked.dd");
@@ -268,9 +290,21 @@ mod tests {
         let src_dir = tempfile::tempdir().unwrap();
         let out_dir = tempfile::tempdir().unwrap();
         let runs = vec![
-            MapRun { pos: 0, size: 8, status: MapRunStatus::Good },
-            MapRun { pos: 8, size: 3, status: MapRunStatus::Unknown },
-            MapRun { pos: 11, size: 5, status: MapRunStatus::Good },
+            MapRun {
+                pos: 0,
+                size: 8,
+                status: MapRunStatus::Good,
+            },
+            MapRun {
+                pos: 8,
+                size: 3,
+                status: MapRunStatus::Unknown,
+            },
+            MapRun {
+                pos: 11,
+                size: 5,
+                status: MapRunStatus::Good,
+            },
         ];
         let (image, map) = fixture(src_dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
         let out = out_dir.path().join("marked.dd");
@@ -282,7 +316,11 @@ mod tests {
     fn dry_run_creates_nothing() {
         let src_dir = tempfile::tempdir().unwrap();
         let out_dir = tempfile::tempdir().unwrap();
-        let runs = vec![MapRun { pos: 0, size: 16, status: MapRunStatus::Unknown }];
+        let runs = vec![MapRun {
+            pos: 0,
+            size: 16,
+            status: MapRunStatus::Unknown,
+        }];
         let (image, map) = fixture(src_dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
         let out = out_dir.path().join("marked.dd");
         let mut options = opts("?", b"xy");
@@ -296,20 +334,30 @@ mod tests {
     #[test]
     fn refuses_existing_output() {
         let dir = tempfile::tempdir().unwrap();
-        let runs = vec![MapRun { pos: 0, size: 16, status: MapRunStatus::Unknown }];
+        let runs = vec![MapRun {
+            pos: 0,
+            size: 16,
+            status: MapRunStatus::Unknown,
+        }];
         let (image, map) = fixture(dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
         let out = dir.path().join("marked.dd");
         std::fs::write(&out, b"existing").unwrap();
         let error = fill_image(&image, &map, Some(&out), &opts("?", b"xy")).unwrap_err();
         // The test mode uses create_new(true) which fails with AlreadyExists
-        assert!(matches!(error, Error::Io { source: e, .. } if e.kind() == std::io::ErrorKind::AlreadyExists));
+        assert!(
+            matches!(error, Error::Io { source: e, .. } if e.kind() == std::io::ErrorKind::AlreadyExists)
+        );
         assert_eq!(std::fs::read(&out).unwrap(), b"existing");
     }
 
     #[test]
     fn refuses_map_that_does_not_cover_the_image() {
         let dir = tempfile::tempdir().unwrap();
-        let runs = vec![MapRun { pos: 0, size: 8, status: MapRunStatus::Good }];
+        let runs = vec![MapRun {
+            pos: 0,
+            size: 8,
+            status: MapRunStatus::Good,
+        }];
         let (image, map) = fixture(dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
         std::fs::write(&map, render_mapfile(&runs, 8, None, "2026-01-01")).unwrap();
         let out = dir.path().join("marked.dd");
@@ -320,7 +368,11 @@ mod tests {
     #[test]
     fn refuses_empty_pattern_and_missing_output() {
         let dir = tempfile::tempdir().unwrap();
-        let runs = vec![MapRun { pos: 0, size: 16, status: MapRunStatus::Unknown }];
+        let runs = vec![MapRun {
+            pos: 0,
+            size: 16,
+            status: MapRunStatus::Unknown,
+        }];
         let (image, map) = fixture(dir.path(), b"ABCDEFGHIJKLMNOP", &runs);
         let mut options = opts("?", b"xy");
         options.pattern.clear();

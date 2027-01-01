@@ -3990,6 +3990,208 @@ pub fn apfs_image() -> ApfsFixture {
     ApfsFixture { bytes }
 }
 
+/// Full APFS image with a deleted file in an old file-system tree node.
+///
+/// Layout (block_size = 4096):
+///   offset 0..4095       : Container superblock (NXSB)
+///   offset 4096..8191    : Unused (zeros)
+///   offset 8192..12287   : Volume superblock (APSB)
+///   offset 12288..16383  : Old leaf node with deleted inode + dir rec
+///   offset 16384..20479  : Data block with file content
+///
+/// The leaf node contains:
+///   - One directory record: parent=2 (root), ino=3, name="deleted_file.txt"
+///   - One inode record: private_id=3, parent=2, nlink=0 (deleted),
+///     extents pointing to the data block
+///   - One extent record: oid=3, logical=0, phys=block 4
+#[derive(Debug, Clone)]
+pub struct ApfsFullFixture {
+    pub bytes: Vec<u8>,
+    pub files: Vec<FixtureFile>,
+}
+
+impl ApfsFullFixture {
+    pub fn image(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn file(&self, path: &str) -> Option<&FixtureFile> {
+        self.files.iter().find(|f| f.path == path)
+    }
+}
+
+/// Fletcher-64 checksum over an APFS object (bytes 8.. compared against
+/// bytes 0..7). Matches `crates/relift-core/src/fs/apfs.rs::fletcher64`.
+fn apfs_fletcher64(b: &[u8]) -> u64 {
+    let (mut s1, mut s2) = (0u64, 0u64);
+    for w in b.get(8..).unwrap_or(&[]).chunks_exact(4) {
+        s1 = (s1 + u32::from_le_bytes([w[0], w[1], w[2], w[3]]) as u64) % 0xFFFF_FFFF;
+        s2 = (s2 + s1) % 0xFFFF_FFFF;
+    }
+    let c1 = 0xFFFF_FFFF - ((s1 + s2) % 0xFFFF_FFFF);
+    let c2 = 0xFFFF_FFFF - ((s1 + c1) % 0xFFFF_FFFF);
+    c2 << 32 | c1
+}
+
+/// Build a full APFS image with one deleted file in an old tree node.
+pub fn apfs_full_image() -> ApfsFullFixture {
+    const BLOCK_SIZE: u64 = 4096;
+    const CONTAINER_OFF: u64 = 0;
+    const VOLUME_OFF: u64 = BLOCK_SIZE * 2;      // block 2
+    const LEAF_NODE_OFF: u64 = BLOCK_SIZE * 3;   // block 3
+    const DATA_OFF: u64 = BLOCK_SIZE * 4;        // block 4
+
+    let data1 = b"Deleted APFS file content!\n";
+    let sha1 = sha256_hex(data1);
+
+    let files = vec![FixtureFile {
+        path: "/deleted_file.txt".to_string(),
+        data: data1.to_vec(),
+        sha256: sha1.clone(),
+        deleted: true,
+        chain_retained: true,
+        first_cluster: 0,
+    }];
+
+    let total_blocks: u64 = 5;
+    let mut bytes = vec![0u8; (total_blocks * BLOCK_SIZE) as usize];
+
+    // ===== Container superblock (NXSB) at offset 0 =====
+    let co = CONTAINER_OFF as usize;
+    // Write all fields except the magic first
+    bytes[co + 16..co + 24].copy_from_slice(&1u64.to_le_bytes());    // xid
+    bytes[co + 36..co + 40].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes()); // block_size
+    bytes[co + 40..co + 48].copy_from_slice(&total_blocks.to_le_bytes()); // total_blocks
+    let uuid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    bytes[co + 72..co + 88].copy_from_slice(&uuid);
+    // Compute Fletcher-64 checksum over bytes 8..end of block (doesn't cover bytes 0-7)
+    let c = apfs_fletcher64(&bytes[co + 8..co + BLOCK_SIZE as usize]);
+    bytes[co..co + 8].copy_from_slice(&c.to_le_bytes());  // Write checksum at bytes 0-7
+    bytes[co..co + 4].copy_from_slice(b"NXSB");  // Write magic LAST (overwrites first 4 bytes of checksum, but checksum covers bytes 8..)
+
+    // ===== Volume superblock (APSB) at block 2 (offset 8192) =====
+    let vo = VOLUME_OFF as usize;
+    bytes[vo..vo + 4].copy_from_slice(b"APSB");                       // magic
+    bytes[vo + 16..vo + 24].copy_from_slice(&1u64.to_le_bytes());    // xid
+    bytes[vo + 240..vo + 256].copy_from_slice(&uuid);                // uuid
+    bytes[vo + 56..vo + 64].copy_from_slice(&0u64.to_le_bytes());    // incompat (not case-insensitive)
+    bytes[vo + 264..vo + 272].copy_from_slice(&0u64.to_le_bytes());  // encrypted = 0
+    let vol_name = b"TestVol\0";
+    bytes[vo + 704..vo + 704 + vol_name.len()].copy_from_slice(vol_name);
+    bytes[vo + 964..vo + 966].copy_from_slice(&(1u16).to_le_bytes()); // role
+    bytes[vo + 128..vo + 136].copy_from_slice(&(VOLUME_OFF / BLOCK_SIZE).to_le_bytes()); // omap_tree
+    bytes[vo + 136..vo + 144].copy_from_slice(&(LEAF_NODE_OFF / BLOCK_SIZE).to_le_bytes()); // root_tree
+    bytes[vo + 184..vo + 188].copy_from_slice(&(1u32).to_le_bytes()); // files
+    bytes[vo + 192..vo + 196].copy_from_slice(&(1u32).to_le_bytes()); // dirs
+
+    // ===== Old leaf node at block 3 (offset 12288) =====
+    let lo = LEAF_NODE_OFF as usize;
+    let mut leaf = vec![0u8; BLOCK_SIZE as usize];
+
+    // Node header
+    leaf[24..26].copy_from_slice(&(3u16).to_le_bytes()); // node_type = 3 (leaf)
+    leaf[28..32].copy_from_slice(&(0x0Eu32).to_le_bytes()); // subtype = 0x0E (fs tree)
+    leaf[32..34].copy_from_slice(&(2u16).to_le_bytes()); // flags = 2 (leaf flag)
+    leaf[36..40].copy_from_slice(&(3u32).to_le_bytes()); // nkeys = 3
+    leaf[40..42].copy_from_slice(&(0u16).to_le_bytes()); // toc_off = 0 (relative to byte 56)
+    leaf[42..44].copy_from_slice(&(24u16).to_le_bytes()); // toc_len = 24 (3 entries)
+
+    // keys_start = 56 + 0 + 24 = 80 (right after TOC)
+    const KEYS_START: usize = 80;
+
+    // Key 0: inode, oid=3 -> (3u64 << 60 | 3) as u64 LE
+    let key0: u64 = (3u64 << 60) | 3;
+    leaf[KEYS_START..KEYS_START + 8].copy_from_slice(&key0.to_le_bytes());
+
+    // Key 1: dir rec, parent=2, name="deleted_file.txt"
+    let key1_high: u64 = (9u64 << 60) | 2;
+    leaf[KEYS_START + 8..KEYS_START + 16].copy_from_slice(&key1_high.to_le_bytes());
+    leaf[KEYS_START + 16..KEYS_START + 18].copy_from_slice(&(16u16).to_le_bytes()); // name_len
+    leaf[KEYS_START + 18..KEYS_START + 34].copy_from_slice(b"deleted_file.txt");
+
+    // Key 2: extent record, oid=3, logical=0 (16 bytes: key + logical)
+    let key2: u64 = (8u64 << 60) | 3;
+    leaf[KEYS_START + 34..KEYS_START + 42].copy_from_slice(&key2.to_le_bytes());
+    leaf[KEYS_START + 42..KEYS_START + 50].copy_from_slice(&(0u64).to_le_bytes()); // logical = 0
+
+    // TOC entries at offset 56
+    // Entry 0: k_off=0, k_len=8, v_off=0, v_len=124 (inode)
+    leaf[56..58].copy_from_slice(&(0u16).to_le_bytes());
+    leaf[58..60].copy_from_slice(&(8u16).to_le_bytes());
+    leaf[60..62].copy_from_slice(&(0u16).to_le_bytes());
+    leaf[62..64].copy_from_slice(&(124u16).to_le_bytes());
+    // Entry 1: k_off=8, k_len=26, v_off=0, v_len=8 (dir rec)
+    leaf[64..66].copy_from_slice(&(8u16).to_le_bytes());
+    leaf[66..68].copy_from_slice(&(26u16).to_le_bytes());
+    leaf[68..70].copy_from_slice(&(0u16).to_le_bytes());
+    leaf[70..72].copy_from_slice(&(8u16).to_le_bytes());
+    // Entry 2: k_off=34, k_len=16, v_off=0, v_len=16 (extent: key+logical)
+    leaf[72..74].copy_from_slice(&(34u16).to_le_bytes());
+    leaf[74..76].copy_from_slice(&(16u16).to_le_bytes());
+    leaf[76..78].copy_from_slice(&(0u16).to_le_bytes());
+    leaf[78..80].copy_from_slice(&(16u16).to_le_bytes());
+
+    // Values stored at end of buffer going backwards:
+    // Value 0 (inode, 124 bytes): buf[3972..4096]
+    // Value 1 (dir rec, 8 bytes): buf[3964..3972]
+    // Value 2 (extent, 16 bytes): buf[3948..3964]
+    let ino_val_start = BLOCK_SIZE as usize - 124;
+    // parent = 2 (u64 LE)
+    leaf[ino_val_start..ino_val_start + 8].copy_from_slice(&(2u64).to_le_bytes());
+    // private_id = 3 (u64 LE)
+    leaf[ino_val_start + 8..ino_val_start + 16].copy_from_slice(&(3u64).to_le_bytes());
+    // created/modified/changed/accessed = ns_ft(some_time)
+    // ns_ft(ns) = ns / 100 + 116_444_736_000_000_000
+    let ts = 1_704_067_200_000_000_000u64 / 100 + 116_444_736_000_000_000u64; // 2024-01-01
+    leaf[ino_val_start + 16..ino_val_start + 24].copy_from_slice(&ts.to_le_bytes());
+    leaf[ino_val_start + 24..ino_val_start + 32].copy_from_slice(&ts.to_le_bytes());
+    leaf[ino_val_start + 32..ino_val_start + 40].copy_from_slice(&ts.to_le_bytes());
+    leaf[ino_val_start + 40..ino_val_start + 48].copy_from_slice(&ts.to_le_bytes());
+    // nlink = 0 (deleted)
+    leaf[ino_val_start + 56..ino_val_start + 60].copy_from_slice(&(0u32).to_le_bytes());
+    // flags = 0
+    leaf[ino_val_start + 68..ino_val_start + 72].copy_from_slice(&(0u32).to_le_bytes());
+    // uid = 0, gid = 0
+    leaf[ino_val_start + 72..ino_val_start + 76].copy_from_slice(&(0u32).to_le_bytes());
+    leaf[ino_val_start + 76..ino_val_start + 80].copy_from_slice(&(0u32).to_le_bytes());
+    // mode = 0o100644 (regular file)
+    leaf[ino_val_start + 80..ino_val_start + 82].copy_from_slice(&(0o100644u16).to_le_bytes());
+    // Extended fields at offset 92
+    // t=4, sz=16, name="deleted_file.txt"
+    leaf[ino_val_start + 92..ino_val_start + 94].copy_from_slice(&(4u16).to_le_bytes());
+    leaf[ino_val_start + 94..ino_val_start + 96].copy_from_slice(&(16u16).to_le_bytes());
+    leaf[ino_val_start + 96..ino_val_start + 112].copy_from_slice(b"deleted_file.txt");
+    // t=8, sz=8, size=data_len
+    leaf[ino_val_start + 112..ino_val_start + 114].copy_from_slice(&(8u16).to_le_bytes());
+    leaf[ino_val_start + 114..ino_val_start + 116].copy_from_slice(&(8u16).to_le_bytes());
+    leaf[ino_val_start + 116..ino_val_start + 124]
+        .copy_from_slice(&(data1.len() as u64).to_le_bytes());
+
+    // Value 1 (dir rec): ino=3 at buf[3964..3972]
+    let dir_val_start = BLOCK_SIZE as usize - 124 - 8;
+    leaf[dir_val_start..dir_val_start + 8].copy_from_slice(&(3u64).to_le_bytes());
+
+    // Value 2 (extent): length=1 block, phys=4 (block 4) at buf[3948..3964]
+    let extent_val_start = BLOCK_SIZE as usize - 124 - 8 - 16;
+    leaf[extent_val_start..extent_val_start + 8]
+        .copy_from_slice(&(1u64).to_le_bytes()); // length = 1 block
+    leaf[extent_val_start + 8..extent_val_start + 16]
+        .copy_from_slice(&(4u64).to_le_bytes()); // physical block = 4
+
+    // Fletcher-64 checksum over bytes 8.. of the leaf node
+    let leaf_c = apfs_fletcher64(&leaf[8..]);
+    leaf[0..8].copy_from_slice(&leaf_c.to_le_bytes());
+
+    // Copy leaf node into main buffer
+    bytes[lo..lo + BLOCK_SIZE as usize].copy_from_slice(&leaf);
+
+    // ===== Data block at block 4 (offset 16384) =====
+    let do_ = DATA_OFF as usize;
+    bytes[do_..do_ + data1.len()].copy_from_slice(data1);
+
+    ApfsFullFixture { bytes, files }
+}
+
 // ---------------------------------------------------------------------------
 // Windows Volume Shadow Copy (VSS) fixture
 // ---------------------------------------------------------------------------

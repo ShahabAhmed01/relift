@@ -13,18 +13,23 @@
 //!   extent_count(u16), per-extent: extent_offset, extent_length
 //! - iloc v2: same sizes, item_count(u32), per-item: item_ID(u32),
 //!   construction_method(u16), data_reference_index(u16), extent_count(u16),
-//!   base_offset, per-extent: [extent_index,] extent_offset, extent_length
+//!   base_offset, per-extent: `[extent_index,]` extent_offset, extent_length
 //! - pitm: v0/v1 u16 item_id, v2 u32 item_id
 //! - ipma: version(1)+flags(3), entry_count(u32), per-entry: item_id(u32),
 //!   association_count(u16), per-assoc: essential(1 bit)+property_index(31 bits)
+
+// Some box/property constants and parsed fields are retained for format
+// completeness and upcoming validation even when the current reassembly path
+// does not read every one.
+#![allow(dead_code)]
 
 use std::fmt;
 
 use crate::error::Result;
 use crate::fragment_graph::{
     AttachResult, BlockRange, BoxHeader, ContinuationState, FragmentEvidence, FragmentFormat,
-    FragmentMetadata, HeaderParseResult, HeicMeta, HeicItemLocation as FragHeicItemLocation,
-    HeicItemPropertyAssociation, SearchBudget, ValidatedFragment, ValidationState,
+    FragmentMetadata, HeaderParseResult, HeaderSignature, HeicItemLocation as FragHeicItemLocation,
+    HeicItemPropertyAssociation, HeicMeta, SearchBudget, ValidatedFragment, ValidationState,
 };
 use crate::source::ReadOnlySource;
 
@@ -212,13 +217,9 @@ impl HeicFormat {
             };
             offset += base_offset_size as u64;
 
-            let extent_count = if version < 2 {
-                if offset + 2 > end {
-                    break;
-                }
-                let data = src.read_vec(offset, 2)?;
-                u16::from_be_bytes([data[0], data[1]]) as u32
-            } else {
+            // The v0/v1 and v2 item-count field is a u16 at this point; the
+            // version-dependent width differences apply to later fields.
+            let extent_count = {
                 if offset + 2 > end {
                     break;
                 }
@@ -281,7 +282,9 @@ impl HeicFormat {
                 return Ok(None);
             }
             let data = src.read_vec(start, 4)?;
-            Ok(Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]])))
+            Ok(Some(u32::from_be_bytes([
+                data[0], data[1], data[2], data[3],
+            ])))
         }
     }
 
@@ -304,16 +307,20 @@ impl HeicFormat {
             if let Some(box_header) = self.read_box_header(src, offset)? {
                 let content_start = offset + box_header.header_size as u64;
                 let content_end = content_start
-                    + box_header.size.saturating_sub(box_header.header_size as u64);
+                    + box_header
+                        .size
+                        .saturating_sub(box_header.header_size as u64);
 
                 match box_header.boxtype {
                     b if b == *PITM_BOX => {
                         // Read the pitm FullBox version to determine id size
-                        if content_start + 1 <= content_end {
+                        if content_start < content_end {
                             let vf = src.read_vec(content_start, 1)?;
                             pitm_version = vf[0];
                         }
-                        if let Some(id) = self.parse_pitm_box(src, content_start + 4, content_end, pitm_version)? {
+                        if let Some(id) =
+                            self.parse_pitm_box(src, content_start + 4, content_end, pitm_version)?
+                        {
                             pitm = Some(id);
                         }
                     }
@@ -375,10 +382,8 @@ impl HeicFormat {
             if offset + 2 > end {
                 break;
             }
-            let association_count = u16::from_be_bytes([
-                src.read_vec(offset, 2)?[0],
-                src.read_vec(offset + 1, 2)?[1],
-            ]);
+            let association_count =
+                u16::from_be_bytes([src.read_vec(offset, 2)?[0], src.read_vec(offset + 1, 2)?[1]]);
             offset += 2;
 
             for _ in 0..association_count {
@@ -469,6 +474,13 @@ impl FragmentFormat for HeicFormat {
 
     fn max_size(&self) -> u64 {
         4 * 1024 * 1024 * 1024 // 4 GB
+    }
+
+    fn header_signature(&self) -> Option<HeaderSignature> {
+        Some(HeaderSignature {
+            pattern: b"ftyp",
+            anchor_offset: 4,
+        })
     }
 
     fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
@@ -666,7 +678,6 @@ impl FragmentFormat for HeicFormat {
                         ..Default::default()
                     },
                 });
-                logical_offset += available;
             }
         }
 
@@ -703,13 +714,10 @@ impl FragmentFormat for HeicFormat {
         state: &ContinuationState,
     ) -> Result<AttachResult> {
         let item_locations = match &state {
-            ContinuationState::MidStructure { validation, .. } => {
-                if let ValidationState::Heic { item_locations } = validation {
-                    item_locations
-                } else {
-                    return Ok(AttachResult::None);
-                }
-            }
+            ContinuationState::MidStructure {
+                validation: ValidationState::Heic { item_locations },
+                ..
+            } => item_locations,
             _ => return Ok(AttachResult::None),
         };
 
@@ -737,9 +745,7 @@ impl FragmentFormat for HeicFormat {
         let fragment = ValidatedFragment {
             range,
             logical_offset: 0, // will be set during assembly
-            evidence: FragmentEvidence::HeicItemLocationSequence {
-                verified_items: 1,
-            },
+            evidence: FragmentEvidence::HeicItemLocationSequence { verified_items: 1 },
             confidence: 80,
             metadata: FragmentMetadata {
                 heic_item_id: item_locations.first().map(|il| il.item_id),
@@ -805,12 +811,16 @@ impl FragmentFormat for HeicFormat {
 
         while offset + 8 <= assembled.len() {
             let size32 = u32::from_be_bytes([
-                assembled[offset], assembled[offset + 1],
-                assembled[offset + 2], assembled[offset + 3],
+                assembled[offset],
+                assembled[offset + 1],
+                assembled[offset + 2],
+                assembled[offset + 3],
             ]);
             let boxtype = [
-                assembled[offset + 4], assembled[offset + 5],
-                assembled[offset + 6], assembled[offset + 7],
+                assembled[offset + 4],
+                assembled[offset + 5],
+                assembled[offset + 6],
+                assembled[offset + 7],
             ];
 
             let (box_size, _header_size) = if size32 == 1 {
@@ -818,10 +828,14 @@ impl FragmentFormat for HeicFormat {
                     return Ok(false);
                 }
                 let ext = u64::from_be_bytes([
-                    assembled[offset + 8], assembled[offset + 9],
-                    assembled[offset + 10], assembled[offset + 11],
-                    assembled[offset + 12], assembled[offset + 13],
-                    assembled[offset + 14], assembled[offset + 15],
+                    assembled[offset + 8],
+                    assembled[offset + 9],
+                    assembled[offset + 10],
+                    assembled[offset + 11],
+                    assembled[offset + 12],
+                    assembled[offset + 13],
+                    assembled[offset + 14],
+                    assembled[offset + 15],
                 ]);
                 (ext, 16)
             } else if size32 >= 8 {
@@ -886,6 +900,10 @@ impl FragmentFormat for AvifFormat {
 
     fn max_size(&self) -> u64 {
         self.inner.max_size()
+    }
+
+    fn header_signature(&self) -> Option<HeaderSignature> {
+        self.inner.header_signature()
     }
 
     fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
@@ -1053,9 +1071,7 @@ mod tests {
         data.extend_from_slice(&iloc_payload);
 
         let source = BufferSource::new(data);
-        let items = heic
-            .parse_iloc_box(&source, 8, total_size)
-            .unwrap();
+        let items = heic.parse_iloc_box(&source, 8, total_size).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].item_id, 1);
         assert_eq!(items[0].extents.len(), 1);
@@ -1080,7 +1096,7 @@ mod tests {
         data.extend_from_slice(b"meta");
         data.extend_from_slice(&[0u8, 0, 0, 0]); // version=0, flags=0
         data.extend_from_slice(&[0u8; 8]); // padding
-        // mdat box: size=12, type=mdat, payload=4 bytes
+                                           // mdat box: size=12, type=mdat, payload=4 bytes
         data.extend_from_slice(&12u32.to_be_bytes());
         data.extend_from_slice(b"mdat");
         data.extend_from_slice(&[0u8; 4]);
@@ -1120,5 +1136,4 @@ mod tests {
         };
         assert!(heic.validate_assembled(&source, &[frag]).unwrap());
     }
-
 }

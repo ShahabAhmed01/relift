@@ -555,7 +555,27 @@ volume_offset,record_id,created,modified,accessed,deleted,content_sha256,locatio
     Ok(())
 }
 
+/// Neutralize spreadsheet formula introducers in evidence-controlled strings.
+///
+/// CSV cells beginning with `=`, `+`, `-`, `@`, tab, or carriage return can be
+/// interpreted as formulas by spreadsheet software. Prefixing an apostrophe
+/// forces the cell to be treated as text. Generated numeric fields do not use
+/// leading signs, while untrusted names, paths, record IDs, and timestamps are
+/// all passed through this helper.
+pub(crate) fn csv_safe_cell(value: &str) -> String {
+    if value
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+    {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    }
+}
+
 fn write_csv_field(w: &mut BufWriter<File>, value: &str) -> Result<()> {
+    let value = csv_safe_cell(value);
     if value.chars().any(|c| matches!(c, ',' | '"' | '\n' | '\r')) {
         w.write_all(b"\"")?;
         w.write_all(value.replace('"', "\"\"").as_bytes())?;
@@ -841,6 +861,18 @@ mod tests {
         let mut bytes = Vec::new();
         write_dfxml_fileobject(&mut bytes, &candidate, "test.img").unwrap();
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn csv_cells_starting_with_formula_sigils_are_neutralized() {
+        assert_eq!(csv_safe_cell("normal.txt"), "normal.txt");
+        assert_eq!(csv_safe_cell("=1+1"), "'=1+1");
+        assert_eq!(csv_safe_cell("@cmd|calc"), "'@cmd|calc");
+        assert_eq!(
+            csv_safe_cell("-2+cmd|' /C calc'!A0"),
+            "'-2+cmd|' /C calc'!A0"
+        );
+        assert_eq!(csv_safe_cell("\t=1"), "'\t=1");
     }
 
     #[test]

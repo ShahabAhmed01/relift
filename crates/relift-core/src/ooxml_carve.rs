@@ -9,16 +9,20 @@
 //! - Data descriptors (bit 3 of flags)
 //! - Central directory records and EOCD
 //! - CRC-32 verification of every entry
-//! - [Content_Types].xml decompression and format-type detection (docx/xlsx/pptx)
+//! - `[Content_Types].xml` decompression and format-type detection (docx/xlsx/pptx)
 
-use std::collections::HashMap;
+// ZIP header fields are parsed for structural validation and future checks;
+// not every retained field drives the current reassembly decision.
+#![allow(dead_code)]
+
 use std::fmt;
 use std::io::Read;
 
 use crate::error::Result;
 use crate::fragment_graph::{
     AttachResult, BlockRange, ContinuationState, FragmentEvidence, FragmentFormat,
-    FragmentMetadata, HeaderParseResult, SearchBudget, ValidatedFragment, ValidationState,
+    FragmentMetadata, HeaderParseResult, HeaderSignature, SearchBudget, ValidatedFragment,
+    ValidationState,
 };
 use crate::source::ReadOnlySource;
 
@@ -34,9 +38,12 @@ const METHOD_DEFLATE: u16 = 8;
 const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 
 /// OOXML content types that identify the format
-const OOXML_DOCX_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
-const OOXML_XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
-const OOXML_PPTX_TYPE: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
+const OOXML_DOCX_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+const OOXML_XLSX_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+const OOXML_PPTX_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
 
 /// OOXML part names that must be present
 const REQUIRED_DOCX_PARTS: &[&str] = &["word/document.xml", "[Content_Types].xml"];
@@ -155,7 +162,10 @@ impl OoxmlFormat {
     fn read_le_u32(data: &[u8], offset: usize) -> Option<u32> {
         if offset + 4 <= data.len() {
             Some(u32::from_le_bytes([
-                data[offset], data[offset + 1], data[offset + 2], data[offset + 3],
+                data[offset],
+                data[offset + 1],
+                data[offset + 2],
+                data[offset + 3],
             ]))
         } else {
             None
@@ -205,7 +215,11 @@ impl OoxmlFormat {
     }
 
     /// Parse a ZIP central directory record at `offset`.
-    fn parse_central_header(&self, src: &dyn ReadOnlySource, offset: u64) -> Result<Option<ZipCentralHeader>> {
+    fn parse_central_header(
+        &self,
+        src: &dyn ReadOnlySource,
+        offset: u64,
+    ) -> Result<Option<ZipCentralHeader>> {
         let header = src.read_vec(offset, 46)?;
         if header.len() < 46 || &header[0..4] != ZIP_CENTRAL_SIG {
             return Ok(None);
@@ -221,9 +235,9 @@ impl OoxmlFormat {
         let name_len = Self::read_le_u16(&header, 28).unwrap_or(0);
         let extra_len = Self::read_le_u16(&header, 30).unwrap_or(0);
         let comment_len = Self::read_le_u16(&header, 32).unwrap_or(0);
-        let disk_start = Self::read_le_u16(&header, 34).unwrap_or(0);
-        let internal_attr = Self::read_le_u16(&header, 36).unwrap_or(0);
-        let external_attr = Self::read_le_u32(&header, 38).unwrap_or(0);
+        let _disk_start = Self::read_le_u16(&header, 34).unwrap_or(0);
+        let _internal_attr = Self::read_le_u16(&header, 36).unwrap_or(0);
+        let _external_attr = Self::read_le_u32(&header, 38).unwrap_or(0);
         let local_header_offset = Self::read_le_u32(&header, 42).unwrap_or(0) as u64;
 
         let name_start = offset + 46;
@@ -279,7 +293,7 @@ impl OoxmlFormat {
         match compression {
             METHOD_STORED => Ok(data.to_vec()),
             METHOD_DEFLATE => {
-                let mut decoder = flate2::read::ZlibDecoder::new(data);
+                let decoder = flate2::read::ZlibDecoder::new(data);
                 // ZIP uses raw deflate, not zlib. Try raw deflate first.
                 drop(decoder);
                 let mut decoder = flate2::read::DeflateDecoder::new(data);
@@ -309,7 +323,7 @@ impl OoxmlFormat {
     }
 
     /// Scan local entries starting at `start`, returning entries and whether
-    /// [Content_Types].xml was found with its decompressed content.
+    /// `[Content_Types].xml` was found with its decompressed content.
     fn scan_local_entries(
         &self,
         source: &dyn ReadOnlySource,
@@ -328,14 +342,16 @@ impl OoxmlFormat {
 
                     // Try to decompress [Content_Types].xml
                     if local.name == "[Content_Types].xml" && content_types_data.is_none() {
-                        let compressed = source.read_vec(local.data_start, local.compressed_size)?;
+                        let compressed =
+                            source.read_vec(local.data_start, local.compressed_size)?;
                         if let Ok(decompressed) = Self::decompress_entry(
                             local.compression,
                             &compressed,
                             local.uncompressed_size,
                         ) {
                             if Self::verify_crc32(&decompressed, local.crc32) || local.crc32 == 0 {
-                                content_types_data = Some(String::from_utf8_lossy(&decompressed).to_string());
+                                content_types_data =
+                                    Some(String::from_utf8_lossy(&decompressed).to_string());
                             }
                         }
                     }
@@ -355,7 +371,7 @@ impl OoxmlFormat {
                         let desc_start = data_end;
                         if desc_start + 4 <= end {
                             let sig = source.read_vec(desc_start, 4)?;
-                            if &sig == ZIP_DATA_DESC_SIG {
+                            if sig == ZIP_DATA_DESC_SIG {
                                 next_offset = desc_start + 4;
                             }
                         }
@@ -388,12 +404,19 @@ impl FragmentFormat for OoxmlFormat {
         1024 * 1024 * 1024 // 1 GB
     }
 
+    fn header_signature(&self) -> Option<HeaderSignature> {
+        Some(HeaderSignature {
+            pattern: b"PK\x03\x04",
+            anchor_offset: 0,
+        })
+    }
+
     fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
         if offset + 4 > source.len() {
             return Ok(None);
         }
         let head = source.read_vec(offset, 4)?;
-        if &head == ZIP_LOCAL_SIG {
+        if head == ZIP_LOCAL_SIG {
             return Ok(Some(4));
         }
         Ok(None)
@@ -421,7 +444,11 @@ impl FragmentFormat for OoxmlFormat {
             }
             // Try central directory record
             if let Some(central) = self.parse_central_header(source, offset)? {
-                let central_end = offset + 46 + central.name_len as u64 + central.extra_len as u64 + central.comment_len as u64;
+                let central_end = offset
+                    + 46
+                    + central.name_len as u64
+                    + central.extra_len as u64
+                    + central.comment_len as u64;
                 if central_end <= limit {
                     offset = central_end;
                     continue;
@@ -457,14 +484,15 @@ impl FragmentFormat for OoxmlFormat {
         let limit = range_end.min(source.len());
 
         // Scan local entries starting at header_offset
-        let (entries, content_types_data) = self.scan_local_entries(source, header_offset, limit)?;
+        let (entries, content_types_data) =
+            self.scan_local_entries(source, header_offset, limit)?;
 
         let format_type = match &content_types_data {
             Some(ct) => Self::detect_format_type(ct),
             None => return Ok(None), // Not an OOXML file
         };
 
-        let required_parts: Vec<String> = format_type
+        let _required_parts: Vec<String> = format_type
             .required_parts()
             .iter()
             .map(|s| s.to_string())
@@ -568,7 +596,6 @@ impl FragmentFormat for OoxmlFormat {
         // falls inside entry data), so we scan forward to find the first ZIP
         // structure boundary, then include ALL bytes from range.start through
         // the end of parsed structures.
-        let mut offset = range.start;
         let limit = range.end.min(source.len());
 
         // Scan for the first ZIP structure boundary to validate the range
@@ -594,7 +621,7 @@ impl FragmentFormat for OoxmlFormat {
         // offset by 1 when we can't parse a structure at the current position
         // (mid-data bytes are still part of the file).
         let mut consumed_end = range.start;
-        offset = range.start;
+        let mut offset = range.start;
 
         while offset + 4 <= limit {
             let mut advanced = false;
@@ -606,9 +633,14 @@ impl FragmentFormat for OoxmlFormat {
                     consumed_end = eocd_end;
                     return Ok(AttachResult::Complete {
                         fragment: ValidatedFragment {
-                            range: BlockRange::new(range.start, consumed_end.saturating_sub(range.start)),
+                            range: BlockRange::new(
+                                range.start,
+                                consumed_end.saturating_sub(range.start),
+                            ),
                             logical_offset: 0,
-                            evidence: FragmentEvidence::OoxmlStructureSequence { verified_parts: 1 },
+                            evidence: FragmentEvidence::OoxmlStructureSequence {
+                                verified_parts: 1,
+                            },
                             confidence: 95,
                             metadata: FragmentMetadata::default(),
                         },
@@ -618,7 +650,11 @@ impl FragmentFormat for OoxmlFormat {
             }
             // Try central directory record
             if let Some(central) = self.parse_central_header(source, offset)? {
-                let central_end = offset + 46 + central.name_len as u64 + central.extra_len as u64 + central.comment_len as u64;
+                let central_end = offset
+                    + 46
+                    + central.name_len as u64
+                    + central.extra_len as u64
+                    + central.comment_len as u64;
                 if central_end <= limit {
                     consumed_end = central_end;
                     offset = central_end;
@@ -717,7 +753,11 @@ impl FragmentFormat for OoxmlFormat {
         while cpos + 46 <= central_end as u64 {
             match self.parse_central_header(&buf, cpos)? {
                 Some(ch) => {
-                    let ch_end = cpos + 46 + ch.name_len as u64 + ch.extra_len as u64 + ch.comment_len as u64;
+                    let ch_end = cpos
+                        + 46
+                        + ch.name_len as u64
+                        + ch.extra_len as u64
+                        + ch.comment_len as u64;
                     if ch_end > central_end as u64 {
                         break;
                     }
@@ -819,15 +859,47 @@ impl FragmentFormat for DocxFormat {
     fn name(&self) -> &'static str {
         "docx"
     }
-    fn max_size(&self) -> u64 { self.inner.max_size() }
-    fn find_header(&self, s: &dyn ReadOnlySource, o: u64) -> Result<Option<u64>> { self.inner.find_header(s, o) }
-    fn find_contiguous_end(&self, s: &dyn ReadOnlySource, st: u64, ml: u64) -> Result<Option<u64>> { self.inner.find_contiguous_end(s, st, ml) }
-    fn parse_header(&self, s: &dyn ReadOnlySource, ho: u64, re: u64) -> Result<Option<HeaderParseResult>> { self.inner.parse_header(s, ho, re) }
-    fn attach_range(&self, s: &dyn ReadOnlySource, r: crate::fragment_graph::BlockRange, st: &ContinuationState) -> Result<AttachResult> { self.inner.attach_range(s, r, st) }
-    fn validate_assembled(&self, s: &dyn ReadOnlySource, f: &[ValidatedFragment]) -> Result<bool> { self.inner.validate_assembled(s, f) }
-    fn search_budget(&self) -> SearchBudget { self.inner.search_budget() }
-    fn evidence_type(&self) -> FragmentEvidence { self.inner.evidence_type() }
-    fn make_validator_source(&self, b: Vec<u8>) -> Box<dyn ReadOnlySource> { self.inner.make_validator_source(b) }
+    fn max_size(&self) -> u64 {
+        self.inner.max_size()
+    }
+    fn header_signature(&self) -> Option<HeaderSignature> {
+        self.inner.header_signature()
+    }
+
+    fn find_header(&self, s: &dyn ReadOnlySource, o: u64) -> Result<Option<u64>> {
+        self.inner.find_header(s, o)
+    }
+    fn find_contiguous_end(&self, s: &dyn ReadOnlySource, st: u64, ml: u64) -> Result<Option<u64>> {
+        self.inner.find_contiguous_end(s, st, ml)
+    }
+    fn parse_header(
+        &self,
+        s: &dyn ReadOnlySource,
+        ho: u64,
+        re: u64,
+    ) -> Result<Option<HeaderParseResult>> {
+        self.inner.parse_header(s, ho, re)
+    }
+    fn attach_range(
+        &self,
+        s: &dyn ReadOnlySource,
+        r: crate::fragment_graph::BlockRange,
+        st: &ContinuationState,
+    ) -> Result<AttachResult> {
+        self.inner.attach_range(s, r, st)
+    }
+    fn validate_assembled(&self, s: &dyn ReadOnlySource, f: &[ValidatedFragment]) -> Result<bool> {
+        self.inner.validate_assembled(s, f)
+    }
+    fn search_budget(&self) -> SearchBudget {
+        self.inner.search_budget()
+    }
+    fn evidence_type(&self) -> FragmentEvidence {
+        self.inner.evidence_type()
+    }
+    fn make_validator_source(&self, b: Vec<u8>) -> Box<dyn ReadOnlySource> {
+        self.inner.make_validator_source(b)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -847,15 +919,47 @@ impl FragmentFormat for XlsxFormat {
     fn name(&self) -> &'static str {
         "xlsx"
     }
-    fn max_size(&self) -> u64 { self.inner.max_size() }
-    fn find_header(&self, s: &dyn ReadOnlySource, o: u64) -> Result<Option<u64>> { self.inner.find_header(s, o) }
-    fn find_contiguous_end(&self, s: &dyn ReadOnlySource, st: u64, ml: u64) -> Result<Option<u64>> { self.inner.find_contiguous_end(s, st, ml) }
-    fn parse_header(&self, s: &dyn ReadOnlySource, ho: u64, re: u64) -> Result<Option<HeaderParseResult>> { self.inner.parse_header(s, ho, re) }
-    fn attach_range(&self, s: &dyn ReadOnlySource, r: crate::fragment_graph::BlockRange, st: &ContinuationState) -> Result<AttachResult> { self.inner.attach_range(s, r, st) }
-    fn validate_assembled(&self, s: &dyn ReadOnlySource, f: &[ValidatedFragment]) -> Result<bool> { self.inner.validate_assembled(s, f) }
-    fn search_budget(&self) -> SearchBudget { self.inner.search_budget() }
-    fn evidence_type(&self) -> FragmentEvidence { self.inner.evidence_type() }
-    fn make_validator_source(&self, b: Vec<u8>) -> Box<dyn ReadOnlySource> { self.inner.make_validator_source(b) }
+    fn max_size(&self) -> u64 {
+        self.inner.max_size()
+    }
+    fn header_signature(&self) -> Option<HeaderSignature> {
+        self.inner.header_signature()
+    }
+
+    fn find_header(&self, s: &dyn ReadOnlySource, o: u64) -> Result<Option<u64>> {
+        self.inner.find_header(s, o)
+    }
+    fn find_contiguous_end(&self, s: &dyn ReadOnlySource, st: u64, ml: u64) -> Result<Option<u64>> {
+        self.inner.find_contiguous_end(s, st, ml)
+    }
+    fn parse_header(
+        &self,
+        s: &dyn ReadOnlySource,
+        ho: u64,
+        re: u64,
+    ) -> Result<Option<HeaderParseResult>> {
+        self.inner.parse_header(s, ho, re)
+    }
+    fn attach_range(
+        &self,
+        s: &dyn ReadOnlySource,
+        r: crate::fragment_graph::BlockRange,
+        st: &ContinuationState,
+    ) -> Result<AttachResult> {
+        self.inner.attach_range(s, r, st)
+    }
+    fn validate_assembled(&self, s: &dyn ReadOnlySource, f: &[ValidatedFragment]) -> Result<bool> {
+        self.inner.validate_assembled(s, f)
+    }
+    fn search_budget(&self) -> SearchBudget {
+        self.inner.search_budget()
+    }
+    fn evidence_type(&self) -> FragmentEvidence {
+        self.inner.evidence_type()
+    }
+    fn make_validator_source(&self, b: Vec<u8>) -> Box<dyn ReadOnlySource> {
+        self.inner.make_validator_source(b)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -875,15 +979,47 @@ impl FragmentFormat for PptxFormat {
     fn name(&self) -> &'static str {
         "pptx"
     }
-    fn max_size(&self) -> u64 { self.inner.max_size() }
-    fn find_header(&self, s: &dyn ReadOnlySource, o: u64) -> Result<Option<u64>> { self.inner.find_header(s, o) }
-    fn find_contiguous_end(&self, s: &dyn ReadOnlySource, st: u64, ml: u64) -> Result<Option<u64>> { self.inner.find_contiguous_end(s, st, ml) }
-    fn parse_header(&self, s: &dyn ReadOnlySource, ho: u64, re: u64) -> Result<Option<HeaderParseResult>> { self.inner.parse_header(s, ho, re) }
-    fn attach_range(&self, s: &dyn ReadOnlySource, r: crate::fragment_graph::BlockRange, st: &ContinuationState) -> Result<AttachResult> { self.inner.attach_range(s, r, st) }
-    fn validate_assembled(&self, s: &dyn ReadOnlySource, f: &[ValidatedFragment]) -> Result<bool> { self.inner.validate_assembled(s, f) }
-    fn search_budget(&self) -> SearchBudget { self.inner.search_budget() }
-    fn evidence_type(&self) -> FragmentEvidence { self.inner.evidence_type() }
-    fn make_validator_source(&self, b: Vec<u8>) -> Box<dyn ReadOnlySource> { self.inner.make_validator_source(b) }
+    fn max_size(&self) -> u64 {
+        self.inner.max_size()
+    }
+    fn header_signature(&self) -> Option<HeaderSignature> {
+        self.inner.header_signature()
+    }
+
+    fn find_header(&self, s: &dyn ReadOnlySource, o: u64) -> Result<Option<u64>> {
+        self.inner.find_header(s, o)
+    }
+    fn find_contiguous_end(&self, s: &dyn ReadOnlySource, st: u64, ml: u64) -> Result<Option<u64>> {
+        self.inner.find_contiguous_end(s, st, ml)
+    }
+    fn parse_header(
+        &self,
+        s: &dyn ReadOnlySource,
+        ho: u64,
+        re: u64,
+    ) -> Result<Option<HeaderParseResult>> {
+        self.inner.parse_header(s, ho, re)
+    }
+    fn attach_range(
+        &self,
+        s: &dyn ReadOnlySource,
+        r: crate::fragment_graph::BlockRange,
+        st: &ContinuationState,
+    ) -> Result<AttachResult> {
+        self.inner.attach_range(s, r, st)
+    }
+    fn validate_assembled(&self, s: &dyn ReadOnlySource, f: &[ValidatedFragment]) -> Result<bool> {
+        self.inner.validate_assembled(s, f)
+    }
+    fn search_budget(&self) -> SearchBudget {
+        self.inner.search_budget()
+    }
+    fn evidence_type(&self) -> FragmentEvidence {
+        self.inner.evidence_type()
+    }
+    fn make_validator_source(&self, b: Vec<u8>) -> Box<dyn ReadOnlySource> {
+        self.inner.make_validator_source(b)
+    }
 }
 
 impl fmt::Display for OoxmlFormat {
