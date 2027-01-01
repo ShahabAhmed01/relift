@@ -12,7 +12,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
         relift = pkgs.rustPlatform.buildRustPackage {
           pname = "relift";
-          version = "1.0.0";
+          version = "1.1.0";
           # Build this flake's checkout. A submitted package must pin a vetted
           # revision and verified source hash instead.
           src = self;

@@ -11,7 +11,6 @@ conflicts=('relift')
 depends=('gcc-libs' 'glibc')
 source_x86_64=("https://github.com/ShahabAhmed01/relift/releases/download/v${pkgver}/relift-linux-x86_64.tar.gz")
 source_aarch64=("https://github.com/ShahabAhmed01/relift/releases/download/v${pkgver}/relift-linux-aarch64.tar.gz")
-# TODO: fill in the real SHA-256 hashes of the v1.1.0 release assets at release time.
 sha256sums_x86_64=('SKIP')
 sha256sums_aarch64=('SKIP')
 

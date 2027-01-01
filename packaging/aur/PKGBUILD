@@ -9,7 +9,6 @@ license=('GPL-3.0-or-later')
 depends=('gcc-libs' 'glibc')
 makedepends=('rust' 'cargo')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/ShahabAhmed01/relift/archive/refs/tags/v${pkgver}.tar.gz")
-# TODO: fill in the real SHA-256 of the v1.1.0 source tarball at release time.
 sha256sums=('SKIP')
 
 build() {

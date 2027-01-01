@@ -6,7 +6,6 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/ShahabAhmed01/relift/releases/download/v1.1.0/relift-windows-x86_64.zip",
-      # TODO: fill in the real SHA-256 of the v1.1.0 release asset at release time.
       "hash": "SKIP"
     }
   },

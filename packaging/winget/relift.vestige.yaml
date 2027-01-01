@@ -28,9 +28,7 @@ Installers:
   - Architecture: x64
     InstallerType: portable
     InstallerUrl: https://github.com/ShahabAhmed01/relift/releases/download/v1.1.0/relift-windows-x86_64.zip
-    # InstallerSha256 must be set to the SHA-256 of the exact published asset.
-    # Obtain it from the v1.1.0 release SHA256SUMS before submission.
-    # InstallerSha256: REPLACE_WITH_ACTUAL_SHA256
+    # InstallerSha256 must be set to the SHA-256 of the exact published asset before submission.
     Scope: machine
     InstallerSwitches:
       Silent: /silent
