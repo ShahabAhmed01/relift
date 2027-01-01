@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0a0b0f">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <title>404 — Page Not Found · Relift</title>
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="https://shahabahmed01.github.io/relift/404.html">
+    <meta property="og:title" content="404 — Page Not Found · Relift">
+    <meta property="og:description" content="The page you're looking for doesn't exist. Head back to the Relift homepage.">
+    <link rel="stylesheet" href="style.css">
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
+</head>
+<body>
+    <canvas id="hero-canvas" class="canvas-bg"></canvas>
+    <div class="scroll-progress"></div>
+
+    <header class="header" id="header">
+        <div class="container header-inner">
+            <a href="/" class="logo" aria-label="Relift home">
+                <div class="logo-mark">R</div>
+                <span class="logo-text">Relift</span>
+            </a>
+            <a href="/" class="btn btn-primary">Back to home</a>
+            <button class="nav-toggle" id="nav-toggle" aria-expanded="false" aria-controls="main-nav" aria-label="Toggle menu">
+                <span class="toggle-bar"></span>
+                <span class="toggle-bar"></span>
+                <span class="toggle-bar"></span>
+            </button>
+        </div>
+    </header>
+
+    <main id="content" style="padding: 120px 24px; min-height: 60vh; display: flex; align-items: center; justify-content: center;">
+        <div class="container">
+            <div class="text-center" style="max-width: 560px; margin: 0 auto;">
+                <div class="reveal" style="font-size: 5rem; font-weight: 800; line-height: 1.1; color: var(--text); margin-bottom: 16px;">404</div>
+                <h2 class="reveal" style="font-size: 1.5rem; margin-bottom: 16px; color: var(--text);">Page not found</h2>
+                <p class="reveal" style="color: var(--text-muted); line-height: 1.7; margin-bottom: 28px;">The recovery target was not located. Return to the main sector and try again.</p>
+                <a href="/" class="btn btn-primary btn-large reveal">Back to homepage</a>
+            </div>
+        </div>
+    </main>
+
+    <footer class="footer" style="margin-top: 60px;">
+        <div class="container footer-inner">
+            <div class="footer-brand">
+                <div class="logo-mark">R</div>
+                <span class="logo-text">Relift</span>
+            </div>
+            <p class="footer-copy">
+                Read-only deleted-file recovery for disk images and drives. GPL-3.0-or-later.
+                <span class="footer-sep">·</span>
+                <a href="https://github.com/ShahabAhmed01/relift" target="_blank" rel="noopener">Source on GitHub</a>
+            </p>
+        </div>
+    </footer>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="script.js"></script>
+</body>
+</html>

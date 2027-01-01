@@ -1,478 +1,480 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="scroll-smooth">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width,initial-scale=1.0">
-<meta name="description" content="Relift — read-only deleted-file recovery for disk images and drives. Filesystem metadata recovery, validating signature carving, encrypted-volume unlock. Strict read-only, recovery to a separate volume.">
-<title>Relift — Read-Only Deleted-File Recovery</title>
-<style>
-:root{
-  --bg:#0b0d10;
-  --surface:#12161d;
-  --surface-2:#161c25;
-  --text:#e8ecf1;
-  --muted:#8b93a1;
-  --accent:#7c9aff;
-  --accent-weak:rgba(124,154,255,0.16);
-  --border:#242a35;
-  --radius:12px;
-  --shadow:0 20px 40px -12px rgba(0,0,0,0.55);
-  --transition:300ms cubic-bezier(0.23,1,0.32,1);
-}
-*,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
-html{scroll-behavior:smooth;scroll-padding-top:72px;}
-body{
-  background:var(--bg);
-  color:var(--text);
-  font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica Neue,sans-serif;
-  line-height:1.55;
-  font-size:16px;
-  overflow-x:hidden;
-}
-a{color:var(--accent);text-decoration:none;}
-a:hover{text-decoration:underline;}
-.skip-link{
-  position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden;
-}
-.container{width:100%;max-width:1080px;padding:0 24px;margin:0 auto;}
-.site-header{
-  position:sticky;top:0;z-index:100;
-  background:rgba(11,13,16,0.7);
-  backdrop-filter:blur(10px);
-  border-bottom:1px solid var(--border);
-}
-.header-wrap{
-  display:flex;align-items:center;justify-content:space-between;
-  height:64px;max-width:1080px;margin:0 auto;padding:0 24px;
-}
-.brand{
-  display:flex;align-items:center;gap:10px;
-  font-weight:800;font-size:1.25rem;letter-spacing:-0.5px;color:var(--text);
-}
-.brand-mark{
-  width:28px;height:28px;border-radius:8px;
-  background:linear-gradient(135deg,var(--accent),#4f7df7);
-  display:grid;place-items:center;color:#070a0f;font-weight:900;
-}
-.brand-name{text-decoration:none;}
-.nav-toggle{
-  display:none;background:none;border:none;width:32px;height:32px;
-  position:relative;z-index:110;
-}
-.nav-toggle-bar{
-  position:absolute;inset:50% 0 0 0;height:1.5px;background:var(--text);
-  border-radius:2px;transition:transform var(--transition),opacity var(--transition);
-}
-.primary-nav ul{
-  display:flex;gap:28px;list-style:none;align-items:center;
-}
-.primary-nav a{
-  color:var(--text);font-size:0.95rem;font-weight:500;text-decoration:none;
-  padding:6px 2px;position:relative;
-}
-.primary-nav a:hover{color:var(--accent);text-decoration:none;}
-.primary-nav a::after{
-  content:'';position:absolute;bottom:-2px;left:0;right:0;height:2px;
-  background:var(--accent);transform:scaleX(0);transition:transform var(--transition);
-  border-radius:2px;
-}
-.primary-nav a:hover::after{transform:scaleX(1);}
-.ext{font-size:0.75em;opacity:0.7;}
-
-.hero{
-  position:relative;padding:72px 24px 96px;
-  overflow:hidden;
-}
-.hero::before{
-  content:'';position:absolute;inset:-50% -50% auto auto;
-  background:radial-gradient(600px circle at 80% -10%,rgba(124,154,255,0.10),transparent 60%);
-  pointer-events:none;z-index:0;
-}
-.hero-inner{
-  position:relative;z-index:2;max-width:640px;
-}
-.hero-badge{
-  display:inline-flex;align-items:center;gap:8px;
-  font-size:0.8rem;font-weight:700;letter-spacing:0.1em;
-  text-transform:uppercase;color:var(--accent);background:var(--accent-weak);
-  padding:6px 12px;border-radius:20px;border:1px solid rgba(124,154,255,0.25);
-  margin-bottom:20px;
-}
-.hero-title{
-  font-size:3rem;line-height:1.1;letter-spacing:-0.03em;color:var(--text);
-  margin-bottom:20px;
-}
-.hero-lead{
-  font-size:1.15rem;color:var(--muted);line-height:1.7;
-  margin-bottom:32px;
-}
-.hero-cta{display:flex;gap:12px;flex-wrap:wrap;}
-.btn{
-  display:inline-flex;align-items:center;justify-content:center;
-  gap:10px;height:46px;padding:0 22px;border-radius:10px;
-  font-weight:700;font-size:0.95rem;border:1px solid transparent;
-  cursor:pointer;transition:transform 150ms ease,box-shadow 150ms ease,background var(--transition);
-}
-.btn:active{transform:scale(0.97);}
-.btn-primary{
-  background:var(--accent);color:#070a0f;
-  box-shadow:0 18px 36px -14px rgba(124,154,255,0.45);
-}
-.btn-primary:hover{background:#8fa3ff;box-shadow:0 22px 44px -14px rgba(124,154,255,0.55);}
-.btn-ghost{
-  background:transparent;color:var(--text);border-color:var(--border);
-}
-.btn-ghost:hover{border-color:var(--accent);color:var(--accent);}
-.hero-visual{
-  position:relative;z-index:2;margin-top:56px;
-  display:grid;grid-template-columns:1.15fr 0.7fr;gap:20px;
-}
-.visual-card{
-  background:var(--surface);border:1px solid var(--border);
-  border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden;
-}
-.visual-terminal{height:320px;}
-.card-head{
-  display:flex;align-items:center;gap:8px;padding:14px 18px;
-  border-bottom:1px solid var(--border);background:#0e1219;
-}
-.dot{width:8px;height:8px;border-radius:50%;}
-.dot-red{background:#ff5f56;box-shadow:0 0 0 1px rgba(255,95,86,0.35);}
-.dot-yellow{background:#ffbd2e;box-shadow:0 0 0 1px rgba(255,189,46,0.35);}
-.dot-green{background:#27c93f;box-shadow:0 0 0 1px rgba(39,201,63,0.35);}
-.card-title{
-  margin-left:auto;font-size:0.85rem;font-weight:700;color:var(--muted);
-}
-.card-body{padding:18px;height:calc(100% - 52px);overflow:auto;}
-.term{
-  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
-  font-size:0.85rem;line-height:1.5;color:#c7d2e0;
-}
-.term .t-prompt{color:#7c9aff;}
-.term .t-cmd{color:#ffab91;}
-.term .t-out{color:var(--muted);}
-.term .t-done{color:#27c93f;font-weight:700;}
-.visual-glass{
-  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
-  padding:26px;display:flex;flex-direction:column;gap:18px;box-shadow:var(--shadow);
-}
-.stat{display:flex;flex-direction:column;gap:4px;}
-.stat-value{font-size:1.75rem;font-weight:800;letter-spacing:-0.02em;color:var(--text);}
-.stat-label{font-size:0.85rem;color:var(--muted);}
-
-.section{padding:72px 24px;}
-.section-alt{background:var(--surface-2);}
-.section-head{text-align:center;max-width:640px;margin:0 auto 56px;}
-.section-title{
-  font-size:2rem;letter-spacing:-0.03em;margin-bottom:12px;color:var(--text);
-}
-.section-sub{color:var(--muted);font-size:1.05rem;line-height:1.7;}
-.features-grid{
-  display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:22px;
-}
-.feature-card{
-  background:var(--surface);border:1px solid var(--border);
-  border-radius:var(--radius);padding:28px;transition:transform var(--transition),border-color var(--transition);
-}
-.feature-card:hover{border-color:rgba(124,154,255,0.35);transform:translateY(-4px);}
-.feature-icon{font-size:1.9rem;margin-bottom:14px;display:block;}
-.feature-title{font-size:1.1rem;margin-bottom:10px;color:var(--text);}
-.feature-body{font-size:0.95rem;color:var(--muted);line-height:1.65;}
-.steps{
-  display:flex;flex-direction:column;gap:26px;
-}
-.step{
-  background:var(--surface);border:1px solid var(--border);
-  border-radius:var(--radius);padding:30px;position:relative;
-}
-.step-num{
-  position:absolute;top:22px;right:24px;
-  font-size:1.5rem;font-weight:900;color:#202730;line-height:1;
-}
-.step-title{font-size:1.1rem;margin-bottom:8px;color:var(--text);}
-.step-body{font-size:0.95rem;color:var(--muted);line-height:1.65;}
-.step-body code{
-  background:var(--accent-weak);color:var(--accent);
-  padding:0 6px;border-radius:6px;font-size:0.9em;font-weight:600;
-}
-.download-grid{
-  display:flex;flex-direction:column;gap:14px;max-width:560px;margin:0 auto 40px;
-}
-.download-card{
-  display:flex;align-items:center;justify-content:space-between;
-  gap:18px;padding:22px 26px;background:var(--surface);border:1px solid var(--border);
-  border-radius:var(--radius);text-decoration:none;color:inherit;
-  transition:transform var(--transition),border-color var(--transition);
-}
-.download-card:hover{border-color:var(--accent);transform:translateX(6px);}
-.dl-platform{font-size:0.75rem;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:var(--accent);white-space:nowrap;}
-.download-card .dl-title{font-size:1.05rem;font-weight:700;color:var(--text);}
-.download-card .dl-desc{font-size:0.9rem;color:var(--muted);}
-.download-card-code{justify-content:space-between;}
-.download-card-code .dl-desc{font-family:ui-monospace,monospace;font-size:0.9rem;color:#ffab91;}
-.install-hint{
-  background:var(--surface-2);border:1px solid var(--border);
-  border-left:3px solid var(--accent);border-radius:var(--radius);
-  padding:20px 24px;max-width:720px;margin:0 auto;
-}
-.install-hint p{color:var(--muted);font-size:0.95rem;line-height:1.7;}
-.install-hint code{color:var(--accent);font-weight:600;}
-
-.site-footer{
-  border-top:1px solid var(--border);background:var(--surface);
-  padding:40px 24px;margin-top:64px;
-}
-.footer-inner{display:flex;flex-direction:column;gap:14px;align-items:center;text-align:center;max-width:1080px;margin:0 auto;}
-.footer-brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:1.15rem;color:var(--text);}
-.footer-copy{color:var(--muted);font-size:0.9rem;}
-.footer-copy a{color:var(--accent);}
-
-@media (max-width:768px){
-  .nav-toggle{display:block;}
-  .primary-nav{
-    position:fixed;inset:64px 0 0 0;background:var(--surface);
-    border-bottom:1px solid var(--border);transform:translateX(100%);
-    transition:transform var(--transition);width:100%;z-index:105;
-  }
-  .primary-nav.open{transform:translateX(0);}
-  .primary-nav ul{flex-direction:column;padding:32px 24px;gap:16px;align-items:flex-start;}
-  .hero-visual{grid-template-columns:1fr;}
-  .visual-terminal{height:220px;}
-  .hero-title{font-size:2.2rem;}
-  .hero-cta{flex-direction:column;}
-  .hero-cta .btn{width:100%;justify-content:center;}
-}
-@media (prefers-reduced-motion:reduce){
-  *,::before,::after{animation-duration:0.01ms !important;transition-duration:0.01ms !important;scroll-behavior:auto !important;}
-}
-</style>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta name="description" content="Relift — elite, read-only deleted-file recovery for disk images and drives. Validator-gated carving, encrypted-volume unlock, forensic-grade. Strictly read-only.">
+    <meta name="theme-color" content="#0a0b0f">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+    <title>Relift — Read-Only Deleted-File Recovery</title>
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="https://shahabahmed01.github.io/relift/">
+    <meta property="og:title" content="Relift — Read-Only Deleted-File Recovery">
+    <meta property="og:description" content="Elite, read-only deleted-file recovery for disk images and drives. Validator-gated carving, encrypted-volume unlock, forensic-grade.">
+    <meta property="og:site_name" content="Relift">
+    <meta property="og:locale" content="en_US">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="Relift — Read-Only Deleted-File Recovery">
+    <meta name="twitter:description" content="Elite, read-only deleted-file recovery for disk images and drives.">
+    <link rel="stylesheet" href="style.css">
+    <link rel="icon" type="image/svg+xml" href="favicon.svg">
 </head>
 <body>
 
-<a class="skip-link" href="#content">Skip to content</a>
+    <!-- Skip link -->
+    <a class="skip-link" href="#content">Skip to content</a>
 
-<header class="site-header" id="header">
-  <div class="header-wrap">
-    <a class="brand" href="#" aria-label="Relift home">
-      <span class="brand-mark">R</span>
-      <span class="brand-name">Relift</span>
-    </a>
-    <button class="nav-toggle" aria-expanded="false" aria-controls="primary-nav" aria-label="Toggle navigation">
-      <span class="nav-toggle-bar"></span>
-    </button>
-    <nav class="primary-nav" id="primary-nav">
-      <ul>
-        <li><a href="#features">Features</a></li>
-        <li><a href="#how-it-works">How it works</a></li>
-        <li><a href="#download">Download</a></li>
-        <li><a href="https://github.com/ShahabAhmed01/relift" target="_blank" rel="noopener">GitHub <span class="ext">↗</span></a></li>
-      </ul>
-    </nav>
-  </div>
-</header>
+    <!-- 3D Canvas Background -->
+    <canvas id="hero-canvas" class="canvas-bg"></canvas>
 
-<main id="content">
+    <!-- Scroll progress -->
+    <div class="scroll-progress"></div>
 
-<section class="hero">
-  <div class="hero-inner">
-    <div class="hero-badge">Read-only · Validated · Forensic-grade</div>
-    <h1 class="hero-title">
-      Deleted-file recovery,<br>
-      without touching the source.
-    </h1>
-    <p class="hero-lead">
-      Relift recovers deleted files from disk images and raw devices using
-      filesystem metadata recovery and validating signature carving. Every
-      candidate passes a format-specific validator. Nothing is ever written to
-      the evidence device.
-    </p>
-    <div class="hero-cta">
-      <a class="btn btn-primary" href="#download">Download v1.1.0</a>
-      <a class="btn btn-ghost" href="#features">View features</a>
-    </div>
-  </div>
-  <div class="hero-visual">
-    <div class="visual-card visual-terminal">
-      <div class="card-head">
-        <span class="dot dot-red"></span>
-        <span class="dot dot-yellow"></span>
-        <span class="dot dot-green"></span>
-        <span class="card-title">relift scan image.dd --mode deep</span>
-      </div>
-      <div class="card-body">
-<pre class="term"><span class="t-prompt">$</span> <span class="t-cmd">relift scan</span> /dev/sdb1 --allow-raw-device --session ./sess --mode quick
-<span class="t-out">[scan] 100% 500000000 / 500000000</span>
-<span class="t-out">[metadata] 42 deleted candidates recovered</span>
-<span class="t-out">[carving] 0 additional carved candidates</span>
-<span class="t-done">✓ session written to ./sess</span></pre>
-      </div>
-    </div>
-    <div class="visual-card visual-glass">
-      <div class="stat">
-        <span class="stat-value">480+</span>
-        <span class="stat-label">registered format validators</span>
-      </div>
-      <div class="stat">
-        <span class="stat-value">0</span>
-        <span class="stat-label">writes to the evidence device</span>
-      </div>
-      <div class="stat">
-        <span class="stat-value">5</span>
-        <span class="stat-label">encrypted-volume unlock schemes</span>
-      </div>
-    </div>
-  </div>
-</section>
+    <!-- Navigation -->
+    <header class="header" id="header">
+        <div class="container header-inner">
+            <a href="#" class="logo" aria-label="Relift home">
+                <div class="logo-mark">R</div>
+                <span class="logo-text">Relift</span>
+            </a>
+            <nav class="nav" id="main-nav">
+                <ul class="nav-list">
+                    <li><a href="#features" class="nav-link">Features</a></li>
+                    <li><a href="#how-it-works" class="nav-link">How it works</a></li>
+                    <li><a href="#playground" class="nav-link">CLI Playground</a></li>
+                    <li><a href="#download" class="nav-link">Download</a></li>
+                    <li><a href="#evidence" class="nav-link">Evidence</a></li>
+                    <li><a href="https://github.com/ShahabAhmed01/relift" target="_blank" rel="noopener" class="nav-link nav-link-ext">GitHub <span aria-hidden="true">→</span></a></li>
+                    <li><a href="#docs" class="nav-link">Docs</a></li>
+                </ul>
+            </nav>
+            <div class="header-actions">
+                <button class="theme-toggle" id="theme-toggle" aria-label="Toggle dark mode">
+                    <span class="theme-icon sun">☀</span>
+                    <span class="theme-icon moon">🌙</span>
+                </button>
+                <a href="#download" class="btn btn-primary">Download v1.1.0</a>
+                <button class="nav-toggle" id="nav-toggle" aria-expanded="false" aria-controls="main-nav" aria-label="Toggle menu">
+                    <span class="toggle-bar"></span>
+                    <span class="toggle-bar"></span>
+                    <span class="toggle-bar"></span>
+                </button>
+            </div>
+        </div>
+    </header>
 
-<section class="section" id="features">
-  <div class="container">
-    <div class="section-head">
-      <h2 class="section-title">Features</h2>
-      <p class="section-sub">Everything Relift can do, read-only by design.</p>
-    </div>
-    <div class="features-grid">
-      <article class="feature-card">
-        <div class="feature-icon">🛡️</div>
-        <h3 class="feature-title">Strict read-only</h3>
-        <p class="feature-body">Sources are opened through a read-only interface with no write operations. Recovery writes only to a separate destination volume, never the evidence.</p>
-      </article>
-      <article class="feature-card">
-        <div class="feature-icon">🔍</div>
-        <h3 class="feature-title">Metadata recovery</h3>
-        <p class="feature-body">NTFS $MFT, FAT/exFAT directories, ext2/3/4 inodes, HFS+, APFS — recover original names, paths, and timestamps without scanning every sector.</p>
-      </article>
-      <article class="feature-card">
-        <div class="feature-icon">✅</div>
-        <h3 class="feature-title">Validating carving</h3>
-        <p class="feature-body">480+ registered format identifiers, each with a format-specific validator. Carved candidates must pass structural validation before they are emitted.</p>
-      </article>
-      <article class="feature-card">
-        <div class="feature-icon">🔐</div>
-        <h3 class="feature-title">Encrypted volumes</h3>
-        <p class="feature-body">LUKS1/LUKS2, BitLocker, and VeraCrypt credential unlock with verified volume keys. Wrong credentials fail closed before any plaintext is exposed.</p>
-      </article>
-      <article class="feature-card">
-        <div class="feature-icon">💿</div>
-        <h3 class="feature-title">Damaged-media rescue</h3>
-        <p class="feature-body">Copy → trim → sweep → scrape → retry state machine with ddrescue-compatible mapfiles. Acquire the most data from failing drives.</p>
-      </article>
-      <article class="feature-card">
-        <div class="feature-icon">🪵</div>
-        <h3 class="feature-title">Case journal</h3>
-        <p class="feature-body">Tamper-evident, SHA-256-linked session notes, tags, and review decisions. Exportable for forensic reporting (DFXML, JSON, HTML, CSV, PDF).</p>
-      </article>
-    </div>
-  </div>
-</section>
+    <main id="content">
 
-<section class="section section-alt" id="how-it-works">
-  <div class="container">
-    <div class="section-head">
-      <h2 class="section-title">How it works</h2>
-      <p class="section-sub">A safe, repeatable recovery workflow.</p>
-    </div>
-    <div class="steps">
-      <div class="step">
-        <span class="step-num">01</span>
-        <h3 class="step-title">Image or scan</h3>
-        <p class="step-body">Create a read-only image of the failing drive, or scan an existing image directly. Raw devices require explicit <code>--allow-raw-device</code> confirmation.</p>
-      </div>
-      <div class="step">
-        <span class="step-num">02</span>
-        <h3 class="step-title">Review candidates</h3>
-        <p class="step-body">List recovered candidates with filters for extension, confidence, path, and size. Dry-run first to preview what would be written.</p>
-      </div>
-      <div class="step">
-        <span class="step-num">03</span>
-        <h3 class="step-title">Recover</h3>
-        <p class="step-body">Write only validated files to a separate destination volume. Every output is re-read and hashed against the recorded digest.</p>
-      </div>
-    </div>
-  </div>
-</section>
+        <!-- Hero Section -->
+        <section class="hero" id="hero">
+            <div class="hero-content">
+                <div class="hero-badge">
+                    <span class="badge-dot"></span>
+                    Read-only · Validator-gated · Forensic-grade
+                </div>
+                <h1 class="hero-title">
+                    Deleted-file recovery,<br>
+                    without touching the source.
+                </h1>
+                <p class="hero-lead">
+                    Relift scans disk images and raw drives using filesystem metadata recovery and
+                    signature carving. Every candidate passes a structural validator before it is
+                    emitted. Nothing is ever written to the evidence device.
+                </p>
+                <div class="hero-cta">
+                    <a href="#download" class="btn btn-primary btn-large">Download v1.1.0</a>
+                    <a href="#features" class="btn btn-ghost btn-large">View features</a>
+                </div>
+                <div class="hero-stats">
+                    <div class="stat">
+                        <span class="stat-value count-up" data-target="480">0</span>
+                        <span class="stat-label">format validators</span>
+                    </div>
+                    <div class="stat">
+                        <span class="stat-value count-up" data-target="0">0</span>
+                        <span class="stat-label">writes to evidence</span>
+                    </div>
+                    <div class="stat">
+                        <span class="stat-value count-up" data-target="5">5</span>
+                        <span class="stat-label">unlock schemes</span>
+                    </div>
+                </div>
+            </div>
+            <div class="hero-visual">
+                <div class="visual-card visual-terminal">
+                    <div class="card-head">
+                        <div class="dots">
+                            <span class="dot dot-red"></span>
+                            <span class="dot dot-yellow"></span>
+                            <span class="dot dot-green"></span>
+                        </div>
+                        <span class="card-title">relift scan image.dd --mode deep</span>
+                    </div>
+                    <div class="card-body">
+                        <div class="terminal">
+                            <div class="term-line"><span class="t-prompt">$</span> <span class="t-cmd">relift scan</span> /dev/sdb1 --allow-raw-device --session ./sess --mode quick</div>
+                            <div class="term-line t-out"><span class="t-badge">[scan]</span> 100% · 500,000,000 / 500,000,000</div>
+                            <div class="term-line t-out"><span class="t-badge">[metadata]</span> 42 deleted candidates recovered</div>
+                            <div class="term-line t-out"><span class="t-badge">[carving]</span> 0 additional carved candidates</div>
+                            <div class="term-line t-done">✓ session written to ./sess</div>
+                        </div>
+                    </div>
+                </div>
+                <div class="visual-card visual-glass">
+                    <div class="glass-inner">
+                        <div class="stat">
+                            <span class="stat-value count-up" data-target="480">0</span>
+                            <span class="stat-label">format validators</span>
+                        </div>
+                        <div class="stat">
+                            <span class="stat-value count-up" data-target="0">0</span>
+                            <span class="stat-label">writes to evidence</span>
+                        </div>
+                        <div class="stat">
+                            <span class="stat-value count-up" data-target="5">5</span>
+                            <span class="stat-label">unlock schemes</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="hero-scroll">
+                <a href="#features"><span class="scroll-text">Explore</span><span class="scroll-arrow">↓</span></a>
+            </div>
+        </section>
 
-<section class="section" id="download">
-  <div class="container">
-    <div class="section-head">
-      <h2 class="section-title">Download</h2>
-      <p class="section-sub">Relift v1.1.0 — CLI archives, desktop installers, SBOMs, and SHA-256SUMS.</p>
-    </div>
-    <div class="download-grid">
-      <a class="download-card" href="https://github.com/ShahabAhmed01/relift/releases/latest" target="_blank" rel="noopener">
-        <span class="dl-platform">GitHub Releases</span>
-        <span class="dl-title">All platforms</span>
-        <span class="dl-desc">CLI, GUI, SBOMs, SHA256SUMS, provenance attestations</span>
-      </a>
-      <div class="download-card download-card-code">
-        <span class="dl-platform">Install</span>
-        <span class="dl-title">Build from source</span>
-        <span class="dl-desc"><code>cargo build --release --workspace</code></span>
-      </div>
-    </div>
-    <div class="install-hint">
-      <p><strong>Safety first:</strong> image the drive before scanning, recover to a different physical volume, and always run <code>--dry-run</code> before writing.</p>
-    </div>
-  </div>
-</section>
+        <!-- Features Section -->
+        <section class="section section-alt" id="features">
+            <div class="container">
+                <div class="section-head reveal">
+                    <h2 class="section-title">Elite features, read-only by design</h2>
+                    <p class="section-sub">Every capability is built around a single rule: the evidence is never modified.</p>
+                </div>
+                <div class="features-grid">
+                    <article class="feature-card reveal">
+                        <div class="feature-icon">
+                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+                        </div>
+                        <h3 class="feature-title">Strict read-only</h3>
+                        <p class="feature-body">Sources are opened through a read-only interface with no write operations. Recovery writes only to a separate destination volume — never the evidence.</p>
+                    </article>
+                    <article class="feature-card reveal">
+                        <div class="feature-icon">
+                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path></svg>
+                        </div>
+                        <h3 class="feature-title">Metadata recovery</h3>
+                        <p class="feature-body">NTFS $MFT, FAT/exFAT directories, ext2/3/4 inodes, HFS+, APFS — recover original names, paths, and timestamps without scanning every sector.</p>
+                    </article>
+                    <article class="feature-card reveal">
+                        <div class="feature-icon">
+                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="22 12 18 12 15 21 9 21 6 12 2 12"></polyline></svg>
+                        </div>
+                        <h3 class="feature-title">Validating carving</h3>
+                        <p class="feature-body">480+ registered format identifiers, each with a format-specific validator. Carved candidates must pass structural validation before they are emitted.</p>
+                    </article>
+                    <article class="feature-card reveal">
+                        <div class="feature-icon">
+                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                        </div>
+                        <h3 class="feature-title">Encrypted volumes</h3>
+                        <p class="feature-body">LUKS1/LUKS2, BitLocker, and VeraCrypt credential unlock with verified volume keys. Wrong credentials fail closed before any plaintext is exposed.</p>
+                    </article>
+                    <article class="feature-card reveal">
+                        <div class="feature-icon">
+                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8"></path></svg>
+                        </div>
+                        <h3 class="feature-title">Damaged-media rescue</h3>
+                        <p class="feature-body">Copy → trim → sweep → scrape → retry state machine with ddrescue-compatible mapfiles. Acquire the most data from failing drives.</p>
+                    </article>
+                    <article class="feature-card reveal">
+                        <div class="feature-icon">
+                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+                        </div>
+                        <h3 class="feature-title">Case journal</h3>
+                        <p class="feature-body">Tamper-evident, SHA-256-linked session notes, tags, and review decisions. Exportable for forensic reporting (DFXML, JSON, HTML, CSV, PDF).</p>
+                    </article>
+                </div>
+            </div>
+        </section>
 
-</main>
+        <!-- How it works -->
+        <section class="section" id="how-it-works">
+            <div class="container">
+                <div class="section-head reveal">
+                    <h2 class="section-title">A safe, repeatable workflow</h2>
+                    <p class="section-sub">Image first, review candidates, recover only what you need.</p>
+                </div>
+                <div class="steps">
+                    <div class="step reveal">
+                        <span class="step-num">01</span>
+                        <h3 class="step-title">Image or scan</h3>
+                        <p class="step-body">Create a read-only image of the failing drive, or scan an existing image directly. Raw devices require explicit <code>--allow-raw-device</code> confirmation.</p>
+                    </div>
+                    <div class="step reveal">
+                        <span class="step-num">02</span>
+                        <h3 class="step-title">Review candidates</h3>
+                        <p class="step-body">List recovered candidates with filters for extension, confidence, path, and size. Dry-run first to preview what would be written.</p>
+                    </div>
+                    <div class="step reveal">
+                        <span class="step-num">03</span>
+                        <h3 class="step-title">Recover</h3>
+                        <p class="step-body">Write only validated files to a separate destination volume. Every output is re-read and hashed against the recorded digest.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
 
-<footer class="site-footer">
-  <div class="container footer-inner">
-    <div class="footer-brand">
-      <span class="brand-mark">R</span>
-      <span class="brand-name">Relift</span>
-    </div>
-    <p class="footer-copy">
-      Read-only deleted-file recovery for disk images and drives. GPL-3.0-or-later.
-      <span class="footer-sep">·</span>
-      <a href="https://github.com/ShahabAhmed01/relift" target="_blank" rel="noopener">Source on GitHub</a>
-    </p>
-  </div>
-</footer>
+        <!-- CLI Playground -->
+        <section class="section section-alt" id="playground">
+            <div class="container">
+                <div class="section-head reveal">
+                    <h2 class="section-title">CLI Playground</h2>
+                    <p class="section-sub">Copy-ready commands for common recovery workflows.</p>
+                </div>
+                <div class="playground-grid reveal">
+                    <div class="play-card">
+                        <div class="play-header">
+                            <span class="play-tag">Quick scan</span>
+                            <button class="copy-btn" data-clip="relift scan image.dd --session ./session --mode quick" title="Copy command">Copy</button>
+                        </div>
+                        <div class="play-code">
+<pre><code class="lang-sh">relift scan image.dd --session ./session --mode quick
+relift recover ./session --dest /mnt/recovery --dry-run
+relift recover ./session --dest /mnt/recovery</code></pre>
+                        </div>
+                    </div>
+                    <div class="play-card">
+                        <div class="play-header">
+                            <span class="play-tag">Deep scan + carve</span>
+                            <button class="copy-btn" data-clip="relift scan image.dd --session ./session --mode deep --carve" title="Copy command">Copy</button>
+                        </div>
+                        <div class="play-code">
+<pre><code class="lang-sh">relift scan image.dd --session ./session --mode deep --carve
+relift list ./session --filter 'ext:jpg,png,pdf' --min-confidence verified
+relift recover ./session --dest /mnt/recovery --filter 'ext:jpg,png,pdf'</code></pre>
+                        </div>
+                    </div>
+                    <div class="play-card">
+                        <div class="play-header">
+                            <span class="play-tag">Image failing drive</span>
+                            <button class="copy-btn" data-clip="relift image /dev/sdX --allow-raw-device --dest /mnt/backup/rescue.img --rescue" title="Copy command">Copy</button>
+                        </div>
+                        <div class="play-code">
+<pre><code class="lang-sh">relift image /dev/sdX --allow-raw-device --dest /mnt/backup/rescue.img --rescue
+relift scan /mnt/backup/rescue.img --session ./session --mode deep
+relift recover ./session --dest /mnt/recovery --dry-run</code></pre>
+                        </div>
+                    </div>
+                    <div class="play-card">
+                        <div class="play-header">
+                            <span class="play-tag">Unlock encrypted</span>
+                            <button class="copy-btn" data-clip="relift unlock volume.img --unlock luks2 --unlock-cred-file pass.txt --out /mnt/recovery/plain.img" title="Copy command">Copy</button>
+                        </div>
+                        <div class="play-code">
+<pre><code class="lang-sh">relift unlock volume.img --unlock luks2 --unlock-cred-file pass.txt --out /mnt/recovery/plain.img
+relift scan /mnt/recovery/plain.img --session ./session --mode deep</code></pre>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
 
-<script>
-(function(){
-  const header = document.getElementById('header');
-  const toggle = document.querySelector('.nav-toggle');
-  const nav = document.getElementById('primary-nav');
-  let open = false;
+        <!-- Download Section -->
+        <section class="section" id="download">
+            <div class="container">
+                <div class="section-head reveal">
+                    <h2 class="section-title">Download Relift v1.1.0</h2>
+                    <p class="section-sub">CLI archives, desktop installers, SBOMs, and SHA-256SUMS.</p>
+                </div>
+                <div class="download-grid">
+                    <a href="https://github.com/ShahabAhmed01/relift/releases/latest" target="_blank" rel="noopener" class="download-card">
+                        <span class="dl-platform">GitHub Releases</span>
+                        <span class="dl-title">All platforms</span>
+                        <span class="dl-desc">CLI, GUI, SBOMs, SHA256SUMS, provenance attestations</span>
+                    </a>
+                    <div class="download-card download-card-code">
+                        <span class="dl-platform">Install</span>
+                        <span class="dl-title">Build from source</span>
+                        <span class="dl-desc"><code>cargo build --release --workspace</code></span>
+                    </div>
+                </div>
+                <div class="install-hint">
+                    <p><strong>Safety first:</strong> image the drive before scanning, recover to a different physical volume, and always run <code>--dry-run</code> before writing.</p>
+                </div>
+            </div>
+        </section>
 
-  toggle.addEventListener('click', function(){
-    open = !open;
-    toggle.setAttribute('aria-expanded', open);
-    nav.classList.toggle('open', open);
-  });
+        <!-- Comparison -->
+        <section class="section section-alt" id="comparison">
+            <div class="container">
+                <div class="section-head reveal">
+                    <h2 class="section-title">Built differently</h2>
+                    <p class="section-sub">Free, open-source, and engineered for evidence safety — no paid tiers, no telemetry.</p>
+                </div>
+                <div class="compare-table-wrap reveal">
+                    <table class="compare-table">
+                        <thead>
+                            <tr>
+                                <th>Capability</th>
+                                <th>Relift</th>
+                                <th>PhotoRec</th>
+                                <th>R-Studio</th>
+                                <th>Disk Drill</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>License / cost</td>
+                                <td class="good">Free, GPL-3.0-or-later, all features</td>
+                                <td>Free, GPL</td>
+                                <td>Commercial, per-platform</td>
+                                <td>Freemium, $89/yr</td>
+                            </tr>
+                            <tr>
+                                <td>Read-only by construction</td>
+                                <td class="good">Type-system guarantee</td>
+                                <td>Policy</td>
+                                <td>Policy</td>
+                                <td>Policy</td>
+                            </tr>
+                            <tr>
+                                <td>Validator-gated carving</td>
+                                <td class="good">Every candidate validated</td>
+                                <td>Magic-byte match</td>
+                                <td>Signature-based</td>
+                                <td>Signature-based</td>
+                            </tr>
+                            <tr>
+                                <td>Fragment graph recovery</td>
+                                <td class="good">15+ formats</td>
+                                <td>Basic</td>
+                                <td>Known types only</td>
+                                <td>Universal Scan</td>
+                            </tr>
+                            <tr>
+                                <td>Encrypted unlock</td>
+                                <td class="good">LUKS, BitLocker, VeraCrypt</td>
+                                <td>None</td>
+                                <td>BitLocker, FileVault</td>
+                                <td>BitLocker (after unlock)</td>
+                            </tr>
+                            <tr>
+                                <td>Case journal</td>
+                                <td class="good">Yes</td>
+                                <td>No</td>
+                                <td>Forensic mode (paid)</td>
+                                <td>No</td>
+                            </tr>
+                            <tr>
+                                <td>Interfaces</td>
+                                <td class="good">CLI, GUI, TUI, MCP, HTTP</td>
+                                <td>CLI, GUI</td>
+                                <td>GUI, CLI</td>
+                                <td>GUI</td>
+                            </tr>
+                            <tr>
+                                <td>Telemetry / network</td>
+                                <td class="good">None</td>
+                                <td>None</td>
+                                <td>Optional</td>
+                                <td>Optional</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
 
-  nav.querySelectorAll('a').forEach(function(a){
-    a.addEventListener('click', function(){
-      open = false;
-      toggle.setAttribute('aria-expanded', 'false');
-      nav.classList.remove('open');
-    });
-  });
+        <!-- Trust / Evidence -->
+        <section class="section" id="evidence">
+            <div class="container">
+                <div class="section-head reveal">
+                    <h2 class="section-title">Honest about what is proven</h2>
+                    <p class="section-sub">Relift reports its evidence boundary — narrow synthetic results, not broad marketing claims.</p>
+                </div>
+                <div class="trust-grid">
+                    <div class="trust-card reveal">
+                        <div class="trust-icon">✓</div>
+                        <h4>Deterministic fixtures</h4>
+                        <p>Byte-exact SHA-256 verification on FAT32, exFAT, NTFS, ext4, FAT12/16, ext2/3.</p>
+                    </div>
+                    <div class="trust-card reveal">
+                        <div class="trust-icon">✓</div>
+                        <h4>Loopback matrix</h4>
+                        <p>12-case OS-created test: Quick 40/40 simple-delete, 43/44 fragmented.</p>
+                    </div>
+                    <div class="trust-card reveal">
+                        <div class="trust-icon">✓</div>
+                        <h4>Physical lab</h4>
+                        <p>8/8 deleted metadata records on a NTFS USB SSD (TRIM zeroed deleted content within seconds).</p>
+                    </div>
+                    <div class="trust-card reveal">
+                        <div class="trust-icon">!</div>
+                        <h4>No telemetry</h4>
+                        <p>Fully offline. No network calls during scan or recovery.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
 
-  window.addEventListener('scroll', function(){
-    header.style.boxShadow = window.scrollY > 20 ? '0 4px 20px -6px rgba(0,0,0,0.45)' : 'none';
-  }, {passive:true});
+        <!-- FAQ -->
+        <section class="section section-alt" id="faq">
+            <div class="container">
+                <div class="section-head reveal">
+                    <h2 class="section-title">Frequently asked questions</h2>
+                    <p class="section-sub">What you should know before recovering.</p>
+                </div>
+                <div class="faq-grid">
+                    <details class="faq-item reveal">
+                        <summary>Is Relift safe to use on my original drive?</summary>
+                        <p>Relift opens sources read-only and refuses to write to the evidence device. However, you should image a failing drive first and recover to a different physical volume. Never scan a drive you are still writing to.</p>
+                    </details>
+                    <details class="faq-item reveal">
+                        <summary>Can I recover files from an SSD after TRIM?</summary>
+                        <p>Usually no. SSD TRIM zeroes deleted clusters quickly — sometimes within seconds. Stop using the drive immediately and image it before attempting recovery.</p>
+                    </details>
+                    <details class="faq-item reveal">
+                        <summary>What filesystems does Relift support?</summary>
+                        <p>NTFS, FAT12/16/32, exFAT, and ext2/3/4 are supported for metadata recovery and carving. HFS+, APFS, Btrfs, XFS and others are identified but quarantined from normal scans pending real-media validation.</p>
+                    </details>
+                    <details class="faq-item reveal">
+                        <summary>Does Relift support encrypted volumes?</summary>
+                        <p>Yes — LUKS1/LUKS2, BitLocker, and VeraCrypt credential unlock with verified keys. APFS FileVault is implemented and fails closed on wrong credentials. Relift never cracks or bypasses encryption.</p>
+                    </details>
+                    <details class="faq-item reveal">
+                        <summary>Are releases signed?</summary>
+                        <p>No. Release assets are currently unsigned and not notarized. SHA256SUMS detect byte mismatches but do not authenticate the publisher.</p>
+                    </details>
+                </div>
+            </div>
+        </section>
 
-  const observer = new IntersectionObserver(function(entries){
-    entries.forEach(function(entry){
-      if(entry.isIntersecting){
-        entry.target.style.opacity = '1';
-        entry.target.style.transform = 'translateY(0)';
-        observer.unobserve(entry.target);
-      }
-    });
-  }, {threshold:0.12, rootMargin:'0 0 -60px 0'});
+    </main>
 
-  document.querySelectorAll('.feature-card, .step, .download-card').forEach(function(el){
-    el.style.opacity = '0';
-    el.style.transform = 'translateY(18px)';
-    el.style.transition = 'opacity 600ms ease, transform 600ms ease';
-    observer.observe(el);
-  });
-})();
-</script>
+    <!-- Footer -->
+    <footer class="footer" id="footer">
+        <div class="container footer-inner">
+            <div class="footer-brand">
+                <div class="logo-mark">R</div>
+                <span class="logo-text">Relift</span>
+            </div>
+            <p class="footer-copy">
+                Read-only deleted-file recovery for disk images and drives. GPL-3.0-or-later.
+                <span class="footer-sep">·</span>
+                <a href="https://github.com/ShahabAhmed01/relift" target="_blank" rel="noopener">Source on GitHub</a>
+                <span class="footer-sep">·</span>
+                <a href="https://shahabahmed01.github.io/relift/book/" target="_blank" rel="noopener">Documentation</a>
+            </p>
+        </div>
+    </footer>
+
+    <!-- Back to top -->
+    <button class="back-to-top" id="back-to-top" aria-label="Back to top">↑</button>
+
+    <!-- Three.js for 3D background -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="script.js"></script>
 </body>
 </html>
