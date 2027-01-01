@@ -23,18 +23,14 @@ use std::fmt;
 use aes::Aes256;
 use cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use crc32fast;
-use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac_array;
 use sha2::Sha512;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
-use crate::source::ReadOnlySource;
+use crate::source::{ReadOnlySource, SourceIdentity};
 
-/// Type of HMAC-SHA512 used for PBKDF2.
-type HmacSha512 = Hmac<Sha512>;
-
-/// Size of an AES-256 key in bytes.
+/// Size of an AES block in bytes.
 const AES_BLOCK_SIZE: usize = 16;
 
 /// Parsed APFS crypto state from a volume's encrypted metadata.
@@ -67,17 +63,17 @@ pub struct ApfsUnlockResult {
 ///
 /// Wraps an encrypted APFS source and decrypts on the fly using the recovered
 /// VEK. Read-only: no write methods are exposed.
-pub struct ApfsDecryptedSource<S> {
-    inner: S,
+pub struct ApfsDecryptedSource {
+    inner: Box<dyn ReadOnlySource>,
     data_key: [u8; 32],
     tweak_key: [u8; 32],
     volume_offset: u64,
 }
 
-impl<S: ReadOnlySource> ApfsDecryptedSource<S> {
+impl ApfsDecryptedSource {
     /// Create a new decrypted view over `inner` using the provided XTS keys.
     pub fn new(
-        inner: S,
+        inner: Box<dyn ReadOnlySource>,
         data_key: [u8; 32],
         tweak_key: [u8; 32],
         volume_offset: u64,
@@ -91,7 +87,7 @@ impl<S: ReadOnlySource> ApfsDecryptedSource<S> {
     }
 }
 
-impl<S: ReadOnlySource> ReadOnlySource for ApfsDecryptedSource<S> {
+impl ReadOnlySource for ApfsDecryptedSource {
     fn len(&self) -> u64 {
         self.inner.len()
     }
@@ -111,21 +107,39 @@ impl<S: ReadOnlySource> ReadOnlySource for ApfsDecryptedSource<S> {
         let n = self.inner.read_at(abs_offset, buf)?;
 
         // Decrypt each 16-byte AES block in place using XTS mode.
-        for chunk in buf[..n].chunks_mut(AES_BLOCK_SIZE) {
+        // Compute block indices before any mutable access to buf.
+        let block_indices: Vec<u64> = buf[..n]
+            .chunks(AES_BLOCK_SIZE)
+            .enumerate()
+            .map(|(i, _)| {
+                abs_offset
+                    .saturating_add(i as u64 * AES_BLOCK_SIZE as u64)
+                    / AES_BLOCK_SIZE as u64
+            })
+            .collect();
+
+        for (i, chunk) in buf[..n].chunks_mut(AES_BLOCK_SIZE).enumerate() {
             if chunk.len() < AES_BLOCK_SIZE {
                 // Partial trailing block: XTS doesn't support partial blocks;
                 // leave the remainder as-is (ciphertext) but zero-pad.
                 break;
             }
-            let block_index = (abs_offset.saturating_add(chunk.as_ptr() as u64 - buf.as_ptr() as u64)) / AES_BLOCK_SIZE as u64;
-            xts_decrypt_block(&self.data_key, &self.tweak_key, block_index, chunk);
+            xts_decrypt_block(&self.data_key, &self.tweak_key, block_indices[i], chunk);
         }
 
         Ok(n)
     }
 
-    fn identity(&self) -> crate::source::SourceIdentity {
+    fn identity(&self) -> SourceIdentity {
         self.inner.identity()
+    }
+}
+
+impl fmt::Debug for ApfsDecryptedSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApfsDecryptedSource")
+            .field("volume_offset", &self.volume_offset)
+            .finish()
     }
 }
 
@@ -137,30 +151,27 @@ fn xts_decrypt_block(
     data_key: &[u8; 32],
     tweak_key: &[u8; 32],
     sector_index: u64,
-    block: &mut [u8],
+    block: &mut [u8; AES_BLOCK_SIZE],
 ) {
     // XTS tweak = AES-encrypt(sector_index) under tweak_key
     let mut tweak = [0u8; AES_BLOCK_SIZE];
     {
         let cipher = Aes256::new_from_slice(tweak_key).expect("AES-256 key");
-        let block = GenericArray::from_mut_slice(&mut tweak);
-        let sector_le = sector_index.to_le_bytes();
         let mut input = [0u8; AES_BLOCK_SIZE];
-        input[..8].copy_from_slice(&sector_le);
+        input[..8].copy_from_slice(&sector_index.to_le_bytes());
         cipher.encrypt_block(GenericArray::from_mut_slice(&mut input));
-        block.copy_from_slice(&input);
+        tweak.copy_from_slice(&input);
     }
 
-    // XOR plaintext ciphertext with tweak
+    // XOR ciphertext with tweak
     for i in 0..AES_BLOCK_SIZE {
         block[i] ^= tweak[i];
     }
 
-    // Decrypt with data key (XTS: decrypt the tweak-XORed ciphertext block)
+    // Decrypt with data key
     {
         let cipher = Aes256::new_from_slice(data_key).expect("AES-256 key");
-        let mut block_arr = GenericArray::from_mut_slice(block);
-        cipher.decrypt_block(&mut block_arr);
+        cipher.decrypt_block(GenericArray::from_mut_slice(block));
     }
 
     // XOR with tweak again
@@ -181,10 +192,16 @@ pub(crate) fn parse_crypto_state(
     // APFS crypto objects can be found in several places. Probe the first
     // few blocks after the container superblock for an APSB (volume superblock)
     // which contains crypto state fields.
-    let max_probes = 8usize.min(src.len().saturating_sub(volume_offset).div_ceil(block_size) as usize);
+    let max_probes = 8usize.min(
+        src.len()
+            .saturating_sub(volume_offset)
+            .div_ceil(block_size) as usize,
+    );
 
     for i in 1..=max_probes {
-        let voff = i.checked_mul(block_size).unwrap_or(u64::MAX);
+        let voff = (i as u64)
+            .checked_mul(block_size)
+            .unwrap_or(u64::MAX);
         if voff >= src.len() {
             break;
         }
@@ -373,7 +390,7 @@ pub fn unlock_apfs_filevault(
     password: &str,
 ) -> Result<ApfsUnlockResult> {
     // Determine block size from container superblock
-    let head = source.read_vec(volume_offset, 112).ok().flatten();
+    let head = source.read_vec(volume_offset, 112).ok();
     let block_size = head
         .as_ref()
         .and_then(|h| {
@@ -429,10 +446,19 @@ pub fn unlock_apfs_filevault(
         }
     }
 
-    let method = format!("apfs filevault credential unlock (PBKDF2-HMAC-SHA512, {} iterations, AES-XTS)", crypto.iterations);
+    let method = format!(
+        "apfs filevault credential unlock (PBKDF2-HMAC-SHA512, {} iterations, AES-XTS)",
+        crypto.iterations
+    );
 
     Ok(ApfsUnlockResult {
-        key: Zeroizing::new(vec![data_key.to_vec(), tweak_key.to_vec()].concat()),
+        key: Zeroizing::new(
+            data_key
+                .iter()
+                .chain(tweak_key.iter())
+                .copied()
+                .collect::<Vec<u8>>(),
+        ),
         kek,
         method,
     })
@@ -443,7 +469,16 @@ fn u64_le(buf: &[u8], offset: usize) -> Option<u64> {
     if offset + 8 > buf.len() {
         return None;
     }
-    Some(u64::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3], buf[offset + 4], buf[offset + 5], buf[offset + 6], buf[offset + 7]]))
+    Some(u64::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+        buf[offset + 4],
+        buf[offset + 5],
+        buf[offset + 6],
+        buf[offset + 7],
+    ]))
 }
 
 /// Read a little-endian u32 from `buf` at `offset`.
@@ -451,7 +486,12 @@ fn u32_le(buf: &[u8], offset: usize) -> Option<u32> {
     if offset + 4 > buf.len() {
         return None;
     }
-    Some(u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]]))
+    Some(u32::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ]))
 }
 
 #[cfg(test)]
@@ -527,17 +567,5 @@ mod tests {
         let kek1 = derive_kek(password, salt1, 1000);
         let kek2 = derive_kek(password, salt2, 1000);
         assert_ne!(*kek1, *kek2);
-    }
-}
-
-impl fmt::Debug for ApfsDecryptedSource<S>
-where
-    S: ReadOnlySource + fmt::Debug,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ApfsDecryptedSource")
-            .field("inner", &self.inner)
-            .field("volume_offset", &self.volume_offset)
-            .finish()
     }
 }

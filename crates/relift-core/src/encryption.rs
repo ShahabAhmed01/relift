@@ -230,7 +230,7 @@ impl DecryptedSource {
                         key.0,
                         key.1,
                         unlocked.volume_offset,
-                    )?),
+                    )),
                 })
             }
             EncryptionKind::Veracrypt => {

@@ -108,6 +108,15 @@ pub struct SessionOptions {
     /// across free-space ranges).
     #[serde(default)]
     pub fragmented: bool,
+    /// Whether keep-corrupted mode was enabled for carved candidates.
+    #[serde(default)]
+    pub keep_corrupted: bool,
+    /// Whether brute-force JPEG fragment reassembly was enabled.
+    #[serde(default)]
+    pub brute_force: bool,
+    /// Whether low-memory mode was enabled for carving.
+    #[serde(default)]
+    pub low_memory: bool,
     /// Custom carver definitions required to reproduce the scan on resume.
     #[serde(default)]
     pub custom_carvers: Option<Vec<crate::carve::CustomCarver>>,
