@@ -1,0 +1,531 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Limitations - Relift Documentation</title>
+
+
+        <!-- Custom HTML head -->
+        
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon.svg">
+        <link rel="shortcut icon" href="favicon.png">
+        <link rel="stylesheet" href="css/variables.css">
+        <link rel="stylesheet" href="css/general.css">
+        <link rel="stylesheet" href="css/chrome.css">
+        <link rel="stylesheet" href="css/print.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="FontAwesome/css/font-awesome.css">
+        <link rel="stylesheet" href="fonts/fonts.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" href="highlight.css">
+        <link rel="stylesheet" href="tomorrow-night.css">
+        <link rel="stylesheet" href="ayu-highlight.css">
+
+        <!-- Custom theme stylesheets -->
+
+    </head>
+    <body class="sidebar-visible no-js">
+    <div id="body-container">
+        <!-- Provide site root to javascript -->
+        <script>
+            var path_to_root = "";
+            var default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "navy" : "light";
+        </script>
+
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                var theme = localStorage.getItem('mdbook-theme');
+                var sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            var theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            var html = document.querySelector('html');
+            html.classList.remove('light')
+            html.classList.add(theme);
+            var body = document.querySelector('body');
+            body.classList.remove('no-js')
+            body.classList.add('js');
+        </script>
+
+        <input type="checkbox" id="sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            var body = document.querySelector('body');
+            var sidebar = null;
+            var sidebar_toggle = document.getElementById("sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+            }
+            sidebar_toggle.checked = sidebar === 'visible';
+            body.classList.remove('sidebar-visible');
+            body.classList.add("sidebar-" + sidebar);
+        </script>
+
+        <nav id="sidebar" class="sidebar" aria-label="Table of contents">
+            <div class="sidebar-scrollbox">
+                <ol class="chapter"><li class="chapter-item expanded "><a href="index.html"><strong aria-hidden="true">1.</strong> Introduction</a></li><li class="chapter-item expanded "><a href="installation.html"><strong aria-hidden="true">2.</strong> Installation</a></li><li class="chapter-item expanded "><a href="quickstart.html"><strong aria-hidden="true">3.</strong> Quick Start</a></li><li class="chapter-item expanded "><a href="CLI.html"><strong aria-hidden="true">4.</strong> CLI Reference</a></li><li class="chapter-item expanded "><a href="mcp.html"><strong aria-hidden="true">5.</strong> MCP Server</a></li><li class="chapter-item expanded "><a href="GUI.html"><strong aria-hidden="true">6.</strong> GUI Usage</a></li><li class="chapter-item expanded "><a href="case.html"><strong aria-hidden="true">7.</strong> Case Journals</a></li><li class="chapter-item expanded "><a href="filesystems.html"><strong aria-hidden="true">8.</strong> Filesystem Support</a></li><li class="chapter-item expanded "><a href="support-matrix.html"><strong aria-hidden="true">9.</strong> Support Matrix</a></li><li class="chapter-item expanded "><a href="formats.html"><strong aria-hidden="true">10.</strong> Supported Formats</a></li><li class="chapter-item expanded "><a href="forensic-use.html"><strong aria-hidden="true">11.</strong> Forensic Use</a></li><li class="chapter-item expanded "><a href="troubleshooting.html"><strong aria-hidden="true">12.</strong> Troubleshooting</a></li><li class="chapter-item expanded "><a href="architecture.html"><strong aria-hidden="true">13.</strong> Architecture</a></li><li class="chapter-item expanded "><a href="benchmarks.html"><strong aria-hidden="true">14.</strong> Benchmarks</a></li><li class="chapter-item expanded "><a href="threat-model.html"><strong aria-hidden="true">15.</strong> Threat Model</a></li><li class="chapter-item expanded "><a href="limitations.html" class="active"><strong aria-hidden="true">16.</strong> Limitations</a></li><li class="chapter-item expanded "><a href="claims-ledger.html"><strong aria-hidden="true">17.</strong> Claims Ledger</a></li><li class="chapter-item expanded "><a href="comparison.html"><strong aria-hidden="true">18.</strong> Comparison</a></li><li class="chapter-item expanded "><a href="FAQ.html"><strong aria-hidden="true">19.</strong> FAQ</a></li><li class="chapter-item expanded "><a href="VERIFICATION.html"><strong aria-hidden="true">20.</strong> Verification</a></li><li class="chapter-item expanded "><a href="GAP_REPORT.html"><strong aria-hidden="true">21.</strong> Gap Report</a></li></ol>
+            </div>
+            <div id="sidebar-resize-handle" class="sidebar-resize-handle"></div>
+        </nav>
+
+        <!-- Track and set sidebar scroll position -->
+        <script>
+            var sidebarScrollbox = document.querySelector('#sidebar .sidebar-scrollbox');
+            sidebarScrollbox.addEventListener('click', function(e) {
+                if (e.target.tagName === 'A') {
+                    sessionStorage.setItem('sidebar-scroll', sidebarScrollbox.scrollTop);
+                }
+            }, { passive: true });
+            var sidebarScrollTop = sessionStorage.getItem('sidebar-scroll');
+            sessionStorage.removeItem('sidebar-scroll');
+            if (sidebarScrollTop) {
+                // preserve sidebar scroll position when navigating via links within sidebar
+                sidebarScrollbox.scrollTop = sidebarScrollTop;
+            } else {
+                // scroll sidebar to current active section when navigating via "next/previous chapter" buttons
+                var activeSection = document.querySelector('#sidebar .active');
+                if (activeSection) {
+                    activeSection.scrollIntoView({ block: 'center' });
+                }
+            }
+        </script>
+
+        <div id="page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                                <div id="menu-bar-hover-placeholder"></div>
+                <div id="menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="sidebar-toggle" class="icon-button" for="sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar">
+                            <i class="fa fa-bars"></i>
+                        </label>
+                        <button id="theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="theme-list">
+                            <i class="fa fa-paint-brush"></i>
+                        </button>
+                        <ul id="theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="ayu">Ayu</button></li>
+                        </ul>
+                        <button id="search-toggle" class="icon-button" type="button" title="Search. (Shortkey: s)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="S" aria-controls="searchbar">
+                            <i class="fa fa-search"></i>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">Relift Documentation</h1>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <i id="print-button" class="fa fa-print"></i>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="search-wrapper" class="hidden">
+                    <form id="searchbar-outer" class="searchbar-outer">
+                        <input type="search" id="searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="searchresults-outer" aria-describedby="searchresults-header">
+                    </form>
+                    <div id="searchresults-outer" class="searchresults-outer hidden">
+                        <div id="searchresults-header" class="searchresults-header"></div>
+                        <ul id="searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="content" class="content">
+                    <main>
+                        <h1 id="known-limitations"><a class="header" href="#known-limitations">Known Limitations</a></h1>
+<p>This document lists current, verified limitations. It intentionally avoids
+claiming features that are not implemented. See <code>docs/GAP_REPORT.md</code> for the
+tracked work list.</p>
+<h2 id="filesystem-parsing"><a class="header" href="#filesystem-parsing">Filesystem parsing</a></h2>
+<h3 id="ntfs"><a class="header" href="#ntfs">NTFS</a></h3>
+<ul>
+<li><code>$ATTRIBUTE_LIST</code> is followed for unnamed data and named streams, up to a
+bounded number of extension records.</li>
+<li>Named alternate data streams are recovered as separate <code>file:stream</code>
+candidates.</li>
+<li><code>$I30</code> directory-index slack is scanned for deleted entries whose
+<code>$FILE_NAME</code> attributes survive in index-block slack space.</li>
+<li>LZNT1-compressed deleted files are decoded; EFS encryption is reported, not decoded.</li>
+<li><code>$LogFile</code> and <code>$UsnJrnl</code> are not replayed.</li>
+<li>Hardlinks/reparse points are not resolved; only the first known name is used.</li>
+</ul>
+<h3 id="fat121632"><a class="header" href="#fat121632">FAT12/16/32</a></h3>
+<ul>
+<li>A quick format zeroes the FAT; cluster chains are lost. Deleted files are
+assumed contiguous, which can truncate or over-extend output.</li>
+<li>The <code>0xE5</code> delete marker destroys the first short-name byte. LFN is used when
+available; otherwise the missing byte becomes <code>_</code>.</li>
+<li>Corrupt LFN checksums do not invalidate the decoded name; the checksum is
+treated as informational.</li>
+</ul>
+<h3 id="exfat"><a class="header" href="#exfat">exFAT</a></h3>
+<ul>
+<li><code>NoFatChain</code> is handled; when a FAT chain is expected but zeroed, recovery
+falls back to contiguous allocation and may be incomplete.</li>
+<li>The allocation bitmap is used for probing, not as a complete free-space map.</li>
+</ul>
+<h3 id="ext234"><a class="header" href="#ext234">ext2/3/4</a></h3>
+<ul>
+<li>Deletion commonly zeroes extent/block pointers and clears directory entries.
+Recovery uses surviving inode fields, directory entries, contiguous-run
+heuristics, and (for ext3/ext4) jbd2 journal copies.</li>
+<li>Inline data up to 60 bytes stored in <code>i_block</code> and longer inline data stored
+in the inode-body <code>system.data</code> xattr (with <code>extra_isize</code> and xattr-entry
+validation) are recovered; inline data stored in external xattr inodes is
+refused.</li>
+<li>fscrypt-encrypted inodes are reported as unverified, not decrypted.</li>
+<li><code>bigalloc</code> is refused as unsupported.</li>
+<li>Full journal replay is not performed. The JBD2 journal is read to recover
+older inode-table copies (size + extent map) when a usable copy is present,
+and older directory-block copies that pass a strict record-chain validator to
+restore deleted-file names and parent paths. Name hits are file-type checked
+against the live inode, capped, and reported as <code>likely</code> with transaction
+provenance, never <code>verified</code>. Indirect-block-mapped (typical ext3) and
+extent-mapped journal inodes are both supported.</li>
+</ul>
+<h3 id="hfs"><a class="header" href="#hfs">HFS+</a></h3>
+<ul>
+<li>Catalog B-tree leaf-node parsing implemented, including linked records and
+slack-recovered orphaned records. Live and deleted file records recovered with
+CNID-based path resolution via thread records. End-to-end byte-verified
+recovery tests exist (<code>recovers_hfsplus_catalog_slack_files</code>).</li>
+<li>Journal replay and hardlink/alias resolution not implemented.</li>
+</ul>
+<h3 id="apfs-btrfs-xfs"><a class="header" href="#apfs-btrfs-xfs">APFS, Btrfs, XFS</a></h3>
+<ul>
+<li>Experimental parsers and deterministic on-disk-layout fixtures exist. Btrfs
+has synthetic tree fixtures for headers, items, inodes, and directory entries,
+but its extent and chunk trees are not mapped, so non-empty content is not
+recoverable. APFS recovers deleted records from old check-summed nodes and
+XFS recovers deleted/freed inodes with extent lists; neither is validated on
+real volumes, and XFS B+tree-mapped content remains metadata-only.</li>
+<li>APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.</li>
+<li>APFS clone extents are not decoded. LUKS1/LUKS2 passphrase/keyfile unlock
+and decryption are implemented for AES-XTS (<code>relift unlock</code>), validated with
+independent Python-generated fixtures (no OS/cryptsetup-produced media yet).
+BitLocker clear-key, startup key (.BEK), user password, and recovery password
+unlock are implemented via <code>relift unlock</code> and <code>relift scan --unlock</code>, validated
+with independent Python-generated fixtures (AES-CCM tag verification enforced;
+wrong credentials fail closed). VeraCrypt non-system file-based volumes are
+also supported with passphrase/keyfile credentials. APFS FileVault unlock is
+implemented via <code>relift unlock</code> with PBKDF2-HMAC-SHA512 key derivation and
+RFC 3394 AES key wrapping; wrong credentials fail closed.</li>
+<li>Btrfs compressed extents (zstd/lzo) are not decompressed.</li>
+<li>XFS inode numbers from B+tree leaves are approximate.</li>
+</ul>
+<h3 id="refs--f2fs--zfs--reiserfs--iso-9660--udf"><a class="header" href="#refs--f2fs--zfs--reiserfs--iso-9660--udf">ReFS / F2FS / ZFS / ReiserFS / ISO 9660 / UDF</a></h3>
+<ul>
+<li>Experimental parser fixtures exist for partial metadata recovery, but no real
+volumes are validated. Copy-on-write physical addresses may have been reused;
+paths can fall back to object/inode numbers, and ISO/UDF extraction is not
+deleted-file recovery. Raw carving may still find content on underlying bytes.</li>
+</ul>
+<h2 id="carving"><a class="header" href="#carving">Carving</a></h2>
+<h3 id="formats-without-a-dedicated-validator"><a class="header" href="#formats-without-a-dedicated-validator">Formats without a dedicated validator</a></h3>
+<ul>
+<li>ZIP64 shares the <code>PK\x03\x04</code> local-header magic with ZIP and has a
+dedicated end-of-central-directory validator (<code>validate_zip64</code>), so it is
+emitted as <code>zip64</code> rather than masked by ZIP.</li>
+<li>Marker-only entries in the registry do not emit candidates; every emitted
+carve must pass its format-specific validator. Validator coverage and
+maturity vary by format.</li>
+</ul>
+<h3 id="fragmentation"><a class="header" href="#fragmentation">Fragmentation</a></h3>
+<ul>
+<li>Bifragment gap carving is not implemented for most formats.</li>
+<li>JPEG restart-marker reassembly requires a DRI interval, a contiguous
+non-EOI prefix, and a unique chain of later ranges whose restart numbers
+continue the sequence and end at a real EOI. All plausible chains are
+explored; competing complete reconstructions, broken sequences, or missing
+EOI produce no output. Reassembled files are labeled <code>likely</code>, never
+<code>verified</code>, because bytes lost inside a gap cannot be proven absent.</li>
+<li>PNG chunk-CRC reassembly requires a complete CRC-verified IHDR in the
+header's free range, then a unique chain of later free ranges in which every
+chunk verifies its CRC-32 and any chunk cut at a fragment boundary verifies
+across the join, ending at a zero-length IEND; the assembled bytes must
+re-validate through the primary PNG validator. A cut inside a chunk header,
+a chunk spanning more than one fragment boundary, a corrupt or missing
+continuation, budget exhaustion, or competing complete chains fail closed
+with no output. Reassembled PNGs are labeled <code>likely</code> with segment
+provenance, never <code>verified</code>.</li>
+<li>ZIP entry-CRC reassembly is limited to non-ZIP64 archives whose first local
+header is in a free range and whose entries use stored (0) or deflate (8)
+with unencrypted data and no data descriptor. Every local entry's compressed
+stream must decompress to its declared size and CRC-32, total verified output
+is bounded at 64 MiB, central-directory records must agree with local entries
+and EOCD offsets, and the assembled bytes must re-validate through the primary
+ZIP validator. Cuts inside fixed headers, archives spanning more than one
+boundary per record, unsupported flags/methods/placeholders, corrupt or
+missing continuations, budget exhaustion, or competing complete chains fail
+closed with no output. Reassembled archives are labeled <code>likely</code> with segment
+provenance, never <code>verified</code>.</li>
+<li>Ogg page-CRC reassembly requires an <code>OggS</code> capture pattern and a complete
+CRC-verified BOS page in the header's free range, then a unique chain of later
+free ranges whose pages keep one serial number, advance the page sequence by
+one, verify their stored page CRC-32 (including a page cut at a fragment
+boundary, which must be completed within the next range), and end at an EOS
+page; the assembled bytes must re-validate through the primary Ogg validator.
+Cuts inside the fixed 27-byte page header or lacing table, pages spanning more
+than one fragment boundary, corrupt or missing continuations, budget
+exhaustion, or competing complete chains fail closed with no output.
+Reassembled streams are labeled <code>likely</code> with segment provenance, never
+<code>verified</code>.</li>
+<li>GZIP reassembly requires the <code>1F 8B 08</code> magic/method bytes and a complete
+gzip header (including optional fields) in the header's free range, then a
+unique chain of later free ranges that continues one raw-deflate stream to
+its final block and supplies an 8-byte trailer whose CRC-32 and ISIZE match
+the decoded output (the trailer may itself be split across range bounds).
+The assembled bytes must re-validate through the primary gzip validator.
+Complete contiguous members, cuts inside the gzip header, invalid streams,
+bad CRC-32/ISIZE, missing trailer bytes, decoded output above 64 MiB, search
+budget exhaustion, or competing complete chains fail closed with no output.
+Reassembled members are labeled <code>likely</code> with segment provenance, never
+<code>verified</code>.</li>
+<li>MP4/ISO-BMFF box-sequence reassembly requires a complete <code>ftyp</code> box in the
+header's free range, then a unique chain of later free ranges that keeps the
+top-level box chain structurally valid (box headers may be split across
+joins), closes <code>mdat</code> exactly, and ends at a top-level box boundary after
+<code>ftyp</code>, <code>mdat</code>, and <code>moov</code> (or <code>moof</code>) have all closed. When a <code>moov</code> was
+seen, every <code>stco</code>/<code>co64</code> chunk offset must land inside an assembled <code>mdat</code>
+payload and the declared <code>stsz</code> sample bytes must fit the <code>mdat</code> payloads;
+the assembled bytes must re-validate through the primary MP4 validator.
+ISO-BMFF has no end-of-file terminator and box size arithmetic alone cannot
+distinguish a real continuation from gap bytes a declared <code>mdat</code> happens to
+span, so the primary MP4 validator stays strict (its window-wide box walk
+must consume the window exactly); a complete contiguous file followed by
+non-box trailing data inside one free range is instead recovered by a
+free-range-confined box-chain leaf probe and emitted as <code>verified</code>. Cuts
+inside the <code>ftyp</code> anchor, zero or multiple complete chains, corrupt or
+ambiguous box chains, inconsistent sample tables, and search-budget
+exhaustion fail closed with no output. Trailing padding boxes after the
+logical end are dropped, and chains whose media bytes were replaced by
+same-size wrong fragments are formally indistinguishable, so reconstructions
+are labeled <code>likely</code> with segment provenance, never <code>verified</code>.</li>
+<li>PDF xref-chain reassembly requires a <code>%PDF-d.d</code> header in a free range and a
+unique chain of later free ranges ending in a terminal range whose prefix
+contains the final <code>startxref</code> keyword/value and reaches <code>%%EOF</code> (plus any
+trailing CR/LF). Every non-final fragment is consumed through the end of its
+free range; the xref section may start in the terminal fragment or in any
+earlier selected fragment. The assembled bytes must re-validate through the
+primary PDF validator: classic <code>xref</code> table or FlateDecode cross-reference
+stream (None/PNG/TIFF predictor, direct <code>/Length</code>), <code>/Prev</code> and <code>/XRefStm</code>
+chains, trailer <code>/Size</code> bounds, and every in-use <code>N G obj</code> header at its
+declared offset. Complete contiguous PDFs, cuts between <code>startxref</code> and
+<code>%%EOF</code>, corrupt or ambiguous chains, unsupported filters, and search-budget
+exhaustion fail closed with no output. Reassembled PDFs are labeled <code>likely</code>
+with segment provenance and <code>PdfXrefSequence</code> evidence, never <code>verified</code>.</li>
+<li>JPEG recovery after a large non-JPEG gap is heuristic and may truncate or
+over-extend.</li>
+</ul>
+<h3 id="limits"><a class="header" href="#limits">Limits</a></h3>
+<p>Per-format size caps are enforced by each validator; files exceeding the cap
+are not carved. See the constants in <code>crates/relift-core/src/carve.rs</code>.</p>
+<h2 id="platform"><a class="header" href="#platform">Platform</a></h2>
+<h3 id="windows"><a class="header" href="#windows">Windows</a></h3>
+<ul>
+<li>Raw physical disk access requires administrator elevation.</li>
+<li>Non-elevated runs list drive letters only and warn.</li>
+<li>GUI requires the WebView2 runtime (included in Windows 10 1809+).</li>
+</ul>
+<h3 id="macos"><a class="header" href="#macos">macOS</a></h3>
+<ul>
+<li>Raw-device destination safety fails closed; imaging is recommended.</li>
+<li>Full Disk Access is required for raw devices.</li>
+<li>Raw-device paths have not been exercised in this repository.</li>
+<li>No signing/notarization: Gatekeeper warnings are expected.</li>
+</ul>
+<h3 id="linux"><a class="header" href="#linux">Linux</a></h3>
+<ul>
+<li>Raw block devices normally require root.</li>
+<li>No io_uring or <code>O_DIRECT</code> path; reads use ordinary positioned file I/O.</li>
+<li>LVM2 assembly and scanning are implemented (<code>relift lvm detect|assemble|scan</code>) for linear and striped segment types; destination safety is enforced against PV member images. Detection-only remains for LVs whose members cannot all be opened.</li>
+<li>Linux MD RAID assembly is read-only (<code>relift raid detect|assemble|image</code>) for
+linear/0/1/4/5/6/10-near member images. DDF layouts, RAID10 far/offset
+layouts, raw member devices, and encrypted members are not reconstructed.
+Placement math is validated against an independent fixture generator and
+hand-computed golden vectors, not mdadm-created or physical arrays. RAID 6
+two-missing-member reconstruction carries no verification guarantee; validate
+output before relying on it.</li>
+</ul>
+<h2 id="recovery"><a class="header" href="#recovery">Recovery</a></h2>
+<h3 id="destination-safety"><a class="header" href="#destination-safety">Destination safety</a></h3>
+<ul>
+<li>For raw-device sources, session and recovery destinations on the same
+physical disk are refused. For image-file sources, session, report, image,
+and recovery outputs must use a different storage volume from the image.
+This volume check does not determine whether two volumes share one physical
+disk.</li>
+<li>Network and FUSE destinations are allowed but atomicity is not guaranteed.</li>
+</ul>
+<h3 id="verification"><a class="header" href="#verification">Verification</a></h3>
+<ul>
+<li>SHA-256 is computed by default; <code>--no-verify</code> disables the re-read check.</li>
+<li>Failed-output handling differs by platform: Windows removes a failed output;
+Linux and macOS retain a collision-safe <code>.partial</code> file when possible.</li>
+<li>Sparse holes are written as zeroes and included in the hash.</li>
+</ul>
+<h3 id="imaging"><a class="header" href="#imaging">Imaging</a></h3>
+<ul>
+<li>Interrupted copies can resume from a durable prefix checkpoint with
+<code>relift image --resume</code>. Checkpoints are 256 MiB apart by default; uncommitted
+bytes are recopied. Resume hashes the saved prefix and re-reads the same
+source range to ensure the bytes still match.</li>
+<li>Imaging tolerates unreadable sectors with bounded retries, zero-fills them,
+records a ddrescue-compatible mapfile, and can re-read still-bad ranges with
+<code>--retry-passes</code>. <code>relift image --rescue</code> runs the copy → trim → sweep →
+scrape → retry state machine and imports existing mapfiles. It is not a
+forensic acquisition substitute; hash and validate the result.</li>
+<li>Native rescue accepts <code>--reverse</code> (walk each phase from the end of the
+source), <code>--read-timeout &lt;SECONDS&gt;</code> (defer copy-phase reads that complete
+slower than the threshold to sweep; blocking OS reads are timed and deferred
+after returning, not interrupted mid-call), and <code>--max-bad-blocks &lt;N&gt;</code> (stop
+once a phase exceeds N unfinished/bad ranges). A bad-block-limit stop leaves
+the durable checkpoint intact and can be continued with <code>--rescue --resume</code>
+after raising or removing the limit.</li>
+</ul>
+<h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
+<ul>
+<li>Sessions are directories with <code>session.json</code>, <code>candidates.jsonl</code>,
+<code>recovered.jsonl</code>, and an advisory <code>session.lock</code>; they do not use SQLite.</li>
+<li>Completed sessions can be listed, recovered, and reported later. A cancelled
+or crashed scan can be continued with <code>relift scan --resume</code>; the checkpoint
+is volume-level, so the interrupted volume is rescanned from its start.
+Active writers hold <code>session.lock</code>, and scan resume or non-dry-run recovery
+fails closed if another writer is active.</li>
+<li>Recovery and scan resume require matching source kind, size, and sampled
+fingerprint. Raw-device identity must also match; scans fail early when the
+operating system cannot provide an identifier. Image paths may move if the
+underlying image identity is unchanged.</li>
+</ul>
+<h2 id="boot-sector-redundancy-fs-check"><a class="header" href="#boot-sector-redundancy-fs-check">Boot-sector redundancy (<code>fs-check</code>)</a></h2>
+<ul>
+<li><code>fs-check</code> only inspects documented redundant copies: FAT32 backup boot
+sector (sector 6) + backup FSInfo (sector 7), exFAT backup boot region
+(sector 12), NTFS last-sector backup boot sector and <code>$MFTMirr</code>, ext2/3/4
+backup superblocks, Btrfs mirrors, the HFS+ alternate header, bounded XFS AG
+superblocks, and APFS checkpoint NXSB copies. It is read-only and never
+repairs media. Filesystems without a documented redundant copy report only
+the primary.</li>
+<li>An &quot;intact&quot; copy means the signature and structural markers are present; it
+does not guarantee the filesystem is fully consistent or recoverable.</li>
+</ul>
+<h2 id="windows-volume-shadow-copy-relift-vss-mcp-relift_vss"><a class="header" href="#windows-volume-shadow-copy-relift-vss-mcp-relift_vss">Windows Volume Shadow Copy (<code>relift vss</code>, MCP <code>relift_vss</code>)</a></h2>
+<ul>
+<li>VSS decoding is fixture-tested against a synthetic two-snapshot volume and is
+<strong>not yet validated against real Windows-created shadow copies</strong>. Treat
+reconstructions as best-effort until real-media validation exists.</li>
+<li>Damage is reported, never silently ignored: <code>VssCatalog::problems</code> and
+<code>VssSnapshotSource::problems</code> record unreadable or inconsistent structures,
+and the CLI refuses to export a snapshot whose reconstruction metadata has any
+problem.</li>
+<li><code>relift_vss</code> (MCP) is read-only and reports whether a store can be
+reconstructed; it does not export images. Use the CLI <code>relift vss --store N --out FILE</code> to export a snapshot image to a separate storage volume.</li>
+<li>The exported image is a snapshot view: candidate offsets inside it refer to
+the snapshot, not to the original volume. Scan and recover must run against
+the exported copy, not the source.</li>
+<li>VSS is a separate read-only source wrapper, like <code>DecryptedSource</code>; it does
+not grant write access to shadow-store internals and never modifies the
+evidence volume.</li>
+</ul>
+<h2 id="lost-partition-deep-scan-partitions-scan---deep"><a class="header" href="#lost-partition-deep-scan-partitions-scan---deep">Lost-partition deep scan (<code>partitions-scan --deep</code>)</a></h2>
+<ul>
+<li>Ranges are estimates from signature matching, not a repaired partition table.
+No MBR/GPT/APM is ever written back to media.</li>
+<li>Deep sub-sessions scan each range independently; overlapping or adjacent
+ranges are not merged beyond the initial lost-partition scan deduplication.</li>
+<li>Recovery-chance scoring (FAT/exFAT/ext) is probabilistic: a cluster or block
+marked free by the allocation metadata may still have been overwritten by a
+later write, and a cluster marked allocated may belong to slack that was never
+reused. Scores are a guide, not a guarantee.</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="threat-model.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <i class="fa fa-angle-left"></i>
+                            </a>
+
+                            <a rel="next prefetch" href="claims-ledger.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <i class="fa fa-angle-right"></i>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="threat-model.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <i class="fa fa-angle-left"></i>
+                    </a>
+
+                    <a rel="next prefetch" href="claims-ledger.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <i class="fa fa-angle-right"></i>
+                    </a>
+            </nav>
+
+        </div>
+
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr.min.js"></script>
+        <script src="mark.min.js"></script>
+        <script src="searcher.js"></script>
+
+        <script src="clipboard.min.js"></script>
+        <script src="highlight.js"></script>
+        <script src="book.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+    </div>
+    </body>
+</html>
