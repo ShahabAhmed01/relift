@@ -49,7 +49,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.11"
-smallvec = "1"
+smallvec = "2"
 thiserror = "2"
 toml = "1.2"
 # Pure-Rust YARA engine (VirusTotal). BSD-3-Clause. Only the string module is
