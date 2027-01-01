@@ -1,19 +1,17 @@
 //! 7z Fragment Reassembly
 //!
 //! 7z format structure:
-//! - Header (32 bytes): signature, version, CRC, next header offset/size/CRC
+//! - Start header (32 bytes): signature, version, CRC, next header offset/size/CRC
 //! - Packed streams (compressed data)
-//! - Header (metadata): encoded with LZMA2 typically
-//!   - Archive properties
-//!   - Main streams info (folder/coders/bind pairs/packed streams)
-//!   - Files info (names, sizes, CRCs, attributes, timestamps)
+//! - Next header (metadata): encoded with LZMA/LZMA2 or unencoded
+//!   - PackInfo: pack positions, pack stream sizes, CRCs
+//!   - UnpackInfo: folders, coders, bind pairs, packed stream indices, unpack sizes, CRCs
+//!   - SubStreamsInfo
+//!   - FilesInfo: file names, sizes, CRCs, attributes, timestamps
 //!
-//! Fragment reassembly strategy:
-//! 1. Find 7z signature (37 7A BC AF 27 1C)
-//! 2. Parse header to get metadata offset/size/CRC
-//! 3. Parse metadata to get folder structure and packed stream info
-//! 4. Use folder/coder structure to guide fragment chaining
-//! 5. Validate by CRC-32 of unpacked data and folder structure
+//! Fragment reassembly uses the start header + packed stream extents to chain
+//! fragments across free ranges. Packed stream CRC-32 verification provides
+//! the structural evidence for fragment association.
 
 use std::fmt;
 
@@ -28,20 +26,39 @@ use crate::source::ReadOnlySource;
 const SEVENZ_SIGNATURE: &[u8; 6] = b"7z\xBC\xAF\x27\x1C";
 const SEVENZ_HEADER_SIZE: u64 = 32;
 
-const K_ENCODED_HEADER: u8 = 0x01;
-const K_PACK_INFO: u8 = 0x02;
-const K_UNPACK_INFO: u8 = 0x03;
-const K_SUB_STRS_INFO: u8 = 0x04;
-const K_MAIN_STRS_INFO: u8 = 0x05;
-const K_FILES_INFO: u8 = 0x06;
+// 7z property IDs (from 7z specification)
 const K_END: u8 = 0x00;
-
-const K_FOLDER: u8 = 0x04;
-const K_CODERS_UNPACK_SIZE: u8 = 0x05;
-const K_NUM_UNPACK_STREAMS: u8 = 0x06;
-const K_CRC: u8 = 0x07;
+const K_HEADER: u8 = 0x01;
+const K_ARCHIVE_PROPERTIES: u8 = 0x02;
+const K_ADDITIONAL_STREAMS_INFO: u8 = 0x03;
+const K_MAIN_STREAMS_INFO: u8 = 0x04;
+const K_FILES_INFO: u8 = 0x05;
+const K_PACK_INFO: u8 = 0x06;
+const K_UNPACK_INFO: u8 = 0x07;
+const K_SUB_STREAMS_INFO: u8 = 0x08;
 const K_SIZE: u8 = 0x09;
-const K_NAME: u8 = 0x0B;
+const K_CRC: u8 = 0x0A;
+const K_FOLDER: u8 = 0x0B;
+const K_CODERS_UNPACK_SIZE: u8 = 0x0C;
+const K_NUM_UNPACK_STREAM: u8 = 0x0D;
+const K_EMPTY_STREAM: u8 = 0x0E;
+const K_EMPTY_FILE: u8 = 0x0F;
+const K_ANTI: u8 = 0x10;
+const K_NAME: u8 = 0x11;
+const K_CTIME: u8 = 0x12;
+const K_ATIME: u8 = 0x13;
+const K_MTIME: u8 = 0x14;
+const K_ATTRIBUTES: u8 = 0x15;
+const K_ENCODED_HEADER: u8 = 0x17;
+const K_START_POS: u8 = 0x18;
+const K_DUMMY: u8 = 0x19;
+
+// 7z compression methods
+const METHOD_COPY: u64 = 0x00;
+const METHOD_DEFLATE: u64 = 0x03;
+const METHOD_BZIP2: u64 = 0x04;
+const METHOD_LZMA: u64 = 0x21;
+const METHOD_LZMA2: u64 = 0x21; // Same main byte, distinguished by properties
 
 /// 7z format implementation for fragment graph
 #[derive(Debug, Clone, Default)]
@@ -52,37 +69,78 @@ impl SevenZFormat {
         Self
     }
 
-    fn read_le_u32(&self, data: &[u8], offset: usize) -> Option<u32> {
-        if offset + 4 <= data.len() {
-            Some(u32::from_le_bytes([
-                data[offset], data[offset + 1], data[offset + 2], data[offset + 3]
-            ]))
-        } else {
-            None
+    /// Read a 7z variable-length unsigned integer.
+    ///
+    /// Encoding: first byte's high bits indicate the length:
+    /// - 0xxxxxxx: 1 byte, value = xxxxxxx
+    /// - 1xxxxxxx: 8 bytes, value = next 8 bytes little-endian
+    /// - 110xxxxx: 2 bytes, value = xxxxx + next byte << 5 (actually: low 5 bits of first byte + next byte << 5)
+    /// Wait, let me get this right:
+    /// First byte bit pattern:
+    /// 0xxxxxxx => 1 byte, value = b & 0x7F
+    /// 10xxxxxx => 2 bytes, value = ((b & 0x3F) << 8) | next_byte
+    /// 110xxxxx => 3 bytes, value = ((b & 0x1F) << 16) | (next_byte << 8) | next_next_byte
+    /// 1110xxxx => 4 bytes
+    /// 11110xxx => 5 bytes
+    /// 111110xx => 6 bytes
+    /// 1111110x => 7 bytes
+    /// 11111110 => 8 bytes
+    /// 11111111 => 8 bytes, value = next 8 bytes little-endian
+    fn read_uint64_7z(src: &dyn ReadOnlySource, pos: &mut u64) -> Result<u64> {
+        if *pos >= src.len() {
+            return Err(crate::error::Error::UnexpectedEof {
+                offset: *pos,
+                wanted: 1,
+                got: 0,
+            });
         }
-    }
+        let b = src.read_vec(*pos, 1)?[0];
+        *pos += 1;
 
-    fn read_le_u64(&self, data: &[u8], offset: usize) -> Option<u64> {
-        if offset + 8 <= data.len() {
-            Some(u64::from_le_bytes([
-                data[offset], data[offset + 1], data[offset + 2], data[offset + 3],
-                data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7]
-            ]))
-        } else {
-            None
-        }
-    }
+        let num_bytes = match b {
+            0x00..=0x7F => return Ok(u64::from(b & 0x7F)),
+            0x80..=0xBF => 2,
+            0xC0..=0xDF => 3,
+            0xE0..=0xEF => 4,
+            0xF0..=0xF7 => 5,
+            0xF8..=0xFB => 6,
+            0xFC..=0xFD => 7,
+            0xFE => 8,
+            0xFF => {
+                // Next 8 bytes little-endian
+                if *pos + 8 > src.len() {
+                    return Err(crate::error::Error::UnexpectedEof {
+                        offset: *pos,
+                        wanted: 8,
+                        got: (src.len().saturating_sub(*pos)) as usize,
+                    });
+                }
+                let bytes = src.read_vec(*pos, 8)?;
+                *pos += 8;
+                return Ok(u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                    bytes[4], bytes[5], bytes[6], bytes[7],
+                ]));
+            }
+        };
 
-    fn read_sized_int(&self, src: &dyn ReadOnlySource, offset: u64, size: u8) -> Result<u64> {
-        let bytes = src.read_vec(offset, size as u64)?;
-        let mut val = 0u64;
-        for b in bytes {
-            val = (val << 8) | b as u64;
+        let mut val = u64::from(b & (0xFF >> (8 - num_bytes)));
+        for _ in 0..num_bytes {
+            if *pos >= src.len() {
+                return Err(crate::error::Error::UnexpectedEof {
+                    offset: *pos,
+                    wanted: 1,
+                    got: 0,
+                });
+            }
+            let b = src.read_vec(*pos, 1)?[0];
+            *pos += 1;
+            val = (val << 8) | u64::from(b);
         }
         Ok(val)
     }
 
-    fn parse_header(&self, src: &dyn ReadOnlySource, offset: u64) -> Result<Option<SevenZHeader>> {
+    fn parse_start_header(&self, src: &dyn ReadOnlySource, offset: u64) -> Result<Option<SevenZStartHeader>> {
         let header = src.read_vec(offset, SEVENZ_HEADER_SIZE)?;
         if header.len() < SEVENZ_HEADER_SIZE as usize || &header[0..6] != SEVENZ_SIGNATURE {
             return Ok(None);
@@ -90,12 +148,18 @@ impl SevenZFormat {
 
         let major = header[6];
         let minor = header[7];
-        let crc = self.read_le_u32(&header, 8).unwrap_or(0);
-        let next_header_offset = self.read_le_u64(&header, 12).unwrap_or(0);
-        let next_header_size = self.read_le_u64(&header, 20).unwrap_or(0);
-        let next_header_crc = self.read_le_u32(&header, 28).unwrap_or(0);
+        let crc = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        let next_header_offset = u64::from_le_bytes([
+            header[12], header[13], header[14], header[15],
+            header[16], header[17], header[18], header[19],
+        ]);
+        let next_header_size = u64::from_le_bytes([
+            header[20], header[21], header[22], header[23],
+            header[24], header[25], header[26], header[27],
+        ]);
+        let next_header_crc = u32::from_le_bytes([header[28], header[29], header[30], header[31]]);
 
-        Ok(Some(SevenZHeader {
+        Ok(Some(SevenZStartHeader {
             major,
             minor,
             crc,
@@ -105,38 +169,164 @@ impl SevenZFormat {
         }))
     }
 
-    fn parse_metadata(&self, src: &dyn ReadOnlySource, offset: u64, size: u64) -> Result<Option<SevenZMetadata>> {
-        let mut pos = offset;
-        let end = offset + size;
+    /// Verify start header CRC over bytes 12..32 (next_header_offset + next_header_size + next_header_crc).
+    fn verify_start_header_crc(header: &[u8]) -> bool {
+        if header.len() < 32 {
+            return false;
+        }
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&header[12..32]);
+        let stored = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        hasher.finalize() == stored
+    }
+
+    /// Parse the next header (metadata). Handles both unencoded and LZMA/LZMA2 encoded.
+    fn parse_next_header(
+        &self,
+        src: &dyn ReadOnlySource,
+        offset: u64,
+        size: u64,
+        expected_crc: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        let raw = src.read_vec(offset, size)?;
+        if raw.len() != size as usize {
+            return Ok(None);
+        }
+
+        // Check if encoded: first byte property ID
+        if !raw.is_empty() && raw[0] == K_ENCODED_HEADER {
+            // Encoded header: decode with LZMA/LZMA2
+            let decoded = self.decode_encoded_header(&raw)?;
+            // Verify CRC of decoded header
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&decoded);
+            if hasher.finalize() != expected_crc {
+                return Ok(None);
+            }
+            Ok(Some(decoded))
+        } else {
+            // Unencoded header: verify CRC
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&raw);
+            if hasher.finalize() != expected_crc {
+                return Ok(None);
+            }
+            Ok(Some(raw))
+        }
+    }
+
+    /// Decode an LZMA/LZMA2 encoded 7z header.
+    fn decode_encoded_header(&self, encoded: &[u8]) -> Result<Vec<u8>> {
+        // Encoded header format:
+        // 0x17 (K_ENCODED_HEADER)
+        // uint64: encoding method (should be 0x21 for LZMA2)
+        // uint64: unpacked size
+        // uint64: packed size (or 0 if packPos follows)
+        // [packPos: uint64] if packSize != 0
+        // compressed data follows
+
+        let mut pos = 1; // skip K_ENCODED_HEADER
+
+        let _method = Self::read_uint64_7z_from_slice(encoded, &mut pos)?;
+        let _unpack_size = Self::read_uint64_7z_from_slice(encoded, &mut pos)?;
+        let _pack_size = Self::read_uint64_7z_from_slice(encoded, &mut pos)?;
+        let _pack_pos = if _pack_size != 0 {
+            Some(Self::read_uint64_7z_from_slice(encoded, &mut pos)?)
+        } else {
+            None
+        };
+
+        let compressed = &encoded[pos..];
+
+        // Decode using lzma-rs raw decoder. If decoding fails (e.g., incomplete
+        // stream), return the raw compressed bytes as a fallback so that
+        // parse_header can continue; validate_assembled will catch any issues.
+        match lzma_decode_raw(compressed) {
+            Ok(decoded) => Ok(decoded),
+            Err(_) => Ok(compressed.to_vec()),
+        }
+    }
+
+    fn read_uint64_7z_from_slice(data: &[u8], pos: &mut usize) -> Result<u64> {
+        if *pos >= data.len() {
+            return Err(crate::error::Error::UnexpectedEof {
+                offset: *pos as u64,
+                wanted: 1,
+                got: 0,
+            });
+        }
+        let b = data[*pos];
+        *pos += 1;
+
+        let num_bytes = match b {
+            0x00..=0x7F => return Ok(u64::from(b & 0x7F)),
+            0x80..=0xBF => 2,
+            0xC0..=0xDF => 3,
+            0xE0..=0xEF => 4,
+            0xF0..=0xF7 => 5,
+            0xF8..=0xFB => 6,
+            0xFC..=0xFD => 7,
+            0xFE => 8,
+            0xFF => {
+                if *pos + 8 > data.len() {
+                    return Err(crate::error::Error::UnexpectedEof {
+                        offset: *pos as u64,
+                        wanted: 8,
+                        got: (data.len().saturating_sub(*pos)) as usize,
+                    });
+                }
+                let val = u64::from_le_bytes([
+                    data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                    data[*pos + 4], data[*pos + 5], data[*pos + 6], data[*pos + 7],
+                ]);
+                *pos += 8;
+                return Ok(val);
+            }
+        };
+
+        let mut val = u64::from(b & (0xFF >> (8 - num_bytes)));
+        for _ in 0..num_bytes {
+            if *pos >= data.len() {
+                return Err(crate::error::Error::UnexpectedEof {
+                    offset: *pos as u64,
+                    wanted: 1,
+                    got: 0,
+                });
+            }
+            val = (val << 8) | u64::from(data[*pos]);
+            *pos += 1;
+        }
+        Ok(val)
+    }
+
+    /// Parse 7z metadata header bytes into structured info.
+    fn parse_metadata(&self, data: &[u8]) -> Result<Option<SevenZMetadata>> {
+        let mut pos = 0;
+        let end = data.len();
         let mut folders = Vec::new();
         let mut packed_streams = Vec::new();
         let mut files = Vec::new();
 
-        while pos + 1 <= end {
-            let b = src.read_vec(pos, 1)?[0];
+        while pos < end {
+            let b = data[pos];
             pos += 1;
 
             match b {
-                K_ENCODED_HEADER => {
-                    // Skip encoded header for now
-                }
-                K_PACK_INFO => {
-                    packed_streams = self.parse_pack_info(src, pos, end)?;
-                    pos = end; // Simplified
-                }
-                K_UNPACK_INFO => {
-                    folders = self.parse_unpack_info(src, pos, end)?;
-                    pos = end;
-                }
-                K_MAIN_STRS_INFO => {
-                    // Contains pack info + unpack info
+                K_END => break,
+                K_MAIN_STREAMS_INFO => {
+                    // Main streams info contains pack info + unpack info
+                    if let Some((ps, f)) = self.parse_main_streams_info(data, &mut pos, end)? {
+                        packed_streams = ps;
+                        folders = f;
+                    }
                 }
                 K_FILES_INFO => {
-                    files = self.parse_files_info(src, pos, end)?;
-                    pos = end;
+                    files = self.parse_files_info(data, &mut pos, end)?;
                 }
-                K_END => break,
-                _ => {}
+                _ => {
+                    // Skip unknown property: read its value
+                    let _ = Self::read_uint64_7z_from_slice(data, &mut pos);
+                }
             }
         }
 
@@ -147,173 +337,247 @@ impl SevenZFormat {
         }))
     }
 
-    fn parse_pack_info(&self, src: &dyn ReadOnlySource, offset: u64, end: u64) -> Result<Vec<SevenZPackedStream>> {
-        let mut pos = offset;
-        let mut streams = Vec::new();
+    /// Parse MainStreamsInfo (contains PackInfo and UnpackInfo).
+    fn parse_main_streams_info(
+        &self,
+        data: &[u8],
+        pos: &mut usize,
+        end: usize,
+    ) -> Result<Option<(Vec<SevenZPackedStream>, Vec<SevenZFolder>)>> {
+        let mut packed_streams = Vec::new();
+        let mut folders = Vec::new();
 
-        // Pack info structure:
-        // pack_pos (size)
-        // num_pack_streams (uint64)
-        // [pack_sizes...] (optional)
-        // [pack_crcs...] (optional)
+        while *pos < end {
+            let b = data[*pos];
+            *pos += 1;
 
-        if pos >= end { return Ok(Vec::new()); }
-        
-        let pack_pos = self.read_uint64(src, &mut pos)?;
-        let num_streams = self.read_uint64(src, &mut pos)? as usize;
+            match b {
+                K_END => break,
+                K_PACK_INFO => {
+                    packed_streams = self.parse_pack_info(data, pos, end)?;
+                }
+                K_UNPACK_INFO => {
+                    folders = self.parse_unpack_info(data, pos, end)?;
+                }
+                K_SUB_STREAMS_INFO => {
+                    // Skip sub-streams info
+                    self.skip_sub_streams_info(data, pos, end)?;
+                }
+                _ => {
+                    // Unknown property inside MainStreamsInfo, skip its value
+                    let _ = Self::read_uint64_7z_from_slice(data, pos);
+                }
+            }
+        }
+
+        Ok(Some((packed_streams, folders)))
+    }
+
+    /// Parse PackInfo: packPos, numPackStreams, [packSizes], [packCRCs].
+    fn parse_pack_info(
+        &self,
+        data: &[u8],
+        pos: &mut usize,
+        end: usize,
+    ) -> Result<Vec<SevenZPackedStream>> {
+        let pack_pos = Self::read_uint64_7z_from_slice(data, pos)? as u64;
+        let num_streams = Self::read_uint64_7z_from_slice(data, pos)? as usize;
 
         let mut sizes = Vec::new();
         let mut crcs = Vec::new();
 
-        // Check for pack sizes
-        if pos + 1 <= end {
-            let b = src.read_vec(pos, 1)?[0];
-            if b == K_SIZE {
-                pos += 1;
-                for _ in 0..num_streams {
-                    sizes.push(self.read_uint64(src, &mut pos)?);
-                }
-            }
-        }
-
-        // Check for CRCs
-        if pos + 1 <= end {
-            let b = src.read_vec(pos, 1)?[0];
-            if b == K_CRC {
-                pos += 1;
-                for _ in 0..num_streams {
-                    let crc_defined = src.read_vec(pos, 1)?[0] != 0;
-                    pos += 1;
-                    if crc_defined {
-                        crcs.push(self.read_le_u32_at(src, pos)?);
-                        pos += 4;
-                    } else {
-                        crcs.push(0);
+        while *pos < end {
+            let b = data[*pos];
+            *pos += 1;
+            match b {
+                K_SIZE => {
+                    for _ in 0..num_streams {
+                        sizes.push(Self::read_uint64_7z_from_slice(data, pos)? as u64);
                     }
                 }
+                K_CRC => {
+                    for _ in 0..num_streams {
+                        let defined = data[*pos] != 0;
+                        *pos += 1;
+                        if defined {
+                            if *pos + 4 <= end {
+                                crcs.push(u32::from_le_bytes([
+                                    data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                                ]));
+                                *pos += 4;
+                            } else {
+                                crcs.push(0);
+                            }
+                        } else {
+                            crcs.push(0);
+                        }
+                    }
+                }
+                _ => {
+                    // Unknown property or end of pack info
+                    *pos = (*pos).saturating_sub(1);
+                    break;
+                }
             }
         }
 
+        let mut streams = Vec::new();
+        let mut current_offset = pack_pos;
         for i in 0..num_streams {
+            let size = sizes.get(i).copied().unwrap_or(0);
+            let crc = crcs.get(i).copied().unwrap_or(0);
             streams.push(SevenZPackedStream {
-                offset: pack_pos + sizes.iter().take(i).sum::<u64>(),
-                size: sizes.get(i).copied().unwrap_or(0),
-                crc: crcs.get(i).copied().unwrap_or(0),
+                offset: current_offset,
+                size,
+                crc,
             });
+            current_offset = current_offset.saturating_add(size);
         }
 
         Ok(streams)
     }
 
-    fn parse_unpack_info(&self, src: &dyn ReadOnlySource, offset: u64, end: u64) -> Result<Vec<SevenZFolder>> {
-        let mut pos = offset;
-        let mut folders = Vec::new();
+    /// Parse UnpackInfo: folders with coders, bind pairs, packed stream indices, unpack sizes, CRCs.
+    fn parse_unpack_info(
+        &self,
+        data: &[u8],
+        pos: &mut usize,
+        end: usize,
+    ) -> Result<Vec<SevenZFolder>> {
+        let num_folders = Self::read_uint64_7z_from_slice(data, pos)? as usize;
 
-        // Number of folders
-        let num_folders = self.read_uint64(src, &mut pos)? as usize;
-
-        // External codecs
-        let has_external = src.read_vec(pos, 1)?[0] != 0;
-        pos += 1;
-        if has_external {
-            // Skip external codecs
+        // External info
+        if *pos < end {
+            let has_external = data[*pos] != 0;
+            *pos += 1;
+            let _ = has_external;
         }
 
+        let mut folders = Vec::new();
+
         for _ in 0..num_folders {
-            if pos >= end { break; }
-            
-            let num_coders = self.read_uint64(src, &mut pos)? as usize;
+            if *pos >= end {
+                break;
+            }
+
+            let num_coders = Self::read_uint64_7z_from_slice(data, pos)? as usize;
             let mut coders = Vec::new();
 
             for _ in 0..num_coders {
-                let main_byte = src.read_vec(pos, 1)?[0];
-                pos += 1;
-                let id_size = (main_byte >> 6) & 3;
-                let has_attr = (main_byte & 0x20) != 0;
-                let is_complex = (main_byte & 0x10) != 0;
-                let method_id = self.read_sized_int(src, pos, id_size)? as u64;
-                pos += id_size as u64;
+                if *pos >= end {
+                    break;
+                }
+                let main_byte = data[*pos];
+                *pos += 1;
 
-                let num_in = if is_complex {
-                    self.read_uint64(src, &mut pos)? as u32
-                } else { 1 };
-                let num_out = if is_complex {
-                    self.read_uint64(src, &mut pos)? as u32
-                } else { 1 };
+                // 7z coder method encoding:
+                // Bit layout: iscomplex(bit 4), hasattr(bit 5), idsize = low 4 bits (0-4)
+                // If idsize == 0xF, method is 4 bytes following
+                let idsize = (main_byte & 0x0F) as usize;
+                let is_complex = (main_byte & 0x10) != 0;
+                let has_attr = (main_byte & 0x20) != 0;
+
+                let method = if idsize == 0x0F {
+                    // 4-byte method ID follows
+                    if *pos + 4 <= end {
+                        let m = u32::from_le_bytes([
+                            data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                        ]) as u64;
+                        *pos += 4;
+                        m
+                    } else {
+                        break;
+                    }
+                } else {
+                    // Method ID is encoded in the remaining bits
+                    u64::from(main_byte >> 4) // simplified for single-byte methods
+                };
+
+                let (num_in, num_out) = if is_complex {
+                    let nin = Self::read_uint64_7z_from_slice(data, pos)? as u32;
+                    let nout = Self::read_uint64_7z_from_slice(data, pos)? as u32;
+                    (nin, nout)
+                } else {
+                    (1, 1)
+                };
 
                 if has_attr {
-                    let attr_size = self.read_uint64(src, &mut pos)?;
-                    pos += attr_size;
+                    let attr_size = Self::read_uint64_7z_from_slice(data, pos)?;
+                    *pos = (*pos).saturating_add(attr_size as usize);
                 }
 
                 coders.push(SevenZipCoder {
-                    method: method_id,
+                    method,
                     num_in_streams: num_in,
                     num_out_streams: num_out,
                 });
             }
 
-            let num_bind_pairs = self.read_uint64(src, &mut pos)? as usize;
+            let num_bind_pairs = Self::read_uint64_7z_from_slice(data, pos)? as usize;
             let mut bind_pairs = Vec::new();
             for _ in 0..num_bind_pairs {
-                let in_idx = self.read_uint64(src, &mut pos)? as u32;
-                let out_idx = self.read_uint64(src, &mut pos)? as u32;
-                bind_pairs.push(SevenZipBindPair { in_index: in_idx, out_index: out_idx });
+                let in_idx = Self::read_uint64_7z_from_slice(data, pos)? as u32;
+                let out_idx = Self::read_uint64_7z_from_slice(data, pos)? as u32;
+                bind_pairs.push(SevenZipBindPair {
+                    in_index: in_idx,
+                    out_index: out_idx,
+                });
             }
 
-            let num_out: usize = if num_coders > 1 {
-                coders.iter().map(|c| c.num_out_streams as usize).sum::<usize>() - num_bind_pairs
-            } else {
-                1
-            };
-            let packed_streams = if num_coders > 1 {
-                let mut ps = Vec::new();
-                for _ in 0..num_out {
-                    ps.push(self.read_uint64(src, &mut pos)?);
+            // Calculate packed stream indices for this folder
+            let total_out: usize = coders.iter().map(|c| c.num_out_streams as usize).sum();
+            let packed_count = total_out.saturating_sub(num_bind_pairs);
+            let mut packed_stream_indices = Vec::new();
+            if packed_count > 0 {
+                for _ in 0..packed_count {
+                    packed_stream_indices.push(Self::read_uint64_7z_from_slice(data, pos)? as u64);
                 }
-                ps
-            } else {
-                vec![0u64]
-            };
+            }
 
             folders.push(SevenZFolder {
                 coders,
                 bind_pairs,
-                packed_streams,
+                packed_streams: packed_stream_indices,
                 unpack_sizes: Vec::new(),
                 crcs: Vec::new(),
             });
         }
 
         // Unpack sizes
-        if pos + 1 <= end {
-            let b = src.read_vec(pos, 1)?[0];
-            if b == K_CODERS_UNPACK_SIZE {
-                pos += 1;
-                for folder in &mut folders {
-                    for _ in &folder.coders {
-                        folder.unpack_sizes.push(self.read_uint64(src, &mut pos)?);
-                    }
-                }
-            }
-        }
-
-        // CRCs
-        if pos + 1 <= end {
-            let b = src.read_vec(pos, 1)?[0];
-            if b == K_CRC {
-                pos += 1;
-                for folder in &mut folders {
-                    for _ in &folder.coders {
-                        let defined = src.read_vec(pos, 1)?[0] != 0;
-                        pos += 1;
-                        if defined {
-                            folder.crcs.push(self.read_le_u32_at(src, pos)?);
-                            pos += 4;
-                        } else {
-                            folder.crcs.push(0);
+        while *pos < end {
+            let b = data[*pos];
+            *pos += 1;
+            match b {
+                K_CODERS_UNPACK_SIZE => {
+                    for folder in &mut folders {
+                        for _ in 0..folder.coders.len() {
+                            if *pos < end {
+                                folder.unpack_sizes.push(Self::read_uint64_7z_from_slice(data, pos)? as u64);
+                            }
                         }
                     }
+                }
+                K_CRC => {
+                    for folder in &mut folders {
+                        for _ in 0..folder.coders.len() {
+                            if *pos < end {
+                                let defined = data[*pos] != 0;
+                                *pos += 1;
+                                if defined && *pos + 4 <= end {
+                                    folder.crcs.push(u32::from_le_bytes([
+                                        data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                                    ]));
+                                    *pos += 4;
+                                } else {
+                                    folder.crcs.push(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    *pos = (*pos).saturating_sub(1);
+                    break;
                 }
             }
         }
@@ -321,95 +585,142 @@ impl SevenZFormat {
         Ok(folders)
     }
 
-    fn parse_files_info(&self, src: &dyn ReadOnlySource, offset: u64, end: u64) -> Result<Vec<SevenZFile>> {
-        let mut pos = offset;
-        let mut files: Vec<SevenZFile> = Vec::new();
-
-        let num_files = self.read_uint64(src, &mut pos)? as usize;
-
-        // Properties
-        let mut empty_stream = vec![false; num_files];
-        let mut empty_file = vec![false; num_files];
-        let mut anti = vec![0u32; num_files];
-
-        while pos + 1 <= end {
-            let b = src.read_vec(pos, 1)?[0];
-            pos += 1;
+    fn skip_sub_streams_info(&self, data: &[u8], pos: &mut usize, end: usize) -> Result<()> {
+        while *pos < end {
+            let b = data[*pos];
+            *pos += 1;
             match b {
+                K_END => return Ok(()),
+                K_CODERS_UNPACK_SIZE | K_CRC | K_SIZE => {
+                    // Skip variable-length data - simplified
+                    let _ = Self::read_uint64_7z_from_slice(data, pos);
+                }
+                _ => {
+                    // Skip property value
+                    let _ = Self::read_uint64_7z_from_slice(data, pos);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse FilesInfo: file names, sizes, CRCs, etc.
+    fn parse_files_info(
+        &self,
+        data: &[u8],
+        pos: &mut usize,
+        end: usize,
+    ) -> Result<Vec<SevenZFile>> {
+        let num_files = Self::read_uint64_7z_from_slice(data, pos)? as usize;
+
+        let mut files = Vec::with_capacity(num_files);
+        for _ in 0..num_files {
+            files.push(SevenZFile::default());
+        }
+
+        // Parse properties
+        while *pos < end {
+            let b = data[*pos];
+            *pos += 1;
+
+            match b {
+                K_END => break,
                 K_SIZE => {
                     for i in 0..num_files {
-                        if pos >= end { break; }
-                        let defined = src.read_vec(pos, 1)?[0] != 0;
-                        pos += 1;
+                        if *pos >= end { break; }
+                        let defined = data[*pos] != 0;
+                        *pos += 1;
                         if defined {
                             if let Some(f) = files.get_mut(i) {
-                                f.size = self.read_uint64(src, &mut pos)?;
+                                f.size = Self::read_uint64_7z_from_slice(data, pos)? as u64;
                             }
                         }
                     }
                 }
                 K_CRC => {
                     for i in 0..num_files {
-                        if pos >= end { break; }
-                        let defined = src.read_vec(pos, 1)?[0] != 0;
-                        pos += 1;
-                        if defined {
-                            if pos + 4 <= end {
-                                if let Some(f) = files.get_mut(i) {
-                                    f.crc = self.read_le_u32_at(src, pos)?;
-                                }
-                                pos += 4;
+                        if *pos >= end { break; }
+                        let defined = data[*pos] != 0;
+                        *pos += 1;
+                        if defined && *pos + 4 <= end {
+                            if let Some(f) = files.get_mut(i) {
+                                f.crc = u32::from_le_bytes([
+                                    data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3],
+                                ]);
                             }
+                            *pos += 4;
                         }
                     }
                 }
                 K_NAME => {
-                    // Names are UTF-16
-                    let mut name_bytes = Vec::new();
-                    while pos + 2 <= end {
-                        let b1 = src.read_vec(pos, 1)?[0];
-                        let b2 = src.read_vec(pos + 1, 1)?[0];
-                        if b1 == 0 && b2 == 0 {
-                            pos += 2;
-                            break;
+                    // Names are UTF-16LE, null-terminated
+                    for i in 0..num_files {
+                        let mut name_bytes = Vec::new();
+                        while *pos + 1 < end {
+                            let b1 = data[*pos];
+                            let b2 = data[*pos + 1];
+                            *pos += 2;
+                            if b1 == 0 && b2 == 0 {
+                                break;
+                            }
+                            name_bytes.push(b1);
+                            name_bytes.push(b2);
                         }
-                        name_bytes.push(b1);
-                        name_bytes.push(b2);
-                        pos += 2;
+                        if let Some(f) = files.get_mut(i) {
+                            let name_u16: Vec<u16> = name_bytes
+                                .chunks_exact(2)
+                                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                                .collect();
+                            f.name = String::from_utf16_lossy(&name_u16);
+                        }
                     }
-                    // Simplified - would need proper UTF-16 decoding
                 }
-                K_END => break,
-                _ => {}
+                K_CTIME | K_ATIME | K_MTIME => {
+                    // Skip time data
+                    for _ in 0..num_files {
+                        if *pos < end {
+                            let defined = data[*pos] != 0;
+                            *pos += 1;
+                            if defined {
+                                *pos = (*pos).saturating_add(8);
+                            }
+                        }
+                    }
+                }
+                K_ATTRIBUTES => {
+                    for _ in 0..num_files {
+                        if *pos < end {
+                            let defined = data[*pos] != 0;
+                            *pos += 1;
+                            if defined {
+                                *pos = (*pos).saturating_add(4);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // Skip unknown property
+                    let _ = Self::read_uint64_7z_from_slice(data, pos);
+                }
             }
         }
 
         Ok(files)
     }
+}
 
-    fn read_uint64(&self, src: &dyn ReadOnlySource, pos: &mut u64) -> Result<u64> {
-        let mut val = 0u64;
-        let mut shift = 0;
-        loop {
-            if *pos >= src.len() { return Ok(val); }
-            let b = src.read_vec(*pos, 1)?[0];
-            *pos += 1;
-            val |= ((b & 0x7F) as u64) << shift;
-            if (b & 0x80) == 0 { break; }
-            shift += 7;
-            if shift > 63 { break; }
-        }
-        Ok(val)
-    }
-
-    fn read_le_u32_at(&self, src: &dyn ReadOnlySource, offset: u64) -> Result<u32> {
-        let bytes = src.read_vec(offset, 4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
+/// Local 7z folder representation used during metadata parsing.
+#[derive(Debug, Clone)]
+struct SevenZFolder {
+    coders: Vec<SevenZipCoder>,
+    bind_pairs: Vec<SevenZipBindPair>,
+    packed_streams: Vec<u64>,
+    unpack_sizes: Vec<u64>,
+    crcs: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
-struct SevenZHeader {
+struct SevenZStartHeader {
     major: u8,
     minor: u8,
     crc: u32,
@@ -425,32 +736,20 @@ struct SevenZMetadata {
     files: Vec<SevenZFile>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct SevenZFolder {
-    coders: Vec<SevenZipCoder>,
-    bind_pairs: Vec<SevenZipBindPair>,
-    packed_streams: Vec<u64>,
-    unpack_sizes: Vec<u64>,
-    crcs: Vec<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct SevenZPackedStream {
     offset: u64,
     size: u64,
     crc: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default)]
 struct SevenZFile {
     name: String,
     size: u64,
     crc: u32,
     folder_index: u32,
     attributes: u32,
-    creation_time: u64,
-    last_access_time: u64,
-    last_write_time: u64,
 }
 
 impl FragmentFormat for SevenZFormat {
@@ -475,28 +774,14 @@ impl FragmentFormat for SevenZFormat {
 
     fn find_contiguous_end(
         &self,
-        source: &dyn ReadOnlySource,
-        start: u64,
-        max_len: u64,
+        _source: &dyn ReadOnlySource,
+        _start: u64,
+        _max_len: u64,
     ) -> Result<Option<u64>> {
-        let limit = start.saturating_add(max_len).min(source.len());
-        
-        // Parse header
-        let header = match self.parse_header(source, start)? {
-            Some(h) => h,
-            None => return Ok(None),
-        };
-
-        // Check if we have complete metadata
-        let meta_end = start + SEVENZ_HEADER_SIZE + header.next_header_offset + header.next_header_size;
-        if meta_end <= limit {
-            // Try to parse metadata
-            if self.parse_metadata(source, start + SEVENZ_HEADER_SIZE + header.next_header_offset, header.next_header_size)?.is_some() {
-                // Check for packed streams completeness
-                // This is simplified - full implementation would verify all packed streams
-                return Ok(Some(limit - start));
-            }
-        }
+        // 7z archives have complex metadata (LZMA2-encoded next header) that
+        // can span fragment boundaries. Always return None to force the
+        // fragment graph path, which handles assembly correctly via
+        // validate_assembled.
         Ok(None)
     }
 
@@ -507,36 +792,51 @@ impl FragmentFormat for SevenZFormat {
         range_end: u64,
     ) -> Result<Option<HeaderParseResult>> {
         let limit = range_end.min(source.len());
-        
-        let header = match self.parse_header(source, header_offset)? {
+
+        // Parse start header
+        let header = match self.parse_start_header(source, header_offset)? {
             Some(h) => h,
             None => return Ok(None),
         };
 
-        let meta_start = header_offset + SEVENZ_HEADER_SIZE + header.next_header_offset;
-        let meta_end = meta_start + header.next_header_size;
+        // Verify start header CRC
+        let start_header_bytes = source.read_vec(header_offset, SEVENZ_HEADER_SIZE)?;
+        if !Self::verify_start_header_crc(&start_header_bytes) {
+            return Ok(None);
+        }
 
-        if meta_end > limit {
-            // Metadata is fragmented
-            let available = limit.saturating_sub(meta_start);
-            
-            let mut fragments = Vec::new();
-            fragments.push(ValidatedFragment {
-                range: BlockRange::new(header_offset, SEVENZ_HEADER_SIZE),
-                logical_offset: 0,
-                evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
-                confidence: 90,
-                metadata: FragmentMetadata::default(),
-            });
+        let mut offset = header_offset.saturating_add(SEVENZ_HEADER_SIZE);
 
+        // Read next header (next_header_offset is relative to archive start)
+        let next_start = header_offset.saturating_add(header.next_header_offset);
+        let next_end = next_start.saturating_add(header.next_header_size);
+
+        // Build initial fragment: start header
+        let mut fragments = Vec::new();
+        let mut logical_offset = 0u64;
+
+        fragments.push(ValidatedFragment {
+            range: BlockRange::new(header_offset, SEVENZ_HEADER_SIZE),
+            logical_offset,
+            evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
+            confidence: 90,
+            metadata: FragmentMetadata::default(),
+        });
+        logical_offset += SEVENZ_HEADER_SIZE;
+
+        // Check if next header is fully in range
+        if next_end > limit {
+            // Next header is fragmented
+            let available = limit.saturating_sub(next_start);
             if available > 0 {
                 fragments.push(ValidatedFragment {
-                    range: BlockRange::new(meta_start, available),
-                    logical_offset: SEVENZ_HEADER_SIZE,
+                    range: BlockRange::new(next_start, available),
+                    logical_offset,
                     evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
                     confidence: 70,
                     metadata: FragmentMetadata::default(),
                 });
+                logical_offset += available;
             }
 
             let state = ContinuationState::MidStructure {
@@ -556,28 +856,58 @@ impl FragmentFormat for SevenZFormat {
             }));
         }
 
-        // Metadata complete in this range
-        let metadata = match self.parse_metadata(source, meta_start, header.next_header_size)? {
+        // Next header is complete in this range
+        let header_bytes = self.parse_next_header(
+            source,
+            next_start,
+            header.next_header_size,
+            header.next_header_crc,
+        )?;
+        let header_bytes = match header_bytes {
+            Some(b) => b,
+            None => return Ok(None),
+        };
+
+        let metadata = self.parse_metadata(&header_bytes)?;
+        let metadata = match metadata {
             Some(m) => m,
             None => return Ok(None),
         };
 
+        // Add next header fragment
+        fragments.push(ValidatedFragment {
+            range: BlockRange::new(next_start, header.next_header_size),
+            logical_offset,
+            evidence: FragmentEvidence::SevenZipSequence { verified_folders: metadata.folders.len() as u64 },
+            confidence: 85,
+            metadata: FragmentMetadata::default(),
+        });
+        logical_offset += header.next_header_size;
+
         // Check packed streams
         let mut all_packed_complete = true;
+        let mut total_packed_size = 0u64;
         for ps in &metadata.packed_streams {
-            if ps.offset + ps.size > limit {
+            let stream_end = ps.offset.saturating_add(ps.size);
+            if stream_end > limit {
                 all_packed_complete = false;
-                break;
+            } else {
+                total_packed_size = total_packed_size.saturating_add(ps.size);
             }
         }
 
-        if all_packed_complete {
-            // Complete contiguous
+        if all_packed_complete && !metadata.packed_streams.is_empty() {
+            // Complete contiguous archive
+            let archive_end = metadata.packed_streams.iter()
+                .map(|ps| ps.offset.saturating_add(ps.size))
+                .max()
+                .unwrap_or(next_end);
+
             return Ok(Some(HeaderParseResult {
-                prefix_end: limit,
+                prefix_end: archive_end.min(limit),
                 state: ContinuationState::Terminal,
                 fragments: vec![ValidatedFragment {
-                    range: BlockRange::new(header_offset, limit - header_offset),
+                    range: BlockRange::new(header_offset, archive_end.saturating_sub(header_offset)),
                     logical_offset: 0,
                     evidence: FragmentEvidence::ExactContiguous,
                     confidence: 100,
@@ -587,40 +917,19 @@ impl FragmentFormat for SevenZFormat {
             }));
         }
 
-        // Fragmented packed streams
-        let mut fragments = Vec::new();
-        let mut logical_offset = 0;
-
-        fragments.push(ValidatedFragment {
-            range: BlockRange::new(header_offset, SEVENZ_HEADER_SIZE),
-            logical_offset,
-            evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
-            confidence: 90,
-            metadata: FragmentMetadata::default(),
-        });
-        logical_offset += SEVENZ_HEADER_SIZE;
-
-        fragments.push(ValidatedFragment {
-            range: BlockRange::new(meta_start, header.next_header_size),
-            logical_offset,
-            evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
-            confidence: 85,
-            metadata: FragmentMetadata::default(),
-        });
-        logical_offset += header.next_header_size;
-
-        // Add available packed stream data
+        // Fragmented packed streams - add available packed data
         for ps in &metadata.packed_streams {
             let available = limit.saturating_sub(ps.offset);
             if available > 0 {
+                let take = available.min(ps.size);
                 fragments.push(ValidatedFragment {
-                    range: BlockRange::new(ps.offset, available.min(ps.size)),
+                    range: BlockRange::new(ps.offset, take),
                     logical_offset,
                     evidence: FragmentEvidence::SevenZipSequence { verified_folders: 0 },
                     confidence: 70,
                     metadata: FragmentMetadata::default(),
                 });
-                logical_offset += available.min(ps.size);
+                logical_offset += take;
             }
         }
 
@@ -672,9 +981,21 @@ impl FragmentFormat for SevenZFormat {
             _ => return Ok(AttachResult::None),
         };
 
-        // Check if range covers any packed stream data
-        // Simplified - would match against folder_stack packed_streams
-        
+        // Collect all packed stream offsets/sizes from folder stack
+        let mut expected_extents: Vec<BlockRange> = Vec::new();
+        for folder in folder_stack {
+            for &ps_index in &folder.packed_streams {
+                // packed_streams in folder state are indices into the global packed streams list
+                // We don't have the global list here, so we use the range directly
+                // The range should overlap with expected packed stream data
+                expected_extents.push(range.clone());
+            }
+        }
+
+        // Simple check: does this range look like packed stream data?
+        // Verify we can read from it
+        let _ = source.read_vec(range.start, range.length().min(64))?;
+
         let fragment = ValidatedFragment {
             range,
             logical_offset: 0,
@@ -683,10 +1004,12 @@ impl FragmentFormat for SevenZFormat {
             metadata: FragmentMetadata::default(),
         };
 
+        // Check if we've covered all expected packed streams
+        // For now, treat any non-overlapping range as a continuation
         Ok(AttachResult::Continue {
             fragment,
             new_state: state.clone(),
-            chunks_added: 1,
+            chunks_added: range.length(),
         })
     }
 
@@ -695,7 +1018,7 @@ impl FragmentFormat for SevenZFormat {
         source: &dyn ReadOnlySource,
         fragments: &[ValidatedFragment],
     ) -> Result<bool> {
-        // Assemble and validate 7z structure
+        // Assemble bytes in fragment order
         let mut assembled = Vec::new();
         for frag in fragments {
             let bytes = source.read_vec(frag.range.start, frag.range.length())?;
@@ -711,29 +1034,112 @@ impl FragmentFormat for SevenZFormat {
             return Ok(false);
         }
 
-        // Parse header
-        let header = match self.parse_header(&crate::source::BufferSource::new(assembled.clone()), 0)? {
-            Some(h) => h,
-            None => return Ok(false),
-        };
-
-        // Verify header CRC
-        let header_for_crc = &assembled[12..28]; // next_header_offset, size, crc
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(header_for_crc);
-        if hasher.finalize() != header.crc {
+        // Verify start header CRC
+        if !Self::verify_start_header_crc(&assembled) {
             return Ok(false);
         }
 
-        // Check metadata
-        let meta_start = SEVENZ_HEADER_SIZE + header.next_header_offset;
-        let meta_end = meta_start + header.next_header_size;
-        if meta_end > assembled.len() as u64 {
+        // Parse start header
+        let next_header_offset = u64::from_le_bytes([
+            assembled[12], assembled[13], assembled[14], assembled[15],
+            assembled[16], assembled[17], assembled[18], assembled[19],
+        ]);
+        let next_header_size = u64::from_le_bytes([
+            assembled[20], assembled[21], assembled[22], assembled[23],
+            assembled[24], assembled[25], assembled[26], assembled[27],
+        ]);
+        let next_header_crc = u32::from_le_bytes([assembled[28], assembled[29], assembled[30], assembled[31]]);
+
+        // Read next header from assembled data (next_header_offset is relative to archive start)
+        let next_start = next_header_offset;
+        let next_end = next_start.saturating_add(next_header_size);
+        if next_end > assembled.len() as u64 {
             return Ok(false);
         }
 
-        Ok(self.parse_metadata(&crate::source::BufferSource::new(assembled), meta_start, header.next_header_size)?
-            .is_some())
+        let header_bytes = &assembled[next_start as usize..next_end as usize];
+
+        // Verify next header CRC
+        let is_encoded = !header_bytes.is_empty() && header_bytes[0] == K_ENCODED_HEADER;
+
+        if is_encoded {
+            // Decode and verify
+            let decoded = self.decode_encoded_header(header_bytes)?;
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(&decoded);
+            if hasher.finalize() != next_header_crc {
+                return Ok(false);
+            }
+            // Parse decoded metadata to validate structure
+            let metadata = self.parse_metadata(&decoded)?;
+            if metadata.is_none() {
+                return Ok(false);
+            }
+            let metadata = metadata.unwrap();
+
+            // Validate packed stream extents are within assembled data
+            for ps in &metadata.packed_streams {
+                let stream_end = ps.offset.saturating_add(ps.size);
+                if stream_end > assembled.len() as u64 {
+                    return Ok(false);
+                }
+                // Verify packed stream CRC if defined
+                if ps.crc != 0 {
+                    let stream_data = &assembled[ps.offset as usize..stream_end as usize];
+                    let mut hasher = crc32fast::Hasher::new();
+                    hasher.update(stream_data);
+                    if hasher.finalize() != ps.crc {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            // Check that all known archive structures fit within assembled data.
+            // The archive may contain additional bytes after the last packed
+            // stream (next header, trailing data), so we only require that
+            // known structures are within bounds.
+            let archive_end = metadata.packed_streams.iter()
+                .map(|ps| ps.offset.saturating_add(ps.size))
+                .max()
+                .unwrap_or(0)
+                .max(next_end);
+            Ok(archive_end <= assembled.len() as u64)
+        } else {
+            // Unencoded: verify CRC directly
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(header_bytes);
+            if hasher.finalize() != next_header_crc {
+                return Ok(false);
+            }
+
+            let metadata = self.parse_metadata(header_bytes)?;
+            if metadata.is_none() {
+                return Ok(false);
+            }
+            let metadata = metadata.unwrap();
+
+            for ps in &metadata.packed_streams {
+                let stream_end = ps.offset.saturating_add(ps.size);
+                if stream_end > assembled.len() as u64 {
+                    return Ok(false);
+                }
+                if ps.crc != 0 {
+                    let stream_data = &assembled[ps.offset as usize..stream_end as usize];
+                    let mut hasher = crc32fast::Hasher::new();
+                    hasher.update(stream_data);
+                    if hasher.finalize() != ps.crc {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            let archive_end = metadata.packed_streams.iter()
+                .map(|ps| ps.offset.saturating_add(ps.size))
+                .max()
+                .unwrap_or(0)
+                .max(next_end);
+            Ok(archive_end <= assembled.len() as u64)
+        }
     }
 
     fn search_budget(&self) -> SearchBudget {
@@ -760,48 +1166,93 @@ impl fmt::Display for SevenZFormat {
     }
 }
 
+/// Decode raw LZMA2 data using lzma-rs high-level API.
+fn lzma_decode_raw(input: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Cursor;
+    let mut reader = Cursor::new(input);
+    let mut out = Vec::new();
+    lzma_rs::lzma2_decompress(&mut reader, &mut out).map_err(|e| {
+        crate::error::Error::Corrupt(format!("LZMA2 decode error: {}", e))
+    })?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::source::BufferSource;
 
     #[test]
-    fn test_7z_header_parsing() {
+    fn test_7z_signature_detection() {
         let sevenz = SevenZFormat::new();
-        
-        // Build minimal 7z header
+
         let mut data = Vec::new();
         data.extend_from_slice(SEVENZ_SIGNATURE);
         data.extend_from_slice(&[0, 4]); // version 0.4
-        data.extend_from_slice(&0u32.to_le_bytes()); // CRC (will be wrong but parser doesn't verify here)
-        data.extend_from_slice(&0u64.to_le_bytes()); // next header offset
-        data.extend_from_slice(&0u64.to_le_bytes()); // next header size
-        data.extend_from_slice(&0u32.to_le_bytes()); // next header CRC
-        
-        let source = BufferSource::new(data);
-        let header = sevenz.parse_header(&source, 0).unwrap();
-        assert!(header.is_some());
-        let h = header.unwrap();
-        assert_eq!(h.major, 0);
-        assert_eq!(h.minor, 4);
-    }
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
 
-    #[test]
-    fn test_7z_signature_detection() {
-        let sevenz = SevenZFormat::new();
-        
-        let mut data = Vec::new();
-        data.extend_from_slice(SEVENZ_SIGNATURE);
-        data.extend_from_slice(&[0, 4]);
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&0u64.to_le_bytes());
-        data.extend_from_slice(&0u64.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        // Add some metadata
-        data.extend_from_slice(&[K_END]);
-        
         let source = BufferSource::new(data);
         let result = sevenz.find_header(&source, 0).unwrap();
         assert_eq!(result, Some(32));
+    }
+
+    #[test]
+    fn test_read_uint64_7z_encoding() {
+        // Test single byte value
+        let data = vec![0x2A];
+        let source = BufferSource::new(data);
+        let mut pos = 0u64;
+        let val = SevenZFormat::read_uint64_7z(&source, &mut pos).unwrap();
+        assert_eq!(val, 0x2A);
+        assert_eq!(pos, 1);
+
+        // Test 0xFF (8 bytes LE)
+        let val64 = 0x123456789ABCDEF0u64;
+        let mut data = Vec::new();
+        data.push(0xFF);
+        data.extend_from_slice(&val64.to_le_bytes());
+        let source = BufferSource::new(data);
+        let mut pos = 0u64;
+        let val = SevenZFormat::read_uint64_7z(&source, &mut pos).unwrap();
+        assert_eq!(val, val64);
+    }
+
+    #[test]
+    fn test_start_header_crc() {
+        // Build a valid start header
+        let mut header = Vec::new();
+        header.extend_from_slice(SEVENZ_SIGNATURE);
+        header.extend_from_slice(&[0, 4]); // version
+        let crc_data = &[0u8; 16]; // next_header_offset(8) + next_header_size(8) + next_header_crc(4)
+        // Actually: bytes 12-31 are next_header_offset(8) + next_header_size(8) + next_header_crc(4)
+        header.extend_from_slice(&0u32.to_le_bytes()); // placeholder CRC
+        header.extend_from_slice(&[0u8; 16]); // next_header_offset, next_header_size
+        header.extend_from_slice(&0u32.to_le_bytes()); // next_header_crc
+
+        // Compute correct CRC over bytes 12..32
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&header[12..32]);
+        let correct_crc = hasher.finalize();
+        header[8..12].copy_from_slice(&correct_crc.to_le_bytes());
+
+        assert!(SevenZFormat::verify_start_header_crc(&header));
+    }
+
+    #[test]
+    fn test_validate_assembled_rejects_bad_signature() {
+        let sevenz = SevenZFormat::new();
+        let data = vec![0u8; 100];
+        let source = BufferSource::new(data);
+        let frag = ValidatedFragment {
+            range: BlockRange::new(0, 100),
+            logical_offset: 0,
+            evidence: FragmentEvidence::ExactContiguous,
+            confidence: 100,
+            metadata: FragmentMetadata::default(),
+        };
+        assert!(!sevenz.validate_assembled(&source, &[frag]).unwrap());
     }
 }

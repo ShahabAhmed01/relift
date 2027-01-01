@@ -630,8 +630,17 @@ pub fn heic_document() -> Vec<u8> {
     // ftyp box: major brand 'heic', minor version 0, compatible brands
     let ftyp_payload = b"heic\x00\x00\x00\x00heicmif1";
     out.extend_from_slice(&mp4_box32(b"ftyp", ftyp_payload));
-    
-    // meta box (simplified - minimal structure)
+
+    // mdat box with enough content that splitting at len/2 cuts through mdat
+    let mdat_data: Vec<u8> = (0..1000).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let iloc_extent_length = mdat_data.len() as u32;
+
+    // meta box (ISO-BMFF compliant structure).
+    //   ftyp = 24, hdlr = 33, pitm = 12, iloc = 36, iprp = 70, meta v/flags = 4
+    //   meta box total = 8 + 4 + 33 + 12 + 36 + 70 = 163
+    // mdat data offset = ftyp(24) + meta(163) + mdat_header(8) = 195
+    const MDAT_DATA_OFFSET: u32 = 195;
+
     let mut meta = Vec::new();
     meta.extend_from_slice(&[0, 0, 0, 0]); // version=0, flags=0
     // hdlr box
@@ -639,50 +648,55 @@ pub fn heic_document() -> Vec<u8> {
         0, 0, 0, 0, // version/flags
         0, 0, 0, 0, // pre-defined
         b'p', b'i', b'c', b't', // handler type
-        0,0,0,0, 0,0,0,0, 0,0,0,0, // reserved
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // reserved (12 bytes)
         0, // name length (empty)
     ]));
-    // pitm box (primary item)
-    meta.extend_from_slice(&mp4_box32(b"pitm", &[0, 0, 0, 1])); // item_ID=1
-    // iloc box (item location)
+    // pitm box v0: version/flags(4) + item_ID(u16) = 6 bytes payload
+    meta.extend_from_slice(&mp4_box32(b"pitm", &[0, 0, 0, 0, 0, 1])); // item_ID=1
+    // iloc box v0: offset_size=4, length_size=4, base_offset_size=4, index_size=0
     let iloc_payload = vec![
         0, 0, 0, 0, // version/flags
-        0x04, // offset_size=4, length_size=4
-        0, 0, 0, 1, // item_count=1
-        0, 0, 0, 1, // item_ID=1
-        0, 1, // data_reference_index=1, construction_method=1
+        4, 4, 4, 0, // offset_size=4, length_size=4, base_offset_size=4, index_size=0
+        0, 1, // item_count=1
+        0, 1, // item_ID=1
+        0, // construction_method=0
+        0, // data_reference_index=0
         0, 0, 0, 0, // base_offset=0
-        0, 0, 0, 1, // extent_count=1
-        0, 0, 0, 0, // extent_offset=0
-        0, 0, 0, 100, // extent_length=100
+        0, 1, // extent_count=1
+        (MDAT_DATA_OFFSET >> 24) as u8,
+        (MDAT_DATA_OFFSET >> 16) as u8,
+        (MDAT_DATA_OFFSET >> 8) as u8,
+        MDAT_DATA_OFFSET as u8, // extent_offset
+        (iloc_extent_length >> 24) as u8,
+        (iloc_extent_length >> 16) as u8,
+        (iloc_extent_length >> 8) as u8,
+        iloc_extent_length as u8, // extent_length=1000
     ];
     meta.extend_from_slice(&mp4_box32(b"iloc", &iloc_payload));
-    // iprp box (item properties) - minimal
-    let iprp = vec![
-        0, 0, 0, 0, // version/flags
-    ];
-    let ipco = mp4_box32(b"ipco", &[
-        // ispe box (image spatial extents)
-        0,0,0,13, b'i', b's', b'p', b'e',
-        0,0,0,0,0,0,0,0, 0,0,0,16, 0,0,0,16, // 16x16
-        0,0,0,0, // no rotation/mirroring
+    // iprp box containing ipco and ipma
+    let ispe = mp4_box32(b"ispe", &[
+        0, 0, 0, 0, 0, 0, 0, 0, // version/flags + reserved
+        0, 0, 0, 16, 0, 0, 0, 16, // 16x16
+        0, 0, 0, 0, // no rotation/mirroring
     ]);
-    meta.extend_from_slice(&mp4_box32(b"ipco", &ipco));
-    meta.extend_from_slice(&mp4_box32(b"ipma", &[
-        0,0,0,0, // version/flags
-        0,0,0,1, // entry_count=1
-        0,0,0,1, // item_ID=1
-        0,1, // association_count=1
-        0,0,0,1, // property_index=1, essential
-    ]));
-    meta.extend_from_slice(&mp4_box32(b"iprp", &iprp));
-    
+    let ipma_payload = vec![
+        0, 0, 0, 0, // version/flags
+        0, 0, 0, 1, // entry_count=1
+        0, 0, 0, 1, // item_ID=1
+        0, 1, // association_count=1
+        0x80, 0, 0, 1, // essential=1, property_index=1
+    ];
+    let iprp_payload = [
+        &mp4_box32(b"ipco", &ispe)[..],
+        &mp4_box32(b"ipma", &ipma_payload)[..],
+    ].concat();
+    meta.extend_from_slice(&mp4_box32(b"iprp", &iprp_payload));
+
     out.extend_from_slice(&mp4_box32(b"meta", &meta));
-    
-    // mdat box with minimal content
-    let mdat_data = vec![0xFF; 100]; // 100 bytes of dummy data
-    out.extend_from_slice(&mp4_box32(b"mdat", &vec![0xFF; 100]));
-    
+
+    // mdat box with sufficient content
+    out.extend_from_slice(&mp4_box32(b"mdat", &mdat_data));
+
     out
 }
 
@@ -691,31 +705,68 @@ pub fn avif_document() -> Vec<u8> {
     let mut out = Vec::new();
     let ftyp_payload = b"avif\x00\x00\x00\x00avis";
     out.extend_from_slice(&mp4_box32(b"ftyp", ftyp_payload));
-    
-    // meta box (same structure as HEIC)
+
+    // mdat box with enough content that splitting at len/2 cuts through mdat
+    let mdat_data: Vec<u8> = (0..1000).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let iloc_extent_length = mdat_data.len() as u32;
+
+    // mdat data offset = ftyp(24) + meta(163) + mdat_header(8) = 195
+    const MDAT_DATA_OFFSET: u32 = 195;
+
+    // meta box (ISO-BMFF compliant structure)
     let mut meta = Vec::new();
-    meta.extend_from_slice(&[0, 0, 0, 0]);
+    meta.extend_from_slice(&[0, 0, 0, 0]); // version=0, flags=0
+    // hdlr box
     meta.extend_from_slice(&mp4_box32(b"hdlr", &[
-        0, 0, 0, 0, 0, 0, 0, 0, b'p',b'i',b'c',b't', 0,0,0,0, 0,0,0,0, 0,
+        0, 0, 0, 0, // version/flags
+        0, 0, 0, 0, // pre-defined
+        b'p', b'i', b'c', b't', // handler type
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // reserved (12 bytes)
+        0, // name length (empty)
     ]));
-    meta.extend_from_slice(&mp4_box32(b"pitm", &[0, 0, 0, 1]));
+    // pitm box v0: version/flags(4) + item_ID(u16) = 6 bytes payload
+    meta.extend_from_slice(&mp4_box32(b"pitm", &[0, 0, 0, 0, 0, 1])); // item_ID=1
+    // iloc box v0: offset_size=4, length_size=4, base_offset_size=4, index_size=0
     let iloc_payload = vec![
-        0, 0, 0, 0, 0x04, 0, 0, 0, 1,
-        0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 100,
+        0, 0, 0, 0, // version/flags
+        4, 4, 4, 0, // offset_size=4, length_size=4, base_offset_size=4, index_size=0
+        0, 1, // item_count=1
+        0, 1, // item_ID=1
+        0, // construction_method=0
+        0, // data_reference_index=0
+        0, 0, 0, 0, // base_offset=0
+        0, 1, // extent_count=1
+        (MDAT_DATA_OFFSET >> 24) as u8,
+        (MDAT_DATA_OFFSET >> 16) as u8,
+        (MDAT_DATA_OFFSET >> 8) as u8,
+        MDAT_DATA_OFFSET as u8, // extent_offset
+        (iloc_extent_length >> 24) as u8,
+        (iloc_extent_length >> 16) as u8,
+        (iloc_extent_length >> 8) as u8,
+        iloc_extent_length as u8, // extent_length=1000
     ];
     meta.extend_from_slice(&mp4_box32(b"iloc", &iloc_payload));
-    meta.extend_from_slice(&mp4_box32(b"iprp", &[
-        0,0,0,0,
-        0,0,0,13, b'i', b's', b'p', b'e',
-        0,0,0,0,0,0,0,0, 0,0,0,16, 0,0,0,16,
-        0,0,0,0,
-        0,0,0,0,
-        0,0,0,1, 0,0,0,1, 0,0,0,1, 0,
-    ]));
-    meta.extend_from_slice(&mp4_box32(b"iprp", &[]));
-    
+    // iprp box containing ipco and ipma
+    let ispe = mp4_box32(b"ispe", &[
+        0, 0, 0, 0, 0, 0, 0, 0, // version/flags + reserved
+        0, 0, 0, 16, 0, 0, 0, 16, // 16x16
+        0, 0, 0, 0, // no rotation/mirroring
+    ]);
+    let ipma_payload = vec![
+        0, 0, 0, 0, // version/flags
+        0, 0, 0, 1, // entry_count=1
+        0, 0, 0, 1, // item_ID=1
+        0, 1, // association_count=1
+        0x80, 0, 0, 1, // essential=1, property_index=1
+    ];
+    let iprp_payload = [
+        &mp4_box32(b"ipco", &ispe)[..],
+        &mp4_box32(b"ipma", &ipma_payload)[..],
+    ].concat();
+    meta.extend_from_slice(&mp4_box32(b"iprp", &iprp_payload));
+
     out.extend_from_slice(&mp4_box32(b"meta", &meta));
-    out.extend_from_slice(&mp4_box32(b"mdat", &vec![0xFF; 100]));
+    out.extend_from_slice(&mp4_box32(b"mdat", &mdat_data));
     out
 }
 
@@ -724,23 +775,12 @@ pub fn docx_document() -> Vec<u8> {
     let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
     let document_xml = br#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Benchmark</w:t></w:r></w:p></w:body></w:document>"#;
     let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
-    
-    let mut out = Vec::new();
-    // [Content_Types].xml
-    out.extend_from_slice(&zip_local_entry(b"[Content_Types].xml", content_types));
-    // _rels/.rels
-    out.extend_from_slice(&zip_local_entry(b"_rels/.rels", rels));
-    // word/document.xml
-    out.extend_from_slice(&zip_local_entry(b"word/document.xml", document_xml));
-    // Central directory
-    out.extend_from_slice(&zip_central_dir(vec![
-        ("[Content_Types].xml", content_types.len()),
-        ("_rels/.rels", rels.len()),
-        ("word/document.xml", document_xml.len()),
-    ]));
-    // EOCD
-    out.extend_from_slice(&zip_eocd(3));
-    out
+
+    build_zip(vec![
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("word/document.xml", document_xml),
+    ])
 }
 
 /// A minimal XLSX document (OOXML)
@@ -748,18 +788,12 @@ pub fn xlsx_document() -> Vec<u8> {
     let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#;
     let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
     let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
-    
-    let mut out = Vec::new();
-    out.extend_from_slice(&zip_local_entry(b"[Content_Types].xml", content_types));
-    out.extend_from_slice(&zip_local_entry(b"_rels/.rels", rels));
-    out.extend_from_slice(&zip_local_entry(b"xl/workbook.xml", workbook_xml));
-    out.extend_from_slice(&zip_central_dir(vec![
-        ("[Content_Types].xml", content_types.len()),
-        ("_rels/.rels", rels.len()),
-        ("xl/workbook.xml", workbook_xml.len()),
-    ]));
-    out.extend_from_slice(&zip_eocd(3));
-    out
+
+    build_zip(vec![
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("xl/workbook.xml", workbook_xml),
+    ])
 }
 
 /// A minimal PPTX document (OOXML)
@@ -767,96 +801,124 @@ pub fn pptx_document() -> Vec<u8> {
     let content_types = br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>"#;
     let presentation_xml = br#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst></p:sldIdLst></p:presentation>"#;
     let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#;
-    
-    let mut out = Vec::new();
-    out.extend_from_slice(&zip_local_entry(b"[Content_Types].xml", content_types));
-    out.extend_from_slice(&zip_local_entry(b"_rels/.rels", rels));
-    out.extend_from_slice(&zip_local_entry(b"ppt/presentation.xml", presentation_xml));
-    out.extend_from_slice(&zip_central_dir(vec![
-        ("[Content_Types].xml", content_types.len()),
-        ("_rels/.rels", rels.len()),
-        ("ppt/presentation.xml", presentation_xml.len()),
-    ]));
-    out.extend_from_slice(&zip_eocd(3));
-    out
+
+    build_zip(vec![
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", rels),
+        ("ppt/presentation.xml", presentation_xml),
+    ])
 }
 
-/// A minimal 7z archive with a single stored file
+/// A real 7z archive (LZMA2-encoded header, single packed stream) captured from
+/// a valid py7zr-created fixture. Contains a start header, packed stream data,
+/// and an LZMA2-encoded next header with PackInfo/UnpackInfo/FilesInfo.
 pub fn sevenz_document() -> Vec<u8> {
-    // 7z header (32 bytes)
-    let mut out = Vec::new();
-    out.extend_from_slice(b"7z\xBC\xAF\x27\x1C"); // signature
-    out.extend_from_slice(&[0, 4]); // version 0.4
-    out.extend_from_slice(&0u32.to_le_bytes()); // header CRC (placeholder)
-    out.extend_from_slice(&0u64.to_le_bytes()); // next header offset
-    out.extend_from_slice(&0u64.to_le_bytes()); // next header size
-    out.extend_from_slice(&0u32.to_le_bytes()); // next header CRC
-    
-    // This is a minimal placeholder - real 7z parsing is complex
-    // For benchmark purposes, we create a minimal valid structure
-    out.resize(32, 0); // Ensure 32-byte header
-    out
+    SEVENZ_SAMPLE_BYTES.to_vec()
 }
 
-// Helper functions for ZIP creation
-fn zip_local_entry(name: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"PK\x03\x04");
-    out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags
-    out.extend_from_slice(&0u16.to_le_bytes()); // compression: stored
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-    out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-    let crc = crc32(data);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // compressed size
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // uncompressed size
-    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-    out.extend_from_slice(name);
-    out.extend_from_slice(name);
-    out.extend_from_slice(data);
-    out
-}
+/// Real 7z archive bytes (425 bytes) from a valid fixture.
+const SEVENZ_SAMPLE_BYTES: &[u8] = &[
+    0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0xC5, 0xA6, 0xC0, 0xFA,
+    0x74, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x60, 0xBC, 0xB5, 0x7C, 0xE0, 0x13, 0x87, 0x01,
+    0x09, 0x5D, 0x00, 0x05, 0x8C, 0xEC, 0x01, 0xE3, 0x25, 0xA5, 0x3A, 0x13,
+    0x07, 0x1A, 0xB7, 0x66, 0x2A, 0x55, 0xBF, 0x6E, 0x00, 0x40, 0x4D, 0x04,
+    0x3F, 0x6F, 0x4A, 0x69, 0xEA, 0xF4, 0xD8, 0xFA, 0x14, 0xF3, 0xAA, 0x78,
+    0x0C, 0x71, 0xA6, 0x1D, 0xBC, 0xA4, 0x16, 0x79, 0x5B, 0xCA, 0x82, 0x64,
+    0xC1, 0x37, 0x0F, 0x37, 0xDA, 0xAA, 0x2C, 0x08, 0x7F, 0x24, 0x79, 0x55,
+    0x06, 0x69, 0x43, 0xD0, 0xE5, 0x4C, 0x67, 0x07, 0x45, 0xE7, 0x50, 0x99,
+    0xE4, 0x68, 0x24, 0xAF, 0x62, 0x43, 0x5F, 0xCE, 0xED, 0x49, 0x4B, 0x0A,
+    0xA6, 0x0F, 0x20, 0x36, 0x67, 0x08, 0xE0, 0x91, 0x46, 0x04, 0x9A, 0x68,
+    0xAA, 0x5F, 0x55, 0x9F, 0x7B, 0xC7, 0x0E, 0x1D, 0xF6, 0xDA, 0x58, 0x49,
+    0xBC, 0x5D, 0xBE, 0xDA, 0x31, 0x22, 0x6F, 0xDD, 0xF6, 0x8A, 0x64, 0x9D,
+    0x8C, 0xD4, 0x7F, 0xBB, 0x20, 0x5E, 0x91, 0x9B, 0x57, 0x9A, 0x37, 0xD3,
+    0xA3, 0xFC, 0x98, 0x2D, 0x43, 0x34, 0xD8, 0xC5, 0x28, 0xCD, 0x12, 0x62,
+    0x8E, 0x22, 0x91, 0x58, 0x7A, 0x66, 0x6E, 0x4E, 0x21, 0xEC, 0x72, 0x99,
+    0xA8, 0x47, 0xB6, 0x84, 0x50, 0x34, 0x43, 0xA9, 0x02, 0xEC, 0x8C, 0x36,
+    0x10, 0xC5, 0xEA, 0x16, 0x53, 0x17, 0x9A, 0x3B, 0x72, 0x82, 0x9F, 0xD6,
+    0x95, 0xE3, 0xB0, 0x5C, 0x16, 0xD8, 0x9B, 0x7F, 0x75, 0x1F, 0x06, 0x76,
+    0xEA, 0xDC, 0x65, 0x9C, 0x36, 0x33, 0xFA, 0xEB, 0x78, 0xA4, 0x18, 0x56,
+    0xC2, 0x9D, 0x76, 0xFD, 0x42, 0x6C, 0x7E, 0x5F, 0x55, 0x27, 0x55, 0x3C,
+    0xC8, 0x6E, 0x8B, 0x51, 0x82, 0xF2, 0x11, 0x0C, 0x48, 0x81, 0xF9, 0x66,
+    0xA7, 0x61, 0x90, 0xD7, 0x8B, 0x2C, 0x6B, 0x32, 0xD2, 0xFD, 0x66, 0xD1,
+    0x69, 0xDD, 0xC6, 0x95, 0x52, 0x45, 0xF1, 0xFC, 0xE1, 0xCA, 0x3A, 0x54,
+    0xC4, 0x3D, 0x87, 0xD0, 0x78, 0x2C, 0x6F, 0xDC, 0x36, 0x82, 0xD8, 0x38,
+    0x09, 0x68, 0x2D, 0x00, 0x00, 0xE0, 0x00, 0x60, 0x00, 0x5B, 0x5D, 0x00,
+    0x00, 0x81, 0x33, 0x07, 0xAE, 0x0F, 0xD5, 0x38, 0x32, 0x41, 0x79, 0xC6,
+    0x60, 0x97, 0x05, 0xBE, 0xE9, 0x45, 0x49, 0x50, 0x88, 0x5A, 0x38, 0x65,
+    0x9C, 0x9D, 0x1B, 0xDF, 0x9B, 0xBB, 0x0D, 0x49, 0x04, 0x95, 0x8A, 0x23,
+    0xF9, 0x58, 0x5D, 0xB0, 0xD9, 0x2E, 0xC8, 0xD4, 0x80, 0x12, 0x4B, 0x2A,
+    0xD3, 0xB0, 0xC4, 0x85, 0x8C, 0x3F, 0xED, 0x74, 0xA6, 0x2F, 0x39, 0x8F,
+    0x63, 0xEE, 0x4A, 0x36, 0x3A, 0x37, 0x38, 0x01, 0xD6, 0x28, 0x8E, 0x96,
+    0xF3, 0x04, 0x2C, 0xB3, 0xE3, 0xDF, 0x2F, 0xF0, 0x5F, 0x26, 0x3F, 0xDB,
+    0x5E, 0xC1, 0x4B, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x17, 0x06, 0x81, 0x11,
+    0x01, 0x09, 0x63, 0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x21, 0x21, 0x01,
+    0x18, 0x0C, 0x61, 0x00, 0x00,
+];
 
-fn zip_central_dir(entries: Vec<(&str, usize)>) -> Vec<u8> {
+// Build a complete valid ZIP archive with stored (uncompressed) entries.
+// All CRCs, sizes, and offsets are correct so the archive passes the
+// ordinary ZIP validator.
+fn build_zip(entries: Vec<(&str, &[u8])>) -> Vec<u8> {
+    let entry_count = entries.len();
     let mut out = Vec::new();
+    let mut central = Vec::new();
     let mut offset = 0u32;
-    for (name, size) in entries {
+
+    for (name, data) in entries {
         let name_bytes = name.as_bytes();
-        out.extend_from_slice(b"PK\x01\x02");
-        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        let crc = crc32(data);
+
+        let local_start = offset;
+        out.extend_from_slice(b"PK\x03\x04");
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0u16.to_le_bytes()); // compression
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags (no data descriptor)
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression: stored
         out.extend_from_slice(&0u16.to_le_bytes()); // mod time
         out.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        out.extend_from_slice(&0u32.to_le_bytes()); // crc32 (placeholder)
-        out.extend_from_slice(&0u32.to_le_bytes()); // compressed size (placeholder)
-        out.extend_from_slice(&0u32.to_le_bytes()); // uncompressed size (placeholder)
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // compressed size
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes()); // uncompressed size
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        out.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        out.extend_from_slice(&offset.to_le_bytes());
-        out.extend_from_slice(name.as_bytes());
-        offset += 30 + name.len() as u32 + 0; // local header + name + data (simplified)
-    }
-    out
-}
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+        offset += 30u32 + name_bytes.len() as u32 + data.len() as u32;
 
-fn zip_eocd(entry_count: u16) -> Vec<u8> {
-    let mut out = Vec::new();
+        // Central directory record
+        central.extend_from_slice(b"PK\x01\x02");
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0u16.to_le_bytes()); // flags
+        central.extend_from_slice(&0u16.to_le_bytes()); // compression
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&local_start.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let central_start = offset;
+    out.extend_from_slice(&central);
+
+    // EOCD
     out.extend_from_slice(b"PK\x05\x06");
     out.extend_from_slice(&0u16.to_le_bytes()); // this disk
     out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
-    out.extend_from_slice(&entry_count.to_le_bytes()); // entries this disk
-    out.extend_from_slice(&entry_count.to_le_bytes()); // total entries
-    out.extend_from_slice(&0u32.to_le_bytes()); // central size (placeholder)
-    out.extend_from_slice(&0u32.to_le_bytes()); // central offset (placeholder)
+    out.extend_from_slice(&(entry_count as u16).to_le_bytes()); // entries this disk
+    out.extend_from_slice(&(entry_count as u16).to_le_bytes()); // total entries
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes()); // central size
+    out.extend_from_slice(&(central_start as u32).to_le_bytes()); // central offset
     out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
     out
 }
 
@@ -1546,46 +1608,41 @@ pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseRep
     scan_volume(&source, &volume, &options, &mut sink, &mut |_, _| {})?;
     let mut candidates = sink.items;
 
-    if matches!(
-        case.format.as_str(),
-        "jpg" | "png" | "zip" | "ogg" | "gz" | "mp4" | "pdf"
-    ) {
-        let carver = FragmentedCarver::new();
-        let results = match case.format.as_str() {
-            "jpg" => {
-                carver.carve_fragmented_jpegs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
-            }
-            "png" => {
-                carver.carve_fragmented_pngs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
-            }
-            "zip" => {
-                carver.carve_fragmented_zips(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
-            }
-            "ogg" => {
-                carver.carve_fragmented_oggs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
-            }
-            "gz" => {
-                carver.carve_fragmented_gzips(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
-            }
-            "mp4" => {
-                carver.carve_fragmented_mp4s(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
-            }
-            "pdf" => {
-                carver.carve_fragmented_pdfs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
-            }
-            // Fragment graph formats
-            "heic" | "avif" | "docx" | "xlsx" | "pptx" | "7z" => {
-                carver.carve_fragmented_graph(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
-            }
-            _ => unreachable!(),
-        };
-        let mut next_id = candidates
-            .iter()
-            .map(|candidate| candidate.id)
-            .max()
-            .unwrap_or(0);
-        candidates.extend(carver.to_candidates(&results, &volume, &mut next_id));
-    }
+    let carver = FragmentedCarver::new();
+    let results = match case.format.as_str() {
+        "jpg" => {
+            carver.carve_fragmented_jpegs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+        }
+        "png" => {
+            carver.carve_fragmented_pngs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+        }
+        "zip" => {
+            carver.carve_fragmented_zips(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+        }
+        "ogg" => {
+            carver.carve_fragmented_oggs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+        }
+        "gz" => {
+            carver.carve_fragmented_gzips(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+        }
+        "mp4" => {
+            carver.carve_fragmented_mp4s(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+        }
+        "pdf" => {
+            carver.carve_fragmented_pdfs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+        }
+        // Fragment graph formats
+        "heic" | "avif" | "docx" | "xlsx" | "pptx" | "7z" => {
+            carver.carve_fragmented_graph(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?
+        }
+        _ => unreachable!(),
+    };
+    let mut next_id = candidates
+        .iter()
+        .map(|candidate| candidate.id)
+        .max()
+        .unwrap_or(0);
+    candidates.extend(carver.to_candidates(&results, &volume, &mut next_id));
 
     let mut outputs = Vec::new();
     for candidate in &candidates {
@@ -1848,6 +1905,152 @@ mod tests {
         for jobs in [1, 2] {
             let report = evaluate_case(&case, jobs).unwrap();
             assert_eq!(report.score.exact_matches, 1, "jobs={jobs}: {report:?}");
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn heic_two_fragment_reassembly_is_byte_exact() {
+        let original = heic_document();
+        let split = original.len() / 2;
+        let (image, ranges, extents) = fragmented_image(&original, split, 509);
+        let case = FragmentCase {
+            id: "heic-fragment-test".into(),
+            format: "heic".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.heic", "heic", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(
+                report.score.exact_matches, 1,
+                "jobs={jobs}: {report:?}"
+            );
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn avif_two_fragment_reassembly_is_byte_exact() {
+        let original = avif_document();
+        let split = original.len() / 2;
+        let (image, ranges, extents) = fragmented_image(&original, split, 509);
+        let case = FragmentCase {
+            id: "avif-fragment-test".into(),
+            format: "avif".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.avif", "avif", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(
+                report.score.exact_matches, 1,
+                "jobs={jobs}: {report:?}"
+            );
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn docx_two_fragment_reassembly_is_byte_exact() {
+        let original = docx_document();
+        let split = original.len() / 2;
+        let (image, ranges, extents) = fragmented_image(&original, split, 509);
+        let case = FragmentCase {
+            id: "docx-fragment-test".into(),
+            format: "docx".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.docx", "docx", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(
+                report.score.exact_matches, 1,
+                "jobs={jobs}: {report:?}"
+            );
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn xlsx_two_fragment_reassembly_is_byte_exact() {
+        let original = xlsx_document();
+        let split = original.len() / 2;
+        let (image, ranges, extents) = fragmented_image(&original, split, 509);
+        let case = FragmentCase {
+            id: "xlsx-fragment-test".into(),
+            format: "xlsx".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.xlsx", "xlsx", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(
+                report.score.exact_matches, 1,
+                "jobs={jobs}: {report:?}"
+            );
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn pptx_two_fragment_reassembly_is_byte_exact() {
+        let original = pptx_document();
+        let split = original.len() / 2;
+        let (image, ranges, extents) = fragmented_image(&original, split, 509);
+        let case = FragmentCase {
+            id: "pptx-fragment-test".into(),
+            format: "pptx".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.pptx", "pptx", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(
+                report.score.exact_matches, 1,
+                "jobs={jobs}: {report:?}"
+            );
+            assert_eq!(report.score.missed_files, 0, "{report:?}");
+            assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn sevenz_two_fragment_reassembly_is_byte_exact() {
+        let original = sevenz_document();
+        // Split after the 7z next-header metadata (offset 393) so parse_header
+        // can decode the full metadata and identify packed stream extents.
+        let split = 400;
+        let (image, ranges, extents) = fragmented_image(&original, split, 509);
+        let case = FragmentCase {
+            id: "7z-fragment-test".into(),
+            format: "7z".into(),
+            layout: FragmentLayout::SequentialFragments,
+            image,
+            expected: vec![ExpectedFile::new("original.7z", "7z", original, extents)],
+            free_ranges: ranges,
+        };
+        for jobs in [1, 2] {
+            let report = evaluate_case(&case, jobs).unwrap();
+            assert_eq!(
+                report.score.exact_matches, 1,
+                "jobs={jobs}: {report:?}"
+            );
             assert_eq!(report.score.missed_files, 0, "{report:?}");
             assert_eq!(report.score.unexpected_outputs, 0, "{report:?}");
         }

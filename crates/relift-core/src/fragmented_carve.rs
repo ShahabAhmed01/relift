@@ -527,8 +527,8 @@ impl FragmentedCarver {
 
         // Formats that use fragment graph
         let graph_formats: Vec<Box<dyn FragmentFormat>> = vec![
-            Box::new(HeicFormat),
-            Box::new(AvifFormat),
+            Box::new(HeicFormat::new()),
+            Box::new(AvifFormat::new()),
             Box::new(DocxFormat::new()),
             Box::new(XlsxFormat::new()),
             Box::new(PptxFormat::new()),
@@ -539,12 +539,11 @@ impl FragmentedCarver {
             if self.is_cancelled() {
                 break;
             }
-
             let graph = FragmentGraph::new(
                 format,
                 source,
                 block_ranges.clone(),
-                Some(max_total),
+                self.cancelled.clone(),
             );
 
             let reconstructions = graph.reconstruct_all()?;

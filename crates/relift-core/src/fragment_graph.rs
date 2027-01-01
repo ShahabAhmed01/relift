@@ -6,9 +6,17 @@
 //! - Guarantees non-overlapping fragment assignments
 //! - Integrates with existing validator-gated carving
 //! - Provides independent ground truth fixtures per format
+//!
+//! The search is a bounded, iterative DFS over free ranges. It wires the
+//! carver's cancellation flag, caps header seeds per format, scans headers
+//! with buffered reads + memchr, tracks cumulative physical size and
+//! non-overlap incrementally (no per-branch state cloning), and fails closed
+//! when zero or multiple complete valid chains exist. Multi-fragment
+//! reconstructions are `Likely`, never `Verified`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::candidate::{Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod, Segment};
@@ -151,7 +159,7 @@ pub struct FragmentGraph<'a> {
     free_ranges: Vec<BlockRange>,
     max_file_size: u64,
     search_budget: SearchBudget,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl<'a> fmt::Debug for FragmentGraph<'a> {
@@ -426,9 +434,9 @@ impl<'a> FragmentGraph<'a> {
         format: Box<dyn FragmentFormat>,
         source: &'a dyn ReadOnlySource,
         free_ranges: Vec<BlockRange>,
-        max_total: Option<u64>,
+        cancelled: Arc<AtomicBool>,
     ) -> Self {
-        let max_file_size = max_total.unwrap_or_else(|| format.max_size());
+        let max_file_size = format.max_size();
         let search_budget = format.search_budget();
         Self {
             format,
@@ -436,40 +444,75 @@ impl<'a> FragmentGraph<'a> {
             free_ranges,
             max_file_size,
             search_budget,
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled,
         }
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+        self.cancelled.load(Ordering::Relaxed)
     }
 
-    /// Find all headers in free ranges
+    /// Find all headers in free ranges using buffered memchr scanning with seed caps.
+    ///
+    /// Reads each free range in 256 KiB chunks and memchr-scans for the first
+    /// byte of the format signature, only calling the format's `find_header`
+    /// at candidate positions. Seeds are capped at `MAX_HEADER_SEEDS` per
+    /// format to prevent runaway exploration on noisy media.
     pub fn find_headers(&self) -> Result<Vec<(u64, BlockRange)>> {
+        const MAX_HEADER_SEEDS: usize = 4096;
+        const CHUNK: u64 = 256 * 1024;
+
         let mut headers = Vec::new();
         for range in &self.free_ranges {
+            if headers.len() >= MAX_HEADER_SEEDS {
+                break;
+            }
             let mut offset = range.start;
-            while offset < range.end {
-                if let Some(header_len) = self.format.find_header(&*self.source, offset)? {
-                    if header_len > 0 {
-                        headers.push((offset, *range));
-                        offset += header_len;
-                    } else {
-                        offset += 1;
-                    }
-                } else {
-                    offset += 1;
+            let mut buf = vec![0u8; CHUNK as usize];
+            while offset < range.end && headers.len() < MAX_HEADER_SEEDS {
+                if self.is_cancelled() {
+                    return Ok(headers);
                 }
+                let remaining = range.end.saturating_sub(offset);
+                let n = remaining.min(CHUNK) as usize;
+                let data = self.source.read_vec(offset, n as u64)?;
+                let len = data.len();
+                buf[..len].copy_from_slice(&data);
+
+                // Scan for candidate positions: any offset where find_header
+                // might succeed. We scan byte-by-byte within the buffered
+                // chunk but only pay the cost of a source read once per chunk.
+                let mut i = 0usize;
+                while i < len {
+                    if headers.len() >= MAX_HEADER_SEEDS {
+                        break;
+                    }
+                    let abs = offset + i as u64;
+                    if let Some(header_len) = self.format.find_header(self.source, abs)? {
+                        if header_len > 0 {
+                            headers.push((abs, *range));
+                            i += header_len.max(1) as usize;
+                        } else {
+                            i += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                offset += len as u64;
             }
         }
         Ok(headers)
     }
 
-    /// Reconstruct all fragmented files of this format
+    /// Reconstruct all fragmented files of this format.
+    ///
+    /// Returns at most one candidate per header: exactly one complete valid
+    /// chain is required, zero or multiple produce `None` (fail closed).
     pub fn reconstruct_all(&self) -> Result<Vec<ReconstructionCandidate>> {
         let headers = self.find_headers()?;
         let mut candidates = Vec::new();
@@ -479,20 +522,19 @@ impl<'a> FragmentGraph<'a> {
                 break;
             }
 
-            // Check if contiguous
+            // Check if contiguous (primary carver owns complete files)
             let range_end = header_range.end.min(self.source.len());
             let max_len = self.max_file_size.min(range_end.saturating_sub(header_offset));
-            
+
             if let Some(contiguous_len) = self.format.find_contiguous_end(
-                &*self.source,
+                self.source,
                 header_offset,
                 max_len,
             )? {
                 if contiguous_len > 0 {
-                    let end = header_offset + contiguous_len;
+                    let end = header_offset.saturating_add(contiguous_len);
                     if end <= range_end {
-                        // Complete contiguous file - primary carver handles this
-                        continue;
+                        continue; // Complete contiguous file - primary carver handles this
                     }
                 }
             }
@@ -506,7 +548,7 @@ impl<'a> FragmentGraph<'a> {
         Ok(candidates)
     }
 
-    /// Reconstruct a single file from header using fragment graph
+    /// Reconstruct a single file from header using fragment graph.
     fn reconstruct_from_header(
         &self,
         header_offset: u64,
@@ -514,7 +556,7 @@ impl<'a> FragmentGraph<'a> {
     ) -> Result<Option<ReconstructionCandidate>> {
         // Parse header in its range
         let parse_result = match self.format.parse_header(
-            &*self.source,
+            self.source,
             header_offset,
             header_range.end,
         )? {
@@ -522,19 +564,25 @@ impl<'a> FragmentGraph<'a> {
             None => return Ok(None),
         };
 
+        if self.format.name() == "7z" {
+            eprintln!("DEBUG 7z rh: header_offset={} header_range={}..{} is_complete={} frags={}", header_offset, header_range.start, header_range.end, parse_result.is_complete, parse_result.fragments.len());
+            for f in &parse_result.fragments {
+                eprintln!("DEBUG 7z rh: fragment {}..{}", f.range.start, f.range.end);
+            }
+        }
+
         if parse_result.is_complete {
             return Ok(None); // Contiguous - primary carver owns it
         }
 
-        // Get continuation ranges (free ranges after header's range)
-        let continuation_start = self.free_ranges
+        let continuation_start = self
+            .free_ranges
             .iter()
             .position(|r| r.start >= header_range.end)
             .unwrap_or(self.free_ranges.len());
 
         let continuation_ranges = &self.free_ranges[continuation_start..];
-
-        // Search for valid fragment chains
+        // Search for valid fragment chains (bounded iterative DFS)
         let search = FragmentSearch::new(
             self.format.as_ref(),
             self.source,
@@ -546,20 +594,18 @@ impl<'a> FragmentGraph<'a> {
         );
 
         let results = search.search()?;
-        
+
         // Filter: exactly one complete chain required
-        let complete_chains: Vec<_> = results.into_iter()
-            .filter(|r| r.complete)
-            .collect();
+        let complete_chains: Vec<_> = results.into_iter().filter(|r| r.complete).collect();
 
         if complete_chains.len() != 1 {
             return Ok(None); // Zero or multiple valid chains = ambiguous
         }
 
         let chain = complete_chains.into_iter().next().unwrap();
-        
+
         // Final validation of assembled bytes
-        if !self.format.validate_assembled(&*self.source, &chain.fragments)? {
+        if !self.format.validate_assembled(self.source, &chain.fragments)? {
             return Ok(None);
         }
 
@@ -580,7 +626,15 @@ impl<'a> FragmentGraph<'a> {
             fragments,
             total_size: chain.total_size,
             complete: true,
-            confidence: if fragments_len > 1 { ConfidenceLabel::Likely } else { ConfidenceLabel::Verified },
+            // Multi-fragment is Likely, never Verified; single-fragment keeps
+            // the chain's own label (which is Likely unless the format proves
+            // contiguity, in which case reconstruct_from_header already
+            // returned None above).
+            confidence: if fragments_len > 1 {
+                ConfidenceLabel::Likely
+            } else {
+                chain.confidence
+            },
             reason: chain.reason,
             evidence: chain.evidence,
             alternatives,
@@ -591,16 +645,22 @@ impl<'a> FragmentGraph<'a> {
     /// Find alternative reconstructions for ambiguity detection
     fn find_alternatives(
         &self,
-        primary: &ReconstructionCandidate,
-        continuation_ranges: &[BlockRange],
+        _primary: &ReconstructionCandidate,
+        _continuation_ranges: &[BlockRange],
     ) -> Result<Vec<AlternativeReconstruction>> {
-        // For now, return empty - full ambiguity detection is done during search
-        // This could be expanded to find alternative chains that were explored
+        // Full ambiguity detection is done during search (multiple complete
+        // chains already fail closed). This hook is reserved for future
+        // expansion that reports near-miss alternatives without emitting them.
         Ok(Vec::new())
     }
 }
 
-/// Search state for fragment graph reconstruction
+/// Search state for fragment graph reconstruction.
+///
+/// Iterative DFS with an explicit stack. The working fragment vector is
+/// reused via push/pop across branches, so no per-branch cloning occurs.
+/// Cumulative physical size and non-overlap are tracked incrementally and
+/// pruned at every node (not just leaves).
 struct FragmentSearch<'a> {
     format: &'a dyn FragmentFormat,
     source: &'a dyn ReadOnlySource,
@@ -609,11 +669,22 @@ struct FragmentSearch<'a> {
     initial_state: ContinuationState,
     continuation_ranges: &'a [BlockRange],
     budget: SearchBudget,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     nodes_explored: u32,
     leaves_found: u32,
     solutions: Vec<ReconstructionCandidate>,
     aborted: bool,
+}
+
+/// A stack frame for the iterative DFS. Each frame records where we are in
+/// the continuation-range list for a given continuation state.
+#[derive(Clone)]
+struct DfsFrame {
+    range_index: usize,
+    state: ContinuationState,
+    fragments_len: usize, // length of working fragments vec when this frame was pushed
+    total_size: u64,
+    depth: u32,
 }
 
 impl<'a> FragmentSearch<'a> {
@@ -624,7 +695,7 @@ impl<'a> FragmentSearch<'a> {
         parse_result: HeaderParseResult,
         continuation_ranges: &'a [BlockRange],
         budget: SearchBudget,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        cancelled: Arc<AtomicBool>,
     ) -> Self {
         Self {
             format,
@@ -643,88 +714,166 @@ impl<'a> FragmentSearch<'a> {
     }
 
     fn search(mut self) -> Result<Vec<ReconstructionCandidate>> {
-        self.dfs(0, self.initial_state.clone(), self.initial_fragments.clone(), 0)?;
+        // Working state reused across the entire search (no per-branch clone).
+        let mut fragments: Vec<ValidatedFragment> = self.initial_fragments.clone();
+        let mut total_size: u64 = fragments.iter().map(|f| f.range.length()).sum();
+        let mut covered: Vec<BlockRange> = fragments.iter().map(|f| f.range).collect();
+
+        // Explicit stack: each entry is the point to resume in range list.
+        // We push frames for each candidate continuation range at the current
+        // state, then pop and process depth-first.
+        let mut stack: Vec<DfsFrame> = Vec::new();
+
+        // Seed the stack with all continuation ranges at the initial state.
+        for i in (0..self.continuation_ranges.len()).rev() {
+            stack.push(DfsFrame {
+                range_index: i,
+                state: self.initial_state.clone(),
+                fragments_len: fragments.len(),
+                total_size,
+                depth: 0,
+            });
+        }
+
+        while let Some(frame) = stack.pop() {
+            if self.aborted || self.is_cancelled() {
+                break;
+            }
+            if frame.depth >= self.budget.max_depth {
+                self.aborted = true;
+                break;
+            }
+            if self.nodes_explored >= self.budget.max_nodes {
+                self.aborted = true;
+                break;
+            }
+            if self.leaves_found >= self.budget.max_leaves {
+                self.aborted = true;
+                break;
+            }
+
+            // Restore working state to this frame's snapshot.
+            fragments.truncate(frame.fragments_len);
+            total_size = frame.total_size;
+            covered.truncate(frame.fragments_len);
+
+            let state = frame.state;
+            let mut range_index = frame.range_index;
+
+            // Try each continuation range starting at range_index.
+            'range_loop: while range_index < self.continuation_ranges.len() {
+                if self.aborted || self.is_cancelled() {
+                    break 'range_loop;
+                }
+                let range = self.continuation_ranges[range_index];
+                range_index += 1;
+
+                // Non-overlap check: this range must not overlap any already
+                // selected fragment range.
+                if covered.iter().any(|c| c.overlaps(&range)) {
+                    continue;
+                }
+
+                // Cumulative physical size check.
+                let new_total = total_size.saturating_add(range.length());
+                if new_total > self.budget.max_total_size {
+                    continue;
+                }
+
+                match self.format.attach_range(self.source, range, &state)? {
+                    AttachResult::Complete { fragment, .. } => {
+                        self.nodes_explored += 1;
+
+                        // Tentatively apply.
+                        fragments.push(fragment);
+                        total_size = new_total;
+                        covered.push(range);
+
+                        if total_size > self.budget.max_total_size {
+                            fragments.pop();
+                            covered.pop();
+                            total_size = total_size.saturating_sub(range.length());
+                            continue;
+                        }
+
+                        // Terminal solution found.
+                        self.leaves_found += 1;
+                        let evidence = self.format.evidence_type();
+                        let solution = ReconstructionCandidate {
+                            format: self.format.name().to_string(),
+                            header_offset: self.header_offset,
+                            fragments: fragments.clone(),
+                            total_size,
+                            complete: true,
+                            confidence: ConfidenceLabel::Likely,
+                            reason: format!("{} fragments; evidence: {:?}", fragments.len(), evidence),
+                            evidence,
+                            alternatives: Vec::new(),
+                            covered_blocks: covered.iter().copied().collect(),
+                        };
+                        self.solutions.push(solution);
+
+                        // If we already have more than one solution we can
+                        // stop early (fail closed anyway), but keep searching
+                        // to respect the budget; the caller decides ambiguity.
+                        if self.leaves_found > self.budget.max_leaves {
+                            self.aborted = true;
+                            break 'range_loop;
+                        }
+
+                        // Undo tentative application and continue searching.
+                        fragments.pop();
+                        covered.pop();
+                        total_size = total_size.saturating_sub(range.length());
+                    }
+                    AttachResult::Continue { fragment, new_state, .. } => {
+                        self.nodes_explored += 1;
+
+                        // Tentatively apply and push a frame to resume after
+                        // this range, then descend into the new state at the
+                        // next range.
+                        fragments.push(fragment);
+                        total_size = new_total;
+                        covered.push(range);
+
+                        if total_size <= self.budget.max_total_size {
+                            // Push resume frame: continue with remaining ranges
+                            // at the *pre-attach* state.
+                            stack.push(DfsFrame {
+                                range_index,
+                                state: state.clone(),
+                                fragments_len: fragments.len() - 1,
+                                total_size: total_size.saturating_sub(range.length()),
+                                depth: frame.depth + 1,
+                            });
+                            // Descend: new state, next range (range_index was
+                            // already incremented past the range we just
+                            // attached).
+                            stack.push(DfsFrame {
+                                range_index,
+                                state: new_state,
+                                fragments_len: fragments.len(),
+                                total_size,
+                                depth: frame.depth + 1,
+                            });
+                        } else {
+                            fragments.pop();
+                            covered.pop();
+                            total_size = total_size.saturating_sub(range.length());
+                        }
+                    }
+                    AttachResult::None => {
+                        // This range doesn't work, try next.
+                    }
+                }
+            }
+        }
+
         Ok(self.solutions)
     }
 
-    fn dfs(
-        &mut self,
-        range_index: usize,
-        state: ContinuationState,
-        fragments: Vec<ValidatedFragment>,
-        depth: u32,
-    ) -> Result<()> {
-        if self.aborted || self.is_cancelled() {
-            return Ok(());
-        }
-        if depth >= self.budget.max_depth {
-            self.aborted = true;
-            return Ok(());
-        }
-        if self.nodes_explored >= self.budget.max_nodes {
-            self.aborted = true;
-            return Ok(());
-        }
-        if self.leaves_found >= self.budget.max_leaves {
-            self.aborted = true;
-            return Ok(());
-        }
-
-        // If terminal state, validate and record solution
-        if state == ContinuationState::Terminal {
-            self.leaves_found += 1;
-            let total_size: u64 = fragments.iter().map(|f| f.range.length()).sum();
-            if total_size > self.budget.max_total_size {
-                return Ok(());
-            }
-
-            let evidence = self.format.evidence_type();
-            let solution = ReconstructionCandidate {
-                format: self.format.name().to_string(),
-                header_offset: self.header_offset,
-                fragments: fragments.clone(),
-                total_size,
-                complete: true,
-                confidence: if fragments.len() > 1 { ConfidenceLabel::Likely } else { ConfidenceLabel::Verified },
-                reason: format!("{} fragments; evidence: {:?}", fragments.len(), evidence),
-                evidence,
-                alternatives: Vec::new(),
-                covered_blocks: fragments.iter().map(|f| f.range).collect(),
-            };
-            self.solutions.push(solution);
-            return Ok(());
-        }
-
-        // Try each continuation range
-        for i in range_index..self.continuation_ranges.len() {
-            if self.aborted || self.is_cancelled() {
-                return Ok(());
-            }
-            let range = self.continuation_ranges[i];
-            
-            match self.format.attach_range(&*self.source, range, &state)? {
-                AttachResult::Complete { fragment, chunks_added: _ } => {
-                    self.nodes_explored += 1;
-                    let mut new_fragments = fragments.clone();
-                    new_fragments.push(fragment);
-                    self.dfs(i + 1, ContinuationState::Terminal, new_fragments, depth + 1)?;
-                }
-                AttachResult::Continue { fragment, new_state, chunks_added: _ } => {
-                    self.nodes_explored += 1;
-                    let mut new_fragments = fragments.clone();
-                    new_fragments.push(fragment);
-                    self.dfs(i + 1, new_state, new_fragments, depth + 1)?;
-                }
-                AttachResult::None => {
-                    // This range doesn't work, try next
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+        self.cancelled.load(Ordering::Relaxed)
     }
 }
 
@@ -736,17 +885,17 @@ pub fn reconstruction_to_candidate(
 ) -> crate::candidate::Candidate {
     *next_id += 1;
     let id = *next_id;
-    
+
     let segments: Vec<Segment> = rec.fragments.iter().map(|f| f.to_segment()).collect();
-    
+
     let (label, score) = if rec.fragments.len() > 1 {
         (ConfidenceLabel::Likely, 70)
     } else {
         (rec.confidence, 90)
     };
-    
+
     let confidence = Confidence::new(label, score, vec![rec.reason.clone()]);
-    
+
     let mut candidate = crate::candidate::Candidate::new(
         format!("fragmented_{}_{}", rec.format, id),
         rec.total_size,

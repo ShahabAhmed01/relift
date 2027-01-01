@@ -20,6 +20,7 @@ cap-fs-ext.workspace = true
 cap-std.workspace = true
 cfb.workspace = true
 crc32fast.workspace = true
+lzma-rs = { version = "0.3.0", features = ["raw_decoder"] }
 evtx.workspace = true
 flate2.workspace = true
 hmac.workspace = true
