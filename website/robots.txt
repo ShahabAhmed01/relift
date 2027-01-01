@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://shahabahmed01.github.io/relift/sitemap.xml
