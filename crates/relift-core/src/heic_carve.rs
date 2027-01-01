@@ -1,28 +1,15 @@
 //! HEIC/AVIF Fragment Reassembly
 //!
-//! HEIC (HEIF) and AVIF are ISO-BMFF based formats with specific structures:
-//! - ftyp box (brand: 'heic', 'mif1', 'heix', 'avif', 'avis')
-//! - meta box containing:
-//!   - hdlr (handler)
-//!   - pitm (primary item)
-//!   - iinf (item info)
-//!   - iloc (item location) - CRITICAL for fragment reassembly
-//!   - iprp (item properties)
-//! - mdat box containing item data
-//! - Optional: irot, imir, clap, auxl, etc.
-//!
-//! Fragment reassembly strategy:
-//! 1. Find ftyp with HEIC/AVIF brand
-//! 2. Parse meta box to get item locations from iloc
-//! 3. Use iloc extents to guide fragment chaining across free ranges
-//! 4. Validate by checking item data integrity and structure
+//! HEIC (HEIF) and AVIF are ISO-BMFF based formats with specific structures.
+//! Fragment reassembly uses item location (iloc) box to guide fragment chaining.
 
 use std::fmt;
 
 use crate::error::Result;
 use crate::fragment_graph::{
-    AttachResult, BlockRange, ContinuationState, FragmentEvidence, FragmentFormat,
-    FragmentMetadata, HeaderParseResult, SearchBudget, ValidatedFragment, ValidationState,
+    AttachResult, BlockRange, BoxHeader, ContinuationState, FragmentEvidence, FragmentFormat,
+    FragmentMetadata, HeaderParseResult, HeicMeta, HeicItemLocation as FragHeicItemLocation,
+    HeicItemPropertyAssociation, SearchBudget, ValidatedFragment, ValidationState,
 };
 use crate::source::ReadOnlySource;
 
@@ -114,12 +101,12 @@ impl HeicFormat {
         }
     }
 
-    fn parse_meta_box(&self, src: &dyn ReadOnlySource, meta_start: u64, meta_end: u64) -> Result<Option<HeicMeta>> {
+    fn parse_meta_box(&self, src: &dyn ReadOnlySource, meta_start: u64, meta_end: u64) -> Result<Option<crate::fragment_graph::HeicMeta>> {
         // meta box structure: 4 bytes version/flags, then sub-boxes
         let mut offset = meta_start + 4;
         let mut pitm: Option<u32> = None;
-        let mut iloc: Option<Vec<HeicItemLocation>> = None;
-        let mut ipma: Option<Vec<HeicItemPropertyAssociation>> = None;
+        let mut iloc: Option<Vec<FragHeicItemLocation>> = None;
+        let mut ipma: Option<Vec<crate::fragment_graph::HeicItemPropertyAssociation>> = None;
 
         while offset + 8 <= meta_end {
             if let Some(box_header) = self.read_box_header(src, offset)? {
@@ -148,10 +135,10 @@ impl HeicFormat {
             }
         }
 
-        Ok(Some(HeicMeta { pitm, iloc, ipma }))
+        Ok(Some(crate::fragment_graph::HeicMeta { pitm, iloc, ipma }))
     }
 
-    fn parse_iloc_box(&self, src: &dyn ReadOnlySource, start: u64, end: u64) -> Result<Vec<HeicItemLocation>> {
+    fn parse_iloc_box(&self, src: &dyn ReadOnlySource, start: u64, end: u64) -> Result<Vec<FragHeicItemLocation>> {
         if start + 4 > end {
             return Ok(Vec::new());
         }
@@ -211,7 +198,7 @@ impl HeicFormat {
                 extents.push(BlockRange::new(absolute_offset, extent_length));
             }
 
-            items.push(HeicItemLocation {
+            items.push(FragHeicItemLocation {
                 item_id,
                 construction_method,
                 data_reference_index,
@@ -225,7 +212,7 @@ impl HeicFormat {
         Ok(items)
     }
 
-    fn parse_ipma_box(&self, src: &dyn ReadOnlySource, start: u64, end: u64) -> Result<Vec<HeicItemPropertyAssociation>> {
+    fn parse_ipma_box(&self, src: &dyn ReadOnlySource, start: u64, end: u64) -> Result<Vec<crate::fragment_graph::HeicItemPropertyAssociation>> {
         if start + 8 > end {
             return Ok(Vec::new());
         }
@@ -254,7 +241,7 @@ impl HeicFormat {
                 ]) >> 8; // Actually 24-bit
                 offset += 4;
 
-                associations.push(HeicItemPropertyAssociation {
+                associations.push(crate::fragment_graph::HeicItemPropertyAssociation {
                     item_id,
                     property_index,
                     essential,
@@ -304,56 +291,6 @@ impl HeicFormat {
 
         Ok(Vec::new())
     }
-}
-
-#[derive(Debug, Clone)]
-struct BoxHeader {
-    boxtype: [u8; 4],
-    size: u64,
-    header_size: u8,
-    extended: bool,
-}
-
-#[derive(Debug, Clone)]
-struct HeicMeta {
-    pitm: Option<u32>,
-    iloc: Option<Vec<HeicItemLocation>>,
-    ipma: Option<Vec<HeicItemPropertyAssociation>>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct HeicItemLocation {
-    item_id: u32,
-    construction_method: u8,
-    data_reference_index: u16,
-    base_offset: u64,
-    extents: Vec<BlockRange>,
-    item_type: [u8; 4],
-    complete: bool,
-}
-
-#[derive(Debug, Clone)]
-struct HeicItemPropertyAssociation {
-    item_id: u32,
-    property_index: u32,
-    essential: bool,
-}
-
-// HEIC continuation state
-#[derive(Debug, Clone, PartialEq)]
-struct HeicContinuationState {
-    /// Expected item ID we're currently assembling
-    current_item_id: Option<u32>,
-    /// Current extent index within the item
-    current_extent_index: usize,
-    /// Item locations from iloc
-    item_locations: Vec<HeicItemLocation>,
-    /// Primary item ID from pitm
-    primary_item_id: Option<u32>,
-    /// Whether we're in mdat
-    in_mdat: bool,
-    /// mdat end offset
-    mdat_end: Option<u64>,
 }
 
 impl FragmentFormat for HeicFormat {
@@ -574,12 +511,7 @@ impl FragmentFormat for HeicFormat {
                 consumed: offset.saturating_sub(mdat_start.unwrap_or(0)),
                 expected: mdat_end.unwrap_or(0).saturating_sub(mdat_start.unwrap_or(0)),
                 validation: ValidationState::Heic {
-                    item_locations: item_locations.into_iter().map(|il| crate::fragment_graph::HeicItemLocation {
-                        item_id: il.item_id,
-                        item_type: [0,0,0,0],
-                        extents: il.extents,
-                        complete: false,
-                    }).collect(),
+                    item_locations: item_locations.clone(),
                 },
             }
         } else {

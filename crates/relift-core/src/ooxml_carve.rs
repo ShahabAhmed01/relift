@@ -332,25 +332,9 @@ struct ZipEocd {
     comment_len: u16,
 }
 
-/// OOXML continuation state
+/// OOXML entry state for tracking ZIP entries during parsing
 #[derive(Debug, Clone, PartialEq)]
-struct OoxmlContinuationState {
-    /// Current ZIP entry being assembled
-    current_entry: Option<OoxmlPartState>,
-    /// All entries found so far
-    entries: HashMap<String, OoxmlPartState>,
-    /// Format type
-    format_type: OoxmlFormatType,
-    /// Whether central directory has been seen
-    saw_central_dir: bool,
-    /// Whether EOCD has been seen
-    saw_eocd: bool,
-    /// Required parts still needed
-    required_parts: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct OoxmlPartState {
+struct OoxmlEntryState {
     name: String,
     compression: u16,
     crc32: u32,
@@ -476,7 +460,7 @@ impl FragmentFormat for OoxmlFormat {
                 });
                 logical_offset += entry.compressed_size;
 
-                entries_map.insert(entry.name.clone(), OoxmlPartState {
+                entries_map.insert(entry.name.clone(), OoxmlEntryState {
                     name: entry.name.clone(),
                     compression: entry.compression,
                     crc32: entry.crc32,
@@ -505,7 +489,7 @@ impl FragmentFormat for OoxmlFormat {
                     });
                 }
 
-                entries_map.insert(entry.name.clone(), OoxmlPartState {
+                entries_map.insert(entry.name.clone(), OoxmlEntryState {
                     name: entry.name.clone(),
                     compression: entry.compression,
                     crc32: entry.crc32,

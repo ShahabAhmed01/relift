@@ -453,16 +453,6 @@ struct SevenZFile {
     last_write_time: u64,
 }
 
-/// 7z continuation state
-#[derive(Debug, Clone, PartialEq)]
-struct SevenZContinuationState {
-    current_folder: Option<usize>,
-    current_packed_stream: Option<usize>,
-    folders: Vec<SevenZFolder>,
-    packed_streams: Vec<SevenZPackedStream>,
-    in_packed_data: bool,
-}
-
 impl FragmentFormat for SevenZFormat {
     fn name(&self) -> &'static str {
         "7z"

@@ -325,9 +325,37 @@ pub struct Mp4BoxState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeicItemLocation {
     pub item_id: u32,
-    pub item_type: [u8; 4],
+    pub construction_method: u8,
+    pub data_reference_index: u16,
+    pub base_offset: u64,
     pub extents: Vec<BlockRange>,
+    pub item_type: [u8; 4],
     pub complete: bool,
+}
+
+/// HEIC item property association
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeicItemPropertyAssociation {
+    pub item_id: u32,
+    pub property_index: u32,
+    pub essential: bool,
+}
+
+/// ISO-BMFF box header
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxHeader {
+    pub boxtype: [u8; 4],
+    pub size: u64,
+    pub header_size: u8,
+    pub extended: bool,
+}
+
+/// HEIC meta box parsed data
+#[derive(Debug, Clone, Default)]
+pub struct HeicMeta {
+    pub pitm: Option<u32>,
+    pub iloc: Option<Vec<HeicItemLocation>>,
+    pub ipma: Option<Vec<HeicItemPropertyAssociation>>,
 }
 
 /// OOXML part state
