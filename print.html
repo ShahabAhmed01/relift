@@ -1042,7 +1042,7 @@ code <code>3</code> (<code>EXIT_UNSAFE</code>) indicates a destination-safety re
 <h3 id="relift-mcp"><a class="header" href="#relift-mcp"><code>relift mcp</code></a></h3>
 <p>Starts a read-only MCP server over stdio. It speaks newline-delimited JSON-RPC
 2.0, supports MCP protocol versions <code>2024-11-05</code>, <code>2025-03-26</code>, and
-<code>2025-06-18</code>, and exposes 43 tools, including <code>relift_health</code>, <code>relift_mobile</code>,
+<code>2025-06-18</code>, and exposes 44 tools, including <code>relift_health</code>, <code>relift_mobile</code>,
 <code>relift_verify</code>, <code>relift_case</code>, <code>relift_report</code>, <code>relift_partitions_scan</code>,
 <code>relift_partitions_repair</code>, <code>relift_browser</code>, <code>relift_email</code>, <code>relift_docmeta</code>,
 and <code>relift_registry</code>.
@@ -1404,7 +1404,7 @@ opens the scan source; the CLI uses the same core checks.
 | <code>relift_partitions_scan</code> | <code>source</code>, <code>max_bytes</code>, <code>session</code>, <code>deep</code>, <code>carve</code>, <code>carve_formats</code>, <code>allow_raw_device</code> | Signature-scan for lost partitions; optional catalog session and deep per-range sub-sessions (writes sessions) |
 | <code>relift_partitions_repair</code> | <code>source</code>, <code>out_dir</code>, <code>confirm</code>, <code>allow_raw_device</code> | Read-only repair plan with proposed-byte hashes; optional confirm-gated patch bundle export (<code>out_dir</code>) |
 | <code>relift_report</code> | <code>session</code>, <code>dest</code>, <code>format</code>, <code>limit</code>, <code>confirm</code>, <code>allow_raw_device</code> | Write a JSON, HTML, CSV or DFXML session report; requires <code>confirm: true</code> |
-| <code>relift_preview</code> | <code>path</code>, <code>max_bytes</code> | Bounded read-only preview of a recovered/host file (text, hex, metadata) |
+| <code>relift_preview</code> | <code>path</code>, <code>max_bytes</code>, <code>allow_raw_device</code> | Bounded read-only preview of a recovered/host file (text, hex, metadata); raw paths require explicit consent |
 | <code>relift_case</code> | <code>session</code>, <code>action</code>, <code>actor</code>, <code>limit</code>, <code>text</code>, <code>tag</code>, <code>remove</code>, <code>candidate_id</code>, <code>decision</code>, <code>rationale</code>, <code>out</code>, <code>confirm</code>, <code>allow_raw_device</code> | Read or append the hash-linked case journal (<code>show</code>/<code>verify</code> read-only; mutations and export require <code>confirm: true</code>) |
 | <code>relift_mapfile</code> | <code>path</code>, <code>validate</code>, <code>size</code>, <code>cursor</code>, <code>page_size</code> | Parse/summarize a ddrescue-compatible mapfile; optionally validate full-domain coverage |
 | <code>relift_health</code> | <code>source</code>, <code>consent</code>, <code>session</code>, <code>allow_raw_device</code>, <code>cursor</code>, <code>page_size</code> | Drive health readout (smartctl only with <code>consent: true</code>), drive-reported solid-state/TRIM capability (not OS enablement), plus optional recoverability hints |
@@ -1771,8 +1771,8 @@ means there is code plus at least a deterministic fixture or end-to-end test.</p
 <tr><td>NTFS</td><td>✓</td><td>Fixture-validated</td><td>MFT records, resident/non-resident data, sparse runs, multi-record DATA and split MFT mappings, bounded attribute lists, ADS, $I30 slack, LZNT1; zero-length streams and uninitialized tails are authoritative. Split nonresident attribute lists and unreachable bootstrap extensions fail closed. Opt-in <code>--ntfs-extra-found</code> pass scans the volume for FILE records outside the live $MFT extents (moved/extended/overwritten tables); hits require the same structural validation and are reported <code>partial</code> with <code>mft-extra:</code> ids</td></tr>
 <tr><td>ext4</td><td>✓</td><td>Fixture-validated</td><td>Inodes, direct/indirect blocks, depth-aware extent trees with cycle budgets, sparse/unwritten runs, inline data (up to 60 bytes in <code>i_block</code>, longer data via inode-body <code>system.data</code> xattr), JBD2 recovery: journaled inode-table copies rebuild cleared sizes/extents, and journaled directory blocks restore deleted-file names and parent paths (<code>ext4_journal_dir_image</code> end-to-end fixture)</td></tr>
 <tr><td>ext2/3</td><td>✓</td><td>Fixture-validated</td><td>Dedicated deterministic ext2 and ext3 end-to-end SHA-256 recovery fixtures with 128-byte inodes, direct + single-indirect mappings, deleted/live/orphan files; ext3 declares <code>HAS_JOURNAL</code> and shares the JBD2 journal recovery path. Real-media validation remains pending</td></tr>
-<tr><td>HFS+</td><td>Disabled</td><td>Quarantined</td><td>Identified and detected; the experimental catalog parser is tested only against a byte-built fixture and is excluded from normal scans pending real HFS+ conformance media</td></tr>
-<tr><td>APFS</td><td>Disabled</td><td>Quarantined</td><td>Identified; normal metadata recovery is disabled pending real-format extent, record-layout, timestamp, and scan-loop validation</td></tr>
+<tr><td>HFS+</td><td>✓</td><td>Fixture-validated</td><td>Catalog B-tree leaf-node parsing recovers linked and slack-recovered deleted records with original paths via thread records; end-to-end SHA-256 recovery test passes (<code>recovers_hfsplus_catalog_slack_files</code>). Real-media validation remains pending</td></tr>
+<tr><td>APFS</td><td>✓</td><td>Fixture-validated</td><td>Old file-system tree node scan recovers deleted inodes and directory records from checksummed leaf nodes preserved in free space; extent records map content to physical blocks; end-to-end SHA-256 recovery test passes (<code>recovers_apfs_deleted_files</code>). Real-media validation remains pending</td></tr>
 <tr><td>Btrfs</td><td>Disabled</td><td>Quarantined</td><td>Identified; synthetic tree-layout tests exist, but subvolume/chunk/extent mapping and real-media recovery are not validated</td></tr>
 <tr><td>XFS</td><td>Disabled</td><td>Quarantined</td><td>Identified; malformed-input arithmetic is bounded, but normal recovery is disabled pending real XFS extent/inode conformance media</td></tr>
 <tr><td>UDF / ISO 9660</td><td>Disabled</td><td>Quarantined</td><td>Identified; experimental live-listing parsers are excluded from deleted-only scans pending correct real-layout validation</td></tr>
@@ -2155,9 +2155,11 @@ raw with a validated external tool.</li>
 <li>Normal metadata recovery has deterministic FAT32/exFAT/NTFS/ext4 fixture
 evidence and narrow OS-created loopback runs, not representative physical-
 media validation. Secondary parsers are quarantined.</li>
-<li>Relift can verify and decrypt LUKS1/LUKS2 and BitLocker volumes with known
-credentials (<code>relift unlock --out</code> to a separate plaintext image, or <code>scan --unlock</code> to scan the decrypted view without writing plaintext). It does not
-decrypt APFS FileVault or VeraCrypt. LVM2 is detection-only; Linux MD RAID
+<li>Relift can verify and decrypt LUKS1/LUKS2, BitLocker, and VeraCrypt
+non-system file-based volumes with known credentials (<code>relift unlock --out</code>
+to a separate plaintext image, or <code>scan --unlock</code> to scan the decrypted view
+without writing plaintext). It does not decrypt APFS FileVault. LVM2 is
+detection-only; Linux MD RAID
 assembly is implemented for member images (linear/0/1/4/5/6/10-near) with
 formula and independent-fixture validation, not mdadm/physical-array
 validation. Partition repair is planning-only; nothing is written to media.</li>
@@ -2574,8 +2576,10 @@ independent Python-generated fixtures (no OS/cryptsetup-produced media yet).
 BitLocker clear-key, startup key (.BEK), user password, and recovery password
 unlock are implemented via <code>relift unlock</code> and <code>relift scan --unlock</code>, validated
 with independent Python-generated fixtures (AES-CCM tag verification enforced;
-wrong credentials fail closed). APFS FileVault and VeraCrypt unlock are not
-implemented; use a validated external tool on a separate copy before scanning.</li>
+wrong credentials fail closed). VeraCrypt non-system file-based volumes are
+also supported with passphrase/keyfile credentials; APFS FileVault unlock is
+not implemented, so use a validated external tool on a separate copy before
+scanning.</li>
 <li>Btrfs compressed extents (zstd/lzo) are not decompressed.</li>
 <li>XFS inode numbers from B+tree leaves are approximate.</li>
 </ul>
@@ -2875,7 +2879,8 @@ retracted or corrected when the code or tests no longer support it.</p>
 <tr><td>F2</td><td>APFS probe identifies 'NXSB' at offset 0</td><td>Unit test: <code>probe_identifies_apfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 <tr><td>F3</td><td>Btrfs probe identifies <code>_BHRfS_M</code></td><td>Unit test: <code>probe_identifies_btrfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
 <tr><td>F4</td><td>XFS probe identifies 'XFSB'</td><td>Unit test: <code>probe_identifies_xfs</code></td><td>fixture-validated</td><td><code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
-<tr><td>F5</td><td>HFS+/APFS/Btrfs/XFS and other secondary experimental parsers are quarantined from normal metadata recovery</td><td><code>FsKind::metadata_supported</code> admits only NTFS/FAT/exFAT/ext; isolated synthetic parser tests remain robustness evidence only</td><td>implemented</td><td><code>crates/relift-core/src/fs/mod.rs</code>, <code>crates/relift-core/src/scan.rs</code></td><td>Yes</td></tr>
+<tr><td>F5</td><td>HFS+ metadata recovery is fixture-validated and enabled for normal scans</td><td><code>FsKind::metadata_supported</code> admits HFS+ in addition to NTFS/FAT/exFAT/ext; end-to-end scan → recover → SHA-256 test passes</td><td>fixture-validated</td><td><code>crates/relift-core/src/fs/mod.rs</code>, <code>crates/relift-core/src/end_to_end_tests.rs</code></td><td>Yes</td></tr>
+<tr><td>F5b</td><td>Btrfs/XFS and other secondary experimental parsers remain quarantined from normal metadata recovery</td><td><code>FsKind::metadata_supported</code> admits only NTFS/FAT/exFAT/ext/HfsPlus/Apfs; isolated synthetic parser tests remain robustness evidence only</td><td>implemented</td><td><code>crates/relift-core/src/fs/mod.rs</code>, <code>crates/relift-core/src/scan.rs</code></td><td>Yes</td></tr>
 </tbody></table>
 </div>
 <h2 id="cli-claims"><a class="header" href="#cli-claims">CLI claims</a></h2>
@@ -2915,9 +2920,9 @@ retracted or corrected when the code or tests no longer support it.</p>
 <div class="table-wrapper"><table><thead><tr><th>ID</th><th>Claim</th><th>Status</th><th>Location</th></tr></thead><tbody>
 <tr><td>G1</td><td>Virtual/forensic container support</td><td>E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested readers; VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 are quarantined or unimplemented and must be converted to raw</td><td><code>crates/relift-core/src/virtual_disk.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
 <tr><td>G2</td><td>ddrescue mapfile import and full trim/scrape passes</td><td>Implemented: <code>relift image --rescue</code> and <code>--rescue-mapfile</code>; retries, retry passes, and mapfile export also implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
-<tr><td>G3</td><td>TUI (ratatui)</td><td>Not implemented</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
+<tr><td>G3</td><td>TUI (ratatui)</td><td>Implemented on unreleased <code>main</code>: safety-first state machine, raw-consent check, dry-run plan, typed <code>RECOVER</code> confirmation, 11 state/key tests, and a non-TTY contract test. Full PTY/render snapshot testing remains absent</td><td><code>crates/relift-cli/src/tui.rs</code>, <code>crates/relift-cli/tests/contract.rs</code></td></tr>
 <tr><td>G4</td><td>RAID/LVM recovery</td><td>LVM2: detection only (assembly/scan quarantined). MD RAID: read-only <code>relift raid detect/assemble/image</code> implemented for linear/0/1/4/5/6/10-near member images with per-member data offsets, mirror fallback, one-missing parity rebuild (RAID 6 one-disk rebuilds Q-verified; two-disk rebuilds carry no verification guarantee), blind geometry, and destination-separated create-new imaging. Validated by kernel-transcribed formulas, an independent testkit generator, and hand-computed golden vectors; no mdadm-created or physical-array validation yet. DDF layouts 8-10, RAID10 far/offset, raw members, and encrypted members fail closed</td><td><code>crates/relift-core/src/raid.rs</code>, <code>crates/relift-testkit/src/raid.rs</code>, <code>lvm2.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
-<tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/APFS FileVault)</td><td>LUKS1/LUKS2 passphrase/keyfile verification and decryption implemented via <code>relift unlock</code> (fixture-validated with an independent Python generator; no cryptsetup/OS-produced media yet). BitLocker clear-key, startup key (.BEK), user password, and recovery password unlock implemented via <code>relift unlock</code> and <code>relift scan --unlock</code> (fixture-validated with independent Python generator; AES-CCM tag verification enforced; wrong credentials fail closed). APFS FileVault and VeraCrypt unlock remain unimplemented and fail closed</td><td><code>crates/relift-core/src/luks.rs</code>, <code>crates/relift-core/src/bitlocker.rs</code>, <code>crates/relift-core/src/encryption.rs</code>, <code>crates/relift-cli/src/main.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
+<tr><td>G5</td><td>Encryption unlock (BitLocker/LUKS1/LUKS2/VeraCrypt/APFS FileVault)</td><td>LUKS1/LUKS2 passphrase/keyfile verification and decryption implemented via <code>relift unlock</code> (fixture-validated with an independent Python generator; no cryptsetup/OS-produced media yet). BitLocker clear-key, startup key (.BEK), user password, and recovery password unlock implemented via <code>relift unlock</code> and <code>relift scan --unlock</code> (fixture-validated with independent Python generator; AES-CCM tag verification enforced; wrong credentials fail closed). VeraCrypt non-system file-based volume unlock is implemented with registered ciphers/cascades, HMAC/Argon2id PRFs, and CRC32 key verification; VeraCrypt-produced media is not yet validated. APFS FileVault remains unimplemented and fails closed</td><td><code>crates/relift-core/src/luks.rs</code>, <code>crates/relift-core/src/bitlocker.rs</code>, <code>crates/relift-core/src/veracrypt.rs</code>, <code>crates/relift-core/src/encryption.rs</code>, <code>crates/relift-cli/src/main.rs</code>, <code>docs/src/support-matrix.md</code></td></tr>
 <tr><td>G6</td><td>Signed releases / notarization</td><td>Not implemented; releases are unsigned</td><td><code>docs/src/GAP_REPORT.md</code></td></tr>
 <tr><td>G7</td><td>Package-manager submissions (Homebrew/winget/Scoop/AUR/Flathub/Snap)</td><td>None accepted; three PRs closed unmerged, winget open/unmerged, AUR and Snap not submitted</td><td><code>../RELEASE_READINESS.md</code>, <code>../../SUBMISSION_GUIDE.md</code></td></tr>
 <tr><td>G8</td><td>Real-media validation</td><td>Three user-authorized physical NTFS USB runs are documented in <code>docs/VALIDATION/README.md</code> (2026-12-11 SSD lab: 8/8 deleted metadata records, byte-exact live control, TRIM zeroing observed; 2026-12-16 authorized TESTS volume: domain imaging, raw safety refusals; 2026-12-26/27 119 GB USB volume: 5/5 deleted metadata records, byte-exact live control, stale-MFT confidence downgrade, zero-false-positive extra-found pass). TRIM zeroed deleted content in every deleted-content attempt. No representative multi-device corpus exists and no recovery-rate claim is made</td><td><code>docs/VALIDATION/README.md</code></td></tr>
@@ -3032,8 +3037,9 @@ LUKS1/LUKS2 volumes with a known passphrase or keyfile (<code>relift unlock</cod
 the plaintext to a separate volume with <code>--out</code>), after which you can scan that
 plaintext image. BitLocker clear-key, startup key (.BEK), user password, and
 recovery password unlock are implemented via <code>relift unlock</code> and <code>relift scan --unlock</code> (AES-CCM tag verification enforced; wrong credentials fail closed).
-APFS FileVault and VeraCrypt unlock are not implemented; unlock or convert a
-separate copy of those with a validated external tool first.
+VeraCrypt non-system file-based volumes are supported; APFS FileVault unlock is
+not implemented, so unlock or convert a separate copy with a validated external
+tool first.
 LVM2/Linux MD RAID detection and research assembly exist, but recovery output is
 quarantined until striped/parity mapping and composite-source destination
 identity are validated. Unsupported or encrypted members must be decrypted or
@@ -3455,9 +3461,10 @@ Following a source audit, normal metadata recovery is limited to FAT12/16/32,
 exFAT, NTFS, and ext2/3/4. Dedicated deterministic end-to-end fixtures now exist
 for FAT12/16 and ext2/3, and ext4 inline data (up to 60 bytes in <code>i_block</code>,
 longer data via inode-body <code>system.data</code> xattr). HFS+, APFS, Btrfs, XFS, ReFS,
-F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified but quarantined from normal
-metadata recovery until independently produced real-format images prove their
-layout, extent mapping, and live/deleted semantics. LVM2 assembly/scanning is
+F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified; HFS+ and APFS are now
+fixture-validated for normal metadata recovery, while Btrfs, XFS, ReFS, F2FS,
+ZFS, ReiserFS, ISO 9660, and UDF remain quarantined until independently produced
+real-format images prove their layout, extent mapping, and live/deleted semantics. LVM2 assembly/scanning is
 quarantined (detection only). Linux MD RAID assembly is implemented read-only
 for member images (linear/0/1/4/5/6/10-near, per-member data offsets, mirror
 fallback, one-missing parity rebuild, blind geometry) with destination-separated
@@ -3776,22 +3783,28 @@ and directory-name recovery end to end with byte comparison.</li>
 </ul>
 <h3 id="hfs-apfs-btrfs-xfs"><a class="header" href="#hfs-apfs-btrfs-xfs">HFS+, APFS, Btrfs, XFS</a></h3>
 <ul>
-<li>HFS+: catalog B-tree leaf-node parsing is implemented, including linked
-records (via the offset array) and slack-recovered orphaned records. Live and
-deleted file records are recovered with CNID-based path resolution via thread
-records. End-to-end byte-verified recovery tests exist
-(<code>recovers_hfsplus_catalog_slack_files</code>).</li>
-<li>APFS/XFS: experimental parsers are implemented and wired into scan.
-Deterministic probe and on-disk-layout tests cover partial deleted-inode and
-directory-record recovery. APFS reconstructs paths from old check-summed tree
-nodes and supports decmpfs methods 3/4 and 7/8; encrypted volumes are skipped.
-XFS recovers extent-list files and zombie directory names, while B+tree-mapped
-files remain metadata-only. Neither has real-volume validation.</li>
-<li>Btrfs: probe and tree-layout parsers are implemented. Deterministic synthetic
-fixtures cover the probe and 101-byte headers, 25-byte items, 33-byte key
-pointers, inode items, and directory items. Extent and chunk-tree mapping are
-not implemented, so non-empty deleted-file content is metadata-only and real
-Btrfs volumes remain unvalidated.</li>
+<li>HFS+: catalog B-tree leaf-node parsing is implemented and enabled for normal
+metadata recovery. Linked and slack-recovered orphaned records are recovered
+with CNID-based path resolution via thread records. End-to-end byte-verified
+recovery test passes (<code>recovers_hfsplus_catalog_slack_files</code>). Real-media
+validation remains pending.</li>
+<li>APFS: old file-system tree node scan is implemented and enabled for normal
+metadata recovery. Deleted inodes and directory records are recovered from
+checksummed leaf nodes preserved in free space, with paths reconstructed from
+old directory records and extent records mapping content to physical blocks.
+End-to-end byte-verified recovery test passes (<code>recovers_apfs_deleted_files</code>).
+Supports decmpfs methods 3/4 and 7/8; encrypted volumes are skipped. Real-media
+validation remains pending.</li>
+<li>XFS: experimental parser is implemented and wired into scan but remains
+quarantined from normal metadata recovery. XFS recovers extent-list files and
+zombie directory names, while B+tree-mapped files remain metadata-only.
+Neither has real-volume validation.</li>
+<li>Btrfs: probe and tree-layout parsers are implemented but quarantined from
+normal metadata recovery. Deterministic synthetic fixtures cover the probe and
+101-byte headers, 25-byte items, 33-byte key pointers, inode items, and
+directory items. Extent and chunk-tree mapping are not implemented, so
+non-empty deleted-file content is metadata-only and real Btrfs volumes remain
+unvalidated.</li>
 <li>APFS/Btrfs snapshots are not enumerated as separate recovery sources.</li>
 <li>XFS inode-number reconstruction is approximate for B+tree leaf records.</li>
 </ul>
@@ -4319,10 +4332,11 @@ implemented (<code>relift unlock --out</code>, <code>DecryptedSource</code>, <co
 with digest/tag-verified keys, multi-key-slot support, PBKDF2/Argon2 or
 SHA-256 stretch KDFs, AES-XTS/AES-CBC, and AES-CCM key wrapping. Validation
 uses IEEE P1619/RFC vectors plus independent Python-generated LUKS1/LUKS2 and
-BitLocker fixtures with byte-exact decrypted output. APFS FileVault and
-VeraCrypt unlock remain unimplemented and fail closed. cryptsetup/BitLocker-
-tool-produced OS media and known-answer fixtures are still required before
-advertising those schemes.</p>
+BitLocker fixtures with byte-exact decrypted output. VeraCrypt non-system
+file-based volume unlock is also implemented with CRC-verified headers and
+fail-closed wrong credentials; APFS FileVault remains unimplemented.
+cryptsetup/BitLocker/VeraCrypt-tool-produced OS media and known-answer
+fixtures are still required before claiming real-media validation.</p>
 </li>
 <li>
 <p><strong>Registry parsing</strong> (<code>registry.rs</code>, <code>relift_registry</code> MCP tool): real REGF
