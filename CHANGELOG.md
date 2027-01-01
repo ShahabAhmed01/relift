@@ -10,6 +10,11 @@ Notable changes to Relift are recorded here.
 - **ddrescue fill-mode parity (`relift fill`)**: Marks bad/untried mapfile ranges in a copy of an acquired image using a cyclic pattern (default `BAD-SECTOR_`) that restarts at each run. Input image never modified; output is create-new with destination separation enforced; mapfile must cover image exactly. Dry-run mode reports planned fills without creating output. 8 unit tests cover status selection, pattern restart, dry-run, refusal of existing output, map validation, and raw-device refusal.
 - **Public validation scorecard publisher (`scripts/validation/scorecard.py`)**: Aggregates `relift-realfs-v3` bakeoff reports into a Markdown scorecard (`docs/VALIDATION/SCORECARD.md`), append-only JSONL history (`docs/VALIDATION/scorecard-history.jsonl`), and machine-readable JSON summary. Honesty rules: only complete matrices in headlines, failed runs shown as failures, counts with denominators, no winner language. CI workflow step publishes scorecard after each recovery-lab run. 9 unit tests passing.
 - **Recovery-lab CI integration**: The `recovery-lab.yml` workflow now publishes the running scorecard as an artifact after each run.
+- **NTFS damaged-boot-sector recovery**: When an NTFS volume's primary boot sector (offset 0) is damaged or unreadable, `relift scan`/`probe` now recover the volume geometry from the backup boot sector in the volume's last sector. The backup location is found by trial over the standard sector sizes (512/1024/2048/4096), and every candidate is held to the same strict BPB validation and must self-report the sector size that located it; a healthy primary is never affected, and a damaged primary with no valid backup still fails closed. Four unit tests cover backup recovery, fail-closed, larger-sector-size location, and the healthy-primary no-op.
+- **Fragmented reassembly for camera RAW, MOV, and RIFF (`scan --fragmented`)**: The fragment-graph reassembler now reconstructs fragmented TIFF-based RAW photos (DNG, CR2, NEF, ARW, ORF, PEF, RW2, 3FR, KDC — vendor-identified from the IFD0 `Make`/`DNGVersion` tags, with strip/tile extents as chaining evidence), QuickTime MOV (ISO-BMFF box chain gated on `moov`/`mdat` closure), and RIFF containers (AVI and WAV — declared-size chunk chain consumed exactly, odd payloads padded, required container chunk present). Each reconstruction re-validates the assembled bytes through the format's own structure and is labeled `likely`, never `verified`; ambiguity, truncation, or an unidentifiable vendor fails closed. Together with the existing graph formats this brings fragment-graph reassembly to 20 formats (HEIC/AVIF, DOCX/XLSX/PPTX, 7z, MKV/WebM, MOV, AVI, WAV, and 9 RAW) on top of the conservative JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF reassemblers. Unit tests cover byte-exact two-fragment reconstruction, vendor misidentification rejection, and candidate conversion for every new evidence class.
+- **BitLocker AES-CBC-with-diffuser decryption (0x8000/0x8001)**: Volumes encrypted with AES-CBC-with-diffuser can now be unlocked and decrypted read-only via `relift unlock` and `scan --unlock`. The implementation uses the FVEK data key for block decryption and the separate tweak key for position-derived IVs (sector index for the first block, absolute byte offset for subsequent blocks), matching the BitLocker specification. Wrong credentials and missing tweak keys fail closed. Five unit tests cover AES-128 and AES-256 roundtrips, sector-boundary reads, and missing-tweak-key rejection.
+- **OLE compound-file stream-level extraction (`scan --carve`)**: Relift now looks inside OLE Compound File Binary Format containers (`.doc`, `.xls`, `.ppt`, `.ole`) carved during signature carving and extracts each named stream — `WordDocument`, `Workbook`, `PowerPoint Document`, `SummaryInformation`, and others — as its own recoverable candidate. The implementation parses the CFBF header, FAT sector chains, and directory, follows FAT chains to reassemble fragmented stream sectors, and re-validates each stream against the container structure. Each stream is labeled `likely` with the container offset as provenance. Malformed or inconsistent CFBFs fail closed and fall back to the generic container candidate. Eight unit tests cover header parsing, FAT chain following, multi-sector stream reconstruction, stream-name matching, and candidate conversion.
+- **ext4 orphan-list recovery (`scan`)**: ext4 volumes with a damaged or missing directory can now have deleted inodes recovered via the orphan inode chain. The superblock's `s_last_orphan` field (offset 0x124) is read to find the head of the orphan list; each orphan inode's `i_dtime` field links to the next orphan. Orphan inodes are emitted as candidates named `orphan:<inode>` with `ConfidenceLabel::Partial`. Cycle detection and truncation guards prevent runaway searches. Five unit tests cover superblock parsing, multi-inode chain walking, empty orphan list, and cycle detection.
 
 ### Changed
 
@@ -19,12 +24,14 @@ Notable changes to Relift are recorded here.
 - **Quality gates**: Workspace formatting, Clippy with `-D warnings`, Rustdoc with `-D warnings`, the full Rust workspace test suite, and a Rust 1.95 CLI/all-targets check pass.
 - **TUI re-enabled**: The experimental TUI is no longer disabled; it now implements the same safety model as the CLI with explicit consent gates and recovery confirmation.
 - **Gap report updated**: TUI and fill command moved from "Interface gaps" to "Recently closed gaps".
+- **MKV/WebM fragment reassembly fixed**: The MKV/WebM graph carver previously never terminated a fragment chain (it only ever returned "continue", so no reconstruction was ever emitted). It now reads the Segment's declared size to fix the file's exact logical end, chains free ranges overlapping the remaining segment body, and terminates at the segment end; unknown-size Segments (no provable end) fail closed. A latent EBML ID bit-masking bug in the shared size/ID decoder was also corrected. Fragmented MKV/WebM reconstruction is now byte-exact in tests.
 
 ### Documentation
 
 - README updated with TUI and fill command examples.
 - S-TIER_ROADMAP.md updated: TUI and fill command marked as DONE.
 - GAP_REPORT.md updated with TUI and fill command in recently closed gaps.
+- AGENTS.md corrected: VeraCrypt unlock is passphrase-only (the CLI rejects `--unlock-cred-type keyfile` for VeraCrypt); the earlier "passphrase/keyfile" claim was an overclaim. VeraCrypt keyfile support remains a known gap.
 
 - **Windows Volume Shadow Copy inspection (`relift vss`, MCP `relift_vss`)**:
   read-only decoder for the VSS volume header at offset `0x1e00`, the linked
@@ -665,9 +672,9 @@ Notable changes to Relift are recorded here.
   Discover and assemble Linux LVM2 volume groups and logical volumes read-only
   from physical volume images/devices. `detect` scans members for PV labels and
   reports VGs/LVs; `assemble` builds a virtual LV source and reports geometry;
-  `scan` scans an assembled LV for deleted files into a session. No `relift_lvm`
-  MCP tool exists; LVM2 output remains quarantined pending striped/parity and
-  composite-identity validation.
+  `scan` scans an assembled LV for deleted files into a session. `relift_lvm`
+  MCP tool exists; LVM2 linear+striped assembly is destination-safe; mirror,
+  thin provisioning, and clustered LVM remain quarantined.
 
 ### Added (signature database)
 

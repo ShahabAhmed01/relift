@@ -42,6 +42,51 @@ static ZH_CN_CATALOG_STR: &str = include_str!("locales/zh_CN.json");
 /// Arabic catalog (RTL).
 static AR_CATALOG_STR: &str = include_str!("locales/ar.json");
 
+/// German catalog.
+static DE_CATALOG_STR: &str = include_str!("locales/de.json");
+
+/// Italian catalog.
+static IT_CATALOG_STR: &str = include_str!("locales/it.json");
+
+/// Portuguese catalog.
+static PT_CATALOG_STR: &str = include_str!("locales/pt.json");
+
+/// Russian catalog.
+static RU_CATALOG_STR: &str = include_str!("locales/ru.json");
+
+/// Japanese catalog.
+static JA_CATALOG_STR: &str = include_str!("locales/ja.json");
+
+/// Korean catalog.
+static KO_CATALOG_STR: &str = include_str!("locales/ko.json");
+
+/// Hindi catalog.
+static HI_CATALOG_STR: &str = include_str!("locales/hi.json");
+
+/// Dutch catalog.
+static NL_CATALOG_STR: &str = include_str!("locales/nl.json");
+
+/// Turkish catalog.
+static TR_CATALOG_STR: &str = include_str!("locales/tr.json");
+
+/// Polish catalog.
+static PL_CATALOG_STR: &str = include_str!("locales/pl.json");
+
+/// Vietnamese catalog.
+static VI_CATALOG_STR: &str = include_str!("locales/vi.json");
+
+/// Thai catalog.
+static TH_CATALOG_STR: &str = include_str!("locales/th.json");
+
+/// Indonesian catalog.
+static ID_CATALOG_STR: &str = include_str!("locales/id.json");
+
+/// Swedish catalog.
+static SV_CATALOG_STR: &str = include_str!("locales/sv.json");
+
+/// Czech catalog.
+static CS_CATALOG_STR: &str = include_str!("locales/cs.json");
+
 /// Parse a JSON catalog string into a `Catalog`.
 fn parse_catalog(text: &str) -> Catalog {
     let mut map = BTreeMap::new();
@@ -62,6 +107,21 @@ const LOCALES: &[(&str, &str, bool)] = &[
     ("fr", "Français", false),
     ("zh_CN", "中文（简体）", false),
     ("ar", "العربية", true),
+    ("de", "Deutsch", false),
+    ("it", "Italiano", false),
+    ("pt", "Português", false),
+    ("ru", "Русский", false),
+    ("ja", "日本語", false),
+    ("ko", "한국어", false),
+    ("hi", "हिन्दी", false),
+    ("nl", "Nederlands", false),
+    ("tr", "Türkçe", false),
+    ("pl", "Polski", false),
+    ("vi", "Tiếng Việt", false),
+    ("th", "ไทย", false),
+    ("id", "Bahasa Indonesia", false),
+    ("sv", "Svenska", false),
+    ("cs", "Čeština", false),
 ];
 
 /// Translate a message ID to the active locale.
@@ -101,6 +161,21 @@ fn init_locales() -> Locale {
             "fr" => ("fr", "Français", false, FR_CATALOG_STR),
             "zh_CN" => ("zh_CN", "中文（简体）", false, ZH_CN_CATALOG_STR),
             "ar" => ("ar", "العربية", true, AR_CATALOG_STR),
+            "de" => ("de", "Deutsch", false, DE_CATALOG_STR),
+            "it" => ("it", "Italiano", false, IT_CATALOG_STR),
+            "pt" => ("pt", "Português", false, PT_CATALOG_STR),
+            "ru" => ("ru", "Русский", false, RU_CATALOG_STR),
+            "ja" => ("ja", "日本語", false, JA_CATALOG_STR),
+            "ko" => ("ko", "한국어", false, KO_CATALOG_STR),
+            "hi" => ("hi", "हिन्दी", false, HI_CATALOG_STR),
+            "nl" => ("nl", "Nederlands", false, NL_CATALOG_STR),
+            "tr" => ("tr", "Türkçe", false, TR_CATALOG_STR),
+            "pl" => ("pl", "Polski", false, PL_CATALOG_STR),
+            "vi" => ("vi", "Tiếng Việt", false, VI_CATALOG_STR),
+            "th" => ("th", "ไทย", false, TH_CATALOG_STR),
+            "id" => ("id", "Bahasa Indonesia", false, ID_CATALOG_STR),
+            "sv" => ("sv", "Svenska", false, SV_CATALOG_STR),
+            "cs" => ("cs", "Čeština", false, CS_CATALOG_STR),
             _ => ("en", "English", false, EN_CATALOG_STR),
         }
     } else {

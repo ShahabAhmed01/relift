@@ -1,8 +1,9 @@
 class Relift < Formula
   desc "Free, open-source data recovery for Windows, macOS, and Linux"
   homepage "https://github.com/ShahabAhmed01/relift"
-  url "https://github.com/ShahabAhmed01/relift/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "37403a06ac73235308124fae3dcbffeab35806f937202ec2521d1ec4c2d7d395"
+  url "https://github.com/ShahabAhmed01/relift/archive/refs/tags/v1.1.0.tar.gz"
+  # TODO: fill in the real SHA-256 of the v1.1.0 source tarball at release time.
+  sha256 "SKIP"
   license "GPL-3.0-or-later"
   head "https://github.com/ShahabAhmed01/relift.git", branch: "main"
 
@@ -13,7 +14,7 @@ class Relift < Formula
   end
 
   test do
-    assert_match "relift 1.0.0", shell_output("#{bin}/relift --version")
+    assert_match "relift 1.1.0", shell_output("#{bin}/relift --version")
     assert_match "devices", shell_output("#{bin}/relift --help")
   end
 end

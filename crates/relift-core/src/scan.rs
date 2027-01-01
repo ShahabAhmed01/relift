@@ -5,12 +5,15 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::sleep;
+use std::time::Duration;
 
 use crate::candidate::{DataLocation, RecoveryMethod, Segment};
 use crate::carve::{scan_volume, CarveOptions, CarveSummary, CustomCarver};
 use crate::error::{Error, Result};
 use crate::fragmented_carve::FragmentedCarver;
 use crate::fs::{probe, scan_metadata, CandidateSink, FsInfo, FsScanOptions, FsSummary, VolumeRef};
+use crate::ole_cfs;
 use crate::partitions::{read_partition_table, PartitionTable, Volume};
 use crate::session::{
     load_candidates, load_header, now_iso, FilesystemReport, ManualVolume, Session, SessionHeader,
@@ -27,6 +30,10 @@ pub struct ScanRequest {
     pub manual_volume: Option<ManualVolume>,
     pub max_candidates: usize,
     pub cancelled: Arc<AtomicBool>,
+    /// When true, the scan pauses at the next check point and blocks until
+    /// cleared. Set externally (e.g. by the MCP server or a separate process)
+    /// to pause a running scan without losing progress.
+    pub paused: Arc<AtomicBool>,
     /// Restrict carving to these registered format names; `None` scans all.
     pub carve_formats: Option<Vec<String>>,
     /// User-defined custom carvers compiled from declarative JSON specs.
@@ -40,6 +47,16 @@ pub struct ScanRequest {
     pub unallocated: bool,
     /// Skip carved candidates whose content SHA-256 was already emitted.
     pub dedup: bool,
+    /// Also emit carved candidates whose structural validator rejected them
+    /// but whose magic-byte signature matched (keep-corrupted mode).
+    pub keep_corrupted: bool,
+    /// Also run brute-force JPEG fragment reassembly: tries every RST
+    /// starting number and falls back to a default restart interval when DRI
+    /// is absent. Returns Partial-confidence reconstructions.
+    pub brute_force: bool,
+    /// Use smaller read buffers and tighter reassembly budgets to reduce
+    /// memory usage on constrained systems.
+    pub low_memory: bool,
     /// Also run the conservative fragmented-carving pass for JPEG, PNG, ZIP,
     /// Ogg, GZIP, MP4, and PDF after signature carving. Opt-in; only
     /// reconstructions with independent structural evidence (complete
@@ -82,11 +99,15 @@ impl ScanRequest {
             manual_volume: None,
             max_candidates: 1_000_000,
             cancelled: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
             carve_formats: None,
             custom_carvers: None,
             resume: false,
             unallocated: false,
             dedup: false,
+            keep_corrupted: false,
+            brute_force: false,
+            low_memory: false,
             fragmented: false,
             jobs: 1,
             recursive_depth: 0,
@@ -101,6 +122,18 @@ impl ScanRequest {
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// True when the scan has been paused externally. The scan blocks at
+    /// check points until paused is cleared or cancelled is set.
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Returns true when either cancelled or paused. When paused, the caller
+    /// should sleep briefly and re-check rather than busy-spinning.
+    fn is_paused_or_cancelled(&self) -> bool {
+        self.is_paused() || self.is_cancelled()
     }
 }
 
@@ -232,6 +265,10 @@ fn resume_scan(
         ntfs_extra_found: stored.ntfs_extra_found,
         fat_table: stored.fat_table,
         fragmented: stored.fragmented,
+        keep_corrupted: stored.keep_corrupted,
+        brute_force: stored.brute_force,
+        low_memory: stored.low_memory,
+        paused: request.paused.clone(),
     };
     finish_scan(src, &effective, &mut session, progress)
 }
@@ -302,6 +339,11 @@ fn scan_inner(
     let mut volume_reports: Vec<FilesystemReport> = session.header().filesystems.clone();
 
     for volume in &volumes {
+        // Block while paused, unless cancelled. This lets an external caller
+        // (e.g. the MCP server) pause a running scan without losing progress.
+        while request.is_paused() && !request.is_cancelled() {
+            sleep(Duration::from_millis(100));
+        }
         if request.is_cancelled() {
             break;
         }
@@ -396,7 +438,7 @@ fn scan_inner(
             total: total_source,
         });
 
-        if wrapper.is_none() && request.carve && !request.is_cancelled() {
+        if wrapper.is_none() && request.carve && !request.is_paused_or_cancelled() {
             let remaining = remaining_candidates(request, session);
             if remaining == 0 {
                 report.carving = Some(CarveSummary {
@@ -415,6 +457,8 @@ fn scan_inner(
                     block_size: 512,
                     block_offset: volume.offset,
                     dedup: request.dedup,
+                    keep_corrupted: request.keep_corrupted,
+                    low_memory: request.low_memory,
                     jobs: request.jobs,
                     recursive_depth: request.recursive_depth,
                     embed_max_bytes: request.embed_max_bytes,
@@ -454,7 +498,7 @@ fn scan_inner(
             }
         }
 
-        if wrapper.is_none() && request.fragmented && !request.is_cancelled() {
+        if wrapper.is_none() && request.fragmented && !request.is_paused_or_cancelled() {
             if let Err(e) =
                 run_fragmented_carving(src, &vol_ref, volume, info.as_ref(), session, request)
             {
@@ -465,6 +509,9 @@ fn scan_inner(
             }
         }
 
+        while request.is_paused() && !request.is_cancelled() {
+            sleep(Duration::from_millis(100));
+        }
         if request.is_cancelled() {
             // The volume is incomplete: do not publish its report and do not
             // advance the checkpoint. Its candidates remain in the file for a
@@ -683,6 +730,7 @@ fn run_fragmented_carving(
         src,
         &unallocated_ranges,
         crate::fragmented_carve::MAX_REASSEMBLY_TOTAL,
+        request.brute_force,
     )?);
     // PNG headers are cut mid-chunk by fragmentation and fail the contiguous
     // validator, so seed the chunk-CRC reassembler directly from free space.
@@ -777,6 +825,65 @@ fn run_fragmented_carving(
         session.emit(candidate)?;
         emitted += 1;
     }
+
+    // OLE compound-file stream-level extraction: look inside OLE/doc/xls/ppt
+    // containers carved during signature carving and extract each named stream
+    // (WordDocument, Workbook, PowerPoint Document, …) as its own candidate,
+    // with the container's offset as provenance. Fail closed: a malformed or
+    // inconsistent CFBF falls back to the generic container candidate already
+    // emitted by the primary carver.
+    if request.carve {
+        let mut ole_offsets: Vec<(u64, String)> = Vec::new();
+        for cand in &candidates {
+            if cand.method != RecoveryMethod::Carved {
+                continue;
+            }
+            if !matches!(
+                cand.format.as_str(),
+                "doc" | "xls" | "ppt" | "ole"
+            ) {
+                continue;
+            }
+            let offset = match &cand.data {
+                DataLocation::Raw { offset, .. } => *offset,
+                _ => continue,
+            };
+            if offset < vol_start || offset >= vol_end {
+                continue;
+            }
+            ole_offsets.push((offset, cand.format.clone()));
+        }
+        ole_offsets.sort_unstable();
+        ole_offsets.dedup();
+
+        let mut next_id = 0u64;
+        for (offset, format) in &ole_offsets {
+            match ole_cfs::extract_ole_streams(src, volume.offset, *offset) {
+                Ok(streams) if !streams.is_empty() => {
+                    let stream_candidates =
+                        ole_cfs::streams_to_candidates(
+                            &streams,
+                            format,
+                            vol_ref,
+                            &mut next_id,
+                            *offset,
+                        );
+                    for candidate in stream_candidates {
+                        if emitted >= budget {
+                            break;
+                        }
+                        session.emit(candidate)?;
+                        emitted += 1;
+                    }
+                }
+                _ => continue,
+            }
+            if emitted >= budget {
+                break;
+            }
+        }
+    }
+
     Ok(())
 }
 

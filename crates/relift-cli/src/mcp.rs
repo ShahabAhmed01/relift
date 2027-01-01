@@ -1319,6 +1319,15 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
     request.recursive_depth = optional_u64(args, "recursive_depth")
         .map(|v| v.clamp(0, 10) as u32)
         .unwrap_or(0);
+    request.keep_corrupted = optional_bool(args, "keep_corrupted").unwrap_or(false);
+    request.brute_force = optional_bool(args, "brute_force").unwrap_or(false);
+    request.low_memory = optional_bool(args, "low_memory").unwrap_or(false);
+    // --pause starts paused; --resume-pause clears it. --pause wins if both.
+    request.paused = if optional_bool(args, "resume_pause").unwrap_or(false) {
+        false
+    } else {
+        optional_bool(args, "pause").unwrap_or(false)
+    };
 
     // On-the-fly encrypted scanning: unlock the source, then scan the
     // decrypted view.
@@ -1360,6 +1369,9 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
                 UnlockKind::BitLocker => Credentials::BitLockerPassword(passphrase.clone()),
                 UnlockKind::Veracrypt => {
                     Credentials::VeracryptPassword(passphrase.as_bytes().to_vec())
+                }
+                UnlockKind::ApfsFv => {
+                    Credentials::ApfsPassword(passphrase.clone())
                 }
                 _ => Credentials::LuksPassphrase(passphrase.clone()),
             },
@@ -3587,6 +3599,11 @@ fn tool_definitions() -> Vec<Value> {
                     "ntfs_extra_found": { "type": "boolean", "default": false, "description": "NTFS only: also scan the volume for FILE records outside the live $MFT extents (extra found pass). Emits Partial-confidence candidates with mft-extra: record ids." },
                     "fat_table": { "type": "string", "enum": ["fat1", "fat2", "both"], "default": "both", "description": "FAT12/16/32: which allocation-table copy chain recovery may use. 'both' (default) uses whichever copy best describes each chain; fat1/fat2 force a single copy." },
                     "max_candidates": { "type": "integer", "minimum": 1, "default": 1000000 },
+                    "keep_corrupted": { "type": "boolean", "default": false, "description": "Also emit carved candidates whose structural validator rejected them but whose magic-byte signature matched (keep-corrupted mode). Labeled Partial." },
+                    "brute_force": { "type": "boolean", "default": false, "description": "Also run brute-force JPEG fragment reassembly: tries every RST starting number and falls back to a default restart interval when DRI is absent. Returns Partial-confidence reconstructions." },
+                    "low_memory": { "type": "boolean", "default": false, "description": "Use smaller read buffers and tighter reassembly budgets to reduce memory usage on constrained systems." },
+                    "pause": { "type": "boolean", "default": false, "description": "Start the scan in a paused state. The scan blocks at check points until paused is cleared externally (e.g. by another MCP call setting pause to false)." },
+                    "resume_pause": { "type": "boolean", "default": false, "description": "Clear the pause flag so the scan runs normally." },
                     "offset": { "type": "string", "description": "Manual volume offset, for example 1MiB. Requires length when not unlocking; encryption volume offset when unlocking." },
                     "length": { "type": "string", "description": "Manual volume length, for example 512MiB. Requires offset when not unlocking." },
                     "resume": { "type": "boolean", "default": false },

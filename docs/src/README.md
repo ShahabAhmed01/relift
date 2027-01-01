@@ -12,11 +12,13 @@ Relift scans disk images and raw devices without writing to them, records what i
 
 - **Read-only by construction** – `ReadOnlySource` exposes no write method; the engine cannot modify the source device
 - **Byte-for-byte recovery** verified against synthetic fixtures with SHA-256
-- **Filesystem metadata recovery** – FAT32, exFAT, NTFS, and ext4 are fixture-validated; FAT12/16 and ext2/3 are shared-parser variants pending separate fixtures. HFS+, APFS, Btrfs, XFS, and other secondary parsers are quarantined from normal scans
+- **Filesystem metadata recovery** – FAT32, exFAT, NTFS, and ext4 are fixture-validated; FAT12/16 and ext2/3 are shared-parser variants pending separate fixtures. HFS+ and APFS are fixture-validated for normal metadata recovery; Btrfs, XFS, and other secondary parsers are quarantined from normal scans. LVM2 linear+striped assembly is read-only and destination-safe.
 - **Signature carving** – 480 registered identifiers, including marker-only entries; only validator-backed formats emit candidates, and validation maturity varies (full registry in [Supported Formats](formats.md))
+- **Encrypted-volume unlock** – LUKS1/LUKS2, BitLocker, VeraCrypt, and APFS FileVault credential unlock via `relift unlock` and `relift scan --unlock`; wrong credentials fail closed; decrypted plaintext written to a separate volume
+- **Fragment graph recovery** – JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF/HEIC/AVIF/OOXML/7z/MKV/WebM/MOV/AVI/WAV/RAW fragment reassembly via the fragment graph architecture with physical block coverage tracking and non-overlap guarantees
+- **Live scan pause/resume** – `Arc<AtomicBool>` pause flag checked at volume boundaries; scan blocks and resumes without losing progress; MCP-controllable
 - **Map-aware damaged-media recovery** – ddrescue good/bad/untried coverage is enforced on every source read; optional zero-filled partial output is never marked verified
 - **Native priority rescue** – selected candidate extents can be imaged before a full pass, with raw identity samples and every rescue phase confined to the same domain
-- **Guided desktop imaging** – reviewed create-new/resume, progress/cancel, SHA-256 verification, and explicit bad-byte status
 - **Consent-gated raw access** – enumeration and default doctor do not open physical devices; exact-path raw operations require confirmation
 - **Session-based workflow** – scan → session → recover → report, with checkpoint resume
 - **Cross-platform** – Windows, macOS, and Linux

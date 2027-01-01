@@ -1,6 +1,6 @@
 # TEMPLATE ONLY. Validate confinement, source revision, and store policy before submission.
 name: relift
-version: '1.0.0'
+version: '1.1.0'
 summary: Free, open-source data recovery for Windows, macOS, and Linux
 description: |
   Relift scans raw disk images and devices using filesystem metadata and
@@ -25,7 +25,7 @@ parts:
     plugin: rust
     source: .
     source-type: git
-    source-tag: v1.0.0
+    source-tag: v1.1.0
     source-depth: 1
     cargo-features: []
     build-packages:

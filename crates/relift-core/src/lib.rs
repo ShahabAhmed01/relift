@@ -10,6 +10,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod aff4;
+pub mod apfs_unlock;
 pub mod bitlocker;
 pub mod browser;
 pub mod candidate;
@@ -36,6 +37,7 @@ pub mod fs;
 pub mod fscheck;
 pub mod heic_carve;
 pub mod luks;
+pub mod mkv_carve;
 pub mod ooxml_carve;
 pub mod sevenz_carve;
 pub mod veracrypt;
@@ -55,13 +57,17 @@ pub mod map_recovery;
 pub mod mapfile;
 pub mod metadata_naming;
 pub mod mobile_backup;
+pub mod mov_carve;
+pub mod ole_cfs;
 pub mod parallels;
 pub mod partitions;
 pub mod pdf_structure;
 pub mod photo_forensics;
 pub mod preview;
 pub mod raid;
+pub mod raw_carve;
 mod read_cache;
+pub mod riff_carve;
 pub mod readback;
 pub mod recover;
 pub mod recovery_list;

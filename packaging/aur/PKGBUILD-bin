@@ -1,6 +1,6 @@
 # Maintainer: Shahab Ahmed <shahabahmed01@users.noreply.github.com>
 pkgname=relift-bin
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Free, open-source data recovery (prebuilt binary)"
 arch=('x86_64' 'aarch64')
@@ -11,8 +11,9 @@ conflicts=('relift')
 depends=('gcc-libs' 'glibc')
 source_x86_64=("https://github.com/ShahabAhmed01/relift/releases/download/v${pkgver}/relift-linux-x86_64.tar.gz")
 source_aarch64=("https://github.com/ShahabAhmed01/relift/releases/download/v${pkgver}/relift-linux-aarch64.tar.gz")
-sha256sums_x86_64=('13b94aa21ef683dc9350cc37ad7c4be1057429b4d2b39f80d4eb6b889b1e9ad5')
-sha256sums_aarch64=('7bf9a4255ef0eac1565a933b8d4c8d33e0fa233e7416ab61754d3aa72b2b6c69')
+# TODO: fill in the real SHA-256 hashes of the v1.1.0 release assets at release time.
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
 
 package() {
   install -Dm755 "relift" "${pkgdir}/usr/bin/relift"

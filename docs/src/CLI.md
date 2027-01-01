@@ -25,6 +25,10 @@ carve = false
 max_candidates = 1000000
 carve_formats = ["jpg", "png", "pdf"]  # optional; all when omitted
 dedup = false                 # skip duplicate carved content
+keep_corrupted = false        # also keep magic-header matches that fail validation
+brute_force = false           # brute-force JPEG fragment reassembly (try all RST starts)
+low_memory = false            # smaller buffers for constrained systems
+pause = false                 # start scans in paused state (MCP control)
 jobs = 1                      # worker threads for signature scan
 recursive_depth = 0           # container recursion levels; 0 disables
 embed_max_bytes = 33554432     # per-container/member bound; must be positive
@@ -106,6 +110,11 @@ relift scan <SOURCE> --session <DIR> [OPTIONS]
 | `--unallocated` | Only carve unallocated (free) space, skipping blocks the filesystem's allocation metadata marks as live. Supported for FAT/exFAT/NTFS/ext. |
 | `--fragmented` | Also run conservative fragmented-carving validation after carving (complete contiguous JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF extents plus RST-sequence JPEG, chunk-CRC PNG, entry-CRC/central-directory ZIP, page-CRC/serial-sequence Ogg, streaming-deflate/CRC-32/ISIZE gzip, ISO-BMFF box-sequence MP4, and `startxref`/xref-chain PDF reassembly across free-space ranges, labeled `likely`). |
 | `--dedup` | Skip carved candidates whose content SHA-256 was already emitted. |
+| `--keep-corrupted` | Also emit carved candidates whose structural validator rejected them but whose magic-byte signature matched. These are labeled `Partial` with a "corrupted, kept on request" note. Config key `scan.keep_corrupted`. |
+| `--brute-force` | Also run brute-force JPEG fragment reassembly: tries every RST starting number and falls back to a default restart interval when DRI is absent. Returns `Partial`-confidence reconstructions. Config key `scan.brute_force`. |
+| `--low-memory` | Use smaller read buffers and tighter reassembly budgets to reduce memory usage on constrained systems. Config key `scan.low_memory`. |
+| `--pause` | Start the scan in a paused state. The scan blocks at volume check points until paused is cleared externally (primarily useful with MCP where the server holds the pause flag). Config key `scan.pause`. |
+| `--resume-pause` | Clear the pause flag so the scan runs normally. Use with `--resume` to continue a paused scan from a previous invocation. |
 | `--no-journal` | Disable jbd2 journal recovery for ext3/ext4. By default the journal is scanned: journaled inode-table copies rebuild deleted inodes whose extent tree was zeroed on deletion, and journaled directory blocks restore names and parent paths of deleted inodes whose directory entries were cleared (reported as `likely` with transaction provenance). |
 | `--journal-after <EPOCH>` | ext4magic-style journal time window (lower bound, Unix epoch seconds). The newest-first search of journaled inode copies stops at a journaled deletion older than this, skipping inode-reuse cycles from before the window. Opt-in. |
 | `--journal-before <EPOCH>` | Upper bound of the same window. Journaled copies whose inode ctime is after this are rejected. The window applies to extent/size rebuilding; journaled directory-name recovery is not time-filtered (journal transactions carry no timestamps). Without either flag the historical newest-copy-first behaviour is unchanged. |

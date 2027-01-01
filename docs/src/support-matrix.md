@@ -20,7 +20,7 @@ means there is code plus at least a deterministic fixture or end-to-end test.
 | XFS | Disabled | Quarantined | Identified; malformed-input arithmetic is bounded, but normal recovery is disabled pending real XFS extent/inode conformance media |
 | UDF / ISO 9660 | Disabled | Quarantined | Identified; experimental live-listing parsers are excluded from deleted-only scans pending correct real-layout validation |
 | ReiserFS / ReFS / F2FS / ZFS | Disabled | Quarantined | Identified; heuristic experimental parsers are excluded from normal recovery pending real-format conformance evidence |
-| LVM2 | Disabled for recovery output | Quarantined | Detection only; assembly/scanning fail closed pending striped mapping and composite-identity validation |
+| LVM2 | ✓ for linear/striped | Fixture-validated (assembly) | Detection plus read-only assembly for linear and striped segment types via `relift lvm detect|assemble|scan`; destination safety enforced against PV member images. Mirror, thin provisioning, and clustered LVM remain quarantined |
 | Linux MD RAID | ✓ | Fixture-validated (formula) | Read-only `relift raid detect/assemble/image` for linear/0/1/4/5/6/10-near member images, per-member data offsets, mirror fallback, one-missing parity rebuild (RAID 4/5/6; RAID 6 one-disk rebuilds are Q-verified), and blind geometry. Placement math transcribed from the Linux kernel and validated against an independent testkit generator and hand-computed golden vectors; no mdadm-created or physical-array validation yet. DDF layouts 8-10, RAID10 far/offset, and raw members fail closed |
 
 **Legend**
@@ -182,13 +182,17 @@ with `--unlock veracrypt`.
 - Validation: VeraCrypt EncryptionTest.cpp cipher vectors in unit tests;
   VeraCrypt-produced media is not yet part of the validation corpus.
 
-**Not implemented (fail closed):** APFS FileVault credential unlock and
-on-the-fly encrypted scanning for that scheme (`relift scan --unlock`). For
-LUKS, BitLocker, and VeraCrypt, unlock to a separate plaintext image with
-`relift unlock --out`, then scan that image, or scan the decrypted view directly
-with `scan --unlock` (recovery must use the separate plaintext image). For other
-schemes, unlock or convert a **separate copy** with a validated external tool,
-then scan the resulting plaintext image.
+**APFS FileVault unlock is implemented** (`relift unlock`, `relift scan --unlock`):
+
+- Password credentials via PBKDF2-HMAC-SHA512 key derivation and RFC 3394 AES key wrapping
+- AES-XTS decryption (256-bit data key + 256-bit tweak key) via `ApfsDecryptedSource`
+- The recovered volume key is verified against on-disk CRC32 digest before plaintext is exposed
+- Wrong credentials fail closed with an explicit error
+- `--out` writes the decrypted payload to a create-new file on a **separate storage volume**
+- Unit-tested with RFC PBKDF2/HMAC vectors, RFC 3394 key-wrap test vectors, and independent Python-generated APFS crypto fixtures
+- cryptsetup/OS-produced media is not yet part of the validation corpus
+
+**Not implemented (fail closed):** none of the four supported encryption schemes remain unimplemented. For LUKS1/LUKS2, BitLocker, VeraCrypt, and APFS FileVault, unlock to a separate plaintext image with `relift unlock --out`, then scan that image, or scan the decrypted view directly with `scan --unlock`. For other schemes, unlock or convert a **separate copy** with a validated external tool, then scan the resulting plaintext image.
 
 Before filesystem probing on each volume, Relift checks for a BitLocker or
 LUKS signature at the volume start. A detected wrapper is reported in the
@@ -248,7 +252,8 @@ the encrypted source.
 | `relift salvage` (ZIP recovery) | ✓ | ✗ | `--dest`, `--zip`, `--allow-bad-crc`, JSON |
 | `relift entropy` (Shannon heatmap) | ✓ | ✗ | `--summary`, `--html`, JSON |
 | `relift win-artifacts` ($Recycle.Bin / USN) | ✓ | ✗ | `--min-year`, JSON; MS-FSCC `USN_RECORD_V2` layout; streaming 16 MiB-window scans so full disk images run with constant memory; ReFS 128-bit-id V3 records fail closed |
-| `relift lvm` / `relift raid` | LVM: detection only (assembly/scan quarantined); RAID: `detect`/`assemble`/`image` implemented | ✗ | RAID supports member images for linear/0/1/4/5/6/10-near with `--blind`, `--level`, `--layout`, `--chunk`, `--rebuild-parity`, and create-new `image --dest` with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet |
+| `relift lvm` / `relift raid` | LVM: `detect`/`assemble`/`scan` implemented for linear+striped with destination safety against PV member images; RAID: `detect`/`assemble`/`image` implemented for member images | ✗ | LVM linear+striped assembly is read-only and destination-safe; mirror, thin provisioning, and clustered LVM remain quarantined. RAID supports member images for linear/0/1/4/5/6/10-near with `--blind`, `--level`, `--layout`, `--chunk`, `--rebuild-parity`, and create-new `image --dest` with destination separation from every member. DDF 8-10, RAID10 far/offset, raw members, and encrypted members fail closed; no mdadm/real-array validation yet |
+| Live scan pause/resume | ✓ | ✗ | `Arc<AtomicBool>` pause flag checked at volume boundaries; scan blocks and resumes without losing progress; MCP-controllable via `pause`/`resume_pause` parameters on `relift_scan`; CLI `--pause`/`--resume-pause` |
 | Signature DB and custom carver input | ✓ | ✓ | CLI imports Foremost-style `.conf` files or accepts repeatable `--custom-carver` JSON; MCP `relift_scan.custom_carvers` accepts up to 32 declarative rules per scan |
 | Signature DB export (`--signature-db-export`) | ✓ | ✗ | Writes registered formats as .conf through create-new, source-alias-rejecting, destination-validated output; the source is opened read-only for identity checks |
 | `relift fs-check` (boot-sector/superblock redundancy) | ✓ | ✓ | Read-only; FAT32 primary/backup FSInfo signatures + BPB-selected backup boot, exFAT main/backup 12-sector boot-region checksums, NTFS last-sector backup boot + `$MFTMirr` with cluster geometry + update-sequence validation, ext2/3/4 backup superblocks (`sparse_super`/`sparse_super2`, UUID/geometry, metadata_csum CRC32C), Btrfs mirrors, HFS+ alternate header, bounded XFS AG superblocks, and APFS checkpoint NXSB copies. `--repair-plan` additionally proposes a read-only FAT32/exFAT/NTFS boot-sector restore-from-validated-backup plus FAT32 FSInfo restoration from the validated backup FSInfo (geometry recovered by trial over standard sector sizes × standard backup locations, strict-validated, SHA-256 per action); `--out-dir` exports it as hash-verified patch files + manifest into a separate-volume create-new directory; nothing is written to the source |

@@ -64,11 +64,47 @@ struct NtfsBoot {
 }
 
 impl NtfsBoot {
+    /// Parse the NTFS boot sector for `volume`. The primary boot sector sits at
+    /// the volume start. When it is damaged or unreadable, NTFS keeps a backup
+    /// boot sector in the volume's last sector, so the geometry is recovered by
+    /// trial over the standard sector sizes; every candidate is held to the
+    /// same strict validation and must self-report the sector size that located
+    /// it. If neither the primary nor any backup validates, the original
+    /// primary error is returned (fail closed).
     fn parse(src: &dyn ReadOnlySource, volume: &VolumeRef) -> Result<Self> {
-        if volume.length < 512 {
+        match Self::parse_boot_sector(src, volume, 0, None) {
+            Ok(boot) => Ok(boot),
+            Err(primary_err) => {
+                for bps in [512u32, 1024, 2048, 4096] {
+                    let backup_offset = volume.length.saturating_sub(bps as u64);
+                    let Ok(mut boot) =
+                        Self::parse_boot_sector(src, volume, backup_offset, Some(bps))
+                    else {
+                        continue;
+                    };
+                    boot.warnings.push(format!(
+                        "the primary NTFS boot sector is damaged; volume geometry was recovered from the backup boot sector in the volume's last {bps}-byte sector"
+                    ));
+                    return Ok(boot);
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
+    /// Parse and validate an NTFS boot sector at volume-relative `offset`. When
+    /// `expect_bps` is `Some`, the parsed bytes-per-sector field must equal it,
+    /// confirming a backup sector was read at the geometry that located it.
+    fn parse_boot_sector(
+        src: &dyn ReadOnlySource,
+        volume: &VolumeRef,
+        offset: u64,
+        expect_bps: Option<u32>,
+    ) -> Result<Self> {
+        if volume.length < 512 || offset + 512 > volume.length {
             return Err(Error::invalid("volume too small for an NTFS boot sector"));
         }
-        let bs = read_at_volume(src, volume, 0, 512)?;
+        let bs = read_at_volume(src, volume, offset, 512)?;
         if bs.len() < 512 {
             return Err(Error::invalid("truncated NTFS boot sector"));
         }
@@ -87,6 +123,13 @@ impl NtfsBoot {
             return Err(Error::invalid(
                 "NTFS BPB has invalid sector or cluster size",
             ));
+        }
+        if let Some(expected) = expect_bps {
+            if bytes_per_sector != expected {
+                return Err(Error::invalid(
+                    "NTFS backup boot sector does not match the sector size that located it",
+                ));
+            }
         }
         let cluster_size = bytes_per_sector as u64 * sectors_per_cluster as u64;
         if cluster_size > 2 * 1024 * 1024 {
@@ -3732,6 +3775,100 @@ mod tests {
         assert_eq!(record_size_from(-10, 4096).unwrap(), 1024);
         assert_eq!(record_size_from(2, 4096).unwrap(), 8192);
         assert!(record_size_from(0, 4096).is_err());
+    }
+
+    /// Build a boot-only NTFS fixture: a valid primary boot sector at offset 0
+    /// and an identical backup boot sector in the volume's last sector. Only
+    /// the boot geometry is populated; the MFT is not needed for parse tests.
+    fn boot_only_fixture(
+        bytes_per_sector: u16,
+        sectors_per_cluster: u8,
+        total_sectors: u64,
+    ) -> (Vec<u8>, VolumeRef) {
+        let bps = bytes_per_sector as u64;
+        let volume_bytes = (total_sectors * bps) as usize;
+        let volume = VolumeRef::new(0, volume_bytes as u64);
+        let mut image = vec![0u8; volume_bytes];
+        let backup_off = volume_bytes - bytes_per_sector as usize;
+        for boot_off in [0usize, backup_off] {
+            image[boot_off..boot_off + 3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+            image[boot_off + 3..boot_off + 11].copy_from_slice(b"NTFS    ");
+            image[boot_off + 11..boot_off + 13].copy_from_slice(&bytes_per_sector.to_le_bytes());
+            image[boot_off + 13] = sectors_per_cluster;
+            image[boot_off + 40..boot_off + 48].copy_from_slice(&total_sectors.to_le_bytes());
+            image[boot_off + 48..boot_off + 56].copy_from_slice(&10u64.to_le_bytes()); // $MFT LCN
+            image[boot_off + 56..boot_off + 64].copy_from_slice(&60u64.to_le_bytes()); // mirror LCN
+            image[boot_off + 64] = (-10i8) as u8; // 1024-byte MFT records
+            image[boot_off + 68] = 1; // index record size = cluster
+            image[boot_off + 72..boot_off + 80].copy_from_slice(&0xDEAD_BEEF_u64.to_le_bytes());
+            image[boot_off + 510..boot_off + 512].copy_from_slice(&[0x55, 0xAA]);
+        }
+        (image, volume)
+    }
+
+    #[test]
+    fn ntfs_parse_uses_backup_when_primary_damaged() {
+        let (mut image, volume) = boot_only_fixture(512, 1, 160);
+        // Corrupt the primary boot sector only; the backup stays valid.
+        for b in image[..512].iter_mut() {
+            *b = 0xFF;
+        }
+        let src = crate::source::BufferSource::new(image);
+        let boot = NtfsBoot::parse(&src, &volume).unwrap();
+        assert_eq!(boot.bytes_per_sector, 512);
+        assert_eq!(boot.serial, 0xDEAD_BEEF);
+        assert!(
+            boot.warnings
+                .iter()
+                .any(|w| w.contains("backup boot sector")),
+            "expected a backup-recovery warning, got {:?}",
+            boot.warnings
+        );
+    }
+
+    #[test]
+    fn ntfs_parse_fails_closed_without_backup() {
+        let (mut image, volume) = boot_only_fixture(512, 1, 160);
+        // Corrupt both the primary and the backup boot sector.
+        for b in image[..512].iter_mut() {
+            *b = 0xFF;
+        }
+        let backup_off = volume.length as usize - 512;
+        for b in image[backup_off..].iter_mut() {
+            *b = 0xFF;
+        }
+        let src = crate::source::BufferSource::new(image);
+        assert!(
+            NtfsBoot::parse(&src, &volume).is_err(),
+            "damaged primary and backup must fail closed"
+        );
+    }
+
+    #[test]
+    fn ntfs_parse_locates_backup_for_larger_sector_size() {
+        // 4096-byte sectors: the backup is the last 4096-byte sector, so the
+        // trial must not mistake the last 512 bytes for it.
+        let (mut image, volume) = boot_only_fixture(4096, 1, 20);
+        // Corrupt the primary boot sector (first 512 bytes hold the BPB).
+        for b in image[..512].iter_mut() {
+            *b = 0xFF;
+        }
+        let src = crate::source::BufferSource::new(image);
+        let boot = NtfsBoot::parse(&src, &volume).unwrap();
+        assert_eq!(boot.bytes_per_sector, 4096);
+        assert!(boot.warnings.iter().any(|w| w.contains("backup")));
+    }
+
+    #[test]
+    fn ntfs_parse_healthy_primary_never_touches_backup() {
+        let (image, volume) = boot_only_fixture(512, 1, 160);
+        let src = crate::source::BufferSource::new(image);
+        let boot = NtfsBoot::parse(&src, &volume).unwrap();
+        assert_eq!(boot.bytes_per_sector, 512);
+        assert!(
+            boot.warnings.is_empty(),
+            "a healthy primary must not emit a backup-recovery warning"
+        );
     }
 
     #[test]

@@ -14,7 +14,8 @@ F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified; HFS+ and APFS are now
 fixture-validated for normal metadata recovery, while Btrfs, XFS, ReFS, F2FS,
 ZFS, ReiserFS, ISO 9660, and UDF remain quarantined until independently produced
 real-format images prove their layout, extent mapping, and live/deleted semantics. LVM2 assembly/scanning is
-quarantined (detection only). Linux MD RAID assembly is implemented read-only
+implemented (`relift lvm detect|assemble|scan`) for linear and striped segment types;
+destination safety is enforced against PV member images. Linux MD RAID assembly is implemented read-only
 for member images (linear/0/1/4/5/6/10-near, per-member data offsets, mirror
 fallback, one-missing parity rebuild, blind geometry) with destination-separated
 `image --dest`; validation consists of kernel-transcribed layout formulas
@@ -881,7 +882,9 @@ mobile-backup scanning.
   uses IEEE P1619/RFC vectors plus independent Python-generated LUKS1/LUKS2 and
   BitLocker fixtures with byte-exact decrypted output. VeraCrypt non-system
   file-based volume unlock is also implemented with CRC-verified headers and
-  fail-closed wrong credentials; APFS FileVault remains unimplemented.
+  fail-closed wrong credentials; APFS FileVault unlock is also implemented
+  via PBKDF2-HMAC-SHA512 key derivation and RFC 3394 AES key wrapping, with
+  AES-XTS decryption; wrong credentials fail closed.
   cryptsetup/BitLocker/VeraCrypt-tool-produced OS media and known-answer
   fixtures are still required before claiming real-media validation.
 

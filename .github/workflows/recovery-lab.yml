@@ -32,7 +32,7 @@ on:
     - cron: "17 3 * * 1"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: recovery-lab-${{ github.ref }}-${{ github.event_name }}
@@ -107,3 +107,15 @@ jobs:
           path: |
             docs/VALIDATION/SCORECARD.md
             docs/VALIDATION/scorecard-history.jsonl
+      - name: Commit scorecard to repository
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/VALIDATION/SCORECARD.md docs/VALIDATION/scorecard-history.jsonl
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore: update recovery scorecard from run ${{ github.run_id }}"
+            git push
+          fi

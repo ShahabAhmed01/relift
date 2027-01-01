@@ -224,6 +224,50 @@ fn parse_volume_superblock(buf: &[u8]) -> Option<ApfsVolume> {
     })
 }
 
+/// Detect whether an APFS container contains an encrypted volume (FileVault).
+///
+/// Reads the container superblock (NXSB at volume offset 0) to get the block
+/// size, then probes volume-superblock locations (APSB magic) for the
+/// encrypted flag at offset 264 (bit clear = encrypted). Bounded: reads at
+/// most four block-aligned windows. This reads actual APFS metadata
+/// structures, so it does not guess from short markers.
+///
+/// Returns `None` when the volume is not an APFS container, `Some(true)` when
+/// at least one volume superblock has the encrypted flag set, `Some(false)`
+/// when the container is readable but no encrypted volume superblock was
+/// found in the probed locations.
+pub(crate) fn detect_encrypted_volume(
+    src: &dyn ReadOnlySource,
+    volume: &VolumeRef,
+) -> Option<bool> {
+    let head = src.read_vec(volume.offset, 112).ok()?;
+    if head.len() < 112 || &head[0..4] != b"NXSB" {
+        return None;
+    }
+    let block_size = u32_le(&head, 36)? as u64;
+    if !(4096..=65536).contains(&block_size) || !block_size.is_power_of_two() {
+        return None;
+    }
+
+    // Probe up to four block-aligned positions for a volume superblock (APSB).
+    let max_probes = 4usize.min(volume.length.div_ceil(block_size) as usize);
+    for i in 1..=max_probes {
+        let voff = (i as u64).checked_mul(block_size)?;
+        if voff >= volume.length {
+            break;
+        }
+        let buf = src.read_vec(volume.offset + voff, block_size.min(4096)).ok()?;
+        if buf.len() < 970 || &buf[0..4] != b"APSB" {
+            continue;
+        }
+        let encrypted = u64_le(&buf, 264)? != 0; // non-zero = encrypted per APFS spec
+        if encrypted {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Scan the whole container for checksummed objects that look like file-system
 /// tree leaf nodes (type 3 leaf, subtype 0x0E) and collect their records.
 /// These are "old" nodes: copies of the tree that APFS has since replaced.

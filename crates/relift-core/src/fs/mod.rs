@@ -365,7 +365,30 @@ pub fn probe_wrapper(
         return None;
     }
     let buf = src.read_vec(volume.offset, volume.length.min(512)).ok()?;
-    identify::identify_wrapper(volume, &buf)
+
+    // Signature-based wrappers that need only the first 512 bytes: LUKS,
+    // BitLocker. These are checked first because they are cheap and
+    // unambiguous.
+    if let Some(w) = identify::identify_wrapper(volume, &buf) {
+        return Some(w);
+    }
+
+    // APFS FileVault: detection requires reading the container superblock
+    // (NXSB) and then a volume superblock (APSB) to check the encrypted flag.
+    // This reads actual APFS metadata structures, not short markers, so it
+    // does not guess. Identification only — unlock remains fail-closed.
+    if let Some(encrypted) = crate::fs::apfs::detect_encrypted_volume(src, volume) {
+        if encrypted {
+            return Some(identify::VolumeWrapper {
+                kind: "apfs-fv".into(),
+                detail: "APFS FileVault-encrypted volume".into(),
+                offset: volume.offset,
+                guidance: "APFS volume is encrypted (FileVault). Relift identifies the encryption but cannot unlock it; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy.".into(),
+            });
+        }
+    }
+
+    None
 }
 
 /// Build an identification-only [`FsInfo`] for a filesystem Relift can name but

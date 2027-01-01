@@ -11,6 +11,8 @@
 //! Supported encryption methods:
 //! - AES-128-CBC (0x8002)
 //! - AES-256-CBC (0x8003)
+//! - AES-128-CBC-with-diffuser (0x8000)
+//! - AES-256-CBC-with-diffuser (0x8001)
 //! - AES-128-XTS (0x8004)
 //! - AES-256-XTS (0x8005)
 //!
@@ -707,9 +709,9 @@ impl BitLockerDecryptedSource {
         match self.key_material.encryption_method {
             METHOD_AES_128_CBC | METHOD_AES_256_CBC => self.decrypt_cbc(sector_index, buf),
             METHOD_AES_128_XTS | METHOD_AES_256_XTS => self.decrypt_xts(sector_index, buf),
-            METHOD_AES_128_CBC_DIFFUSER | METHOD_AES_256_CBC_DIFFUSER => Err(Error::Unsupported(
-                "BitLocker AES-CBC+diffuser decryption is not yet implemented".into(),
-            )),
+            METHOD_AES_128_CBC_DIFFUSER | METHOD_AES_256_CBC_DIFFUSER => {
+                self.decrypt_cbc_diffuser(sector_index, buf)
+            }
             METHOD_NONE => Ok(()),
             other => Err(Error::Unsupported(format!(
                 "BitLocker encryption method 0x{:04x} is not supported",
@@ -790,6 +792,64 @@ impl BitLockerDecryptedSource {
             }
             xts_mul_x(&mut current_tweak);
         }
+        Ok(())
+    }
+
+    /// AES-CBC-with-diffuser sector decryption.
+    ///
+    /// BitLocker CBC-with-diffuser (methods 0x8000/0x8001) replaces ciphertext
+    /// chaining with position-derived IVs:
+    ///
+    ///   IV_0   = AES-ECB-Encrypt(tweak_key, sector_index || zeros)
+    ///   pt_i   = AES-Decrypt(data_key, ct_i) XOR IV_i
+    ///   IV_{i+1} = AES-ECB-Encrypt(tweak_key, block_byte_offset_i || zeros)
+    ///
+    /// where block_byte_offset_i = sector_index * sector_size + i * 16.
+    ///
+    /// This provides diffusion and random-access decryption: each block's IV is
+    /// derived from its absolute byte offset within the volume, so no block
+    /// depends on the ciphertext of any previous block. The separate tweak_key
+    /// (parsed from the FVEK metadata) is used for IV computation; the data key
+    /// is used for block decryption.
+    fn decrypt_cbc_diffuser(&self, sector_index: u64, buf: &mut [u8]) -> Result<()> {
+        let tweak_key = self
+            .key_material
+            .tweak_key
+            .as_deref()
+            .ok_or_else(|| Error::invalid("BitLocker CBC+diffuser missing tweak key"))?;
+        let key_len = match self.key_material.encryption_method {
+            METHOD_AES_128_CBC_DIFFUSER => 16,
+            METHOD_AES_256_CBC_DIFFUSER => 32,
+            _ => return Err(Error::invalid("invalid CBC+diffuser encryption method")),
+        };
+        let data_key = &self.key_material.key[..key_len];
+        let tweak_key = &tweak_key[..key_len];
+
+        let data_cipher = AesCipher::new(data_key)?;
+        let tweak_cipher = AesCipher::new(tweak_key)?;
+
+        // Initial IV = E(tweak_key, sector_index || zeros).
+        let mut iv = [0u8; 16];
+        iv[0..8].copy_from_slice(&sector_index.to_le_bytes());
+        tweak_cipher.encrypt_block(&mut iv);
+
+        let sector_byte_offset = sector_index * self.sector_size;
+        for (i, chunk) in buf.chunks_exact_mut(16).enumerate() {
+            let mut block = [0u8; 16];
+            block.copy_from_slice(chunk);
+            data_cipher.decrypt_block(&mut block);
+            for (j, b) in block.iter_mut().enumerate() {
+                *b ^= iv[j];
+            }
+            chunk.copy_from_slice(&block);
+
+            // Diffuser: next IV = E(tweak_key, block_byte_offset || zeros).
+            let block_byte_offset = sector_byte_offset + i as u64 * 16;
+            iv = [0u8; 16];
+            iv[0..8].copy_from_slice(&block_byte_offset.to_le_bytes());
+            tweak_cipher.encrypt_block(&mut iv);
+        }
+
         Ok(())
     }
 }
@@ -1412,5 +1472,203 @@ mod tests {
             &crate::encryption::Credentials::BitLockerPassword("pass".into()),
         );
         assert!(result.is_err());
+    }
+
+    /// Reference encryption for CBC-with-diffuser (independent of decrypt path).
+    fn encrypt_cbc_diffuser_ref(
+        data_key: &[u8],
+        tweak_key: &[u8],
+        sector_index: u64,
+        sector_size: u64,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let data_cipher = AesCipher::new(data_key).unwrap();
+        let tweak_cipher = AesCipher::new(tweak_key).unwrap();
+
+        let mut iv = [0u8; 16];
+        iv[0..8].copy_from_slice(&sector_index.to_le_bytes());
+        tweak_cipher.encrypt_block(&mut iv);
+
+        let mut ciphertext = plaintext.to_vec();
+        let sector_byte_offset = sector_index * sector_size;
+
+        for (i, chunk) in ciphertext.chunks_exact_mut(16).enumerate() {
+            let mut block = [0u8; 16];
+            block.copy_from_slice(chunk);
+            for (j, b) in block.iter_mut().enumerate() {
+                *b ^= iv[j];
+            }
+            data_cipher.encrypt_block(&mut block);
+            chunk.copy_from_slice(&block);
+
+            let block_byte_offset = sector_byte_offset + i as u64 * 16;
+            iv = [0u8; 16];
+            iv[0..8].copy_from_slice(&block_byte_offset.to_le_bytes());
+            tweak_cipher.encrypt_block(&mut iv);
+        }
+
+        ciphertext
+    }
+
+    #[test]
+    fn cbc_diffuser_decrypts_aes_128_roundtrip() {
+        // Validation requires 32-byte keys for both CBC-diffuser methods;
+        // AES-128 uses the first 16 bytes of each for data/diffuser.
+        let sector_size: u64 = 512;
+        let data_key = [0x11u8; 32];
+        let tweak_key = [0x22u8; 32];
+        let sector_index: u64 = 0;
+
+        let mut plaintext = vec![0u8; sector_size as usize];
+        for (i, b) in plaintext.iter_mut().enumerate() {
+            *b = (i % 251) as u8 + 1;
+        }
+
+        // Encryption reference uses only the first 16 bytes for AES-128
+        // (matching what decrypt_cbc_diffuser slices from the 32-byte key).
+        let ciphertext = encrypt_cbc_diffuser_ref(
+            &data_key[..16],
+            &tweak_key[..16],
+            sector_index,
+            sector_size,
+            &plaintext,
+        );
+
+        let key_material = BitLockerKeyMaterial {
+            encryption_method: METHOD_AES_128_CBC_DIFFUSER,
+            key: Zeroizing::new(data_key.to_vec()),
+            tweak_key: Some(Zeroizing::new(tweak_key.to_vec())),
+        };
+
+        let source = BufferSource::new(ciphertext);
+        let decrypted = BitLockerDecryptedSource::new(
+            Box::new(source),
+            key_material,
+            0,
+            sector_size,
+        )
+        .unwrap();
+
+        let mut buf = vec![0u8; sector_size as usize];
+        decrypted.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf, &plaintext);
+    }
+
+    #[test]
+    fn cbc_diffuser_decrypts_aes_256_roundtrip() {
+        let sector_size: u64 = 512;
+        let data_key = [0x33u8; 32];
+        let tweak_key = [0x44u8; 32];
+
+        // Two sectors so we can read a slice without hitting the volume end.
+        let mut plaintext = vec![0u8; (sector_size * 2) as usize];
+        for (i, b) in plaintext.iter_mut().enumerate() {
+            *b = (i * 7 + 13) as u8;
+        }
+
+        let mut ciphertext = Vec::new();
+        for s in 0..2u64 {
+            let sector_pt = &plaintext[(s * sector_size) as usize
+                ..((s + 1) * sector_size) as usize];
+            ciphertext.extend_from_slice(&encrypt_cbc_diffuser_ref(
+                &data_key,
+                &tweak_key,
+                s,
+                sector_size,
+                sector_pt,
+            ));
+        }
+
+        let key_material = BitLockerKeyMaterial {
+            encryption_method: METHOD_AES_256_CBC_DIFFUSER,
+            key: Zeroizing::new(data_key.to_vec()),
+            tweak_key: Some(Zeroizing::new(tweak_key.to_vec())),
+        };
+
+        let source = BufferSource::new(ciphertext);
+        let decrypted = BitLockerDecryptedSource::new(
+            Box::new(source),
+            key_material,
+            0,
+            sector_size * 2,
+        )
+        .unwrap();
+
+        let offset: u64 = 100;
+        let mut buf = vec![0u8; 500];
+        let got = decrypted.read_at(offset, &mut buf).unwrap();
+        assert_eq!(got, 500);
+        let expected = &plaintext[offset as usize..(offset as usize + 500)];
+        assert_eq!(&buf, expected);
+    }
+
+    #[test]
+    fn cbc_diffuser_missing_tweak_key_fails_on_decrypt() {
+        let key_material = BitLockerKeyMaterial {
+            encryption_method: METHOD_AES_256_CBC_DIFFUSER,
+            key: Zeroizing::new(vec![0x42u8; 32]),
+            tweak_key: None,
+        };
+
+        // Construction succeeds; decryption fails because there's no tweak key.
+        let source = BufferSource::new(vec![0u8; 512]);
+        let decrypted = BitLockerDecryptedSource::new(
+            Box::new(source),
+            key_material,
+            0,
+            512,
+        )
+        .unwrap();
+        let mut buf = vec![0u8; 512];
+        assert!(decrypted.read_at(0, &mut buf).is_err());
+    }
+
+    #[test]
+    fn cbc_diffuser_read_crosses_sector_boundary() {
+        let sector_size: u64 = 512;
+        let data_key = [0x55u8; 32];
+        let tweak_key = [0x66u8; 32];
+
+        // Three sectors so a read starting mid-sector-0 can cross into sector-2.
+        let mut plaintext = vec![0u8; (sector_size * 3) as usize];
+        for (i, b) in plaintext.iter_mut().enumerate() {
+            *b = (i % 250) as u8 + 1;
+        }
+
+        let mut ciphertext = Vec::new();
+        for sector_index in 0..3u64 {
+            let sector_pt = &plaintext[(sector_index * sector_size) as usize
+                ..((sector_index + 1) * sector_size) as usize];
+            let sector_ct = encrypt_cbc_diffuser_ref(
+                &data_key[..16],
+                &tweak_key[..16],
+                sector_index,
+                sector_size,
+                sector_pt,
+            );
+            ciphertext.extend_from_slice(&sector_ct);
+        }
+
+        let key_material = BitLockerKeyMaterial {
+            encryption_method: METHOD_AES_128_CBC_DIFFUSER,
+            key: Zeroizing::new(data_key.to_vec()),
+            tweak_key: Some(Zeroizing::new(tweak_key.to_vec())),
+        };
+
+        let source = BufferSource::new(ciphertext);
+        let decrypted = BitLockerDecryptedSource::new(
+            Box::new(source),
+            key_material,
+            0,
+            sector_size * 3,
+        )
+        .unwrap();
+
+        let offset: u64 = 400;
+        let mut buf = vec![0u8; 700];
+        let got = decrypted.read_at(offset, &mut buf).unwrap();
+        assert_eq!(got, 700);
+        let expected = &plaintext[400..1100];
+        assert_eq!(&buf, expected);
     }
 }

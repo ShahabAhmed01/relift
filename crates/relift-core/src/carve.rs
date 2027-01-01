@@ -347,6 +347,15 @@ pub struct CarveOptions {
     /// When true, skip carved candidates whose content SHA-256 has already been
     /// emitted (content deduplication). Metadata candidates are not deduped.
     pub dedup: bool,
+    /// When true, also emit carved candidates whose structural validator
+    /// rejected them but whose magic-byte signature matched. These are labeled
+    /// Partial with a "corrupted, kept on request" note. This is the
+    /// PhotoRec-style "keep corrupted files" option: the bytes may be incomplete
+    /// or incorrect, but they are preserved for the examiner to decide.
+    pub keep_corrupted: bool,
+    /// When true, use smaller read buffers, fewer candidate seeds, and tighter
+    /// reassembly budgets to reduce memory usage on constrained systems.
+    pub low_memory: bool,
     /// Worker threads used for the signature scan. `1` scans sequentially.
     pub jobs: usize,
     /// Recurse into container candidates (ZIP, gzip, tar, 7z, RAR, PDF, OLE,
@@ -372,6 +381,8 @@ impl Default for CarveOptions {
             block_size: 512,
             block_offset: 0,
             dedup: false,
+            keep_corrupted: false,
+            low_memory: false,
             jobs: 1,
             recursive_depth: 0,
             embed_max_bytes: 32 * 1024 * 1024,
@@ -3935,6 +3946,20 @@ impl Validated {
         self.notes.push(note.into());
         self
     }
+
+    /// Create a "corrupted" validated result for keep-corrupted mode: the
+    /// magic-byte signature matched but no structural validator accepted the
+    /// content. Length is unknown; the caller supplies a conservative default.
+    /// Complete is false and score is low so the candidate is never mistaken
+    /// for a verified recovery.
+    fn corrupted(length: u64) -> Self {
+        Self {
+            length,
+            score: 30,
+            notes: Vec::new(),
+            complete: false,
+        }
+    }
 }
 
 /// Hash a candidate's logical content for cross-range deduplication.
@@ -4687,7 +4712,9 @@ fn scan_volume_range(
             break;
         }
         let remaining = total - pos;
-        let new_len = remaining.min(CHUNK);
+        // Low-memory mode uses a smaller scan chunk to reduce peak RSS.
+        let chunk_size = if options.low_memory { 256 * 1024 } else { CHUNK };
+        let new_len = remaining.min(chunk_size);
         let chunk_start = start + pos;
         // Include enough preceding bytes for the largest negative marker
         // adjustment. This may cross a parallel worker's range boundary, but
@@ -4781,12 +4808,14 @@ fn scan_volume_range(
             // masking DOCX/XLSX/PPTX/WebP/AVI/HEIC at the same offset.
             let mut best: Option<(u8, usize, usize, Validated)> = None;
             let mut tried_formats: Vec<&str> = Vec::new();
+            let mut has_any_signature_hit = false;
             let mut j = i;
             while j < hits.len() && hits[j].0 == abs_start {
                 let mi = hits[j].1;
                 let marker = &MARKERS[mi];
                 if !tried_formats.contains(&marker.format) {
                     tried_formats.push(marker.format);
+                    has_any_signature_hit = true;
                     summary.signature_hits += 1;
                     if let Some(validated) = validate(src, abs_start, end, marker) {
                         if validated.length >= options.min_size.max(16)
@@ -4812,8 +4841,23 @@ fn scan_volume_range(
                 j += 1;
             }
             i = j;
-            let Some((_, _, mi, validated)) = best else {
-                continue;
+
+            // If no validator accepted any format at this offset, fall through
+            // to the keep-corrupted path when enabled. Otherwise skip entirely.
+            let (mi, validated, keep_corrupted) = match best {
+                Some((_, _, mi, validated)) => (mi, validated, false),
+                None => {
+                    if options.keep_corrupted && has_any_signature_hit {
+                        // Emit a magic-header-only candidate with no structural
+                        // validation. The bytes may be incomplete or incorrect;
+                        // the examiner decides whether they are useful.
+                        let mi = hits[i.saturating_sub(1)].1;
+                        let default_len = options.min_size.max(16);
+                        (mi, Validated::corrupted(default_len), true)
+                    } else {
+                        continue;
+                    }
+                }
             };
             let marker = &MARKERS[mi];
             if let Some(alloc) = &options.allocation_map {
@@ -4834,11 +4878,15 @@ fn scan_volume_range(
             let name = format!("carved_{:012x}.{}", abs_start, marker.ext);
             let complete = validated.complete;
             let mut reasons = vec!["byte signature matched".to_string()];
-            reasons.push(if complete {
-                "container structure, complete extent, and bounds validated".into()
+            if keep_corrupted {
+                reasons.push("corrupted: magic matched but no structural validator accepted; kept on request".into());
             } else {
-                "structure validated, but the complete logical extent was not established".into()
-            });
+                reasons.push(if complete {
+                    "container structure, complete extent, and bounds validated".into()
+                } else {
+                    "structure validated, but the complete logical extent was not established".into()
+                });
+            }
             reasons.extend(validated.notes.iter().cloned());
             let label = if complete {
                 ConfidenceLabel::Verified
@@ -4859,10 +4907,14 @@ fn scan_volume_range(
             c.complete = complete;
             c.volume_offset = volume_offset;
             c.record_id = Some(format!("carve@{abs_start:#x}"));
-            c.validation = vec![format!(
-                "{} validator accepted {} bytes at {:#x}",
-                marker.format, validated.length, abs_start
-            )];
+            c.validation = vec![if keep_corrupted {
+                format!("{} magic-header match, no validator accepted (kept on request)", marker.format)
+            } else {
+                format!(
+                    "{} validator accepted {} bytes at {:#x}",
+                    marker.format, validated.length, abs_start
+                )
+            }];
             c.notes.extend(validated.notes);
             // Sample a prefix for a Shannon-entropy hint. Only carved candidates
             // carry entropy; metadata candidates leave it None.

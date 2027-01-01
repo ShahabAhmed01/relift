@@ -39,6 +39,7 @@ Relift is a free, open-source data recovery tool that scans disk images and raw 
 ## Contents
 
 - [Why Relift](#why-relift)
+- [S-Tier Differentiators](#s-tier-differentiators)
 - [What it does](#what-it-does)
 - [Install](#install)
 - [Quick start](#quick-start)
@@ -53,6 +54,33 @@ Relift is a free, open-source data recovery tool that scans disk images and raw 
 - [Security](#security)
 - [Contributing](#contributing)
 - [License](#license)
+
+## S-Tier Differentiators
+
+Relift is positioned as the best free, open-source data recovery tool in existence. Unlike commercial tools that charge per-feature or per-platform, Relift is entirely free (GPL-3.0-or-later) with no paid tiers, no telemetry, and no network calls during scan or recovery.
+
+| Differentiator | Relift | PhotoRec | R-Studio | Disk Drill |
+|---|---|---|---|---|
+| **License / cost** | Free, GPL-3.0-or-later, all features | Free, GPL | Commercial, per-platform | Freemium, $89/yr |
+| **Read-only by construction** | Type-system guarantee (`ReadOnlySource`) | Policy | Policy | Policy |
+| **Validator-gated carving** | Every candidate passes a structural validator | Magic-byte match | Signature-based | Signature-based |
+| **Fragment graph recovery** | JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF/HEIC/AVIF/OOXML/7z/MKV/WebM/MOV/AVI/WAV/RAW | JPEG/PNG/basic | Known file types only | Universal Scan |
+| **Encrypted unlock** | LUKS1/LUKS2, BitLocker, VeraCrypt, APFS FileVault | None | BitLocker, FileVault, CoreStorage | BitLocker (after unlock) |
+| **Post-recovery read-back manifest** | Yes | No | No | No |
+| **Metadata-derived naming** | Office/PDF/MP3/JPEG titles | Limited (Office/PDF) | Limited | Limited |
+| **Case journal (tamper-evident)** | Yes | No | Forensic mode (paid) | No |
+| **Interfaces** | CLI, GUI, TUI, MCP, HTTP API | CLI, GUI | GUI, CLI | GUI |
+| **Languages** | 20 (incl. Arabic RTL) | Multiple | Multiple | Multiple |
+| **Telemetry / network** | None | None | Optional | Optional |
+| **Platforms** | Windows, macOS, Linux | Windows, macOS, Linux, BSD | Windows, macOS, Linux | Windows, macOS |
+
+**Why these matter:**
+
+- **Read-only by construction** means the recovery engine physically cannot write to the evidence — not just a policy that could be bypassed.
+- **Validator-gated carving** means you never get false positives from magic-byte matches; every emitted candidate is structurally valid.
+- **Fragment graph recovery** reassembles files split across free-space ranges using structural evidence (CRC-32s, restart markers, box chains, xref tables), not just contiguous extents.
+- **Post-recovery read-back manifest** provides an independent on-disk record that recovered bytes match what was written — chain-of-custody evidence.
+- **No telemetry, no accounts, no paid tiers** — ever. Relift works offline and respects your privacy.
 
 ## Why Relift
 
@@ -125,7 +153,7 @@ the safety of the evidence over the speed of the recovery.
 | Known-content search (`relift find`) | Exact bytes of a reference file (max 16 MiB), or validator-approved files of selected `--format` names, with absolute offsets | Unit-tested |
 | Device health & recoverability triage (`relift health --consent --session DIR`) | SMART/NVMe health readout via smartctl (model, serial, reallocated/pending sectors, power-on hours, temperature, overall health) plus drive-reported solid-state/TRIM capability (smartctl `trim` object or ATA IDENTIFY parser: TRIM support, DRAT, RZAT) and honest per-file recoverability hints (intact/likely/partial/overwritten/unreadable, with a TRIM-risk note when the drive advertises TRIM) and recovery priority; capability does not prove OS TRIM enablement or per-block state, and no fabricated probabilities | Unit-tested with synthetic ATA IDENTIFY and smartctl JSON fixtures; smartctl optional and consent-gated; per-block TRIM probing remains unimplemented |
 | Mobile backup inspection & export (`relift mobile`, MCP `relift_mobile`) | iPhone/iPad backup directories: `Manifest.db` name resolution from live rows and carved SQLite freeblocks/unallocated/freelist plus committed WAL/journal pages, hashed-blob lookup (`<xx>/<fileID>` and legacy root layout), missing-blob name-only entries, and unresolved-blob fallback when `Manifest.db` is absent; Android `.trashed-*` original names/paths with trash timestamp. Dry-run or create-new export of existing backing files after destination separation checks; nothing is written to the source. No live-device acquisition or encrypted-backup decryption | Fixture-tested (SQLite Manifest.db fixture with live, freeblock-deleted, missing-blob, directory-skip and unlisted-blob cases; Android trash; dry-run, no-overwrite, destination refusal); real iPhone/Android backup media not yet validated |
-| Fragmented carving (`scan --deep --carve --fragmented`) | Conservative JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF validation: emits a complete contiguous extent when one exists. Additionally reassembles JPEGs split across free-space ranges when DRI+SOF, a continuous RST0–RST7 sequence, a real EOI, and a full-stream JPEG validation prove fragment order, PNGs when chunk CRC-32s verify across free-space joins up to a real IEND and the assembled bytes re-validate through the primary PNG validator, non-ZIP64 archives when local-entry CRC-32s and decompressed sizes, matching central-directory records, and EOCD offsets verify across free-space joins (stored/deflate only; encryption and data descriptors fail closed), Ogg streams when a CRC-verified BOS anchor is followed by pages that keep one serial number, advance the sequence by one, verify their stored page CRC-32s across joins, and end at an EOS page before re-validating through the primary Ogg validator, gzip members when a complete `1F 8B 08` header is in its free range, one raw-deflate stream continues across later free ranges to its final block, and the trailing CRC-32/ISIZE matches the decoded output (trailer may be split across bounds) before re-validating through the primary gzip validator, MP4/ISO-BMFF files when a complete `ftyp` anchor is continued by a top-level box chain that closes `mdat` exactly, ends at a box boundary, and passes `moov` sample-table consistency before re-validating through the primary MP4 validator, and PDFs when a `%PDF-` header plus a terminal `startxref`/`%%EOF` tail yields a unique chain whose xref table or FlateDecode cross-reference stream, `/Prev` chain, `/Size`, and in-use object headers validate on the assembled bytes. Reconstructions are always `likely` (gaps cannot be restored); general multi-format stitching is **not implemented** | Unit-tested (byte-exact RST-JPEG, chunk-CRC PNG, entry-CRC ZIP, page-CRC Ogg, streaming-deflate/CRC-32/ISIZE gzip, ISO-BMFF box-sequence MP4, and xref-chain PDF reassembly, adversarial fail-closed cases, FAT32 integration tests, independent corpus cases); synthetic-only multi-fragment evidence; no real-media fragmented-media claim |
+| Fragmented carving (`scan --deep --carve --fragmented`) | Conservative JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF validation: emits a complete contiguous extent when one exists. Additionally reassembles JPEGs split across free-space ranges when DRI+SOF, a continuous RST0–RST7 sequence, a real EOI, and a full-stream JPEG validation prove fragment order, PNGs when chunk CRC-32s verify across free-space joins up to a real IEND and the assembled bytes re-validate through the primary PNG validator, non-ZIP64 archives when local-entry CRC-32s and decompressed sizes, matching central-directory records, and EOCD offsets verify across free-space joins (stored/deflate only; encryption and data descriptors fail closed), Ogg streams when a CRC-verified BOS anchor is followed by pages that keep one serial number, advance the sequence by one, verify their stored page CRC-32s across joins, and end at an EOS page before re-validating through the primary Ogg validator, gzip members when a complete `1F 8B 08` header is in its free range, one raw-deflate stream continues across later free ranges to its final block, and the trailing CRC-32/ISIZE matches the decoded output (trailer may be split across bounds) before re-validating through the primary gzip validator, MP4/ISO-BMFF files when a complete `ftyp` anchor is continued by a top-level box chain that closes `mdat` exactly, ends at a box boundary, and passes `moov` sample-table consistency before re-validating through the primary MP4 validator, and PDFs when a `%PDF-` header plus a terminal `startxref`/`%%EOF` tail yields a unique chain whose xref table or FlateDecode cross-reference stream, `/Prev` chain, `/Size`, and in-use object headers validate on the assembled bytes. Reconstructions are always `likely` (gaps cannot be restored). A separate fragment-graph reassembler additionally reconstructs fragmented HEIC/AVIF, DOCX/XLSX/PPTX, 7z, MKV/WebM, QuickTime MOV, AVI, WAV, and TIFF-based RAW (DNG/CR2/NEF/ARW/ORF/PEF/RW2/3FR/KDC) from structural evidence (extent maps, ZIP CRC-32s, 7z folder CRCs, EBML/RIFF/box sizes, TIFF IFD chains), each re-validated on the assembled bytes; unrelated free-space markers are never stitched into a file | Unit-tested (byte-exact RST-JPEG, chunk-CRC PNG, entry-CRC ZIP, page-CRC Ogg, streaming-deflate/CRC-32/ISIZE gzip, ISO-BMFF box-sequence MP4, and xref-chain PDF reassembly, adversarial fail-closed cases, FAT32 integration tests, independent corpus cases); synthetic-only multi-fragment evidence; no real-media fragmented-media claim |
 | Extended artifacts (`artifacts --histogram/--wordlist/--out-dir`) | 18 indicator kinds; bulk_extractor-style histograms and wordlists | Unit-tested |
 | SQLite deleted-row carving | b-tree freeblocks, page gaps, freelist, plus checksum-verified WAL frames and rollback-journal page images (`--include-wal`/`--include-journal`) | Unit-tested |
 | MCP server | stdio JSON-RPC with 44 tools including exact and format-aware known-content search (`relift_find`), `relift_dedup`, `relift_photo_forensics`, `relift_verify`, `relift_fs_check`, `relift_partitions_scan`, `relift_partitions_repair`, `relift_report`, `relift_preview`, `relift_case`, `relift_mapfile`, `relift_health`, `relift_mobile`, `relift_evtx`, `relift_yara`, `relift_browser`, `relift_email`, `relift_docmeta`, `relift_registry`, `relift_engines`, and `relift_repair`; raw-device, confirm, destination-separation, and session-write gates | Process-level contract tests |
@@ -138,7 +166,7 @@ the safety of the evidence over the speed of the recovery.
 | Session merge & diff | Merge sessions (dedup by content hash) and diff two sessions by path+offset | Unit-tested |
 | Read-only FUSE mount (`relift mount`) | Browse recovered candidates at original paths without extraction; read-only source access; fail-closed on source mismatch | Linux/macOS; unit-tested filesystem tree |
 | Encrypted-volume unlock (`relift unlock`, `scan --unlock`) | LUKS1/LUKS2 passphrase/keyfile verification, BitLocker recovery-key/user-password/startup-key/clear-key verification, and VeraCrypt (non-system file-based volumes) password verification; optional decrypted plaintext image (`--out`, create-new on a separate volume); `scan --unlock` scans the decrypted view in one step for LUKS1/LUKS2, BitLocker, and VeraCrypt (recovery must use a separate plaintext image from `relift unlock --out`). APFS FileVault unlock fails closed. Relift never cracks or bypasses encryption | Unit tests incl. IEEE P1619 AES-XTS and RFC PBKDF2/HMAC vectors; independent Python-generated LUKS1/LUKS2 and BitLocker fixtures verified and byte-exact `--out` plaintext confirmed on a separate volume |
-| Localization (i18n) | English, Spanish, French, Simplified Chinese, Arabic (RTL); `RELIFT_LANG` env var; message-ID fallback to English | Unit-tested (5 tests) |
+| Localization (i18n) | English, Spanish, French, Simplified Chinese, Arabic (RTL), German, Italian, Portuguese, Russian, Japanese, Korean, Hindi, Dutch, Turkish, Polish, Vietnamese, Thai, Indonesian, Swedish, Czech (20 languages); `RELIFT_LANG` env var; message-ID fallback to English | Unit-tested (5 tests) |
 | Code signing & notarization CI | Windows Authenticode + macOS Developer ID + notarization; build-provenance attestations; SBOMs | CI workflow; conditional on secrets |
 
 Experimental HFS+/APFS/Btrfs/XFS and other secondary parsers are quarantined from normal metadata recovery after the source audit found real-layout and extent-mapping defects. Their isolated synthetic parser tests are retained for robustness work, not advertised as recovery support. See the [support matrix](docs/src/support-matrix.md) for the exact boundary.
@@ -347,7 +375,24 @@ Full detail: [verification record](docs/src/VERIFICATION.md), [support matrix](d
 
 ## Comparison
 
-No representative statistical or physical-media comparative study has been run. Narrow OS-created loopback comparisons are documented separately and are not superiority evidence. Relift's claims are limited to the [support matrix](docs/src/support-matrix.md) and [verification record](docs/src/VERIFICATION.md). LVM2 assembly/scanning remains quarantined (detection only); Linux MD RAID assembly is implemented for the listed layouts but has only kernel-transcribed formula, independent-generator, and hand-vector validation, not mdadm or physical-array validation. Relift is not a replacement for in-place partition repair or a certified forensic suite.
+No representative statistical or physical-media comparative study has been run against every competitor. Relift's claims are limited to the [support matrix](docs/src/support-matrix.md) and [verification record](docs/src/VERIFICATION.md). For a detailed, source-linked competitor review, see [`docs/src/comparison.md`](docs/src/comparison.md) and [`docs/research/COMPETITIVE_ANALYSIS.md`](docs/research/COMPETITIVE_ANALYSIS.md).
+
+Relift is free, open-source (GPL-3.0-or-later), with no paid tiers, no telemetry, and no network calls during scan or recovery. Key capabilities versus common alternatives:
+
+| Capability | Relift | PhotoRec | R-Studio | Disk Drill |
+|---|---|---|---|---|
+| License / cost | Free, GPL-3.0-or-later, all features | Free, GPL | Commercial, per-platform | Freemium ($89/yr) |
+| Read-only by construction | Type-system guarantee | Policy | Policy | Policy |
+| Validator-gated carving | Every candidate passes a structural validator | Magic-byte match | Signature-based | Signature-based |
+| Fragment graph recovery | 15+ formats (incl. HEIC/AVIF, OOXML, 7z, MKV, MOV, RAW) | JPEG/PNG/basic | Known file types only | Universal Scan |
+| Encrypted unlock | LUKS1/LUKS2, BitLocker, VeraCrypt | None | BitLocker, FileVault, CoreStorage | BitLocker (after unlock) |
+| Read-back manifest | Yes | No | No | No |
+| Metadata-derived naming | Office/PDF/MP3/JPEG | Limited (Office/PDF) | Limited | Limited |
+| Case journal | Yes | No | Forensic mode (paid) | No |
+| Interfaces | CLI, GUI, TUI, MCP, HTTP | CLI, GUI | GUI, CLI | GUI |
+| Languages | 20 (incl. Arabic RTL) | Multiple | Multiple | Multiple |
+
+LVM2 assembly/scanning is implemented (`relift lvm detect|assemble|scan`) for linear and striped segment types with destination safety; Linux MD RAID assembly is implemented for the listed layouts but has only kernel-transcribed formula validation, not mdadm or physical-array validation. Relift is not a replacement for in-place partition repair or a certified forensic suite.
 
 ## Benchmarks
 

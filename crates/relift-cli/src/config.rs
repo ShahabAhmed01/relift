@@ -36,6 +36,18 @@ pub struct ScanConfig {
     pub carve_formats: Option<Vec<String>>,
     /// Skip carved candidates whose content SHA-256 was already emitted.
     pub dedup: Option<bool>,
+    /// Also emit carved candidates whose structural validator rejected them
+    /// but whose magic-byte signature matched (keep-corrupted mode).
+    pub keep_corrupted: Option<bool>,
+    /// Also run brute-force JPEG fragment reassembly (tries every RST start
+    /// number, falls back to default restart interval without DRI).
+    pub brute_force: Option<bool>,
+    /// Use smaller read buffers and tighter reassembly budgets for constrained
+    /// systems.
+    pub low_memory: Option<bool>,
+    /// Start scans in a paused state. Primarily useful with MCP where the
+    /// server holds the pause flag and can toggle it externally.
+    pub pause: Option<bool>,
     /// Worker threads used for the signature scan; `0` and `1` are sequential.
     pub jobs: Option<usize>,
     /// Container nesting levels descended during carving; `0` disables.

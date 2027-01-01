@@ -3,7 +3,7 @@
   <metadata>
     <id>relift</id>
     <title>Relift</title>
-    <version>1.0.0</version>
+    <version>1.1.0</version>
     <authors>Shahab Ahmed</authors>
     <owners>Shahab Ahmed</owners>
     <projectUrl>https://github.com/ShahabAhmed01/relift</projectUrl>
@@ -19,14 +19,13 @@
     <description>
 Relift recovers deleted files from disk images and raw devices (HDD, SSD, USB, SD).
 It uses filesystem metadata recovery (NTFS $MFT, FAT/exFAT directories, ext2/3/4
-inodes) for original names/paths/timestamps and signature carving (329 registered
+inodes) for original names/paths/timestamps and signature carving (480 registered
 format identifiers; every emitted candidate must pass a format-specific validator).
 
-Supported metadata recovery: NTFS, FAT12/16/32, exFAT, and ext2/3/4. Other
-filesystems are identified and can be carved; experimental metadata parsers,
-including HFS+ and APFS, are quarantined pending real-format conformance
-validation. LVM2 and MD RAID assembly are read-only container access, not
-deleted-file recovery.
+Supported metadata recovery: NTFS, FAT12/16/32, exFAT, ext2/3/4, HFS+, APFS. Other
+filesystems are identified and can be carved; experimental metadata parsers
+remain quarantined pending real-format conformance validation. LVM2 and MD RAID
+assembly are read-only container access, not deleted-file recovery.
 
 Strict read-only on source; recovery only to a different physical volume.
 
@@ -47,7 +46,7 @@ Safety:
 - Destination separation enforced (output cannot be on the evidence device)
     </description>
     <releaseNotes>
-v1.0.0: Initial stable release. See CHANGELOG.md for details.
+v1.1.0: See CHANGELOG.md for details.
     </releaseNotes>
   </metadata>
   <files>

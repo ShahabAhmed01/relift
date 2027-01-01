@@ -151,6 +151,9 @@ struct ExtBoot {
     feature_compat: u32,
     feature_incompat: u32,
     feature_ro_compat: u32,
+    /// Head of the ext4 orphan inode chain (superblock offset 0x124).
+    /// Zero when the orphan list is empty (cleanly unmounted filesystem).
+    last_orphan: u32,
     volume_name: Option<String>,
     warnings: Vec<String>,
 }
@@ -263,6 +266,9 @@ impl ExtBoot {
                     .to_string()
             })
             .filter(|s| !s.is_empty());
+        // s_last_orphan at superblock offset 0x124 (292): head of the orphan
+        // inode chain. Zero when the orphan list is empty.
+        let last_orphan = u32_le(&sb, 292).unwrap_or(0);
         let gdt_offset = (first_data_block + 1)
             .checked_mul(block_size)
             .ok_or_else(|| Error::Corrupt("ext group descriptor offset overflow".into()))?;
@@ -301,6 +307,7 @@ impl ExtBoot {
             feature_compat,
             feature_incompat,
             feature_ro_compat,
+            last_orphan,
             volume_name,
             warnings,
         })
@@ -2339,12 +2346,89 @@ pub fn scan(
         scanner.sink.emit(candidate)?;
         scanner.summary.emitted += 1;
     }
+
+    // Walk the ext4 orphan inode chain: inodes that were being deleted when
+    // the filesystem was last mounted but whose directory entries were already
+    // cleared. The superblock's s_last_orphan points to the head of the list;
+    // each orphan inode's i_dtime field links to the next orphan.
+    if let Err(e) = scanner.walk_orphan_list() {
+        scanner
+            .summary
+            .warnings
+            .push(format!("ext orphan-list walk stopped early: {e}"));
+    }
+
     Ok(scanner.summary)
+}
+
+/// Walk the ext4 orphan inode chain. The superblock's `s_last_orphan` points
+/// to the head of the list; each orphan inode's `i_dtime` field links to the
+/// next orphan inode number (0 = end of list). Orphan inodes have no directory
+/// entry, so candidates are named `orphan:<inode>` with no path.
+impl<'a> ExtScan<'a> {
+    fn walk_orphan_list(&mut self) -> Result<()> {
+        let mut current = self.boot.last_orphan;
+        if current == 0 {
+            return Ok(());
+        }
+
+        let mut visited: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut iterations = 0u32;
+        let max_iterations = self.boot.inodes_count;
+
+        while current != 0 && iterations < max_iterations {
+            iterations += 1;
+
+            if !visited.insert(current) {
+                // Cycle in the orphan chain: stop to avoid infinite loop.
+                self.summary
+                    .warnings
+                    .push(format!("ext orphan chain cycle at inode {current}"));
+                break;
+            }
+
+            let inode = match self.read_inode(current) {
+                Ok(i) => i,
+                Err(_) => break, // unreadable inode: stop the chain
+            };
+
+            // Only regular files and symlinks are recoverable as files.
+            if !inode.is_regular() && !inode.is_symlink() {
+                // Not a file: follow the link anyway (the chain may continue).
+                current = inode.dtime_raw;
+                continue;
+            }
+
+            let allocated = self.inode_allocated(current);
+
+            // Orphan list entries should be deleted, but be tolerant: emit
+            // candidates for regular files/symlinks regardless of deletion state.
+            let path: Option<&PathRef> = None;
+            let mut candidate = self.make_candidate(&inode, allocated, path);
+            // Orphan inodes have no directory entry, so name them by inode.
+            candidate.name = format!("orphan:{}", inode.number);
+            self.sink.emit(candidate)?;
+            self.summary.emitted += 1;
+
+            // Follow the i_dtime link to the next orphan inode.
+            current = inode.dtime_raw;
+        }
+
+        if iterations >= max_iterations && current != 0 {
+            self.summary.warnings.push(format!(
+                "ext orphan chain truncated after {max_iterations} entries"
+            ));
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::VecSink;
+    use crate::source::BufferSource;
     use crate::util::utf16le_to_string;
 
     #[test]
@@ -3000,5 +3084,199 @@ mod tests {
         let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
         scanner.build_journal();
         assert!(scanner.journal.is_none());
+    }
+
+    // ---- ext4 orphan-list walking tests ----
+
+    /// Build a minimal ext4 image with a superblock, one group descriptor,
+    /// inode bitmap, inode table, and orphan inodes linked via i_dtime.
+    ///
+    /// Layout (1024-byte blocks, volume starts at offset 0):
+    ///   Block 0: boot sector (unused)
+    ///   Block 1: superblock (offset 1024 within block)
+    ///   Block 2: group descriptor table (32 bytes used)
+    ///   Block 3: inode bitmap (1 byte used)
+    ///   Block 4: inode table (128-byte inodes)
+    ///
+    /// The superblock sets s_last_orphan to the first orphan inode.
+    /// Each orphan inode's i_dtime field links to the next orphan.
+    fn build_orphan_fixture(
+        last_orphan: u32,
+        orphan_inodes: &[(u32, u32, &[u8])], // (inode_number, next_orphan_dtime, data)
+    ) -> (Vec<u8>, VolumeRef) {
+        const BLOCK: u64 = 1024;
+        const INODE_SIZE: u32 = 128;
+        const INODES_PER_GROUP: u32 = 32;
+        const BLOCKS_PER_GROUP: u32 = 8;
+
+        let total_blocks = 10;
+        let mut image = vec![0u8; (total_blocks * BLOCK) as usize];
+        let volume = VolumeRef::new(0, total_blocks * BLOCK);
+
+        // ---- Block 1: Superblock ----
+        let sb_off = BLOCK as usize;
+        image[sb_off + 56..sb_off + 58].copy_from_slice(&0xEF53u16.to_le_bytes()); // magic
+        image[sb_off + 0..sb_off + 4].copy_from_slice(&INODES_PER_GROUP.to_le_bytes()); // inodes_count
+        image[sb_off + 4..sb_off + 8].copy_from_slice(&BLOCKS_PER_GROUP.to_le_bytes()); // blocks_count_lo
+        image[sb_off + 24..sb_off + 28].copy_from_slice(&0u32.to_le_bytes()); // log_block_size = 0 (1024)
+        image[sb_off + 32..sb_off + 36].copy_from_slice(&BLOCKS_PER_GROUP.to_le_bytes()); // blocks_per_group
+        image[sb_off + 20..sb_off + 24].copy_from_slice(&1u32.to_le_bytes()); // first_data_block = 1
+        image[sb_off + 40..sb_off + 44].copy_from_slice(&INODES_PER_GROUP.to_le_bytes()); // inodes_per_group
+        image[sb_off + 76..sb_off + 80].copy_from_slice(&1u32.to_le_bytes()); // rev_level = 1 (ext2+)
+        image[sb_off + 88..sb_off + 90].copy_from_slice(&128u16.to_le_bytes()); // inode_size = 128
+        image[sb_off + 92..sb_off + 96].copy_from_slice(&0u32.to_le_bytes()); // feature_compat
+        image[sb_off + 96..sb_off + 100].copy_from_slice(&0u32.to_le_bytes()); // feature_incompat
+        image[sb_off + 100..sb_off + 104].copy_from_slice(&0u32.to_le_bytes()); // feature_ro_compat
+        image[sb_off + 292..sb_off + 296].copy_from_slice(&last_orphan.to_le_bytes()); // s_last_orphan
+
+        // ---- Block 2: Group descriptor table (32-byte descriptor) ----
+        let gdt_off = (2 * BLOCK) as usize;
+        // inode_bitmap = block 3, inode_table = block 4
+        image[gdt_off + 4..gdt_off + 8].copy_from_slice(&3u32.to_le_bytes()); // inode_bitmap
+        image[gdt_off + 8..gdt_off + 12].copy_from_slice(&4u32.to_le_bytes()); // inode_table
+
+        // ---- Block 3: Inode bitmap ----
+        // Mark orphan inodes as free (bit = 0), others allocated (bit = 1)
+        // Bit 0 = inode 1, bit 1 = inode 2, etc.
+        for (ino, _, _) in orphan_inodes {
+            let bit = (*ino - 1) as usize;
+            image[3 * BLOCK as usize + bit / 8] &= !(1u8 << (bit % 8));
+        }
+
+        // ---- Block 4: Inode table ----
+        let it_off = (4 * BLOCK) as usize;
+        for (ino, next_dtime, data) in orphan_inodes {
+            let inode_off = it_off + ((ino - 1) as usize * INODE_SIZE as usize);
+            // mode: regular file (0x8000)
+            image[inode_off..inode_off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+            // size: data length
+            image[inode_off + 4..inode_off + 8]
+                .copy_from_slice(&(data.len() as u32).to_le_bytes());
+            // dtime_raw = next_orphan_dtime (link to next orphan, 0 = end)
+            image[inode_off + 20..inode_off + 24]
+                .copy_from_slice(&next_dtime.to_le_bytes());
+            // links = 0 (deleted)
+            image[inode_off + 26..inode_off + 28].copy_from_slice(&0u16.to_le_bytes());
+            // blocks = 1 (one data block)
+            image[inode_off + 28..inode_off + 32].copy_from_slice(&1u32.to_le_bytes());
+            // i_block[0] = data block number (block 8)
+            image[inode_off + 40..inode_off + 44].copy_from_slice(&8u32.to_le_bytes());
+        }
+
+        // ---- Block 8: Data blocks for orphan inodes ----
+        for (i, (_, _, data)) in orphan_inodes.iter().enumerate() {
+            let data_off = (8 + i) * BLOCK as usize;
+            image[data_off..data_off + data.len()].copy_from_slice(data);
+        }
+
+        (image, volume)
+    }
+
+    #[test]
+    fn ext_boot_parses_last_orphan() {
+        let (image, volume) = build_orphan_fixture(
+            42,
+            &[(42, 0, b"orphan data")],
+        );
+        let src = BufferSource::new(image);
+        let boot = ExtBoot::parse(&src, &volume).unwrap();
+        assert_eq!(boot.last_orphan, 42);
+    }
+
+    #[test]
+    fn ext_boot_last_orphan_zero_when_empty() {
+        let (image, volume) = build_orphan_fixture(
+            0,
+            &[],
+        );
+        let src = BufferSource::new(image);
+        let boot = ExtBoot::parse(&src, &volume).unwrap();
+        assert_eq!(boot.last_orphan, 0);
+    }
+
+    #[test]
+    fn walk_orphan_list_emits_orphan_candidates() {
+        // Two orphan inodes: 11 -> 12 -> end
+        let (image, volume) = build_orphan_fixture(
+            11,
+            &[
+                (11, 12, b"orphan file eleven"),
+                (12, 0, b"orphan file twelve"),
+            ],
+        );
+        let src = BufferSource::new(image);
+
+        let names: Vec<String> = {
+            let mut sink = VecSink::default();
+            let options = FsScanOptions::default();
+            {
+                let mut scanner =
+                    ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+                assert_eq!(scanner.boot.last_orphan, 11);
+                scanner.walk_orphan_list().unwrap();
+            } // scanner dropped, sink borrow released
+
+            sink.items.iter().map(|c| c.name.clone()).collect()
+        };
+
+        assert_eq!(names.len(), 2, "expected two orphan candidates");
+        assert!(names.iter().any(|n| n == "orphan:11"));
+        assert!(names.iter().any(|n| n == "orphan:12"));
+    }
+
+    #[test]
+    fn walk_orphan_list_empty_when_no_orphans() {
+        let (image, volume) = build_orphan_fixture(0, &[]);
+        let src = BufferSource::new(image);
+
+        let count_after = {
+            let mut sink = VecSink::default();
+            let before = sink.items.len();
+            let options = FsScanOptions::default();
+            {
+                let mut scanner =
+                    ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+                assert_eq!(scanner.boot.last_orphan, 0);
+                scanner.walk_orphan_list().unwrap();
+            } // scanner dropped, sink borrow released
+            let after = sink.items.len();
+            (before, after)
+        };
+
+        assert_eq!(
+            count_after.0, count_after.1,
+            "no orphans should produce no candidates"
+        );
+    }
+
+    #[test]
+    fn walk_orphan_list_detects_cycle() {
+        // Inode 11 -> 12 -> 11 (cycle)
+        let (image, volume) = build_orphan_fixture(
+            11,
+            &[
+                (11, 12, b"cycle eleven"),
+                (12, 11, b"cycle twelve"),
+            ],
+        );
+        let src = BufferSource::new(image);
+
+        let (names, has_cycle_warning) = {
+            let mut sink = VecSink::default();
+            let options = FsScanOptions::default();
+            let warnings = {
+                let mut scanner =
+                    ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+                scanner.walk_orphan_list().unwrap();
+                scanner.summary.warnings.clone()
+            }; // scanner dropped here, sink borrow released
+            let names: Vec<String> = sink.items.iter().map(|c| c.name.clone()).collect();
+            let has_cycle_warning = warnings.iter().any(|w| w.contains("cycle"));
+            (names, has_cycle_warning)
+        };
+
+        assert!(names.iter().any(|n| n == "orphan:11"));
+        assert!(names.iter().any(|n| n == "orphan:12"));
+        assert!(has_cycle_warning);
     }
 }

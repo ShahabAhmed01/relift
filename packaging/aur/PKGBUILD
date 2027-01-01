@@ -1,6 +1,6 @@
 # Maintainer: Shahab Ahmed <shahabahmed01@users.noreply.github.com>
 pkgname=relift
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc="Free, open-source data recovery for Windows, macOS, and Linux"
 arch=('x86_64' 'aarch64')
@@ -9,7 +9,8 @@ license=('GPL-3.0-or-later')
 depends=('gcc-libs' 'glibc')
 makedepends=('rust' 'cargo')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/ShahabAhmed01/relift/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('37403a06ac73235308124fae3dcbffeab35806f937202ec2521d1ec4c2d7d395')
+# TODO: fill in the real SHA-256 of the v1.1.0 source tarball at release time.
+sha256sums=('SKIP')
 
 build() {
   cd "${pkgname}-${pkgver}"

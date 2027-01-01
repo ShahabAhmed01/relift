@@ -1,0 +1,22 @@
+{
+  "name": "relift-js",
+  "version": "1.1.0",
+  "description": "Node.js SDK for Relift — free, open-source, read-only data recovery",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test"
+  },
+  "files": ["dist"],
+  "license": "GPL-3.0-or-later",
+  "keywords": ["data-recovery", "forensics", "carving", "undelete", "relift"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ShahabAhmed01/relift"
+  },
+  "devDependencies": {
+    "typescript": "^5.0.0",
+    "@types/node": "^20.0.0"
+  }
+}

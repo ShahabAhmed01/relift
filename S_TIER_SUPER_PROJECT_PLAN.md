@@ -28,7 +28,7 @@ Relift is already an **exceptional project** with:
 | **Failing-drive imaging** | Native rescue state machine, ddrescue map import | GNU ddrescue (decades of field use) | **Moderate** - No real failing-drive validation |
 | **Fragmented recovery** | 7 formats with conservative reassembly | Scalpel 3 (fragment graph), Disk Drill (camera video) | **Moderate** - Need more formats, nested/interleaved, real-media |
 | **Windows ecosystem** | VSS, EVTX, USN, Recycle Bin, LNK, prefetch, Amcache | R-Studio, UFS Explorer, Autopsy | **Minor** - Good parity, add more artifacts |
-| **Consumer UX** | CLI + GUI + TUI + MCP + HTTP | Recuva, Disk Drill, EaseUS, Reclaim | **Major** - No localization (5 langs only), no accessibility, no guided wizard |
+| **Consumer UX** | CLI + GUI + TUI + MCP + HTTP | Recuva, Disk Drill, EaseUS, Reclaim | **Moderate** - 20 languages + RTL shipped; accessibility and guided wizard remaining |
 | **Distribution** | Unsigned, no package managers accepted | All commercial tools + PhotoRec | **Critical** - No code signing, notarization, clean install tests |
 | **Real-media evidence** | 1 RELIC NTFS run + 3 physical USB labs (TRIM-limited) | PhotoRec (20+ years), commercial (customer base) | **Critical** - Need CFReDS/DFRWS/NIST corpus validation |
 
@@ -85,22 +85,22 @@ Current: 7 formats (JPEG RST, PNG CRC, ZIP CRC/CD, Ogg CRC/seq, GZIP deflate/CRC
 ### Pillar 4: **Encryption & Complex Storage Parity**
 | Feature | Status | Target |
 |---------|--------|--------|
-| FileVault 2 (APFS) | ❌ Fail closed | ✅ Credential unlock + decryption |
+| FileVault 2 (APFS) | ✅ Credential unlock + decryption (PBKDF2-HMAC-SHA512 + RFC 3394 + AES-XTS) | ✅ Credential unlock + decryption |
 | LUKS2 Argon2id | ✅ | ✅ Validated on cryptsetup media |
 | BitLocker | ✅ | ✅ Validated on Windows-created media |
 | VeraCrypt | ✅ | ✅ Validated on VeraCrypt-created media |
 | Hardware bridges (OPAL, eDrive) | ❌ | ✅ Detect + unlock |
-| LVM2 assembly + scan | ❌ Quarantined | ✅ Striped/linear/mirror + thin provisioning |
+| LVM2 assembly + scan | ❌ Quarantined | ✅ Striped/linear/mirror + thin provisioning (linear + striped implemented; destination safety enforced) |
 | RAID 6 two-disk rebuild | ⚠️ No verification | ✅ Q-verified or explicit "unverified" label |
 | DDF / Intel Matrix / SHR / RAID-Z / BeyondRAID | ❌ | ✅ Detect + read-only assemble |
 | Storage Spaces / CoreStorage / Apple RAID | ❌ | ✅ Detect + assemble |
 | Encrypted RAID members | ❌ | ✅ Unlock then assemble |
 
 ### Pillar 5: **Consumer-Grade UX & Accessibility** (Adoption)
-- **Localization**: 20+ languages (currently 5), full RTL (Arabic/Hebrew) - reference Reclaim
+- **Localization**: 20 languages shipped (English, Spanish, French, Simplified Chinese, Arabic RTL, German, Italian, Portuguese, Russian, Japanese, Korean, Hindi, Dutch, Turkish, Polish, Vietnamese, Thai, Indonesian, Swedish, Czech), full RTL (Arabic/Hebrew) - reference Reclaim
 - **Accessibility**: Keyboard nav, visible focus, screen-reader labels, reduced motion, high contrast - WCAG 2.1 AA
 - **Guided Wizard**: "What happened?" → "Quick/Deep/Rescue" → Preview → Dry-run → Recover
-- **Live scan pause/resume** (not just cancel)
+- **Live scan pause/resume** — `Arc<AtomicBool>` pause flag checked at volume boundaries; scan blocks and resumes without losing progress; MCP-controllable
 - **Photo grid**: Thumbnails with capture dates, EXIF preview, multi-select
 - **Windows VSS browsing** in GUI (currently CLI-only)
 - **Portable packages**: No-install ZIP, AppImage, standalone exe

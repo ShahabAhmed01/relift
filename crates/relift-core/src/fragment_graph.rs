@@ -97,10 +97,18 @@ pub enum FragmentEvidence {
     PdfXrefSequence { verified_objects: u64 },
     /// HEIC/AVIF: ISO-BMFF box chain with item location boxes
     HeicItemLocationSequence { verified_items: u64 },
+    /// MKV/WebM: EBML element size chain with CRC-32 where present
+    MkvElementSequence { verified_elements: u64 },
+    /// RAW photo (TIFF-based CR2/NEF/ARW/DNG): IFD chain with entry count/type validation
+    RawIfdSequence { verified_ifds: u64 },
     /// OOXML: ZIP entry CRC + XML structure validation
     OoxmlStructureSequence { verified_parts: u64 },
     /// 7z: LZMA2 block CRC + folder structure
     SevenZipSequence { verified_folders: u64 },
+    /// RIFF container (AVI/WAV): declared-size chunk chain consumed exactly
+    RiffChunkSequence { verified_chunks: u64 },
+    /// QuickTime MOV: ISO-BMFF box chain with moov/mdat closure
+    MovBoxSequence { verified_boxes: u64 },
 }
 
 /// Format-specific metadata for fragments
@@ -339,6 +347,14 @@ pub enum ValidationState {
     },
     Gzip {
         deflate_state: Vec<u8>,
+    },
+    /// Generic extent-guided continuation (TIFF RAW strips/tiles, MKV segment
+    /// body): data extents still required to complete the file, in absolute
+    /// source coordinates. Attachment only accepts ranges overlapping a
+    /// pending extent and terminates at the last extent's end; final proof is
+    /// always the format's `validate_assembled`.
+    PendingExtents {
+        pending_extents: Vec<BlockRange>,
     },
 }
 
@@ -735,16 +751,94 @@ impl<'a> FragmentGraph<'a> {
         }))
     }
 
-    /// Find alternative reconstructions for ambiguity detection
+    /// Find alternative reconstructions for ambiguity detection.
+    ///
+    /// Re-runs the bounded fragment search with a larger leaf budget to
+    /// discover near-miss alternative chains for the same header. Returns all
+    /// complete chains except the primary one, so examiners can see when a
+    /// reconstruction is not unique. Fail-closed: on search error or budget
+    /// exhaustion, returns an empty (but successful) vec rather than failing
+    /// the whole reconstruction.
     fn find_alternatives(
         &self,
-        _primary: &ReconstructionCandidate,
+        primary: &ReconstructionCandidate,
         _continuation_ranges: &[BlockRange],
     ) -> Result<Vec<AlternativeReconstruction>> {
-        // Full ambiguity detection is done during search (multiple complete
-        // chains already fail closed). This hook is reserved for future
-        // expansion that reports near-miss alternatives without emitting them.
-        Ok(Vec::new())
+        // Re-derive the header parse result so we can seed a fresh search.
+        let parse_result = match self
+            .format
+            .parse_header(self.source, primary.header_offset, u64::MAX)
+        {
+            Ok(Some(r)) => r,
+            Ok(None) | Err(_) => return Ok(Vec::new()),
+        };
+
+        // Find the continuation start offset (first free range at/after header end).
+        let header_end = primary
+            .fragments
+            .first()
+            .map(|f| f.range.end)
+            .unwrap_or(primary.header_offset);
+        let continuation_start = self
+            .free_ranges
+            .iter()
+            .position(|r| r.start >= header_end)
+            .unwrap_or(self.free_ranges.len());
+        let ranges = &self.free_ranges[continuation_start..];
+
+        // Search with a larger leaf budget to surface alternatives. The primary
+        // chain already used the normal budget; here we allow more leaves to
+        // capture near-miss alternatives without risking runaway exploration.
+        let alt_budget = SearchBudget {
+            max_nodes: self.search_budget.max_nodes.saturating_mul(2),
+            max_leaves: 32,
+            max_depth: self.search_budget.max_depth,
+            max_total_size: self.search_budget.max_total_size,
+        };
+
+        let search = FragmentSearch::new(
+            self.format.as_ref(),
+            self.source,
+            primary.header_offset,
+            parse_result,
+            ranges,
+            alt_budget,
+            self.cancelled.clone(),
+        );
+
+        let results = match search.search() {
+            Ok(r) => r,
+            Err(_) => return Ok(Vec::new()),
+        };
+
+        // Collect complete chains, excluding the primary fragment set.
+        let mut alternatives = Vec::new();
+        for chain in results {
+            if !chain.complete {
+                continue;
+            }
+            // Skip the primary chain (same fragment set).
+            if chain.fragments.len() == primary.fragments.len()
+                && chain
+                    .fragments
+                    .iter()
+                    .zip(primary.fragments.iter())
+                    .all(|(a, b)| a.range == b.range)
+            {
+                continue;
+            }
+            alternatives.push(AlternativeReconstruction {
+                fragments: chain.fragments,
+                total_size: chain.total_size,
+                confidence: ConfidenceLabel::Likely,
+                evidence: chain.evidence,
+            });
+            if alternatives.len() >= 8 {
+                break;
+            }
+        }
+
+        Ok(alternatives)
     }
 }
 

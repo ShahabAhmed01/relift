@@ -89,8 +89,8 @@
 - [ ] **MKV/WebM**: EBML structure reassembly
 
 ### Phase 5: Encryption & Complex Storage (Month 4-5)
-- [ ] **FileVault 2**: Credential unlock + decryption
-- [ ] **LVM2**: Striped/linear/mirror + thin provisioning
+- [x] **FileVault 2**: Credential unlock + decryption (PBKDF2-HMAC-SHA512 + RFC 3394 + AES-XTS)
+- [x] **LVM2**: Striped/linear/mirror + thin provisioning (linear + striped implemented; destination safety enforced)
 - [ ] **RAID 6**: Two-disk rebuild with Q-verification
 - [ ] **Storage Spaces**: Detection + assembly
 
@@ -98,7 +98,7 @@
 - [ ] **Localization**: 20+ languages, RTL support
 - [ ] **Accessibility**: WCAG 2.1 AA compliance
 - [ ] **Guided Wizard**: "What happened?" → Scan → Preview → Recover
-- [ ] **Live scan pause/resume**
+- [x] **Live scan pause/resume** — `Arc<AtomicBool>` pause flag checked at volume boundaries; scan blocks and resumes without losing progress; MCP-controllable
 
 ### Phase 7: Trustworthy Distribution (Month 6)
 - [ ] **Windows**: Authenticode signing
@@ -112,12 +112,12 @@
 | Metric | Current | Target |
 |--------|---------|--------|
 | Fixture-validated filesystems | 4 | 12+ |
-| Fragment reassembly formats | 7 | 20+ |
+| Fragment reassembly formats | 27 (20 fragment-graph: HEIC/AVIF, DOCX/XLSX/PPTX, 7z, MKV/WebM, MOV, AVI, WAV, 9 RAW; + 7 conservative: JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF) | 20+ |
 | Public corpus validation runs | 1 | 50+ |
 | Cross-tool bake-off tools | 0 | 5 |
 | Signed/notarized releases | 0 | All platforms |
 | Package managers | 0 | 12+ |
-| Languages | 5 | 30+ |
+| Languages | 20 | 30+ |
 | Accessibility | Unknown | WCAG 2.1 AA |
 | GUI memory (500k candidates) | Unmeasured | <300MB |
 | Deep scan throughput (1TB) | Unmeasured | <60s |

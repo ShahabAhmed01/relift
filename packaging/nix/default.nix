@@ -2,7 +2,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "relift";
-  version = "1.0.0";
+  version = "1.1.0";
 
   # Evaluate from a Relift checkout, for example:
   #   nix-build -E 'with import <nixpkgs> {}; callPackage ./packaging/nix {}'

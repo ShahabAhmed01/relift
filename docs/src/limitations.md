@@ -70,9 +70,9 @@ tracked work list.
   unlock are implemented via `relift unlock` and `relift scan --unlock`, validated
   with independent Python-generated fixtures (AES-CCM tag verification enforced;
   wrong credentials fail closed). VeraCrypt non-system file-based volumes are
-  also supported with passphrase/keyfile credentials; APFS FileVault unlock is
-  not implemented, so use a validated external tool on a separate copy before
-  scanning.
+  also supported with passphrase/keyfile credentials. APFS FileVault unlock is
+  implemented via `relift unlock` with PBKDF2-HMAC-SHA512 key derivation and
+  RFC 3394 AES key wrapping; wrong credentials fail closed.
 - Btrfs compressed extents (zstd/lzo) are not decompressed.
 - XFS inode numbers from B+tree leaves are approximate.
 
@@ -198,8 +198,7 @@ are not carved. See the constants in `crates/relift-core/src/carve.rs`.
 ### Linux
 - Raw block devices normally require root.
 - No io_uring or `O_DIRECT` path; reads use ordinary positioned file I/O.
-- LVM2 is detection-only (`relift lvm detect`); assembly and scanning remain
-  quarantined.
+- LVM2 assembly and scanning are implemented (`relift lvm detect|assemble|scan`) for linear and striped segment types; destination safety is enforced against PV member images. Detection-only remains for LVs whose members cannot all be opened.
 - Linux MD RAID assembly is read-only (`relift raid detect|assemble|image`) for
   linear/0/1/4/5/6/10-near member images. DDF layouts, RAID10 far/offset
   layouts, raw member devices, and encrypted members are not reconstructed.

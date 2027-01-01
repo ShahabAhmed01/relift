@@ -290,8 +290,10 @@ pub(super) fn identify_wrapper(volume: &VolumeRef, head: &[u8]) -> Option<Volume
         return Some(w);
     }
 
-    // APFS encrypted volumes are detected by the APFS parser's volume flags;
-    // a raw FileVault marker is not reliable, so no claim is made here.
+    // APFS encrypted volumes are detected via the container superblock's
+    // volume-superblock encrypted flag in [`crate::fs::apfs::detect_encrypted_volume`],
+    // which reads actual APFS metadata structures rather than short markers.
+    // Identification only — credential unlock remains fail-closed.
 
     // VeraCrypt/TrueCrypt volumes have no reliable magic. Do not guess.
     None

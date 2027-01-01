@@ -209,7 +209,8 @@ enum Command {
     RescueRun(RescueRunArgs),
     /// Detect, assemble, or image Linux MD RAID arrays (read-only; superblock or blind geometry).
     Raid(RaidArgs),
-    /// Detect Linux LVM2 metadata; assembly/scanning is quarantined.
+    /// Detect Linux LVM2 metadata; assemble logical volumes as read-only
+    /// virtual sources; scan assembled LVs for deleted files.
     Lvm(LvmArgs),
     /// Compute or compare ssdeep/sdhash fuzzy hashes.
     Fuzzy(FuzzyArgs),
@@ -374,6 +375,36 @@ struct ScanArgs {
     #[arg(long)]
     dedup: bool,
 
+    /// Also emit carved candidates whose structural validator rejected them
+    /// but whose magic-byte signature matched (keep-corrupted mode). These are
+    /// labeled Partial and may be incomplete or incorrect; the examiner decides
+    /// whether they are useful.
+    #[arg(long)]
+    keep_corrupted: bool,
+
+    /// Also run brute-force JPEG fragment reassembly: tries every RST starting
+    /// number and falls back to a default restart interval when DRI is absent.
+    /// Returns Partial-confidence reconstructions.
+    #[arg(long)]
+    brute_force: bool,
+
+    /// Use smaller read buffers and tighter reassembly budgets to reduce
+    /// memory usage on constrained systems.
+    #[arg(long)]
+    low_memory: bool,
+
+    /// Start the scan in a paused state. The scan blocks at check points
+    /// until paused is cleared externally (e.g. by the MCP server or another
+    /// process setting the paused flag). Primarily useful with MCP where the
+    /// server holds the pause flag.
+    #[arg(long)]
+    pause: bool,
+
+    /// Clear the pause flag so the scan runs normally. Use with --resume to
+    /// continue a paused scan from a previous invocation.
+    #[arg(long)]
+    resume_pause: bool,
+
     /// Worker threads for the signature scan. `1` is sequential.
     /// Explicit values override `scan.jobs`, including a lower value.
     #[arg(long, value_name = "N")]
@@ -420,9 +451,8 @@ struct ScanArgs {
     #[arg(long, value_enum, value_name = "KIND")]
     fat_table: Option<FatTableKind>,
 
-    /// LUKS1/LUKS2/BitLocker/VeraCrypt unlock selector. On-the-fly encrypted scanning is
-    /// implemented for LUKS1/LUKS2, BitLocker, and VeraCrypt; values: bitlocker, luks1,
-    /// luks2, apfs-fv, veracrypt. APFS FileVault fail closed.
+    /// LUKS1/LUKS2/BitLocker/VeraCrypt/APFS-FileVault unlock selector. On-the-fly encrypted scanning is
+    /// implemented for all five schemes; values: bitlocker, luks1, luks2, apfs-fv, veracrypt.
     #[arg(long, value_enum)]
     unlock: Option<UnlockKind>,
 
@@ -874,7 +904,9 @@ enum RaidAction {
 
 #[derive(Debug, Args)]
 struct LvmArgs {
-    /// Action: detect is supported; assemble/scan are quarantined and fail closed.
+    /// Action: detect, assemble, or scan. Detect scans members for LVM2 PV
+    /// labels; assemble builds a read-only virtual source for a logical
+    /// volume; scan runs metadata+carving recovery against an assembled LV.
     #[arg(value_enum)]
     action: LvmAction,
 
@@ -1852,8 +1884,7 @@ struct UnlockArgs {
     /// Encrypted volume image or device path.
     source: PathBuf,
 
-    /// Unlock scheme: luks1, luks2, bitlocker, and veracrypt are implemented;
-    /// apfs-fv fails closed with an unsupported error.
+    /// Unlock scheme: luks1, luks2, bitlocker, apfs-fv, and veracrypt are all implemented.
     #[arg(long, value_enum)]
     unlock: UnlockKind,
 
@@ -2326,6 +2357,16 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     request.unallocated = args.unallocated;
     request.fragmented = args.fragmented;
     request.dedup = args.dedup || config.scan.dedup.unwrap_or(false);
+    request.keep_corrupted = args.keep_corrupted || config.scan.keep_corrupted.unwrap_or(false);
+    request.brute_force = args.brute_force || config.scan.brute_force.unwrap_or(false);
+    request.low_memory = args.low_memory || config.scan.low_memory.unwrap_or(false);
+    // --pause starts the scan paused; --resume-pause clears it. --pause wins
+    // if both are set (safer default).
+    request.paused = if args.resume_pause {
+        false
+    } else {
+        args.pause || config.scan.pause.unwrap_or(false)
+    };
     request.jobs = args.jobs.or(config.scan.jobs).unwrap_or(1);
     request.recursive_depth = args
         .recursive_depth
@@ -5666,6 +5707,9 @@ fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
             UnlockKind::Veracrypt => relift_core::encryption::Credentials::VeracryptPassword(
                 passphrase.as_bytes().to_vec(),
             ),
+            UnlockKind::ApfsFv => {
+                relift_core::encryption::Credentials::ApfsPassword(passphrase.clone())
+            }
             _ => relift_core::encryption::Credentials::LuksPassphrase(passphrase.clone()),
         },
         UnlockInput::Keyfile(bytes) => {
@@ -7789,13 +7833,6 @@ fn cmd_raid(args: RaidArgs, json: bool) -> anyhow::Result<u8> {
 
 /// Discover and assemble Linux LVM2 volume groups and logical volumes read-only.
 fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
-    if !matches!(args.action, LvmAction::Detect) {
-        return Err(Error::Unsupported(
-            "LVM assembly/scanning is quarantined pending composite identity, striped mapping, and destination-safety validation; only metadata detection is currently supported"
-                .into(),
-        )
-        .into());
-    }
     if args
         .pv
         .iter()
@@ -7901,17 +7938,24 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                     anyhow::anyhow!("lvm: logical volume {vg_name}/{lv_name} not found")
                 })?;
 
-            // Open PV sources in vg.pvs order.
+            // Open PV sources in vg.pvs order, capturing their identities for
+            // LvSource device_id and destination-safety validation.
             let mut sources: Vec<Box<dyn ReadOnlySource>> = Vec::new();
+            let mut pv_identities: Vec<relift_core::source::SourceIdentity> = Vec::new();
+            let mut pv_device_ids: Vec<String> = Vec::new();
             for pv in &vg.pvs {
                 let path = pv.device.as_str();
                 let src = FileSource::open(path)
                     .with_context(|| format!("lvm: cannot open PV {path}"))?;
+                let identity = src.identity();
+                pv_identities.push(identity.clone());
+                pv_device_ids.push(path.to_string());
                 sources.push(Box::new(src));
             }
 
             let cancelled = Arc::new(AtomicBool::new(false));
-            let lv_source = relift_core::lvm2::assemble_lv(lv, vg_name, vg, sources, cancelled)?;
+            let lv_source =
+                relift_core::lvm2::assemble_lv(lv, vg_name, vg, sources, &pv_device_ids, cancelled)?;
 
             if json {
                 println!(
@@ -7922,6 +7966,7 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                         "size": lv.size,
                         "segment_count": lv.segments.len(),
                         "source": lv_source.identity().path,
+                        "device_id": lv_source.device_id,
                     })
                 );
             } else {
@@ -7939,6 +7984,24 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
                     .session
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("lvm: --session is required for scan"))?;
+
+                // Destination safety: the session directory must not be on the
+                // same storage volume as any PV member image. Validate against
+                // each PV's storage identity before scanning.
+                for (pv, identity) in vg.pvs.iter().zip(pv_identities.iter()) {
+                    let _ = relift_core::safety::validate_destination_path(
+                        identity,
+                        session,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "lvm scan session {} is on the same volume as PV {}; choose a session directory on a separate storage volume",
+                            session.display(),
+                            pv.device
+                        )
+                    })?;
+                }
+
                 let request = relift_core::scan::ScanRequest::new(session);
                 let mut progress = |_p: relift_core::scan::ScanProgress| {};
                 let header = relift_core::scan::run_scan(&lv_source, &request, &mut progress)?;
