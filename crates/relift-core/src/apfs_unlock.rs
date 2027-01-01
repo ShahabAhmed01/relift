@@ -21,7 +21,7 @@
 use std::fmt;
 
 use aes::Aes256;
-use cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
+use cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
 use crc32fast;
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac_array;
@@ -147,8 +147,8 @@ fn xts_decrypt_block(
         let sector_le = sector_index.to_le_bytes();
         let mut input = [0u8; AES_BLOCK_SIZE];
         input[..8].copy_from_slice(&sector_le);
-        cipher.encrypt_block(GenericArray::from_slice(&input));
-        block.copy_from_slice(cipher.blocks()[0].as_slice());
+        cipher.encrypt_block(GenericArray::from_mut_slice(&mut input));
+        block.copy_from_slice(&input);
     }
 
     // XOR plaintext ciphertext with tweak
@@ -156,18 +156,16 @@ fn xts_decrypt_block(
         block[i] ^= tweak[i];
     }
 
-    // Decrypt with data key
-    let mut decrypted = [0u8; AES_BLOCK_SIZE];
+    // Decrypt with data key (XTS: decrypt the tweak-XORed ciphertext block)
     {
         let cipher = Aes256::new_from_slice(data_key).expect("AES-256 key");
-        let block_arr = GenericArray::from_slice(block);
-        let mut out = GenericArray::from_mut_slice(&mut decrypted);
-        cipher.decrypt_block(GenericArray::from_mut_slice(&mut out));
+        let mut block_arr = GenericArray::from_mut_slice(block);
+        cipher.decrypt_block(&mut block_arr);
     }
 
     // XOR with tweak again
     for i in 0..AES_BLOCK_SIZE {
-        block[i] = decrypted[i] ^ tweak[i];
+        block[i] ^= tweak[i];
     }
 }
 

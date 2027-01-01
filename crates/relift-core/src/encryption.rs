@@ -26,6 +26,7 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
+use crate::apfs_unlock::ApfsDecryptedSource;
 use crate::bitlocker::{unlock_bitlocker, BitLockerDecryptedSource, BitLockerKeyMaterial};
 use crate::error::{Error, Result};
 use crate::luks::{unlock_luks, LuksDecryptedSource, LuksUnlockInfo};
