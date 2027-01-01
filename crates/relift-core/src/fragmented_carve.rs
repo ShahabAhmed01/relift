@@ -5923,6 +5923,24 @@ impl FragmentedCarver {
                                 Segment::Zero { .. } => None,
                             })
                             .collect();
+                        let reason = if reassembly.brute_force {
+                            format!(
+                                "restart-marker sequence continuous across {} fragments \
+                                 ({} RST markers) (brute-force mode; fragment order is not unique); \
+                                 assembled bytes re-validate as a complete JPEG, but byte-exactness \
+                                 is not guaranteed",
+                                reassembly.segments.len(),
+                                reassembly.restart_markers
+                            )
+                        } else {
+                            format!(
+                                "restart-marker sequence continuous across {} fragments \
+                                 ({} RST markers); assembled bytes re-validate as a complete \
+                                 JPEG, but byte-exactness is not guaranteed",
+                                reassembly.segments.len(),
+                                reassembly.restart_markers
+                            )
+                        };
                         results.push(FragmentedCarveResult {
                             format: "jpg".to_string(),
                             start_offset: reassembly.start_offset,
@@ -5934,21 +5952,7 @@ impl FragmentedCarver {
                             } else {
                                 ConfidenceLabel::Likely
                             },
-                            reason: format!(
-                                "restart-marker sequence continuous across {} fragments \
-                                 ({} RST markers){}; assembled bytes re-validate as a complete \
-                                 JPEG, but byte-exactness is not guaranteed",
-                                reassembly.segments.len(),
-                                reassembly.restart_markers,
-                                if reassembly.brute_force {
-                                    " (brute-force mode; fragment order is not unique)"
-                                } else {
-                                    ""
-                                }
-                            ),
-                                reassembly.segments.len(),
-                                reassembly.restart_markers
-                            ),
+                            reason,
                             evidence: FragmentEvidence::JpegRestartSequence {
                                 restart_count: reassembly.restart_markers,
                             },
