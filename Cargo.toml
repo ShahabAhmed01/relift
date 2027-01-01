@@ -67,7 +67,7 @@ argon2 = "0.4"
 # VeraCrypt credential unlock: pure-Rust block ciphers and PRF hashes on the
 # cipher 0.4 / digest 0.11 families (matching `aes` and workspace sha2).
 twofish = "0.7.1"
-serpent = "0.5.1"
+serpent = "0.6.0"
 camellia = "0.1.0"
 kuznyechik = "0.8.0"
 blake2 = "0.11"
