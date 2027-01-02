@@ -264,13 +264,13 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
-          path: ./coverage.xml
+          path: ./cobertura.xml
           if-no-files-found: error
           retention-days: 30
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
-          file: ./coverage.xml
+          file: ./cobertura.xml
           fail_ci_if_error: true
 
   benchmark-smoke:
@@ -291,17 +291,21 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: benchmark-smoke
-      - name: Build benchmark binary
-        run: cargo build --release --locked -p relift-benchmark
+      - name: Build benchmark and CLI binaries
+        run: cargo build --release --locked -p relift-benchmark -p relift-cli
       - name: Generate small corpus
         run: |
           mkdir -p ./benchmark-work/corpus ./benchmark-work/output
           ./target/release/relift-benchmark generate \
             --output ./benchmark-work/corpus \
             --filesystems fat32,ntfs \
-            --scenarios simple-delete \
+            --scenarios simple \
             --seeds 1
       - name: Run Relift accuracy smoke test
+        env:
+          # The CLI enforces destination separation, so CLI session/recovery
+          # output must live on a different filesystem from the corpus images.
+          RELIFT_BENCHMARK_WORK_DIR: /dev/shm/relift-benchmark-work
         run: |
           ./target/release/relift-benchmark run \
             --corpus ./benchmark-work/corpus \

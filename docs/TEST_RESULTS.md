@@ -4,7 +4,7 @@
 
 Command: `cargo test --workspace --all-targets --locked --no-fail-fast`
 (Windows 11 x86_64, debug, with `RUSTFLAGS=-D warnings`). The run passed
-**1300 tests** with no failures or ignored tests: 1084 core lib, 66 CLI unit,
+**1301 tests** with no failures or ignored tests: 1085 core lib, 66 CLI unit,
 39 CLI contract, 2 CLI case, 7 MCP stdio, 6 RAID integration, 38 GUI backend,
 11 testkit, 46 benchmark library, and 1 benchmark CLI test. Configured Criterion
 smoke cases also completed. `cargo fmt --all -- --check`, workspace Clippy with

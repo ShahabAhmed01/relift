@@ -287,6 +287,14 @@ Notable changes to Relift are recorded here.
 
 ### Fixed
 
+- **APFS malformed-image timeout**: APFS container scanning now bounds its
+  block walk by the bytes actually present in the volume instead of the
+  untrusted `total_blocks` header field, fixing a fuzz timeout on a short NXSB
+  image claiming an astronomical block count. Added a regression test.
+- **CI coverage artifact and benchmark smoke args**: upload the `cobertura.xml`
+  file that `cargo tarpaulin` 0.38.1 actually emits, build the `relift` CLI
+  alongside `relift-benchmark`, and pass the current `simple` scenario name so
+  the benchmark smoke test exercises both binaries.
 - **v1.1.0 release gate restored**: fixed the workspace compile, Clippy, and
   test failures that blocked CI and the release workflow — fragmented JPEG
   reassembly now re-validates the assembled bytes through the primary JPEG

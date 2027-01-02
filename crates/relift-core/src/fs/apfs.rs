@@ -270,6 +270,14 @@ pub(crate) fn detect_encrypted_volume(
     Some(false)
 }
 
+/// Maximum number of blocks that can be addressed inside `volume` at
+/// `block_size`. Includes a partial trailing block so truncated images are
+/// still scanned at their end. An untrusted container superblock must never
+/// drive reads or loop iterations beyond the bytes actually present.
+fn bounded_block_count(volume: &VolumeRef, block_size: u64) -> u64 {
+    volume.length.div_ceil(block_size).max(1)
+}
+
 /// Scan the whole container for checksummed objects that look like file-system
 /// tree leaf nodes (type 3 leaf, subtype 0x0E) and collect their records.
 /// These are "old" nodes: copies of the tree that APFS has since replaced.
@@ -283,16 +291,21 @@ fn scan_old_records(
     let block_size = container.block_size as usize;
     let mut index = OldIndex::default();
     let mut block_idx = 0u64;
+    let scan_blocks = container
+        .total_blocks
+        .min(bounded_block_count(volume, container.block_size));
 
-    while block_idx < container.total_blocks {
+    while block_idx < scan_blocks {
         if options.is_cancelled() {
             return Ok(index);
         }
-        let buf = read_at(
-            src,
-            volume.offset + block_idx * container.block_size,
-            container.block_size,
-        )?;
+        let Some(block_offset) = block_idx
+            .checked_mul(container.block_size)
+            .and_then(|off| volume.offset.checked_add(off))
+        else {
+            break;
+        };
+        let buf = read_at(src, block_offset, container.block_size)?;
         // Scan each aligned block within this read for an old leaf node.
         for chunk in buf.chunks(block_size) {
             if chunk.len() < 56 {
@@ -626,19 +639,26 @@ pub fn scan(
         }
     };
 
-    // Find volume superblock(s) by scanning for APSB magic.
+    // Find volume superblock(s) by scanning for APSB magic. Bound the walk by
+    // the bytes present in the volume: `total_blocks` is attacker-controlled
+    // and malformed images can otherwise spin for astronomically many reads.
     let mut volumes = Vec::new();
     let block_size = container.block_size as usize;
     let mut block_idx = 0u64;
-    while block_idx < container.total_blocks {
+    let scan_blocks = container
+        .total_blocks
+        .min(bounded_block_count(volume, container.block_size));
+    while block_idx < scan_blocks {
         if options.is_cancelled() {
             break;
         }
-        let got = read_at(
-            src,
-            volume.offset + block_idx * container.block_size,
-            container.block_size,
-        )?;
+        let Some(block_offset) = block_idx
+            .checked_mul(container.block_size)
+            .and_then(|off| volume.offset.checked_add(off))
+        else {
+            break;
+        };
+        let got = read_at(src, block_offset, container.block_size)?;
         for chunk in got.chunks(block_size) {
             if chunk.len() < 4 {
                 continue;
@@ -943,6 +963,27 @@ mod tests {
         }];
         let paths = build_directory_paths(&drecs);
         assert_eq!(paths.get(&2), Some(&"/".to_string()));
+    }
+
+    #[test]
+    fn scan_bounds_attacker_controlled_total_blocks() {
+        // Regression for fuzz timeout: a short NXSB volume claiming a giant
+        // block count must scan only the blocks actually present, not loop
+        // until the volume's claimed total_blocks is exhausted.
+        let mut buf = vec![0u8; 512];
+        buf[0..4].copy_from_slice(NXSB_MAGIC);
+        buf[36..40].copy_from_slice(&65536u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&u64::MAX.to_le_bytes());
+        let src = crate::source::BufferSource::new(buf);
+        let volume = VolumeRef::new(0, src.len());
+        let mut sink = crate::fs::VecSink::default();
+        let summary = scan(&src, &volume, &FsScanOptions::default(), &mut sink).unwrap();
+        assert_eq!(summary.emitted, 0);
+        assert_eq!(
+            bounded_block_count(&volume, 65536),
+            1,
+            "a sub-block volume still scans its partial first block"
+        );
     }
 
     #[test]
