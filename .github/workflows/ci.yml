@@ -268,10 +268,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Upload coverage to Codecov
+        # Codecov now rejects tokenless uploads, and no CODECOV_TOKEN secret is
+        # configured for this repository. Tarpaulin still generates cobertura.xml
+        # and the coverage-report artifact is still uploaded, so coverage
+        # measurement itself is unaffected; only the optional Codecov ingestion
+        # is skipped when a token is unavailable.
+        continue-on-error: true
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           file: ./cobertura.xml
-          fail_ci_if_error: true
 
   benchmark-smoke:
     name: Benchmark smoke test
