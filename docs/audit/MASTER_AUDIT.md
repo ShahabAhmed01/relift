@@ -7,6 +7,13 @@
 **Auditor:** AI agent (OpenCode)
 **Status:** All changes left uncommitted; nothing pushed, published, or released.
 
+> **Historical audit snapshot (2026-12-10).** Current implementation status is
+> tracked in `docs/src/support-matrix.md` and `docs/src/GAP_REPORT.md`. Later
+> changes include implemented LUKS1/LUKS2, BitLocker, and password-only
+> VeraCrypt unlock (APFS FileVault fails closed), LVM2 linear/striped and MD
+> RAID member-image assembly, HFS+/APFS enabled for normal metadata recovery,
+> and interactive `relift tui`.
+
 ---
 
 ## 1. Purpose

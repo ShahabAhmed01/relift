@@ -3,25 +3,26 @@
 Documented gaps in Relift's current implementation. Each gap is honest,
 deliberate, and tracked.
 
-## Current safety consolidation (2026-12-07)
+## Current support consolidation (updated 2027-01-02)
 
 The [support matrix](support-matrix.md) is authoritative for normal support.
-Following a source audit, normal metadata recovery is limited to FAT12/16/32,
-exFAT, NTFS, and ext2/3/4. Dedicated deterministic end-to-end fixtures now exist
-for FAT12/16 and ext2/3, and ext4 inline data (up to 60 bytes in `i_block`,
-longer data via inode-body `system.data` xattr). HFS+, APFS, Btrfs, XFS, ReFS,
-F2FS, ZFS, ReiserFS, ISO 9660, and UDF are identified; HFS+ and APFS are now
-fixture-validated for normal metadata recovery, while Btrfs, XFS, ReFS, F2FS,
-ZFS, ReiserFS, ISO 9660, and UDF remain quarantined until independently produced
-real-format images prove their layout, extent mapping, and live/deleted semantics. LVM2 assembly/scanning is
-implemented (`relift lvm detect|assemble|scan`) for linear and striped segment types;
-destination safety is enforced against PV member images. Linux MD RAID assembly is implemented read-only
-for member images (linear/0/1/4/5/6/10-near, per-member data offsets, mirror
-fallback, one-missing parity rebuild, blind geometry) with destination-separated
-`image --dest`; validation consists of kernel-transcribed layout formulas
-checked against an independent testkit generator and hand-computed vectors, not
-mdadm-created or physical arrays. DDF layouts 8-10, RAID10 far/offset layouts,
-raw members, and encrypted members fail closed.
+Normal metadata recovery covers FAT12/16/32, exFAT, NTFS, ext2/3/4, HFS+, and
+APFS. Dedicated deterministic end-to-end fixtures exist for FAT12/16 and
+ext2/3, ext4 inline data (up to 60 bytes in `i_block`, longer data via
+inode-body `system.data` xattr), HFS+ catalog-slack recovery
+(`recovers_hfsplus_catalog_slack_files`), and APFS old-tree-node recovery
+(`recovers_apfs_deleted_files`). Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS,
+ISO 9660, and UDF remain identified and quarantined until independently
+produced real-format images prove their layout, extent mapping, and
+live/deleted semantics. LVM2 assembly/scanning is implemented (`relift lvm
+detect|assemble|scan`) for linear and striped segment types; destination safety
+is enforced against PV member images. Linux MD RAID assembly is implemented
+read-only for member images (linear/0/1/4/5/6/10-near, per-member data offsets,
+mirror fallback, one-missing parity rebuild, blind geometry) with
+destination-separated `image --dest`; validation consists of kernel-transcribed
+layout formulas checked against an independent testkit generator and
+hand-computed vectors, not mdadm-created or physical arrays. DDF layouts 8-10,
+RAID10 far/offset layouts, raw members, and encrypted members fail closed.
 
 VMDK, AFF4, DMG/UDIF, and Parallels are rejected by the normal source opener;
 E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI remain experimental fixture-tested
@@ -333,7 +334,7 @@ normal-support claims.
   (`ext4_journal_image`, `ext4_journal_dir_image`) cover inode-table rebuild
   and directory-name recovery end to end with byte comparison.
 
-### HFS+, APFS, Btrfs, XFS
+### HFS+, APFS (enabled); Btrfs, XFS (quarantined)
 - HFS+: catalog B-tree leaf-node parsing is implemented and enabled for normal
   metadata recovery. Linked and slack-recovered orphaned records are recovered
   with CNID-based path resolution via thread records. End-to-end byte-verified
@@ -362,8 +363,9 @@ normal-support claims.
 ## Carving gaps
 
 - ZIP64 is now a dedicated registered format (`zip64`) with an end-of-central-directory validator (fixes the previous gap where it shared the ZIP validator only).
-- Every emitted carve must pass a structural validator; unvalidated carves are
-  never emitted.
+- Every emitted carve must pass a structural validator by default; unvalidated
+  carves are never emitted unless the explicit `--keep-corrupted` opt-in
+  requests magic-only `Partial` candidates.
 - Recursive/decompression carving is implemented: `relift scan --recursive-depth N` descends into ZIP, gzip, and tar containers up to N levels, extracting members to the session's `embedded/` directory and emitting them as carved candidates. Parallel signature scanning is implemented via `--jobs N` (default 1). Both are configurable under `[scan]` in `relift.toml` (`jobs`, `recursive_depth`, `embed_max_bytes`).
 
 ## Database carving (closed)
@@ -871,8 +873,10 @@ mobile-backup scanning.
 - **Embedded web UI + HTTP Range** (`relift serve`): single-file offline UI at
   `GET /`, Range requests on content endpoints, `HEAD` support, per-connection
   threading, safe content types.
-- **Expanded carving**: 480 validator-gated formats plus custom carvers,
-  foremost-style signature DB import/export, and recursive container carving.
+- **Expanded carving**: 480 registered format identifiers (some marker-only;
+  validator-gated by default with opt-in `--keep-corrupted`), plus custom
+  carvers, foremost-style signature DB import/export, and recursive container
+  carving.
 - **Encrypted-media detection and unlock:** BitLocker and LUKS1/LUKS2
   signatures are detected. LUKS1/LUKS2 passphrase/keyfile verification and
   BitLocker recovery-key/user-password/startup-key/clear-key verification are
@@ -881,10 +885,10 @@ mobile-backup scanning.
   SHA-256 stretch KDFs, AES-XTS/AES-CBC, and AES-CCM key wrapping. Validation
   uses IEEE P1619/RFC vectors plus independent Python-generated LUKS1/LUKS2 and
   BitLocker fixtures with byte-exact decrypted output. VeraCrypt non-system
-  file-based volume unlock is also implemented with CRC-verified headers and
-  fail-closed wrong credentials; APFS FileVault unlock is also implemented
-  via PBKDF2-HMAC-SHA512 key derivation and RFC 3394 AES key wrapping, with
-  AES-XTS decryption; wrong credentials fail closed.
+  file-based volume password unlock (keyfiles rejected) is implemented with
+  CRC-verified headers and fail-closed wrong credentials, validated against
+  VeraCrypt cipher vectors. APFS FileVault credential unlock is not implemented
+  and fails closed.
   cryptsetup/BitLocker/VeraCrypt-tool-produced OS media and known-answer
   fixtures are still required before claiming real-media validation.
 
@@ -940,21 +944,18 @@ mobile-backup scanning.
 
 ## Release gaps
 
-- The v1.0.0 release is unsigned and not notarized. Its tag says `1.0.0`, while
-  bundled application metadata and asset filenames still say `0.1.0`.
-- The release workflow now verifies that source version files agree with each
-  other and with the release tag, refuses branch-triggered release builds, and
-  blocks overwriting a published release. The source-to-release version choice
-  remains an owner decision. Future checksum generation waits for both SBOMs
-  and covers all 14 payload assets (12 binaries and two SBOMs), then attaches
-  the checksum manifest; v1.0.0 remains unchanged. The workflow also requests
-  build-provenance attestations for every downloaded release asset after the
-  checksum manifest is created. That step has not yet run for a published
-  release, and it does not make the artifacts OS-code-signed or notarized.
-- Release artifact generation is now gated on format/lint, workspace tests,
-  frontend checks, production build, and a full npm audit. This workflow change
-  has been exercised locally at the component level but has not yet run on
-  GitHub Actions.
+- The v1.1.0 release is unsigned and not notarized. The release tag and
+  packaged application metadata agree on `1.1.0`; the older v1.0.0 release
+  remains published with its original `0.1.0` metadata drift and is unchanged.
+- The release workflow verifies that source version files agree with each other
+  and with the release tag, refuses branch-triggered release builds, and blocks
+  overwriting a published release. Checksum generation waits for both SBOMs and
+  covers all 14 payload assets (12 binaries and two SBOMs), then attaches the
+  checksum manifest. Build-provenance attestations are requested for every
+  downloaded release asset after the checksum manifest is created; they do not
+  make the artifacts OS-code-signed or notarized.
+- Release artifact generation is gated on format/lint, workspace tests,
+  frontend checks, production build, and a full npm audit.
 - Package-manager manifests are maintained under `packaging/` for Homebrew,
   winget, Scoop, AUR (PKGBUILD and PKGBUILD-bin), Flatpak, Snap, Chocolatey,
   and Nix (default.nix and flake.nix). The Nix expressions build the

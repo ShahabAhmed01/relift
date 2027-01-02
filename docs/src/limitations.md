@@ -55,26 +55,39 @@ tracked work list.
   recovery tests exist (`recovers_hfsplus_catalog_slack_files`).
 - Journal replay and hardlink/alias resolution not implemented.
 
-### APFS, Btrfs, XFS
-- Experimental parsers and deterministic on-disk-layout fixtures exist. Btrfs
-  has synthetic tree fixtures for headers, items, inodes, and directory entries,
-  but its extent and chunk trees are not mapped, so non-empty content is not
-  recoverable. APFS recovers deleted records from old check-summed nodes and
-  XFS recovers deleted/freed inodes with extent lists; neither is validated on
-  real volumes, and XFS B+tree-mapped content remains metadata-only.
-- APFS/Btrfs snapshot trees are not enumerated as separate recovery sources.
-- APFS clone extents are not decoded. LUKS1/LUKS2 passphrase/keyfile unlock
-  and decryption are implemented for AES-XTS (`relift unlock`), validated with
-  independent Python-generated fixtures (no OS/cryptsetup-produced media yet).
-  BitLocker clear-key, startup key (.BEK), user password, and recovery password
-  unlock are implemented via `relift unlock` and `relift scan --unlock`, validated
-  with independent Python-generated fixtures (AES-CCM tag verification enforced;
-  wrong credentials fail closed). VeraCrypt non-system file-based volumes are
-  also supported with passphrase/keyfile credentials. APFS FileVault unlock is
-  implemented via `relift unlock` with PBKDF2-HMAC-SHA512 key derivation and
-  RFC 3394 AES key wrapping; wrong credentials fail closed.
+### APFS
+- Deleted records are recovered from old check-summed file-system tree nodes
+  preserved in free space, with extent records mapping content to physical
+  blocks. Fixture-validated end to end (`recovers_apfs_deleted_files`); real
+  volumes are not yet validated.
+- APFS snapshot trees are not enumerated as separate recovery sources.
+- APFS clone extents are not decoded.
+- APFS FileVault credential unlock is not implemented and fails closed; decrypt
+  a separate copy with a validated external tool, then scan the plaintext image.
+  Relift does not infer FileVault from the APFS container magic alone.
+
+### Btrfs, XFS
+- Experimental parsers and deterministic on-disk-layout fixtures exist, but
+  both remain quarantined from normal metadata recovery. Btrfs has synthetic
+  tree fixtures for headers, items, inodes, and directory entries, but its
+  extent and chunk trees are not mapped, so non-empty content is not
+  recoverable. XFS recovers deleted/freed inodes with extent lists in isolated
+  parser fixtures but is not validated on real volumes, and XFS B+tree-mapped
+  content remains metadata-only.
 - Btrfs compressed extents (zstd/lzo) are not decompressed.
 - XFS inode numbers from B+tree leaves are approximate.
+
+### Encryption (summary)
+- LUKS1/LUKS2 passphrase/keyfile unlock and decryption are implemented for
+  AES-XTS (`relift unlock`), validated with independent Python-generated
+  fixtures (no OS/cryptsetup-produced media yet).
+- BitLocker clear-key, startup key (.BEK), user password, and recovery password
+  unlock are implemented via `relift unlock` and `relift scan --unlock`, validated
+  with independent Python-generated fixtures (AES-CCM tag verification enforced;
+  wrong credentials fail closed).
+- VeraCrypt non-system file-based volumes are supported with a password
+  (keyfiles are rejected), validated with VeraCrypt cipher vectors; no
+  VeraCrypt-produced media has been tested yet.
 
 ### ReFS / F2FS / ZFS / ReiserFS / ISO 9660 / UDF
 - Experimental parser fixtures exist for partial metadata recovery, but no real
@@ -88,9 +101,10 @@ tracked work list.
 - ZIP64 shares the `PK\x03\x04` local-header magic with ZIP and has a
   dedicated end-of-central-directory validator (`validate_zip64`), so it is
   emitted as `zip64` rather than masked by ZIP.
-- Marker-only entries in the registry do not emit candidates; every emitted
-  carve must pass its format-specific validator. Validator coverage and
-  maturity vary by format.
+- Marker-only entries in the registry do not emit candidates; by default every
+  emitted carve must pass its format-specific validator. The explicit
+  `--keep-corrupted` option emits validator-rejected magic matches as `Partial`
+  candidates. Validator coverage and maturity vary by format.
 
 ### Fragmentation
 - Bifragment gap carving is not implemented for most formats.

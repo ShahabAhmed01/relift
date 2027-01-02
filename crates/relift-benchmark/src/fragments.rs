@@ -1664,7 +1664,9 @@ pub fn evaluate_case(case: &FragmentCase, jobs: usize) -> Result<FragmentCaseRep
 
     let carver = FragmentedCarver::new();
     let results = match case.format.as_str() {
-        "jpg" => carver.carve_fragmented_jpegs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?,
+        "jpg" => {
+            carver.carve_fragmented_jpegs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES, false)?
+        }
         "png" => carver.carve_fragmented_pngs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?,
         "zip" => carver.carve_fragmented_zips(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?,
         "ogg" => carver.carve_fragmented_oggs(&source, &case.free_ranges, MAX_CANDIDATE_BYTES)?,

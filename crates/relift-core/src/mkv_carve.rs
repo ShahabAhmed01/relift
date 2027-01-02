@@ -28,6 +28,10 @@
 use std::fmt;
 
 use crate::error::Result;
+
+/// `(id_bytes, id_len, data_start, data_len, total_len)`.
+type ElementHeader = (u64, u64, u64, u64, u64);
+
 use crate::fragment_graph::{
     AttachResult, BlockRange, ContinuationState, FragmentEvidence, FragmentFormat,
     FragmentMetadata, HeaderParseResult, HeaderSignature, SearchBudget, ValidatedFragment,
@@ -109,7 +113,7 @@ impl MkvFormat {
         src: &dyn ReadOnlySource,
         offset: u64,
         limit: u64,
-    ) -> Result<Option<(u64, u64, u64, u64, u64)>> {
+    ) -> Result<Option<ElementHeader>> {
         let id_opt = Self::read_ebml_int(src, offset, false)?;
         let (id, id_len) = match id_opt {
             Some(v) => v,
@@ -180,11 +184,7 @@ impl FragmentFormat for MkvFormat {
         })
     }
 
-    fn find_header(
-        &self,
-        source: &dyn ReadOnlySource,
-        offset: u64,
-    ) -> Result<Option<u64>> {
+    fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
         if offset + 4 > source.len() {
             return Ok(None);
         }
@@ -208,8 +208,7 @@ impl FragmentFormat for MkvFormat {
         let limit = start.saturating_add(max_len).min(source.len());
 
         // EBML header element.
-        let Some((_, _, _, _, header_len)) =
-            MkvFormat::read_element_header(source, start, limit)?
+        let Some((_, _, _, _, header_len)) = MkvFormat::read_element_header(source, start, limit)?
         else {
             return Ok(None);
         };
@@ -302,7 +301,9 @@ impl FragmentFormat for MkvFormat {
         let fragments = vec![ValidatedFragment {
             range: BlockRange::new(header_offset, range_len),
             logical_offset: 0,
-            evidence: FragmentEvidence::MkvElementSequence { verified_elements: 0 },
+            evidence: FragmentEvidence::MkvElementSequence {
+                verified_elements: 0,
+            },
             confidence: 90,
             metadata: FragmentMetadata::default(),
         }];
@@ -358,7 +359,9 @@ impl FragmentFormat for MkvFormat {
         let fragment = ValidatedFragment {
             range,
             logical_offset: 0,
-            evidence: FragmentEvidence::MkvElementSequence { verified_elements: 1 },
+            evidence: FragmentEvidence::MkvElementSequence {
+                verified_elements: 1,
+            },
             confidence: 80,
             metadata: FragmentMetadata::default(),
         };
@@ -419,8 +422,7 @@ impl FragmentFormat for MkvFormat {
         let limit = vsrc.len();
 
         // EBML header element.
-        let Some((_, _, _, _, header_len)) =
-            MkvFormat::read_element_header(&vsrc, 0, limit)?
+        let Some((_, _, _, _, header_len)) = MkvFormat::read_element_header(&vsrc, 0, limit)?
         else {
             return Ok(false);
         };
@@ -461,7 +463,9 @@ impl FragmentFormat for MkvFormat {
     }
 
     fn evidence_type(&self) -> FragmentEvidence {
-        FragmentEvidence::MkvElementSequence { verified_elements: 0 }
+        FragmentEvidence::MkvElementSequence {
+            verified_elements: 0,
+        }
     }
 
     fn make_validator_source(&self, bytes: Vec<u8>) -> Box<dyn ReadOnlySource> {
@@ -558,7 +562,9 @@ impl FragmentFormat for WebMFormat {
     }
 
     fn evidence_type(&self) -> FragmentEvidence {
-        FragmentEvidence::MkvElementSequence { verified_elements: 0 }
+        FragmentEvidence::MkvElementSequence {
+            verified_elements: 0,
+        }
     }
 
     fn make_validator_source(&self, bytes: Vec<u8>) -> Box<dyn ReadOnlySource> {
@@ -586,10 +592,10 @@ mod tests {
         data.extend_from_slice(EBML_HEADER_ID);
         data.extend_from_slice(&[0x85]); // size = 5
         data.extend_from_slice(&[1, 1, 4, 8, 0]); // 5 bytes of header data
-        // Segment: ID(4) + size(1)=4 + one child element (4 bytes)
+                                                  // Segment: ID(4) + size(1)=4 + one child element (4 bytes)
         data.extend_from_slice(SEGMENT_ID);
         data.extend_from_slice(&[0x84]); // size = 4
-        // Child: EBMLVersion (ID 0x4282), size 1, value 1
+                                         // Child: EBMLVersion (ID 0x4282), size 1, value 1
         data.extend_from_slice(&[0x42, 0x82, 0x81, 0x01]);
         data
     }
@@ -631,7 +637,7 @@ mod tests {
         data.extend_from_slice(&[0x86]); // size 6
         data.extend_from_slice(&[1, 1, 4, 8]); // header fields
         data.extend_from_slice(b"webm"); // docType
-        // Pad so the 64-byte probe read in find_header succeeds.
+                                         // Pad so the 64-byte probe read in find_header succeeds.
         data.resize(64, 0);
         let source = BufferSource::new(data);
         assert_eq!(webm.find_header(&source, 0).unwrap(), Some(11));
@@ -655,8 +661,8 @@ mod tests {
     #[test]
     fn test_fragmented_mkv_reconstructs_through_graph() {
         use crate::fragment_graph::FragmentGraph;
-        use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
 
         let payload = 2000u64;
         let data = segmented_mkv(payload);
@@ -691,9 +697,8 @@ mod tests {
 
         let mut assembled = Vec::new();
         for frag in &rec.fragments {
-            assembled.extend_from_slice(
-                &src.read_vec(frag.range.start, frag.range.length()).unwrap(),
-            );
+            assembled
+                .extend_from_slice(&src.read_vec(frag.range.start, frag.range.length()).unwrap());
         }
         assert_eq!(assembled, data);
     }

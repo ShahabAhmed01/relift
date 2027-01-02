@@ -4,6 +4,13 @@
 **Base commit:** `0cdd190` (`main`)
 **Date:** Thu Dec 10 2026
 
+> **Historical audit snapshot (2026-12-10).** Current implementation status is
+> tracked in `docs/src/support-matrix.md` and `docs/src/GAP_REPORT.md`. Later
+> changes include implemented LUKS1/LUKS2, BitLocker, and password-only
+> VeraCrypt unlock (APFS FileVault fails closed), LVM2 linear/striped and MD
+> RAID member-image assembly, HFS+/APFS enabled for normal metadata recovery,
+> and interactive `relift tui`.
+
 Honest inventory of limitations, unimplemented work, and unverified claims.
 These are **not** defects in the current code; they are deliberate design
 choices or known out-of-scope areas. Status labels: Detection only /

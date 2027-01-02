@@ -451,8 +451,8 @@ struct ScanArgs {
     #[arg(long, value_enum, value_name = "KIND")]
     fat_table: Option<FatTableKind>,
 
-    /// LUKS1/LUKS2/BitLocker/VeraCrypt/APFS-FileVault unlock selector. On-the-fly encrypted scanning is
-    /// implemented for all five schemes; values: bitlocker, luks1, luks2, apfs-fv, veracrypt.
+    /// LUKS1/LUKS2/BitLocker/VeraCrypt unlock selector. On-the-fly encrypted scanning is
+    /// implemented for bitlocker, luks1, luks2, and veracrypt; apfs-fv fails closed.
     #[arg(long, value_enum)]
     unlock: Option<UnlockKind>,
 
@@ -468,7 +468,7 @@ struct ScanArgs {
 
     /// Credential type hint. Selects how --unlock-cred is interpreted:
     /// recovery-key / password / bek (BitLocker), passphrase / keyfile
-    /// (LUKS), password (APFS FileVault), password (VeraCrypt).
+    /// (LUKS), password (VeraCrypt).
     #[arg(long, value_enum, requires = "unlock")]
     unlock_cred_type: Option<UnlockCredType>,
 }
@@ -490,7 +490,7 @@ pub(crate) enum UnlockCredType {
     /// 48-digit BitLocker recovery key (clear-key protector).
     RecoveryKey,
     /// User password (BitLocker password protector, LUKS passphrase,
-    /// APFS FileVault password, VeraCrypt password).
+    /// VeraCrypt password).
     Password,
     /// BitLocker .BEK startup key file (raw 32 bytes).
     Bek,
@@ -1884,7 +1884,7 @@ struct UnlockArgs {
     /// Encrypted volume image or device path.
     source: PathBuf,
 
-    /// Unlock scheme: luks1, luks2, bitlocker, apfs-fv, and veracrypt are all implemented.
+    /// Unlock scheme: luks1, luks2, bitlocker, and veracrypt are implemented; apfs-fv fails closed.
     #[arg(long, value_enum)]
     unlock: UnlockKind,
 
@@ -2234,20 +2234,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
             args.unlock_cred_file.as_ref(),
             args.unlock_cred_type,
         )?;
-        let credentials = match &credential {
-            UnlockInput::Passphrase(passphrase) => {
-                relift_core::encryption::Credentials::BitLockerPassword(passphrase.clone())
-            }
-            UnlockInput::Keyfile(bytes) => {
-                relift_core::encryption::Credentials::LuksKeyfile(bytes.clone())
-            }
-            UnlockInput::RecoveryKey(recovery_key) => {
-                relift_core::encryption::Credentials::BitLockerRecoveryKey(recovery_key.clone())
-            }
-            UnlockInput::Bek(bytes) => {
-                relift_core::encryption::Credentials::BitLockerBek(bytes.clone())
-            }
-        };
+        let credentials = credentials_for_unlock(unlock_kind, &credential);
         let encryption_kind: relift_core::encryption::EncryptionKind = unlock_kind.into();
         let unlocked =
             relift_core::encryption::unlock_at(encryption_kind, src.as_ref(), offset, &credentials)
@@ -2291,7 +2278,7 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
             relift_core::encryption::EncryptionKind::Luks1
             | relift_core::encryption::EncryptionKind::Luks2
             | relift_core::encryption::EncryptionKind::BitLocker => {
-                "Relift can unlock this volume with credentials: run `relift unlock <source> --unlock luks1|luks2|bitlocker --unlock-cred-file <file> --out <plaintext.img>` to a separate volume, then scan the plaintext image, or pass `--unlock <scheme>` with the credential to scan the decrypted view in one step."
+                "Relift can unlock this volume with credentials: run `relift unlock <source> --unlock luks1|luks2|bitlocker|veracrypt --unlock-cred-file <file> --out <plaintext.img>` to a separate volume, then scan the plaintext image, or pass `--unlock <scheme>` with the credential to scan the decrypted view in one step."
             }
             _ => {
                 "Credential-based unlock for this scheme is not implemented; unlock or convert a separate copy with a validated external tool, then scan the plaintext copy."
@@ -2362,11 +2349,12 @@ fn cmd_scan(args: ScanArgs, json: bool, config: &config::Config) -> anyhow::Resu
     request.low_memory = args.low_memory || config.scan.low_memory.unwrap_or(false);
     // --pause starts the scan paused; --resume-pause clears it. --pause wins
     // if both are set (safer default).
-    request.paused = if args.resume_pause {
+    let pause = if args.resume_pause {
         false
     } else {
         args.pause || config.scan.pause.unwrap_or(false)
     };
+    request.paused.store(pause, Ordering::Relaxed);
     request.jobs = args.jobs.or(config.scan.jobs).unwrap_or(1);
     request.recursive_depth = args
         .recursive_depth
@@ -5678,6 +5666,28 @@ fn load_unlock_credential_fields(
     bail!("LUKS unlock requires --unlock-cred <passphrase> or --unlock-cred-file <file>")
 }
 
+fn credentials_for_unlock(
+    kind: UnlockKind,
+    credential: &UnlockInput,
+) -> relift_core::encryption::Credentials {
+    use relift_core::encryption::Credentials;
+    match credential {
+        UnlockInput::Passphrase(passphrase) => match kind {
+            UnlockKind::BitLocker => Credentials::BitLockerPassword(passphrase.clone()),
+            UnlockKind::Veracrypt => Credentials::VeracryptPassword(passphrase.as_bytes().to_vec()),
+            UnlockKind::ApfsFv => Credentials::ApfsPassword(passphrase.clone()),
+            UnlockKind::Luks1 | UnlockKind::Luks2 => {
+                Credentials::LuksPassphrase(passphrase.clone())
+            }
+        },
+        UnlockInput::Keyfile(bytes) => Credentials::LuksKeyfile(bytes.clone()),
+        UnlockInput::RecoveryKey(recovery_key) => {
+            Credentials::BitLockerRecoveryKey(recovery_key.clone())
+        }
+        UnlockInput::Bek(bytes) => Credentials::BitLockerBek(bytes.clone()),
+    }
+}
+
 fn load_unlock_credential(args: &UnlockArgs) -> anyhow::Result<UnlockInput> {
     load_unlock_credential_fields(
         Some(args.unlock),
@@ -5699,29 +5709,7 @@ fn cmd_unlock(args: UnlockArgs, json: bool) -> anyhow::Result<u8> {
     let source_identity = src.identity();
     let encryption_kind: relift_core::encryption::EncryptionKind = kind.into();
 
-    let credentials = match &credential {
-        UnlockInput::Passphrase(passphrase) => match kind {
-            UnlockKind::BitLocker => {
-                relift_core::encryption::Credentials::BitLockerPassword(passphrase.clone())
-            }
-            UnlockKind::Veracrypt => relift_core::encryption::Credentials::VeracryptPassword(
-                passphrase.as_bytes().to_vec(),
-            ),
-            UnlockKind::ApfsFv => {
-                relift_core::encryption::Credentials::ApfsPassword(passphrase.clone())
-            }
-            _ => relift_core::encryption::Credentials::LuksPassphrase(passphrase.clone()),
-        },
-        UnlockInput::Keyfile(bytes) => {
-            relift_core::encryption::Credentials::LuksKeyfile(bytes.clone())
-        }
-        UnlockInput::RecoveryKey(recovery_key) => {
-            relift_core::encryption::Credentials::BitLockerRecoveryKey(recovery_key.clone())
-        }
-        UnlockInput::Bek(bytes) => {
-            relift_core::encryption::Credentials::BitLockerBek(bytes.clone())
-        }
-    };
+    let credentials = credentials_for_unlock(kind, &credential);
 
     let unlocked =
         relift_core::encryption::unlock_at(encryption_kind, src.as_ref(), offset, &credentials)
@@ -6789,6 +6777,28 @@ mod tests {
     }
 
     #[test]
+    fn unlock_credentials_match_the_requested_scheme() {
+        use relift_core::encryption::Credentials;
+        let passphrase = UnlockInput::Passphrase("secret".into());
+        assert!(matches!(
+            credentials_for_unlock(UnlockKind::Veracrypt, &passphrase),
+            Credentials::VeracryptPassword(bytes) if bytes == b"secret"
+        ));
+        assert!(matches!(
+            credentials_for_unlock(UnlockKind::BitLocker, &passphrase),
+            Credentials::BitLockerPassword(value) if value == "secret"
+        ));
+        assert!(matches!(
+            credentials_for_unlock(UnlockKind::Luks2, &passphrase),
+            Credentials::LuksPassphrase(value) if value == "secret"
+        ));
+        assert!(matches!(
+            credentials_for_unlock(UnlockKind::Luks1, &UnlockInput::Keyfile(vec![1, 2, 3])),
+            Credentials::LuksKeyfile(bytes) if bytes == vec![1, 2, 3]
+        ));
+    }
+
+    #[test]
     fn cli_filter_replaces_config_default_for_same_field() {
         let config = config::FilterConfig {
             ext: Some(vec!["jpg".into(), "png".into()]),
@@ -7503,6 +7513,8 @@ fn identify_bytes(buf: &[u8]) -> anyhow::Result<IdentifiedFile> {
         recursive_depth: 0,
         embed_max_bytes: 32 * 1024 * 1024,
         extract_dir: None,
+        keep_corrupted: false,
+        low_memory: false,
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};
@@ -7954,8 +7966,14 @@ fn cmd_lvm(args: LvmArgs, json: bool) -> anyhow::Result<u8> {
             }
 
             let cancelled = Arc::new(AtomicBool::new(false));
-            let lv_source =
-                relift_core::lvm2::assemble_lv(lv, vg_name, vg, sources, &pv_device_ids, cancelled)?;
+            let lv_source = relift_core::lvm2::assemble_lv(
+                lv,
+                vg_name,
+                vg,
+                sources,
+                &pv_device_ids,
+                cancelled,
+            )?;
 
             if json {
                 println!(

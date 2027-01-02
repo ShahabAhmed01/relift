@@ -16,27 +16,26 @@
 //! volume key is verified against on-disk CRC32 digests; wrong credentials
 //! fail closed.
 //!
-//! APFS/FileVault credential-based unlock is implemented using PBKDF2-HMAC-SHA512
-//! key derivation and RFC 3394 AES key wrapping. The recovered volume key is
-//! verified against on-disk digests before plaintext is exposed; wrong
-//! credentials fail closed. Relift never cracks passwords, bypasses encryption,
-//! or modifies the source.
+//! APFS/FileVault volumes can be identified (see [`detect`] and
+//! `crate::fs::probe_wrapper`), but credential-based unlock is **not
+//! implemented** and fails closed. Relift never cracks passwords, bypasses
+//! encryption, or modifies the source.
 
 use std::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::apfs_unlock::ApfsDecryptedSource;
 use crate::bitlocker::{unlock_bitlocker, BitLockerDecryptedSource, BitLockerKeyMaterial};
 use crate::error::{Error, Result};
 use crate::luks::{unlock_luks, LuksDecryptedSource, LuksUnlockInfo};
 use crate::source::{ReadOnlySource, SourceIdentity};
 use crate::veracrypt::{unlock_veracrypt_volume, VeracryptDecryptedSource, VeracryptUnlockInfo};
 
-pub const UNLOCK_UNAVAILABLE: &str = "credential-based unlock is not implemented for this encryption scheme; LUKS1/LUKS2 can be unlocked with a passphrase or keyfile using `relift unlock`";
+pub const UNLOCK_UNAVAILABLE: &str = "credential-based unlock is not implemented for this encryption scheme; LUKS1/LUKS2, BitLocker, and VeraCrypt can be unlocked with credentials using `relift unlock`";
 
-/// Kinds of encrypted volumes Relift can identify. Only LUKS1 and LUKS2 have
-/// a credential-based unlock implementation.
+/// Kinds of encrypted volumes Relift can identify. LUKS1/LUKS2, BitLocker, and
+/// VeraCrypt have a credential-based unlock implementation; APFS FileVault is
+/// identified but unlock fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptionKind {
@@ -96,22 +95,12 @@ impl fmt::Debug for Credentials {
 pub enum VolumeKey {
     /// BitLocker FVEK key material. Supports 16/32/64-byte keys plus an
     /// optional tweak key for diffuser methods.
-    BitLocker {
-        key_material: BitLockerKeyMaterial,
-    },
+    BitLocker { key_material: BitLockerKeyMaterial },
     /// Full AES-XTS key material (32 or 64 bytes: data key || tweak key).
-    LuksXts {
-        key: Zeroizing<Vec<u8>>,
-    },
-    ApfsXts {
-        key: [u8; 32],
-        tweak_key: [u8; 32],
-    },
+    LuksXts { key: Zeroizing<Vec<u8>> },
     /// Full AES-XTS key material (32, 64, or up to 192 bytes: primary key
     /// || tweak key, split per cipher in a cascade).
-    VeracryptXts {
-        master_key: Zeroizing<Vec<u8>>,
-    },
+    VeracryptXts { master_key: Zeroizing<Vec<u8>> },
 }
 
 impl fmt::Debug for VolumeKey {
@@ -119,7 +108,6 @@ impl fmt::Debug for VolumeKey {
         f.write_str(match self {
             Self::BitLocker { .. } => "BitLocker([redacted])",
             Self::LuksXts { .. } => "LuksXts([redacted])",
-            Self::ApfsXts { .. } => "ApfsXts([redacted])",
             Self::VeracryptXts { .. } => "VeracryptXts([redacted])",
         })
     }
@@ -139,8 +127,6 @@ pub struct UnlockedVolume {
     pub bitlocker: Option<crate::bitlocker::BitLockerUnlockResult>,
     /// Present for VeraCrypt volumes; used by [`DecryptedSource::new`].
     pub veracrypt: Option<VeracryptUnlockInfo>,
-    /// Present for APFS FileVault volumes; used by [`DecryptedSource::new`].
-    pub apfs: Option<crate::apfs_unlock::ApfsUnlockResult>,
 }
 
 impl fmt::Debug for UnlockedVolume {
@@ -153,7 +139,6 @@ impl fmt::Debug for UnlockedVolume {
             .field("luks", &self.luks)
             .field("bitlocker", &self.bitlocker)
             .field("veracrypt", &self.veracrypt)
-            .field("apfs", &self.apfs)
             .finish()
     }
 }
@@ -210,29 +195,9 @@ impl DecryptedSource {
                     )?),
                 })
             }
-            EncryptionKind::ApfsFileVault => {
-                let result = unlocked.apfs.as_ref().ok_or_else(|| {
-                    Error::InvalidSource(
-                        "unlocked APFS FileVault volume is missing decryption metadata".into(),
-                    )
-                })?;
-                let key = match &unlocked.key {
-                    VolumeKey::ApfsXts { key, tweak_key } => (*key, *tweak_key),
-                    _ => {
-                        return Err(Error::InvalidSource(
-                            "unlocked APFS FileVault volume key has the wrong type".into(),
-                        ))
-                    }
-                };
-                Ok(Self {
-                    inner: Box::new(ApfsDecryptedSource::new(
-                        inner,
-                        key.0,
-                        key.1,
-                        unlocked.volume_offset,
-                    )),
-                })
-            }
+            EncryptionKind::ApfsFileVault => Err(Error::unsupported(
+                "APFS FileVault decryption is not implemented; decrypt a separate copy with a validated external tool and scan the plaintext image",
+            )),
             EncryptionKind::Veracrypt => {
                 let info = unlocked.veracrypt.as_ref().ok_or_else(|| {
                     Error::InvalidSource(
@@ -344,7 +309,6 @@ pub fn unlock_at(
                 luks: Some(unlocked.info),
                 bitlocker: None,
                 veracrypt: None,
-                apfs: None,
                 volume_offset,
             })
         }
@@ -361,38 +325,12 @@ pub fn unlock_at(
                 luks: None,
                 bitlocker: Some(result),
                 veracrypt: None,
-                apfs: None,
                 volume_offset,
             })
         }
-        EncryptionKind::ApfsFileVault => {
-            let password = match credentials {
-                Credentials::ApfsPassword(password) => password.clone(),
-                _ => {
-                    return Err(Error::invalid(
-                        "APFS FileVault requires an ApfsPassword credential (use --unlock-cred-type password)",
-                    ))
-                }
-            };
-            let result = crate::apfs_unlock::unlock_apfs_filevault(source, volume_offset, &password)?;
-            Ok(UnlockedVolume {
-                kind,
-                method: result.method.clone(),
-                key: VolumeKey::ApfsXts {
-                    key: result.key[0..32].try_into().map_err(|_| {
-                        Error::InvalidSource("APFS data key is not 32 bytes".into())
-                    })?,
-                    tweak_key: result.key[32..64].try_into().map_err(|_| {
-                        Error::InvalidSource("APFS tweak key is not 32 bytes".into())
-                    })?,
-                },
-                luks: None,
-                bitlocker: None,
-                veracrypt: None,
-                apfs: Some(result),
-                volume_offset,
-            })
-        }
+        EncryptionKind::ApfsFileVault => Err(Error::unsupported(
+            "APFS FileVault credential unlock is not implemented; decrypt a separate copy with a validated external tool and scan the plaintext image",
+        )),
         EncryptionKind::Veracrypt => {
             unlock_veracrypt_volume(source, volume_offset, credentials)
         }
@@ -409,37 +347,14 @@ pub fn unlock(
     unlock_at(kind, source, 0, credentials)
 }
 
-/// Legacy APFS entry point; credential unlock is not implemented.
+/// Legacy APFS entry point; credential unlock is not implemented and fails closed.
 pub fn unlock_apfs_filevault(
-    source: &dyn ReadOnlySource,
-    credentials: &Credentials,
+    _source: &dyn ReadOnlySource,
+    _credentials: &Credentials,
 ) -> Result<UnlockedVolume> {
-    let password = match credentials {
-        Credentials::ApfsPassword(password) => password.clone(),
-        _ => {
-            return Err(Error::invalid(
-                "APFS FileVault requires an ApfsPassword credential",
-            ))
-        }
-    };
-    let result = crate::apfs_unlock::unlock_apfs_filevault(source, 0, &password)?;
-    Ok(UnlockedVolume {
-        kind: EncryptionKind::ApfsFileVault,
-        method: result.method.clone(),
-        key: VolumeKey::ApfsXts {
-            key: result.key[0..32].try_into().map_err(|_| {
-                Error::InvalidSource("APFS data key is not 32 bytes".into())
-            })?,
-            tweak_key: result.key[32..64].try_into().map_err(|_| {
-                Error::InvalidSource("APFS tweak key is not 32 bytes".into())
-            })?,
-        },
-        luks: None,
-        bitlocker: None,
-        veracrypt: None,
-        apfs: Some(result),
-        volume_offset: 0,
-    })
+    Err(Error::unsupported(
+        "APFS FileVault credential unlock is not implemented; decrypt a separate copy with a validated external tool and scan the plaintext image",
+    ))
 }
 
 /// Legacy VeraCrypt entry point; delegates to [`unlock_veracrypt_volume`] at offset 0.
@@ -552,7 +467,6 @@ mod tests {
             luks: None,
             bitlocker: None,
             veracrypt: None,
-            apfs: None,
             volume_offset: 0,
         };
         let result = DecryptedSource::new(Box::new(source), &unlocked);

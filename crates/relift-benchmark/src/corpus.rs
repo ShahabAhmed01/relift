@@ -12,8 +12,7 @@ use anyhow::{bail, Context, Result};
 use jiff::Timestamp;
 use relift_testkit::{
     apfs_full_image, btrfs_image, exfat_image, ext4_image, hfsplus_full_image, ntfs_image,
-    sha256_hex, Fat32Builder, FixtureFile,
-    FAT32_CLUSTER_SIZE, FAT32_DATA_START,
+    sha256_hex, Fat32Builder, FixtureFile, FAT32_CLUSTER_SIZE, FAT32_DATA_START,
 };
 
 /// Deletion or damage scenario modeled by a synthetic image.

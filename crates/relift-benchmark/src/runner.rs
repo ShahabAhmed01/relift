@@ -1271,10 +1271,9 @@ mod tests {
             result.candidates_found, 0,
             "quarantined parser contributed candidates"
         );
-        assert!(
-            result
-                .stderr
-                .contains("experimental metadata parser is disabled"));
+        assert!(result
+            .stderr
+            .contains("experimental metadata parser is disabled"));
         if !corpus.ground_truth.is_empty() {
             assert!(
                 result.missed_files > 0,

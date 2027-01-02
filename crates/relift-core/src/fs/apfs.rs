@@ -256,7 +256,9 @@ pub(crate) fn detect_encrypted_volume(
         if voff >= volume.length {
             break;
         }
-        let buf = src.read_vec(volume.offset + voff, block_size.min(4096)).ok()?;
+        let buf = src
+            .read_vec(volume.offset + voff, block_size.min(4096))
+            .ok()?;
         if buf.len() < 970 || &buf[0..4] != b"APSB" {
             continue;
         }

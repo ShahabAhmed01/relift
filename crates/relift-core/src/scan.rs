@@ -184,6 +184,9 @@ fn create_scan(
         ntfs_extra_found: request.ntfs_extra_found,
         fat_table: request.fat_table,
         fragmented: request.fragmented,
+        keep_corrupted: request.keep_corrupted,
+        brute_force: request.brute_force,
+        low_memory: request.low_memory,
         custom_carvers: request.custom_carvers.clone(),
     };
     let identity = src.identity();
@@ -838,10 +841,7 @@ fn run_fragmented_carving(
             if cand.method != RecoveryMethod::Carved {
                 continue;
             }
-            if !matches!(
-                cand.format.as_str(),
-                "doc" | "xls" | "ppt" | "ole"
-            ) {
+            if !matches!(cand.format.as_str(), "doc" | "xls" | "ppt" | "ole") {
                 continue;
             }
             let offset = match &cand.data {
@@ -860,14 +860,13 @@ fn run_fragmented_carving(
         for (offset, format) in &ole_offsets {
             match ole_cfs::extract_ole_streams(src, volume.offset, *offset) {
                 Ok(streams) if !streams.is_empty() => {
-                    let stream_candidates =
-                        ole_cfs::streams_to_candidates(
-                            &streams,
-                            format,
-                            vol_ref,
-                            &mut next_id,
-                            *offset,
-                        );
+                    let stream_candidates = ole_cfs::streams_to_candidates(
+                        &streams,
+                        format,
+                        vol_ref,
+                        &mut next_id,
+                        *offset,
+                    );
                     for candidate in stream_candidates {
                         if emitted >= budget {
                             break;

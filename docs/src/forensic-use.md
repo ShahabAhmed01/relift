@@ -67,17 +67,20 @@ and compute any hashes required by your procedure independently.
 - E01/S01, VHD/VHDX, QCOW/QCOW2, and VDI are experimental fixture-tested
   readers. VMDK, AFF4, DMG/UDIF, Parallels, Ex01, and L01 must be converted to
   raw with a validated external tool.
-- Normal metadata recovery has deterministic FAT32/exFAT/NTFS/ext4 fixture
-  evidence and narrow OS-created loopback runs, not representative physical-
-  media validation. Secondary parsers are quarantined.
+- Normal metadata recovery has deterministic FAT12/16/32, exFAT, NTFS,
+  ext2/3/4, HFS+, and APFS fixture evidence and narrow OS-created loopback
+  runs, not representative physical-media validation. Btrfs, XFS, ReFS, F2FS,
+  ZFS, ReiserFS, ISO 9660, and UDF metadata parsers are quarantined from normal
+  scans.
 - Relift can verify and decrypt LUKS1/LUKS2, BitLocker, and VeraCrypt
   non-system file-based volumes with known credentials (`relift unlock --out`
   to a separate plaintext image, or `scan --unlock` to scan the decrypted view
-  without writing plaintext). It does not decrypt APFS FileVault. LVM2 is
-  detection-only; Linux MD RAID
-  assembly is implemented for member images (linear/0/1/4/5/6/10-near) with
-  formula and independent-fixture validation, not mdadm/physical-array
-  validation. Partition repair is planning-only; nothing is written to media.
+  without writing plaintext). It does not decrypt APFS FileVault. LVM2
+  linear/striped detect/assemble/scan is implemented read-only with destination
+  safety against PV member images; Linux MD RAID assembly/image is implemented
+  for member images (linear/0/1/4/5/6/10-near) with formula and
+  independent-fixture validation, not mdadm/physical-array validation.
+  Partition repair is planning-only; nothing is written to media.
 - There is no `--forensic`, `--case-id`, or `--investigator` mode. SHA-256
   recovery verification is on by default and can be disabled with `--no-verify`;
   JSON/CSV/HTML/DFXML reports are available.

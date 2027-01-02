@@ -32,7 +32,15 @@ Notable changes to Relift are recorded here.
 - S-TIER_ROADMAP.md updated: TUI and fill command marked as DONE.
 - GAP_REPORT.md updated with TUI and fill command in recently closed gaps.
 - AGENTS.md corrected: VeraCrypt unlock is passphrase-only (the CLI rejects `--unlock-cred-type keyfile` for VeraCrypt); the earlier "passphrase/keyfile" claim was an overclaim. VeraCrypt keyfile support remains a known gap.
-
+- **Claims reconciled with current code**: HFS+ and APFS are documented as
+  fixture-validated and enabled for normal metadata recovery; Btrfs, XFS, ReFS,
+  F2FS, ZFS, ReiserFS, ISO 9660, and UDF remain quarantined; LVM2
+  linear/striped detect/assemble/scan and MD RAID linear/0/1/4/5/6/10-near
+  detect/assemble/image are documented as implemented read-only; carving is
+  validator-gated by default with opt-in `--keep-corrupted`; VeraCrypt is
+  password-only; APFS FileVault credential unlock is documented as not
+  implemented and fail-closed across README, AGENTS.md, llms.txt/llms-full.txt,
+  website, and docs/src.
 - **Windows Volume Shadow Copy inspection (`relift vss`, MCP `relift_vss`)**:
   read-only decoder for the VSS volume header at offset `0x1e00`, the linked
   catalog of snapshots, store block lists with forwarders/overlays, block-range
@@ -273,11 +281,23 @@ Notable changes to Relift are recorded here.
   JSON stdout stays valid), so assembled LV data with unbacked holes can never be
   mistaken for fully sourced evidence. Five new `lvm2` unit tests cover linear
   PV-offset mapping, gap detection, missing-PV detection, short-read detection,
-  and fewer-sources-than-PVs rejection; LVM2 assembly/scanning remains
-  quarantined at the CLI.
+  and fewer-sources-than-PVs rejection; LVM2 linear/striped assembly/scanning
+  is implemented at the CLI with destination safety against PV member images
+  (mirror/thin/clustered LVM remain quarantined).
 
 ### Fixed
 
+- **v1.1.0 release gate restored**: fixed the workspace compile, Clippy, and
+  test failures that blocked CI and the release workflow — fragmented JPEG
+  reassembly now re-validates the assembled bytes through the primary JPEG
+  validator and its brute-force tests split fixtures across free ranges; the
+  benchmark fragmented fixture passes the JPEG argument; APFS FileVault
+  credential unlock claims were removed after the non-functional stub was
+  reduced to an explicit fail-closed path; and MCP/docs schema drift was
+  corrected.
+- **`scan --unlock veracrypt` credential routing**: scan now maps the supplied
+  password to the VeraCrypt credential instead of misrouting it as a BitLocker
+  password; behavior is covered by a CLI unit test.
 - **CI and local test time**: `veracrypt::tests::unlock_veracrypt_rejects_wrong_password`
   ran the full production KDF sweep (five 500,000-iteration PBKDF2 variants plus
   416 MiB Argon2id) in an unoptimized debug test. That single test took
@@ -571,14 +591,15 @@ Notable changes to Relift are recorded here.
   schema-1 maps upgrade with an append-only marker.
 - **Benchmark quarantine parity**: the fast in-process `relift` benchmark path
   now applies the same `metadata_supported` gate as production scans, so
-  experimental parsers cannot contribute candidates to a result labeled
-  `relift`. A regression test verifies an HFS+ image scores zero candidates and
-  its ground truth remains counted as missed instead of being silently dropped.
+  quarantined parsers cannot contribute candidates to a result labeled
+  `relift`. A regression test verifies a Btrfs image scores zero candidates and
+  any ground truth remains counted as missed instead of being silently dropped.
 - **Honest packaging manifests**: the Nix expressions now build the checked-out
   source instead of carrying an unverified `PLACEHOLDER_SHA256`, and unused
-  OpenSSL/CMake dependencies were removed. The Chocolatey description now
-  matches the support matrix (NTFS/FAT/exFAT/ext metadata recovery; HFS+/APFS
-  parsers quarantined) and the current 480-format carving registry.
+  OpenSSL/CMake dependencies were removed. The Chocolatey description matches
+  the support matrix (NTFS/FAT/exFAT/ext/HFS+/APFS metadata recovery; Btrfs/XFS
+  and other secondary parsers quarantined) and the current 480 registered format
+  identifiers.
 
 - **FAT12/16 end-to-end fixtures**: deterministic FAT12 and FAT16 images with
   directory entries, LFN, cluster chains, first-character reconstruction, FAT2
@@ -785,12 +806,15 @@ Notable changes to Relift are recorded here.
 
 ### Fixed
 
-- **Normal-scan quarantine is now real**: HFS+, APFS, Btrfs, XFS, ZFS, F2FS,
-  ReFS, ReiserFS, ISO 9660, and UDF no longer bypass the documented disabled
-  parser boundary through `run_scan`, the public normal metadata dispatcher, or
-  the benchmark. Positive-control fixtures prove the research parsers still work
-  only when called explicitly. RAID/LVM output actions and the broken TUI now
-  fail closed rather than presenting unsafe workflows.
+- **Normal-scan quarantine is now real**: Btrfs, XFS, ZFS, F2FS, ReFS,
+  ReiserFS, ISO 9660, and UDF no longer bypass the documented disabled parser
+  boundary through `run_scan`, the public normal metadata dispatcher, or the
+  benchmark (HFS+ and APFS were subsequently fixture-validated and enabled for
+  normal recovery; see Unreleased). Positive-control fixtures prove the research
+  parsers still work only when called explicitly. The broken TUI now fails
+  closed rather than presenting unsafe workflows; LVM2 linear/striped
+  detect/assemble/scan and MD RAID member-image detect/assemble/image are
+  implemented read-only with destination separation (see Unreleased).
 - **NTFS `$I30` evidence**: index `LAST` flags are no longer misread as deletion;
   live directories are examined for deleted-entry slack, INDX update-sequence
   fixups and header-relative bounds are enforced, and parent/sequence correlation

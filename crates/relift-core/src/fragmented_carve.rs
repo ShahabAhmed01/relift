@@ -667,7 +667,11 @@ impl FragmentedCarver {
             *next_id += 1;
             let id = *next_id;
             let (label, score) = if multi {
-                (ConfidenceLabel::Likely, 70)
+                if result.confidence == ConfidenceLabel::Partial {
+                    (ConfidenceLabel::Partial, 55)
+                } else {
+                    (ConfidenceLabel::Likely, 70)
+                }
             } else {
                 (result.confidence, 90)
             };
@@ -1058,8 +1062,8 @@ pub fn reassemble_fragmented_jpeg(
     // In brute-force mode we fall back to a default restart interval when
     // DRI is absent, and we require only SOF (not DRI).
     let header = parse_jpeg_header(src, header_offset, header_limit, !brute_force)?;
-    let prefix_limit = header_limit.min(header.scan_start);
-    let prefix = find_scan_markers(src, header.scan_start, prefix_limit);
+    let prefix_limit = header_limit;
+    let prefix = find_scan_markers(src, header.scan_start.min(prefix_limit), prefix_limit);
     if matches!(prefix.term, Some(Terminator::Eoi(_))) {
         return None; // contiguous and complete; not fragmented
     }
@@ -1162,7 +1166,7 @@ pub fn reassemble_fragmented_jpeg(
         let mut assembled_len = 0u64;
         for segment in &segs {
             match segment {
-                Segment::Data { offset, length } => {
+                Segment::Data { offset: _, length } => {
                     assembled_len = assembled_len.saturating_add(*length);
                 }
                 Segment::Zero { .. } => {
@@ -1191,8 +1195,11 @@ pub fn reassemble_fragmented_jpeg(
                 }
             }
         }
-        if ok && crate::carve::jpeg_file_extent(src, header_offset, tot).is_some() {
-            valid.push((segs, tot, rsts));
+        if ok {
+            let check = crate::source::BufferSource::new(assembled);
+            if crate::carve::jpeg_file_extent(&check, 0, check.len()) == Some(tot) {
+                valid.push((segs, tot, rsts));
+            }
         }
     }
 
@@ -1206,10 +1213,7 @@ pub fn reassemble_fragmented_jpeg(
     }
 
     // Pick the solution with the most restart markers (strongest evidence).
-    let (segments, total, restart_markers) = valid
-        .into_iter()
-        .max_by_key(|(_, _, r)| *r)
-        .unwrap();
+    let (segments, total, restart_markers) = valid.into_iter().max_by_key(|(_, _, r)| *r).unwrap();
 
     Some(JpegReassembly {
         start_offset: header_offset,
@@ -5904,9 +5908,13 @@ impl FragmentedCarver {
                         if crate::carve::jpeg_file_extent(source, pos, limit).is_some() {
                             continue;
                         }
-                        let Some(reassembly) =
-                            reassemble_fragmented_jpeg(source, pos, free_ranges, max_total, brute_force)
-                        else {
+                        let Some(reassembly) = reassemble_fragmented_jpeg(
+                            source,
+                            pos,
+                            free_ranges,
+                            max_total,
+                            brute_force,
+                        ) else {
                             continue;
                         };
                         let fragments: Vec<Fragment> = reassembly
@@ -6202,8 +6210,14 @@ mod tests {
         };
         let results = vec![
             mk("cr2", FragmentEvidence::RawIfdSequence { verified_ifds: 1 }),
-            mk("avi", FragmentEvidence::RiffChunkSequence { verified_chunks: 2 }),
-            mk("mov", FragmentEvidence::MovBoxSequence { verified_boxes: 2 }),
+            mk(
+                "avi",
+                FragmentEvidence::RiffChunkSequence { verified_chunks: 2 },
+            ),
+            mk(
+                "mov",
+                FragmentEvidence::MovBoxSequence { verified_boxes: 2 },
+            ),
         ];
         let candidates = carver.to_candidates(&results, &volume, &mut 0);
         assert_eq!(
@@ -6361,7 +6375,9 @@ mod tests {
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
         let src = BufferSource::new(jpeg);
         let ranges = vec![(0u64, src.len())];
-        assert!(reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none());
+        assert!(
+            reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none()
+        );
     }
 
     #[test]
@@ -6383,7 +6399,9 @@ mod tests {
         image[corrupt_at.unwrap()] = 0xD5; // wrong number: sequence broken
         let src = BufferSource::new(image);
         let ranges = vec![(0u64, src.len())];
-        assert!(reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none());
+        assert!(
+            reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none()
+        );
 
         // Case 2: EOI removed -> never complete -> None
         let mut image2 = jpeg.clone();
@@ -6392,7 +6410,9 @@ mod tests {
         image2[eoi + 1] = 0x00;
         let src2 = BufferSource::new(image2);
         let ranges2 = vec![(0u64, src2.len())];
-        assert!(reassemble_fragmented_jpeg(&src2, 0, &ranges2, MAX_REASSEMBLY_TOTAL, false).is_none());
+        assert!(
+            reassemble_fragmented_jpeg(&src2, 0, &ranges2, MAX_REASSEMBLY_TOTAL, false).is_none()
+        );
 
         // Case 3: unsorted or overlapping free ranges are rejected before any
         // partition-point or forward-order assumption can misbehave.
@@ -6400,7 +6420,9 @@ mod tests {
         let (image3, mut ranges3) = fragmented_image(&jpeg, &[split], &[0x00; 13]);
         ranges3.reverse();
         let src3 = BufferSource::new(image3);
-        assert!(reassemble_fragmented_jpeg(&src3, 0, &ranges3, MAX_REASSEMBLY_TOTAL, false).is_none());
+        assert!(
+            reassemble_fragmented_jpeg(&src3, 0, &ranges3, MAX_REASSEMBLY_TOTAL, false).is_none()
+        );
     }
 
     #[test]
@@ -6428,7 +6450,9 @@ mod tests {
             (third, third + (jpeg.len() - split) as u64),
         ];
         let src = BufferSource::new(image);
-        assert!(reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none());
+        assert!(
+            reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none()
+        );
     }
 
     #[test]
@@ -6480,7 +6504,9 @@ mod tests {
         let src = BufferSource::new(jpeg);
         let ranges = vec![(0u64, src.len())];
         // contiguous file: reassembler must decline (primary carver owns it)
-        assert!(reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none());
+        assert!(
+            reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none()
+        );
     }
 
     #[test]
@@ -6532,11 +6558,17 @@ mod tests {
         jpeg.extend_from_slice(&[30u8; 20]);
         jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
 
-        let src = BufferSource::new(jpeg.clone());
-        let ranges = vec![(0u64, src.len())];
+        // Place the JPEG across two free ranges so the reassembler is actually
+        // needed (a contiguous complete JPEG is owned by the primary carver).
+        let rst = rst_positions(&jpeg);
+        assert_eq!(rst.len(), 3);
+        let (image, ranges) = fragmented_image(&jpeg, &[rst[1] + 2], &[0x00; 7]);
+        let src = BufferSource::new(image);
 
         // Conservative mode: no DRI -> None
-        assert!(reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none());
+        assert!(
+            reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none()
+        );
 
         // Brute-force mode: should succeed
         let re = reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, true)
@@ -6556,7 +6588,7 @@ mod tests {
         jpeg.extend_from_slice(&[0xFF, 0xDD, 0x00, 0x04, 0, 1]); // DRI: 1
         jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8, 0, 16, 0, 16, 1, 1, 0x11, 0]); // SOF0
         jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0]); // SOS
-        // First fragment starts at RST3
+                                                                              // First fragment starts at RST3
         jpeg.extend_from_slice(&[0xFF, 0xD3]); // RST3
         jpeg.extend_from_slice(&[40u8; 20]);
         jpeg.extend_from_slice(&[0xFF, 0xD4]); // RST4
@@ -6565,11 +6597,17 @@ mod tests {
         jpeg.extend_from_slice(&[60u8; 20]);
         jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
 
-        let src = BufferSource::new(jpeg.clone());
-        let ranges = vec![(0u64, src.len())];
+        // Split after RST4 into two free ranges; the header prefix starts at
+        // RST3 rather than RST0, which conservative mode rejects.
+        let rst = rst_positions(&jpeg);
+        assert_eq!(rst.len(), 3);
+        let (image, ranges) = fragmented_image(&jpeg, &[rst[1] + 2], &[0x00; 7]);
+        let src = BufferSource::new(image);
 
         // Conservative mode: expects RST0 after header, but first is RST3 -> None
-        assert!(reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none());
+        assert!(
+            reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, false).is_none()
+        );
 
         // Brute-force mode: tries RST3 as start -> succeeds
         let re = reassemble_fragmented_jpeg(&src, 0, &ranges, MAX_REASSEMBLY_TOTAL, true)
@@ -6594,7 +6632,7 @@ mod tests {
             .carve_fragmented_jpegs(&src, &ranges, MAX_REASSEMBLY_TOTAL, true)
             .unwrap();
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].confidence.label, ConfidenceLabel::Partial);
+        assert_eq!(results[0].confidence, ConfidenceLabel::Partial);
         assert!(results[0].reason.contains("brute-force"));
         let volume = VolumeRef::new(0, src.len());
         let candidates = carver.to_candidates(&results, &volume, &mut 0);

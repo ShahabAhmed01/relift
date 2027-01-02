@@ -3116,7 +3116,7 @@ mod tests {
         // ---- Block 1: Superblock ----
         let sb_off = BLOCK as usize;
         image[sb_off + 56..sb_off + 58].copy_from_slice(&0xEF53u16.to_le_bytes()); // magic
-        image[sb_off + 0..sb_off + 4].copy_from_slice(&INODES_PER_GROUP.to_le_bytes()); // inodes_count
+        image[sb_off..sb_off + 4].copy_from_slice(&INODES_PER_GROUP.to_le_bytes()); // inodes_count
         image[sb_off + 4..sb_off + 8].copy_from_slice(&BLOCKS_PER_GROUP.to_le_bytes()); // blocks_count_lo
         image[sb_off + 24..sb_off + 28].copy_from_slice(&0u32.to_le_bytes()); // log_block_size = 0 (1024)
         image[sb_off + 32..sb_off + 36].copy_from_slice(&BLOCKS_PER_GROUP.to_le_bytes()); // blocks_per_group
@@ -3150,11 +3150,9 @@ mod tests {
             // mode: regular file (0x8000)
             image[inode_off..inode_off + 2].copy_from_slice(&0x8000u16.to_le_bytes());
             // size: data length
-            image[inode_off + 4..inode_off + 8]
-                .copy_from_slice(&(data.len() as u32).to_le_bytes());
+            image[inode_off + 4..inode_off + 8].copy_from_slice(&(data.len() as u32).to_le_bytes());
             // dtime_raw = next_orphan_dtime (link to next orphan, 0 = end)
-            image[inode_off + 20..inode_off + 24]
-                .copy_from_slice(&next_dtime.to_le_bytes());
+            image[inode_off + 20..inode_off + 24].copy_from_slice(&next_dtime.to_le_bytes());
             // links = 0 (deleted)
             image[inode_off + 26..inode_off + 28].copy_from_slice(&0u16.to_le_bytes());
             // blocks = 1 (one data block)
@@ -3174,10 +3172,7 @@ mod tests {
 
     #[test]
     fn ext_boot_parses_last_orphan() {
-        let (image, volume) = build_orphan_fixture(
-            42,
-            &[(42, 0, b"orphan data")],
-        );
+        let (image, volume) = build_orphan_fixture(42, &[(42, 0, b"orphan data")]);
         let src = BufferSource::new(image);
         let boot = ExtBoot::parse(&src, &volume).unwrap();
         assert_eq!(boot.last_orphan, 42);
@@ -3185,10 +3180,7 @@ mod tests {
 
     #[test]
     fn ext_boot_last_orphan_zero_when_empty() {
-        let (image, volume) = build_orphan_fixture(
-            0,
-            &[],
-        );
+        let (image, volume) = build_orphan_fixture(0, &[]);
         let src = BufferSource::new(image);
         let boot = ExtBoot::parse(&src, &volume).unwrap();
         assert_eq!(boot.last_orphan, 0);
@@ -3210,8 +3202,7 @@ mod tests {
             let mut sink = VecSink::default();
             let options = FsScanOptions::default();
             {
-                let mut scanner =
-                    ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+                let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
                 assert_eq!(scanner.boot.last_orphan, 11);
                 scanner.walk_orphan_list().unwrap();
             } // scanner dropped, sink borrow released
@@ -3234,8 +3225,7 @@ mod tests {
             let before = sink.items.len();
             let options = FsScanOptions::default();
             {
-                let mut scanner =
-                    ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+                let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
                 assert_eq!(scanner.boot.last_orphan, 0);
                 scanner.walk_orphan_list().unwrap();
             } // scanner dropped, sink borrow released
@@ -3252,21 +3242,15 @@ mod tests {
     #[test]
     fn walk_orphan_list_detects_cycle() {
         // Inode 11 -> 12 -> 11 (cycle)
-        let (image, volume) = build_orphan_fixture(
-            11,
-            &[
-                (11, 12, b"cycle eleven"),
-                (12, 11, b"cycle twelve"),
-            ],
-        );
+        let (image, volume) =
+            build_orphan_fixture(11, &[(11, 12, b"cycle eleven"), (12, 11, b"cycle twelve")]);
         let src = BufferSource::new(image);
 
         let (names, has_cycle_warning) = {
             let mut sink = VecSink::default();
             let options = FsScanOptions::default();
             let warnings = {
-                let mut scanner =
-                    ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
+                let mut scanner = ExtScan::open(&src, &volume, &options, &mut sink).unwrap();
                 scanner.walk_orphan_list().unwrap();
                 scanner.summary.warnings.clone()
             }; // scanner dropped here, sink borrow released

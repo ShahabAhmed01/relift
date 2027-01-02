@@ -4713,7 +4713,11 @@ fn scan_volume_range(
         }
         let remaining = total - pos;
         // Low-memory mode uses a smaller scan chunk to reduce peak RSS.
-        let chunk_size = if options.low_memory { 256 * 1024 } else { CHUNK };
+        let chunk_size = if options.low_memory {
+            256 * 1024
+        } else {
+            CHUNK
+        };
         let new_len = remaining.min(chunk_size);
         let chunk_start = start + pos;
         // Include enough preceding bytes for the largest negative marker
@@ -4884,7 +4888,8 @@ fn scan_volume_range(
                 reasons.push(if complete {
                     "container structure, complete extent, and bounds validated".into()
                 } else {
-                    "structure validated, but the complete logical extent was not established".into()
+                    "structure validated, but the complete logical extent was not established"
+                        .into()
                 });
             }
             reasons.extend(validated.notes.iter().cloned());
@@ -4908,7 +4913,10 @@ fn scan_volume_range(
             c.volume_offset = volume_offset;
             c.record_id = Some(format!("carve@{abs_start:#x}"));
             c.validation = vec![if keep_corrupted {
-                format!("{} magic-header match, no validator accepted (kept on request)", marker.format)
+                format!(
+                    "{} magic-header match, no validator accepted (kept on request)",
+                    marker.format
+                )
             } else {
                 format!(
                     "{} validator accepted {} bytes at {:#x}",

@@ -1323,11 +1323,12 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
     request.brute_force = optional_bool(args, "brute_force").unwrap_or(false);
     request.low_memory = optional_bool(args, "low_memory").unwrap_or(false);
     // --pause starts paused; --resume-pause clears it. --pause wins if both.
-    request.paused = if optional_bool(args, "resume_pause").unwrap_or(false) {
+    let pause = if optional_bool(args, "resume_pause").unwrap_or(false) {
         false
     } else {
         optional_bool(args, "pause").unwrap_or(false)
     };
+    request.paused.store(pause, Ordering::Relaxed);
 
     // On-the-fly encrypted scanning: unlock the source, then scan the
     // decrypted view.
@@ -1370,9 +1371,7 @@ fn tool_scan(args: &Value, cancelled: Arc<AtomicBool>) -> anyhow::Result<Value> 
                 UnlockKind::Veracrypt => {
                     Credentials::VeracryptPassword(passphrase.as_bytes().to_vec())
                 }
-                UnlockKind::ApfsFv => {
-                    Credentials::ApfsPassword(passphrase.clone())
-                }
+                UnlockKind::ApfsFv => Credentials::ApfsPassword(passphrase.clone()),
                 _ => Credentials::LuksPassphrase(passphrase.clone()),
             },
             UnlockInput::Keyfile(bytes) => Credentials::LuksKeyfile(bytes.clone()),
@@ -3273,6 +3272,8 @@ fn identify_mcp_bytes(buf: &[u8]) -> anyhow::Result<IdentifiedMcp> {
         recursive_depth: 0,
         embed_max_bytes: 32 * 1024 * 1024,
         extract_dir: None,
+        keep_corrupted: false,
+        low_memory: false,
     };
     let mut sink = relift_core::fs::VecSink::default();
     let mut progress = |_a: u64, _b: u64| {};

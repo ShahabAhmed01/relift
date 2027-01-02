@@ -1,5 +1,26 @@
 # Test Results — Relift
 
+## Full-workspace run (2027-01-02)
+
+Command: `cargo test --workspace --all-targets --locked --no-fail-fast`
+(Windows 11 x86_64, debug, with `RUSTFLAGS=-D warnings`). The run passed
+**1300 tests** with no failures or ignored tests: 1084 core lib, 66 CLI unit,
+39 CLI contract, 2 CLI case, 7 MCP stdio, 6 RAID integration, 38 GUI backend,
+11 testkit, 46 benchmark library, and 1 benchmark CLI test. Configured Criterion
+smoke cases also completed. `cargo fmt --all -- --check`, workspace Clippy with
+warnings denied, and workspace Rustdoc with warnings denied passed. The GUI
+passed `npm ci` (0 vulnerabilities reported), Svelte diagnostics with 0 errors
+and 0 warnings, the production Vite build, and 24 frontend tests.
+
+This run includes the v1.1.0 release-gate fixes: fragmented JPEG reassembly
+re-validation and brute-force fixture repairs, benchmark fixture argument
+fixes, removal of the non-functional APFS FileVault credential-unlock stub in
+favor of an explicit fail-closed path, and `scan --unlock veracrypt` credential
+routing with a CLI unit regression test. The slow
+`veracrypt::tests::unlock_veracrypt_rejects_wrong_password` case now completes
+inside the normal workspace suite instead of being skipped. The historical
+2026-12-26 run is retained below.
+
 ## Full-workspace run (2026-12-26)
 
 Command: `cargo test --workspace --tests -- --skip veracrypt` (Windows 11

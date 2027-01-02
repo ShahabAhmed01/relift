@@ -25,14 +25,14 @@ This produces Windows MSI and NSIS installers in `target/release/bundle/`.
 
 ## Prebuilt Binaries
 
-The [v1.0.0 stable release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0) includes:
+The [v1.1.0 stable release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.1.0) includes:
 
-- Windows: MSI and NSIS installers plus a CLI archive (x86_64)
+- Windows: MSI and NSIS installers plus an x86_64 CLI ZIP archive
 - macOS: universal GUI bundle plus x86_64 and arm64 CLI archives
 - Linux: AppImage, deb, and rpm packages plus x86_64 and ARM64 CLI archives
-- `SHA256SUMS` manifest for the release assets
+- CLI and GUI CycloneDX SBOMs, `SHA256SUMS` manifest, and build-provenance attestations
 
-All assets are unsigned and macOS bundles are not notarized; hashes detect byte mismatches but do not authenticate the publisher. The release tag is `v1.0.0`, while packaged application metadata remains `0.1.0`.
+All assets are unsigned and macOS bundles are not notarized; hashes detect byte mismatches and attestations bind assets to the repository workflow, but neither is OS code signing. The release tag and packaged application metadata both report `v1.1.0` / `1.1.0`.
 
 ## Package Managers
 

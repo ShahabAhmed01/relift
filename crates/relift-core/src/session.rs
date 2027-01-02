@@ -151,6 +151,9 @@ impl Default for SessionOptions {
             ntfs_extra_found: false,
             fat_table: crate::fs::FatTableChoice::default(),
             fragmented: false,
+            keep_corrupted: false,
+            brute_force: false,
+            low_memory: false,
             custom_carvers: None,
         }
     }

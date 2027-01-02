@@ -25,7 +25,9 @@
 
 use std::fmt;
 
-use crate::candidate::{Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod, Segment};
+use crate::candidate::{
+    Candidate, Confidence, ConfidenceLabel, DataLocation, EntryState, RecoveryMethod, Segment,
+};
 use crate::error::Result;
 use crate::fs::VolumeRef;
 use crate::source::ReadOnlySource;
@@ -409,11 +411,7 @@ impl<'a> CompoundFile<'a> {
             let data = self.follow_chain(entry.start_sector, max_size as u64)?;
             total_extracted += data.len() as u64;
 
-            let offset = sector_to_offset(
-                self.volume_offset,
-                self.sector_size,
-                entry.start_sector,
-            );
+            let offset = sector_to_offset(self.volume_offset, self.sector_size, entry.start_sector);
 
             streams.push(ExtractedStream {
                 name,
@@ -492,7 +490,10 @@ pub fn streams_to_candidates(
         c.complete = true;
         c.state = EntryState::Carved;
         c.volume_offset = volume.offset;
-        c.record_id = Some(format!("ole-stream@{:#x}@{:?}", container_offset, stream.name));
+        c.record_id = Some(format!(
+            "ole-stream@{:#x}@{:?}",
+            container_offset, stream.name
+        ));
         candidates.push(c);
     }
 
@@ -525,10 +526,7 @@ mod tests {
     ///
     /// Directory entries occupy one sector; entry 0 is root storage, entry 1
     /// is WordDocument, entry 2 is SummaryInformation.
-    fn build_cbf_fixture(
-        stream1_data: &[u8],
-        stream2_data: &[u8],
-    ) -> (Vec<u8>, VolumeRef) {
+    fn build_cbf_fixture(stream1_data: &[u8], stream2_data: &[u8]) -> (Vec<u8>, VolumeRef) {
         const SECTOR_SIZE: u64 = 512;
         const NUM_SECTORS: u64 = 5;
         let total = SECTOR_SIZE * NUM_SECTORS;
@@ -568,7 +566,7 @@ mod tests {
         // FAT entries: sector 0 (unused), 1 (FAT itself), 2 (directory), 3
         // (stream 1), 4 (stream 2). We only need entries 2, 3, 4.
         // Entry 2 (directory sector): ENDOFCHAIN (directory is one sector)
-        let fat_sector_offset = 1 * SECTOR_SIZE as usize;
+        let fat_sector_offset = SECTOR_SIZE as usize;
         image[fat_sector_offset + 2 * 4..fat_sector_offset + 2 * 4 + 4]
             .copy_from_slice(&FAT_END_OF_CHAIN.to_le_bytes());
         // Entry 3 (stream1 sector): ENDOFCHAIN
@@ -585,7 +583,7 @@ mod tests {
         // object type STGTY_ROOT at offset 66
         image[dir_offset + 66] = STGTY_ROOT;
         image[dir_offset + 67] = 0; // black
-        // left/right/child at 68/72/76
+                                    // left/right/child at 68/72/76
         image[dir_offset + 76..dir_offset + 80].copy_from_slice(&1u32.to_le_bytes()); // child = entry 1
 
         // Entry 1: WordDocument stream
@@ -595,8 +593,7 @@ mod tests {
             .copy_from_slice(&(name1.len() as u16).to_le_bytes());
         image[dir_offset + 128 + 66] = STGTY_STREAM;
         image[dir_offset + 128 + 67] = 0;
-        image[dir_offset + 128 + 114..dir_offset + 128 + 118]
-            .copy_from_slice(&3u32.to_le_bytes()); // start sector 3
+        image[dir_offset + 128 + 114..dir_offset + 128 + 118].copy_from_slice(&3u32.to_le_bytes()); // start sector 3
         image[dir_offset + 128 + 118..dir_offset + 128 + 122]
             .copy_from_slice(&(stream1_data.len() as u32).to_le_bytes());
 
@@ -607,8 +604,7 @@ mod tests {
             .copy_from_slice(&(name2.len() as u16).to_le_bytes());
         image[dir_offset + 256 + 66] = STGTY_STREAM;
         image[dir_offset + 256 + 67] = 0;
-        image[dir_offset + 256 + 114..dir_offset + 256 + 118]
-            .copy_from_slice(&4u32.to_le_bytes()); // start sector 4
+        image[dir_offset + 256 + 114..dir_offset + 256 + 118].copy_from_slice(&4u32.to_le_bytes()); // start sector 4
         image[dir_offset + 256 + 118..dir_offset + 256 + 122]
             .copy_from_slice(&(stream2_data.len() as u32).to_le_bytes());
 
@@ -627,7 +623,9 @@ mod tests {
     fn parse_valid_cbf() {
         let (image, volume) = build_cbf_fixture(b"hello doc stream", b"summary info");
         let source = BufferSource::new(image);
-        let cf = CompoundFile::parse(&source, volume.offset, 0).unwrap().unwrap();
+        let cf = CompoundFile::parse(&source, volume.offset, 0)
+            .unwrap()
+            .unwrap();
         assert_eq!(cf.sector_size, 512);
         assert_eq!(cf.directory.len(), 3); // root + 2 streams
         let streams: Vec<&DirectoryEntry> = cf
@@ -642,7 +640,9 @@ mod tests {
     fn extract_streams_returns_word_document() {
         let (image, volume) = build_cbf_fixture(b"hello doc stream", b"summary info");
         let source = BufferSource::new(image);
-        let cf = CompoundFile::parse(&source, volume.offset, 0).unwrap().unwrap();
+        let cf = CompoundFile::parse(&source, volume.offset, 0)
+            .unwrap()
+            .unwrap();
         let streams = cf.extract_streams().unwrap();
         assert_eq!(streams.len(), 2);
 
@@ -659,7 +659,9 @@ mod tests {
     fn extract_streams_returns_summary_information() {
         let (image, volume) = build_cbf_fixture(b"hello doc stream", b"summary info");
         let source = BufferSource::new(image);
-        let cf = CompoundFile::parse(&source, volume.offset, 0).unwrap().unwrap();
+        let cf = CompoundFile::parse(&source, volume.offset, 0)
+            .unwrap()
+            .unwrap();
         let streams = cf.extract_streams().unwrap();
 
         let sum: Vec<&ExtractedStream> = streams
@@ -695,8 +697,7 @@ mod tests {
         ];
         let volume = VolumeRef::new(4096, 64 * 1024);
         let mut next_id = 0u64;
-        let candidates =
-            streams_to_candidates(&streams, "doc", &volume, &mut next_id, 0);
+        let candidates = streams_to_candidates(&streams, "doc", &volume, &mut next_id, 0);
 
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].format, "doc");
@@ -724,8 +725,7 @@ mod tests {
     fn extract_ole_streams_public_api() {
         let (image, volume) = build_cbf_fixture(b"hello doc stream", b"summary info");
         let source = BufferSource::new(image);
-        let streams =
-            extract_ole_streams(&source, volume.offset, 0).unwrap();
+        let streams = extract_ole_streams(&source, volume.offset, 0).unwrap();
         assert_eq!(streams.len(), 2);
         let names: Vec<&str> = streams.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"WordDocument"));
@@ -754,7 +754,7 @@ mod tests {
         image[0x24..0x28].copy_from_slice(&1u32.to_le_bytes()); // 1 dir sector
         image[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes()); // 1 FAT sector
         image[0x2C..0x30].copy_from_slice(&2u32.to_le_bytes()); // dir at sector 2
-        // DIFAT entries: first entry = sector 1 (FAT), rest = FAT_FREE
+                                                                // DIFAT entries: first entry = sector 1 (FAT), rest = FAT_FREE
         image[0x48..0x48 + 4].copy_from_slice(&1u32.to_le_bytes());
         for i in 1..109 {
             let at = 0x48 + i * 4;
@@ -763,7 +763,7 @@ mod tests {
 
         // FAT at sector 1:
         // sector 3 -> sector 4 (chain), sector 4 -> ENDOFCHAIN
-        let fat_off = 1 * SECTOR_SIZE as usize;
+        let fat_off = SECTOR_SIZE as usize;
         image[fat_off + 3 * 4..fat_off + 3 * 4 + 4].copy_from_slice(&4u32.to_le_bytes());
         image[fat_off + 4 * 4..fat_off + 4 * 4 + 4]
             .copy_from_slice(&FAT_END_OF_CHAIN.to_le_bytes());
@@ -772,13 +772,11 @@ mod tests {
         let dir_off = 2 * SECTOR_SIZE as usize;
         let name = b"T\0e\0s\0t\0S\0t\0r\0e\0a\0m\0";
         image[dir_off..dir_off + name.len()].copy_from_slice(name);
-        image[dir_off + 64..dir_off + 66]
-            .copy_from_slice(&(name.len() as u16).to_le_bytes());
+        image[dir_off + 64..dir_off + 66].copy_from_slice(&(name.len() as u16).to_le_bytes());
         image[dir_off + 66] = STGTY_STREAM;
         image[dir_off + 114..dir_off + 118].copy_from_slice(&3u32.to_le_bytes()); // start sector 3
-        // size = 512 + 100 (spans both sectors)
-        image[dir_off + 118..dir_off + 122]
-            .copy_from_slice(&(512u32 + 100).to_le_bytes());
+                                                                                  // size = 512 + 100 (spans both sectors)
+        image[dir_off + 118..dir_off + 122].copy_from_slice(&(512u32 + 100).to_le_bytes());
 
         // Sector 3: first 512 bytes
         let s3 = 3 * SECTOR_SIZE as usize;
@@ -793,7 +791,9 @@ mod tests {
 
         let image_for_check = image.clone();
         let source = BufferSource::new(image);
-        let cf = CompoundFile::parse(&source, volume.offset, 0).unwrap().unwrap();
+        let cf = CompoundFile::parse(&source, volume.offset, 0)
+            .unwrap()
+            .unwrap();
         let streams = cf.extract_streams().unwrap();
         assert_eq!(streams.len(), 1);
         assert_eq!(streams[0].data.len(), 512 + 100);

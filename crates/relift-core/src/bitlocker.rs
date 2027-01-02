@@ -1541,13 +1541,8 @@ mod tests {
         };
 
         let source = BufferSource::new(ciphertext);
-        let decrypted = BitLockerDecryptedSource::new(
-            Box::new(source),
-            key_material,
-            0,
-            sector_size,
-        )
-        .unwrap();
+        let decrypted =
+            BitLockerDecryptedSource::new(Box::new(source), key_material, 0, sector_size).unwrap();
 
         let mut buf = vec![0u8; sector_size as usize];
         decrypted.read_at(0, &mut buf).unwrap();
@@ -1568,8 +1563,8 @@ mod tests {
 
         let mut ciphertext = Vec::new();
         for s in 0..2u64 {
-            let sector_pt = &plaintext[(s * sector_size) as usize
-                ..((s + 1) * sector_size) as usize];
+            let sector_pt =
+                &plaintext[(s * sector_size) as usize..((s + 1) * sector_size) as usize];
             ciphertext.extend_from_slice(&encrypt_cbc_diffuser_ref(
                 &data_key,
                 &tweak_key,
@@ -1586,13 +1581,9 @@ mod tests {
         };
 
         let source = BufferSource::new(ciphertext);
-        let decrypted = BitLockerDecryptedSource::new(
-            Box::new(source),
-            key_material,
-            0,
-            sector_size * 2,
-        )
-        .unwrap();
+        let decrypted =
+            BitLockerDecryptedSource::new(Box::new(source), key_material, 0, sector_size * 2)
+                .unwrap();
 
         let offset: u64 = 100;
         let mut buf = vec![0u8; 500];
@@ -1612,13 +1603,8 @@ mod tests {
 
         // Construction succeeds; decryption fails because there's no tweak key.
         let source = BufferSource::new(vec![0u8; 512]);
-        let decrypted = BitLockerDecryptedSource::new(
-            Box::new(source),
-            key_material,
-            0,
-            512,
-        )
-        .unwrap();
+        let decrypted =
+            BitLockerDecryptedSource::new(Box::new(source), key_material, 0, 512).unwrap();
         let mut buf = vec![0u8; 512];
         assert!(decrypted.read_at(0, &mut buf).is_err());
     }
@@ -1656,13 +1642,9 @@ mod tests {
         };
 
         let source = BufferSource::new(ciphertext);
-        let decrypted = BitLockerDecryptedSource::new(
-            Box::new(source),
-            key_material,
-            0,
-            sector_size * 3,
-        )
-        .unwrap();
+        let decrypted =
+            BitLockerDecryptedSource::new(Box::new(source), key_material, 0, sector_size * 3)
+                .unwrap();
 
         let offset: u64 = 400;
         let mut buf = vec![0u8; 700];

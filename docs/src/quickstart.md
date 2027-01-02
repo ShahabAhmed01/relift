@@ -5,7 +5,7 @@
 1. Image a raw device (recommended over scanning a mounted volume):
 
 ```sh
-relift image \\.\PhysicalDrive1 --dest D:\images\evidence.dd
+relift image \\.\PhysicalDrive1 --allow-raw-device --dest D:\images\evidence.dd
 ```
 
 Use `D:` only if it is a different physical disk from the source disk.

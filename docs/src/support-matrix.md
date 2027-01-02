@@ -79,10 +79,11 @@ There is no io_uring, `O_DIRECT`, or OS-specific direct-I/O path.
 
 ## Carved format support
 
-Every emitted carve must pass a structural validator. The registry contains
-480 format identifiers, including marker-only entries that cannot emit
-candidates yet. This count is not the number of equally mature, fixture-tested,
-or end-to-end-validated formats.
+By default every emitted carve must pass a structural validator. The explicit
+opt-in `--keep-corrupted` flag also emits validator-rejected magic matches as
+`Partial` candidates. The registry contains 480 format identifiers, including
+marker-only entries that cannot emit candidates yet. This count is not the
+number of equally mature, fixture-tested, or end-to-end-validated formats.
 
 | Category | Formats |
 |----------|---------|
@@ -182,17 +183,16 @@ with `--unlock veracrypt`.
 - Validation: VeraCrypt EncryptionTest.cpp cipher vectors in unit tests;
   VeraCrypt-produced media is not yet part of the validation corpus.
 
-**APFS FileVault unlock is implemented** (`relift unlock`, `relift scan --unlock`):
+**APFS FileVault unlock is not implemented (fail closed):** Relift does not
+infer FileVault from the APFS container magic alone and refuses `--unlock
+apfs-fv` with an explicit unsupported error. Unlock or convert a **separate
+copy** with a validated external tool, then scan the resulting plaintext image.
 
-- Password credentials via PBKDF2-HMAC-SHA512 key derivation and RFC 3394 AES key wrapping
-- AES-XTS decryption (256-bit data key + 256-bit tweak key) via `ApfsDecryptedSource`
-- The recovered volume key is verified against on-disk CRC32 digest before plaintext is exposed
-- Wrong credentials fail closed with an explicit error
-- `--out` writes the decrypted payload to a create-new file on a **separate storage volume**
-- Unit-tested with RFC PBKDF2/HMAC vectors, RFC 3394 key-wrap test vectors, and independent Python-generated APFS crypto fixtures
-- cryptsetup/OS-produced media is not yet part of the validation corpus
-
-**Not implemented (fail closed):** none of the four supported encryption schemes remain unimplemented. For LUKS1/LUKS2, BitLocker, VeraCrypt, and APFS FileVault, unlock to a separate plaintext image with `relift unlock --out`, then scan that image, or scan the decrypted view directly with `scan --unlock`. For other schemes, unlock or convert a **separate copy** with a validated external tool, then scan the resulting plaintext image.
+For LUKS1/LUKS2, BitLocker, and VeraCrypt, unlock to a separate plaintext image
+with `relift unlock --out`, then scan that image, or scan the decrypted view
+directly with `scan --unlock`. For all other schemes, unlock or convert a
+**separate copy** with a validated external tool, then scan the resulting
+plaintext image.
 
 Before filesystem probing on each volume, Relift checks for a BitLocker or
 LUKS signature at the volume start. A detected wrapper is reported in the

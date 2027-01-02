@@ -85,9 +85,10 @@ destination volume.
 - A local process with write access to the destination can alter output or
   cause denial of service.
 - No signed release artifacts or notarized GUI bundles exist. The published
-  v1.0.0 release has unsigned assets; its SHA256SUMS file detects byte
-  mismatches but does not authenticate the publisher. The release tag and
-  embedded application version also differ (`v1.0.0` versus `0.1.0`).
+  v1.1.0 release has unsigned assets; its SHA256SUMS file detects byte
+  mismatches and build-provenance attestations bind assets to the repository
+  workflow, but neither is OS code signing or publisher authentication. The
+  release tag and embedded application version agree (`v1.1.0` / `1.1.0`).
 
 ## Forensic limits
 

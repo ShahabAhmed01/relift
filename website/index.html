@@ -81,8 +81,9 @@
                 </h1>
                 <p class="hero-lead">
                     Relift scans disk images and raw drives using filesystem metadata recovery and
-                    signature carving. Every candidate passes a structural validator before it is
-                    emitted. Nothing is ever written to the evidence device.
+                    signature carving. Carved candidates pass structural validation before emission
+                    by default; marker-only identifiers never emit, and <code>--keep-corrupted</code>
+                    is opt-in. Nothing is ever written to the evidence device.
                 </p>
                 <div class="hero-cta">
                     <a href="#download" class="btn btn-primary btn-large">Download v1.1.0</a>
@@ -91,14 +92,14 @@
                 <div class="hero-stats">
                     <div class="stat">
                         <span class="stat-value count-up" data-target="480">0</span>
-                        <span class="stat-label">format validators</span>
+                        <span class="stat-label">registered format identifiers</span>
                     </div>
                     <div class="stat">
                         <span class="stat-value count-up" data-target="0">0</span>
                         <span class="stat-label">writes to evidence</span>
                     </div>
                     <div class="stat">
-                        <span class="stat-value count-up" data-target="5">5</span>
+                        <span class="stat-value count-up" data-target="4">4</span>
                         <span class="stat-label">unlock schemes</span>
                     </div>
                 </div>
@@ -127,14 +128,14 @@
                     <div class="glass-inner">
                         <div class="stat">
                             <span class="stat-value count-up" data-target="480">0</span>
-                            <span class="stat-label">format validators</span>
+                            <span class="stat-label">registered format identifiers</span>
                         </div>
                         <div class="stat">
                             <span class="stat-value count-up" data-target="0">0</span>
                             <span class="stat-label">writes to evidence</span>
                         </div>
                         <div class="stat">
-                            <span class="stat-value count-up" data-target="5">5</span>
+                            <span class="stat-value count-up" data-target="4">4</span>
                             <span class="stat-label">unlock schemes</span>
                         </div>
                     </div>
@@ -172,7 +173,7 @@
                             <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="22 12 18 12 15 21 9 21 6 12 2 12"></polyline></svg>
                         </div>
                         <h3 class="feature-title">Validating carving</h3>
-                        <p class="feature-body">480+ registered format identifiers, each with a format-specific validator. Carved candidates must pass structural validation before they are emitted.</p>
+                        <p class="feature-body">480 registered format identifiers, including marker-only entries. Carved candidates must pass a format-specific structural validator before emission by default (<code>--keep-corrupted</code> is an opt-in exception).</p>
                     </article>
                     <article class="feature-card reveal">
                         <div class="feature-icon">
@@ -220,7 +221,7 @@
                     <div class="step reveal">
                         <span class="step-num">03</span>
                         <h3 class="step-title">Recover</h3>
-                        <p class="step-body">Write only validated files to a separate destination volume. Every output is re-read and hashed against the recorded digest.</p>
+                        <p class="step-body">Write selected files to a separate destination volume. By default every recovered output is re-read and hashed against the recorded digest.</p>
                     </div>
                 </div>
             </div>
@@ -341,14 +342,14 @@ relift scan /mnt/recovery/plain.img --session ./session --mode deep</code></pre>
                             </tr>
                             <tr>
                                 <td>Validator-gated carving</td>
-                                <td class="good">Every candidate validated</td>
+                                <td class="good">Validated by default</td>
                                 <td>Magic-byte match</td>
                                 <td>Signature-based</td>
                                 <td>Signature-based</td>
                             </tr>
                             <tr>
                                 <td>Fragment graph recovery</td>
-                                <td class="good">15+ formats</td>
+                                <td class="good">27 formats (20 graph + 7 reassemblers)</td>
                                 <td>Basic</td>
                                 <td>Known types only</td>
                                 <td>Universal Scan</td>
@@ -398,7 +399,7 @@ relift scan /mnt/recovery/plain.img --session ./session --mode deep</code></pre>
                     <div class="trust-card reveal">
                         <div class="trust-icon">✓</div>
                         <h4>Deterministic fixtures</h4>
-                        <p>Byte-exact SHA-256 verification on FAT32, exFAT, NTFS, ext4, FAT12/16, ext2/3.</p>
+                        <p>Byte-exact SHA-256 verification on FAT12/16/32, exFAT, NTFS, ext2/3/4, HFS+, and APFS fixtures.</p>
                     </div>
                     <div class="trust-card reveal">
                         <div class="trust-icon">✓</div>
@@ -437,11 +438,11 @@ relift scan /mnt/recovery/plain.img --session ./session --mode deep</code></pre>
                     </details>
                     <details class="faq-item reveal">
                         <summary>What filesystems does Relift support?</summary>
-                        <p>NTFS, FAT12/16/32, exFAT, and ext2/3/4 are supported for metadata recovery and carving. HFS+, APFS, Btrfs, XFS and others are identified but quarantined from normal scans pending real-media validation.</p>
+                        <p>NTFS, FAT12/16/32, exFAT, ext2/3/4, HFS+, and APFS are fixture-validated for metadata recovery and carving. Btrfs, XFS, and other secondary parsers are identified but quarantined from normal scans pending real-media validation.</p>
                     </details>
                     <details class="faq-item reveal">
                         <summary>Does Relift support encrypted volumes?</summary>
-                        <p>Yes — LUKS1/LUKS2, BitLocker, and VeraCrypt credential unlock with verified keys. APFS FileVault is implemented and fails closed on wrong credentials. Relift never cracks or bypasses encryption.</p>
+                        <p>Yes — LUKS1/LUKS2, BitLocker, and VeraCrypt credential unlock with verified keys. APFS FileVault credential unlock is not implemented and fails closed; decrypt a separate copy with another tool first. Relift never cracks or bypasses encryption.</p>
                     </details>
                     <details class="faq-item reveal">
                         <summary>Are releases signed?</summary>

@@ -8,16 +8,20 @@ the canonical command recipes, safety rules, and machine-readable interfaces.
 Relift recovers deleted files from disk images and raw devices (HDD, SSD, USB,
 SD). It uses:
 
-- **Filesystem metadata recovery** (NTFS $MFT, FAT/exFAT directories, ext2/3/4
-  inodes) for original names/paths/timestamps. For ext3/ext4, deleted inodes
-  whose extent trees and directory entries were cleared on deletion are
-  rebuilt from jbd2 journal copies of inode-table blocks (size + extents) and
-  directory blocks (original names + parent paths), reported as `likely` with
-  transaction provenance. Other filesystems are detected and reported but
-  their metadata parsers are quarantined from normal scans.
+- **Filesystem metadata recovery** (NTFS $MFT, FAT12/16/32 and exFAT
+  directories, ext2/3/4 inodes, HFS+ catalog B-tree, APFS old file-system tree
+  nodes) for original names/paths/timestamps. HFS+ and APFS are fixture-validated
+  for normal metadata scans. For ext3/ext4, deleted inodes whose extent trees
+  and directory entries were cleared on deletion are rebuilt from jbd2 journal
+  copies of inode-table blocks (size + extents) and directory blocks (original
+  names + parent paths), reported as `likely` with transaction provenance.
+  Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF are detected and
+  reported but their metadata parsers are quarantined from normal scans.
 - **Signature carving** (480 registered format identifiers; some are markers
-  only. Every emitted candidate must pass a format-specific validator.)
-- **Encrypted-media detection** for BitLocker (`-FVE-FS-`) and LUKS1/LUKS2 headers. **LUKS1/LUKS2 and BitLocker credential verification and read-only decryption are implemented** (`relift unlock`, `relift_core::encryption`, `relift_core::bitlocker`): passphrase or keyfile, PBKDF2-HMAC-SHA1/256/512 or Argon2i/Argon2id (LUKS), SHA-256 stretch KDF (BitLocker), AES-XTS, AES-CBC, **AES-CBC-with-diffuser (0x8000/0x8001)**, AES-CCM key wrapping with full tag verification (BitLocker), multiple key slots, volume offset, and optional `--out` plaintext image on a separate volume. The recovered volume key is verified against the on-disk digest before plaintext is exposed; wrong credentials and unsupported parameters fail closed. **VeraCrypt credential unlock is implemented** for non-system file-based volumes (V1/V2 normal and hidden layouts, XTS mode, registered ciphers and cascades, HMAC and Argon2id PRFs; key verified against on-disk CRC32 digests; wrong credentials fail closed). APFS/FileVault credential unlock is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers. On-the-fly `scan --unlock` is implemented for LUKS1/LUKS2 and BitLocker (unlock then scan the decrypted view; recovery must use a plaintext copy from `relift unlock --out`). No cracking or bypass.
+  only. By default every emitted candidate must pass a format-specific
+  validator; the explicit `--keep-corrupted` opt-in emits magic-only `Partial`
+  candidates.)
+- **Encrypted-media detection** for BitLocker (`-FVE-FS-`) and LUKS1/LUKS2 headers. **LUKS1/LUKS2 and BitLocker credential verification and read-only decryption are implemented** (`relift unlock`, `relift_core::encryption`, `relift_core::bitlocker`): passphrase or keyfile, PBKDF2-HMAC-SHA1/256/512 or Argon2i/Argon2id (LUKS), SHA-256 stretch KDF (BitLocker), AES-XTS, AES-CBC, **AES-CBC-with-diffuser (0x8000/0x8001)**, AES-CCM key wrapping with full tag verification (BitLocker), multiple key slots, volume offset, and optional `--out` plaintext image on a separate volume. The recovered volume key is verified against the on-disk digest before plaintext is exposed; wrong credentials and unsupported parameters fail closed. **VeraCrypt credential unlock is implemented** for non-system file-based volumes (V1/V2 normal and hidden layouts, XTS mode, registered ciphers and cascades, HMAC and Argon2id PRFs, password only — keyfiles are rejected; key verified against on-disk CRC32 digests; wrong credentials fail closed). APFS/FileVault credential unlock is **not implemented** and fails closed; APFS/FileVault and VeraCrypt are not detected from short markers (VeraCrypt requires explicit `--unlock veracrypt`). On-the-fly `scan --unlock` is implemented for LUKS1/LUKS2, BitLocker, and VeraCrypt (unlock then scan the decrypted view; recovery must use a plaintext copy from `relift unlock --out`). No cracking or bypass.
 - **Linux MD RAID** (`relift raid`): read-only superblock detection (`detect`),
   assembly (`assemble`) of linear/0/1/4/5/6/10-near with per-member data offsets
   and mirror fallback, optional `--rebuild-parity` for missing members (RAID 4/5
@@ -28,7 +32,8 @@ SD). It uses:
   generated fixtures and hand-computed golden vectors; it has not yet been
   validated against mdadm-created or physical arrays. DDF layouts 8-10, RAID10
   far/offset layouts, and raw member devices fail closed; image each member
-  first. LVM2 detection and read-only assembly are implemented; image each member first.
+  first. LVM2 detect/assemble/scan is implemented read-only for linear and
+  striped segment types (mirror/thin/clustered fail closed); image each member first.
 - **Boot-sector redundancy check** (`relift fs-check`): read-only inspection of
   the primary boot/superblock and every documented redundant copy (FAT32 backup
   boot sector + FSInfo, exFAT backup boot region, NTFS last-sector backup boot
@@ -73,15 +78,16 @@ npm ci
 npm run tauri build
 ```
 
-The latest GitHub release is v1.0.0 (stable), published with unsigned artifacts
-and a SHA256SUMS manifest. The packaged application metadata still reports
-0.1.0. Future releases produced by the updated workflow also publish
-build-provenance attestations (`gh attestation verify <asset> --repo
-ShahabAhmed01/relift`); the published v1.0.0 assets predate that step. As of
-2026-11-28, no package-manager submission is accepted: Homebrew,
-Scoop, and Flathub pull requests are closed unmerged; the winget pull request is
-open but has validation and CLA blockers; AUR and Snap have not been submitted.
-See SUBMISSION_GUIDE.md for links and current verification limits.
+The latest GitHub release is v1.1.0 (stable), published with unsigned artifacts
+(CLI and GUI CycloneDX SBOMs plus a SHA256SUMS manifest) and build-provenance
+attestations produced by the release workflow (`gh attestation verify <asset>
+--repo ShahabAhmed01/relift`). The release tag and packaged application
+metadata agree on 1.1.0; the older v1.0.0 release remains published unchanged
+with its 0.1.0 metadata drift. As of 2026-11-28, no package-manager submission
+is accepted: Homebrew, Scoop, and Flathub pull requests are closed unmerged;
+the winget pull request is open but has validation and CLA blockers; AUR and
+Snap have not been submitted. See SUBMISSION_GUIDE.md for links and current
+verification limits.
 
 ## Safety rules (MUST follow)
 
@@ -506,8 +512,8 @@ Only `stdio` is implemented. `--transport tcp` is rejected with exit code 2.
   backups, or bypass device security; export only copies backing files that
   still exist in the backup directory.
 - **Full format/overwrite:** Zeroed sectors cannot be recovered.
-- **Encryption:** BitLocker, LUKS1/LUKS2, and VeraCrypt detection. LUKS1/LUKS2 (passphrase/keyfile), BitLocker (recovery key, user password, startup-key .BEK, clear key), and VeraCrypt (non-system file-based volumes: passphrase, registered ciphers and cascades) unlock and decryption are implemented via `relift unlock --out` (create-new on a separate volume) and `scan --unlock` (scans the decrypted view; recovery must use the plaintext copy from `relift unlock --out`). VeraCrypt keyfile credentials are **not** implemented (the CLI rejects `--unlock-cred-type keyfile` for VeraCrypt); APFS FileVault credential unlock fails closed. No cracking or bypass.
-- **RAID:** Linux MD RAID assembly is implemented for linear/0/1/4/5/6/10-near member images only. Raw members, DDF layouts, RAID10 far/offset layouts, and encrypted members are not supported. RAID 6 two-missing-disk reconstruction cannot be verified mathematically; validate output before trusting it. No mdadm-created or physical-array validation exists yet; LVM2 detection and read-only assembly are implemented.
+- **Encryption:** BitLocker and LUKS1/LUKS2 header detection (VeraCrypt is not guessed from markers and requires explicit `--unlock veracrypt`). LUKS1/LUKS2 (passphrase/keyfile), BitLocker (recovery key, user password, startup-key .BEK, clear key), and VeraCrypt (non-system file-based volumes: password, registered ciphers and cascades) unlock and decryption are implemented via `relift unlock --out` (create-new on a separate volume) and `scan --unlock` (scans the decrypted view; recovery must use the plaintext copy from `relift unlock --out`). VeraCrypt keyfile credentials are **not** implemented (the CLI rejects `--unlock-cred-type keyfile` for VeraCrypt); APFS FileVault credential unlock is **not** implemented and fails closed. No cracking or bypass.
+- **RAID:** Linux MD RAID assembly is implemented for linear/0/1/4/5/6/10-near member images only. Raw members, DDF layouts, RAID10 far/offset layouts, and encrypted members are not supported. RAID 6 two-missing-disk reconstruction cannot be verified mathematically; validate output before trusting it. No mdadm-created or physical-array validation exists yet; LVM2 detect/assemble/scan is implemented read-only for linear and striped segment types.
 - **Physical damage:** Clicking/beeping drives — stop, image first, consider
   professional service.
 - **Fragmented files:** May be partial; confidence score reflects this.

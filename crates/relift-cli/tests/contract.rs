@@ -231,12 +231,12 @@ fn tui_refuses_non_interactive_piped_stdio() {
 }
 
 #[test]
-fn raid_assembly_opens_members_and_lvm_stays_quarantined() {
+fn raid_assembly_and_lvm_scan_report_missing_inputs() {
     let temp = TestDirectory::new();
     let missing = temp.path().join("missing-member.img");
     let raid_dest = temp.path().join("raid-output.img");
-    // RAID assembly is no longer quarantined: a missing member is a normal
-    // open failure (exit 1), not a policy refusal.
+    // RAID assembly is implemented: a missing member is a normal open failure
+    // (exit 1), not a policy refusal.
     let output = Command::new(env!("CARGO_BIN_EXE_relift"))
         .arg("raid")
         .arg("image")
@@ -250,7 +250,8 @@ fn raid_assembly_opens_members_and_lvm_stays_quarantined() {
     assert!(stderr.contains("cannot open member"), "stderr: {stderr}");
     assert!(!raid_dest.exists());
 
-    // LVM assembly remains quarantined pending composite-identity validation.
+    // LVM2 detection/assembly is implemented: an unreadable member image
+    // yields no volume group, fails before creating a session, and exits 1.
     let session = temp.path().join("lvm-session");
     let output = Command::new(env!("CARGO_BIN_EXE_relift"))
         .arg("lvm")
@@ -259,9 +260,10 @@ fn raid_assembly_opens_members_and_lvm_stays_quarantined() {
         .args(["--vg", "vg0", "--lv", "lv0", "--session"])
         .arg(&session)
         .output()
-        .expect("launch quarantined LVM action");
+        .expect("launch LVM scan action");
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("quarantined"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("lvm:"), "stderr: {stderr}");
     assert!(!session.exists());
 
     // Detection must also work on Windows without overflowing the main stack.

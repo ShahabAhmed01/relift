@@ -4037,9 +4037,9 @@ fn apfs_fletcher64(b: &[u8]) -> u64 {
 pub fn apfs_full_image() -> ApfsFullFixture {
     const BLOCK_SIZE: u64 = 4096;
     const CONTAINER_OFF: u64 = 0;
-    const VOLUME_OFF: u64 = BLOCK_SIZE * 2;      // block 2
-    const LEAF_NODE_OFF: u64 = BLOCK_SIZE * 3;   // block 3
-    const DATA_OFF: u64 = BLOCK_SIZE * 4;        // block 4
+    const VOLUME_OFF: u64 = BLOCK_SIZE * 2; // block 2
+    const LEAF_NODE_OFF: u64 = BLOCK_SIZE * 3; // block 3
+    const DATA_OFF: u64 = BLOCK_SIZE * 4; // block 4
 
     let data1 = b"Deleted APFS file content!\n";
     let sha1 = sha256_hex(data1);
@@ -4059,23 +4059,23 @@ pub fn apfs_full_image() -> ApfsFullFixture {
     // ===== Container superblock (NXSB) at offset 0 =====
     let co = CONTAINER_OFF as usize;
     // Write all fields except the magic first
-    bytes[co + 16..co + 24].copy_from_slice(&1u64.to_le_bytes());    // xid
+    bytes[co + 16..co + 24].copy_from_slice(&1u64.to_le_bytes()); // xid
     bytes[co + 36..co + 40].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes()); // block_size
     bytes[co + 40..co + 48].copy_from_slice(&total_blocks.to_le_bytes()); // total_blocks
     let uuid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     bytes[co + 72..co + 88].copy_from_slice(&uuid);
     // Compute Fletcher-64 checksum over bytes 8..end of block (doesn't cover bytes 0-7)
     let c = apfs_fletcher64(&bytes[co + 8..co + BLOCK_SIZE as usize]);
-    bytes[co..co + 8].copy_from_slice(&c.to_le_bytes());  // Write checksum at bytes 0-7
-    bytes[co..co + 4].copy_from_slice(b"NXSB");  // Write magic LAST (overwrites first 4 bytes of checksum, but checksum covers bytes 8..)
+    bytes[co..co + 8].copy_from_slice(&c.to_le_bytes()); // Write checksum at bytes 0-7
+    bytes[co..co + 4].copy_from_slice(b"NXSB"); // Write magic LAST (overwrites first 4 bytes of checksum, but checksum covers bytes 8..)
 
     // ===== Volume superblock (APSB) at block 2 (offset 8192) =====
     let vo = VOLUME_OFF as usize;
-    bytes[vo..vo + 4].copy_from_slice(b"APSB");                       // magic
-    bytes[vo + 16..vo + 24].copy_from_slice(&1u64.to_le_bytes());    // xid
-    bytes[vo + 240..vo + 256].copy_from_slice(&uuid);                // uuid
-    bytes[vo + 56..vo + 64].copy_from_slice(&0u64.to_le_bytes());    // incompat (not case-insensitive)
-    bytes[vo + 264..vo + 272].copy_from_slice(&0u64.to_le_bytes());  // encrypted = 0
+    bytes[vo..vo + 4].copy_from_slice(b"APSB"); // magic
+    bytes[vo + 16..vo + 24].copy_from_slice(&1u64.to_le_bytes()); // xid
+    bytes[vo + 240..vo + 256].copy_from_slice(&uuid); // uuid
+    bytes[vo + 56..vo + 64].copy_from_slice(&0u64.to_le_bytes()); // incompat (not case-insensitive)
+    bytes[vo + 264..vo + 272].copy_from_slice(&0u64.to_le_bytes()); // encrypted = 0
     let vol_name = b"TestVol\0";
     bytes[vo + 704..vo + 704 + vol_name.len()].copy_from_slice(vol_name);
     bytes[vo + 964..vo + 966].copy_from_slice(&(1u16).to_le_bytes()); // role
@@ -4173,10 +4173,8 @@ pub fn apfs_full_image() -> ApfsFullFixture {
 
     // Value 2 (extent): length=1 block, phys=4 (block 4) at buf[3948..3964]
     let extent_val_start = BLOCK_SIZE as usize - 124 - 8 - 16;
-    leaf[extent_val_start..extent_val_start + 8]
-        .copy_from_slice(&(1u64).to_le_bytes()); // length = 1 block
-    leaf[extent_val_start + 8..extent_val_start + 16]
-        .copy_from_slice(&(4u64).to_le_bytes()); // physical block = 4
+    leaf[extent_val_start..extent_val_start + 8].copy_from_slice(&(1u64).to_le_bytes()); // length = 1 block
+    leaf[extent_val_start + 8..extent_val_start + 16].copy_from_slice(&(4u64).to_le_bytes()); // physical block = 4
 
     // Fletcher-64 checksum over bytes 8.. of the leaf node
     let leaf_c = apfs_fletcher64(&leaf[8..]);

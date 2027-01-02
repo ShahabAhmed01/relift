@@ -346,8 +346,7 @@ impl FragmentFormat for RiffFormat {
         }
         // Walk chunks to the declared end exactly. Bytes past the declared end
         // are trailing free space inside the last fragment and tolerated.
-        let Some((end, _chunks, saw_container)) = self.walk_chunks(&vsrc, 12, total as u64)?
-        else {
+        let Some((end, _chunks, saw_container)) = self.walk_chunks(&vsrc, 12, total as u64)? else {
             return Ok(false);
         };
         Ok(end == total as u64 && saw_container)
@@ -381,8 +380,8 @@ impl fmt::Display for RiffFormat {
 mod tests {
     use super::*;
     use crate::source::BufferSource;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     /// Build a minimal WAV file: RIFF/WAVE with fmt and data chunks.
     fn build_wav(data_len: u32) -> Vec<u8> {
@@ -395,9 +394,7 @@ mod tests {
         // fmt chunk: 16 bytes payload (PCM).
         out.extend_from_slice(b"fmt ");
         out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&[
-            1, 0, 1, 0, 16, 0, 0, 0, 0x44, 0xAC, 0, 0, 0x10, 0x01, 0, 0,
-        ]);
+        out.extend_from_slice(&[1, 0, 1, 0, 16, 0, 0, 0, 0x44, 0xAC, 0, 0, 0x10, 0x01, 0, 0]);
         // data chunk.
         out.extend_from_slice(b"data");
         out.extend_from_slice(&data_len.to_le_bytes());
@@ -421,7 +418,7 @@ mod tests {
         out.extend_from_slice(b"hdrl");
         out.extend_from_slice(b"avih");
         out.extend_from_slice(&56u32.to_le_bytes());
-        out.extend_from_slice(&vec![0u8; 56]);
+        out.extend_from_slice(&[0u8; 56]);
         // movi LIST with one chunk; odd payloads get the RIFF pad byte.
         let pad = if payload_len % 2 == 1 { 1usize } else { 0 };
         let movi_payload = 4 + 8 + payload_len as usize + pad; // "movi" + chunk hdr + data + pad
@@ -505,9 +502,8 @@ mod tests {
 
         let mut assembled = Vec::new();
         for frag in &rec.fragments {
-            assembled.extend_from_slice(
-                &src.read_vec(frag.range.start, frag.range.length()).unwrap(),
-            );
+            assembled
+                .extend_from_slice(&src.read_vec(frag.range.start, frag.range.length()).unwrap());
         }
         assert_eq!(assembled, data);
     }
@@ -545,9 +541,8 @@ mod tests {
 
         let mut assembled = Vec::new();
         for frag in &rec.fragments {
-            assembled.extend_from_slice(
-                &src.read_vec(frag.range.start, frag.range.length()).unwrap(),
-            );
+            assembled
+                .extend_from_slice(&src.read_vec(frag.range.start, frag.range.length()).unwrap());
         }
         assert_eq!(assembled, data);
     }

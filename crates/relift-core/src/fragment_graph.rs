@@ -765,13 +765,14 @@ impl<'a> FragmentGraph<'a> {
         _continuation_ranges: &[BlockRange],
     ) -> Result<Vec<AlternativeReconstruction>> {
         // Re-derive the header parse result so we can seed a fresh search.
-        let parse_result = match self
-            .format
-            .parse_header(self.source, primary.header_offset, u64::MAX)
-        {
-            Ok(Some(r)) => r,
-            Ok(None) | Err(_) => return Ok(Vec::new()),
-        };
+        let parse_result =
+            match self
+                .format
+                .parse_header(self.source, primary.header_offset, u64::MAX)
+            {
+                Ok(Some(r)) => r,
+                Ok(None) | Err(_) => return Ok(Vec::new()),
+            };
 
         // Find the continuation start offset (first free range at/after header end).
         let header_end = primary

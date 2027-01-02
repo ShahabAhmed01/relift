@@ -1272,7 +1272,6 @@ pub fn unlock_veracrypt_volume(
         luks: None,
         bitlocker: None,
         veracrypt: Some(result.info),
-        apfs: None,
         volume_offset,
     })
 }

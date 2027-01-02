@@ -10,7 +10,6 @@
 #![warn(missing_debug_implementations)]
 
 pub mod aff4;
-pub mod apfs_unlock;
 pub mod bitlocker;
 pub mod browser;
 pub mod candidate;
@@ -67,7 +66,6 @@ pub mod preview;
 pub mod raid;
 pub mod raw_carve;
 mod read_cache;
-pub mod riff_carve;
 pub mod readback;
 pub mod recover;
 pub mod recovery_list;
@@ -77,6 +75,7 @@ pub mod report;
 mod report_pdf;
 pub mod rescue;
 pub mod rescue_domain;
+pub mod riff_carve;
 pub mod safety;
 pub mod salvage;
 pub mod scan;

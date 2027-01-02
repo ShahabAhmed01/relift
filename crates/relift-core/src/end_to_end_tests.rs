@@ -33,11 +33,7 @@ fn recover_fixture(label: &str, image: &[u8], files: &[FixtureFile]) {
     recover_fixture_with_scanner(label, image, files);
 }
 
-fn recover_fixture_with_scanner(
-    label: &str,
-    image: &[u8],
-    files: &[FixtureFile],
-) {
+fn recover_fixture_with_scanner(label: &str, image: &[u8], files: &[FixtureFile]) {
     let base = case_dir(label);
     let image_path = base.join("source.img");
     fs::write(&image_path, image).unwrap();

@@ -11,12 +11,12 @@ The main workflows are documented in [`CLI.md`](CLI.md).
 
 ### Which filesystems are supported?
 
-FAT12/16/32, exFAT, NTFS, and ext2/3/4 have deterministic synthetic fixture
-coverage, as does HFS+ catalog-slack recovery. Btrfs has deterministic synthetic
-tree-layout parser fixtures but no extent/chunk mapping, so non-empty deleted
-content is not recoverable. APFS and XFS have experimental parser-tested partial
-deleted-file metadata recovery. ReFS, F2FS, ZFS, ReiserFS, ISO 9660, and UDF also
-have experimental parser fixtures. One user-authorized physical NTFS USB SSD
+FAT12/16/32, exFAT, NTFS, ext2/3/4, HFS+, and APFS have deterministic synthetic
+fixture coverage and are enabled for normal metadata scans (including HFS+
+catalog-slack and APFS old-tree-node recovery). Btrfs, XFS, ReFS, F2FS, ZFS,
+ReiserFS, ISO 9660, and UDF remain quarantined from normal metadata recovery;
+they are identified and reported, with isolated parser fixtures retained only as
+robustness evidence. One user-authorized physical NTFS USB SSD
 lab on 2026-12-11 recovered 8/8 deleted metadata records and a live control;
 TRIM zeroed the deleted content within 15 seconds. This is one device, not a
 representative accuracy result. See the [support matrix](support-matrix.md)
@@ -24,9 +24,10 @@ and [validation record](../VALIDATION/README.md).
 
 ### What file types can it carve?
 
-Relift emits only formats with structural validators. The current list and
-known omissions are in [`support-matrix.md`](support-matrix.md). A recognized
-signature alone is not enough to emit a candidate.
+Relift emits only formats with structural validators by default. The current
+list and known omissions are in [`support-matrix.md`](support-matrix.md). A
+recognized signature alone is not enough to emit a candidate unless the
+explicit `--keep-corrupted` option requests `Partial` magic-only output.
 
 ### Does Relift write to the source?
 
@@ -59,13 +60,14 @@ the plaintext to a separate volume with `--out`), after which you can scan that
 plaintext image. BitLocker clear-key, startup key (.BEK), user password, and
 recovery password unlock are implemented via `relift unlock` and `relift scan
 --unlock` (AES-CCM tag verification enforced; wrong credentials fail closed).
-VeraCrypt non-system file-based volumes are supported; APFS FileVault unlock is
-not implemented, so unlock or convert a separate copy with a validated external
-tool first.
-LVM2/Linux MD RAID detection and research assembly exist, but recovery output is
-quarantined until striped/parity mapping and composite-source destination
-identity are validated. Unsupported or encrypted members must be decrypted or
-assembled with authorized tools first.
+VeraCrypt non-system file-based volumes are supported with a password (keyfiles
+are rejected); APFS FileVault unlock is not implemented, so unlock or convert a
+separate copy with a validated external tool first.
+LVM2 linear/striped detect/assemble/scan and Linux MD RAID linear/0/1/4/5/6/10-near
+detect/assemble/image are implemented read-only on member images, with destination
+separation enforced. Mirror/thin/clustered LVM, DDF layouts 8-10, and RAID10
+far/offset fail closed; image each member first. Unsupported or encrypted members
+must be decrypted or assembled with authorized tools first.
 
 ### Can it read E01, VHD, VMDK, QCOW2, or DMG images?
 
@@ -162,13 +164,16 @@ behalf of someone else without confirming first.
 ### Is there a GUI?
 
 Yes. The desktop app uses Tauri 2 and Svelte 5. It covers source selection,
-scanning, checkpoint resume, result review, preview, JSON/CSV/HTML/DFXML report
-export, and recovery. Imaging is currently CLI-only. See [`GUI.md`](GUI.md).
+standard imaging and resume, scanning, checkpoint resume, result review,
+preview, JSON/CSV/HTML/DFXML report export, and recovery; staged rescue
+execution remains CLI-only. See [`GUI.md`](GUI.md).
 
 ### Is there a TUI or self-update command?
 
-No. The supported interfaces are the CLI and desktop GUI. `relift self-update`
-is not implemented.
+Yes. `relift tui` provides an interactive terminal workflow (non-TTY use is
+refused with guidance to use CLI JSON or MCP). `relift self-update` is only an
+offline status command (`--check` reports status); it does not download or
+install updates.
 
 ### Does Relift send files or telemetry over the network?
 
@@ -177,17 +182,19 @@ service is required.
 
 ### Is there a stable release or package-manager installer?
 
-The [v1.0.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.0.0)
-is marked stable and includes unsigned assets with a SHA256SUMS file. It is not
-signed or notarized, and the binary metadata still reports version 0.1.0. No
-package-manager submission is currently accepted: several PRs were closed
-unmerged, winget remains open with validation and CLA blockers, and AUR/Snap
-have not been submitted. See [`../RELEASE_READINESS.md`](../RELEASE_READINESS.md).
+The [v1.1.0 release](https://github.com/ShahabAhmed01/relift/releases/tag/v1.1.0)
+is marked stable and includes unsigned assets with a SHA256SUMS file and
+build-provenance attestations when produced by the updated workflow. It is not
+signed or notarized. No package-manager submission is currently accepted:
+several PRs were closed unmerged, winget remains open with validation and CLA
+blockers, and AUR/Snap have not been submitted. See
+[`../RELEASE_READINESS.md`](../RELEASE_READINESS.md).
 
 ## Validation limits
 
-The checked-in tests use deterministic synthetic fixtures. No real physical
-drive, real deleted volume, labeled accuracy corpus, 24-hour fuzz campaign, or
-hardware performance target has been validated. Relift is not certified for
+The checked-in tests use deterministic synthetic fixtures plus a 12-case
+OS-created loopback matrix, one third-party NTFS image run, and narrow physical
+NTFS USB labs. No representative labeled accuracy corpus, 24-hour fuzz campaign,
+or hardware performance target has been validated. Relift is not certified for
 forensic evidence acquisition; see [`forensic-use.md`](forensic-use.md) and
 [`VERIFICATION.md`](VERIFICATION.md).

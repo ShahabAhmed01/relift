@@ -1255,34 +1255,42 @@ relift browser <SOURCE> [--max-hits <N>] [--json]
 
 ### `relift unlock`
 
-Verify a LUKS1/LUKS2 passphrase or keyfile against the on-disk key digest and
-optionally write the decrypted payload to a new plaintext image on a separate
-storage volume. Nothing is written to the encrypted source.
+Verify credentials against the on-disk key metadata and optionally write the
+decrypted payload to a new plaintext image on a separate storage volume.
+Nothing is written to the encrypted source. Implemented schemes: `luks1`,
+`luks2`, `bitlocker`, and `veracrypt`; `apfs-fv` fails closed as unsupported.
 
 ```
-relift unlock <SOURCE> --unlock luks1|luks2 (--unlock-cred <PASSPHRASE> | --unlock-cred-file <FILE>) [OPTIONS]
+relift unlock <SOURCE> --unlock luks1|luks2|bitlocker|veracrypt [CREDENTIAL] [OPTIONS]
 ```
 
 | Option | Description |
 |--------|-------------|
-| `<SOURCE>` | LUKS image file or raw device (raw devices require global `--allow-raw-device`) |
-| `--unlock <KIND>` | `luks1` or `luks2` are implemented. `bitlocker`, `apfs-fv`, and `veracrypt` fail closed as unsupported |
-| `--unlock-cred <PASSPHRASE>` | LUKS passphrase (mutually exclusive with `--unlock-cred-file`) |
-| `--unlock-cred-file <FILE>` | Read the credential from a file. By default read as UTF-8 with trailing CR/LF stripped; with `--unlock-cred-type keyfile`, use the raw file bytes |
-| `--unlock-cred-type <TYPE>` | `password` (default) or `keyfile` for LUKS. `recovery-key`/`bek` are rejected for LUKS |
-| `--offset <BYTES>` | Byte offset of the LUKS volume inside the source (default `0`) |
+| `<SOURCE>` | Encrypted image file or raw device (raw devices require global `--allow-raw-device`) |
+| `--unlock <KIND>` | `luks1`, `luks2`, `bitlocker`, and `veracrypt` are implemented. `apfs-fv` fails closed as unsupported |
+| `--unlock-cred <CREDENTIAL>` | LUKS passphrase, BitLocker recovery key (48-digit) or password (with `--unlock-cred-type password`), or VeraCrypt password (mutually exclusive with `--unlock-cred-file`) |
+| `--unlock-cred-file <FILE>` | Read the credential from a file. UTF-8 passphrase/recovery-key text has trailing CR/LF stripped; with `--unlock-cred-type keyfile` (LUKS only) or `bek` (BitLocker .BEK, 32 bytes), use the raw file bytes |
+| `--unlock-cred-type <TYPE>` | `password` (default), `keyfile` for LUKS, `recovery-key`/`bek` for BitLocker. Keyfile is rejected for BitLocker and VeraCrypt; recovery-key/bek are rejected for LUKS and VeraCrypt |
+| `--offset <BYTES>` | Byte offset of the encrypted volume inside the source (default `0`) |
 | `--out <FILE>` | Write the decrypted payload to a create-new file on a separate storage volume. Existing files are never overwritten; same-volume destinations are refused with exit code 3 |
-| `--json` | Machine-readable output with version, cipher, key slot, KDF, data geometry, and output SHA-256 when `--out` is used |
+| `--json` | Machine-readable output with scheme metadata (version, cipher, key slot, KDF, data geometry) and output SHA-256 when `--out` is used |
 
 Supported LUKS parameters: AES-XTS (`xts-plain64`) with 256- or 512-bit keys,
 512/1024/2048/4096-byte segment sectors, PBKDF2-HMAC-SHA1/SHA256/SHA512, and
 Argon2i/Argon2id key slots. Multiple active key slots are tried; the recovered
 volume key is always verified against the on-disk digest (LUKS1 `mkDigest` or a
-LUKS2 digest assigned to the slot) before plaintext is exposed. Wrong
-credentials return exit code 1. Unsupported ciphers, KDFs, authenticated
-segments, and excessive KDF parameters fail closed. On-the-fly encrypted
-scanning (`relift scan --unlock`) is not implemented: write a decrypted image
-with `relift unlock --out`, then scan that image.
+LUKS2 digest assigned to the slot) before plaintext is exposed. BitLocker
+supports clear key, startup key (.BEK), user password, and recovery password
+protectors with AES-CCM tag verification and AES-CBC/XTS payload ciphers.
+VeraCrypt supports non-system file-based volumes with a password (keyfiles are
+rejected), V1/V2 normal and hidden layouts, registered ciphers/cascades, and
+HMAC/Argon2id PRFs, verified against on-disk CRC32 digests. Wrong credentials
+return exit code 1. Unsupported ciphers, KDFs, authenticated segments, and
+excessive KDF parameters fail closed. On-the-fly encrypted scanning
+(`relift scan --unlock`) unlocks LUKS1/LUKS2, BitLocker, or VeraCrypt and scans
+the decrypted view in one step; recovery from that session must use a plaintext
+image written with `relift unlock --out`. APFS FileVault credential unlock is
+not implemented and fails closed.
 
 ## Exit codes
 
@@ -1300,7 +1308,7 @@ with `relift unlock --out`, then scan that image.
 The following options and services are not part of the current CLI:
 
 - `--mode formatted`, `--mode lost-partition`
-- On-the-fly encrypted scanning with `scan --unlock` (use `relift unlock --out` to write a plaintext image, then scan it)
+- APFS FileVault credential unlock (`--unlock apfs-fv` fails closed; decrypt a separate copy with a validated external tool, then scan the plaintext image)
 - `--quiet`, `--dry-run` on `scan`
 - `--preserve-paths`, `--preserve-times`, `--on-conflict` on `recover`
 - `--map` and `--rate-limit` on `image`

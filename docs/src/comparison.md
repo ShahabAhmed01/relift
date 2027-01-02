@@ -11,7 +11,7 @@ recovery tools or claim superiority in speed, accuracy, safety, or completeness.
 
 | Product | License / Cost | Platforms | Filesystems | Carving | Encryption | RAID / LVM | Imaging | Notes |
 |---------|---------------|-----------|-------------|---------|------------|------------|---------|-------|
-| **Relift** | Free, GPL-3.0-or-later | Windows, macOS, Linux | FAT12/16/32, exFAT, NTFS, ext2/3/4, HFS+ (fixture-validated); APFS, Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF (experimental/quarantined) | 480 validator-gated formats; fragment graph for JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF/HEIC/AVIF/OOXML/7z/MKV/WebM/MOV/AVI/WAV/RAW | LUKS1/LUKS2, BitLocker, VeraCrypt, APFS FileVault credential unlock | MD RAID linear/0/1/4/5/6/10-near read-only; LVM2 linear+striped assembly read-only | Raw, durable-prefix resume, retry passes, ddrescue mapfile, copy→trim→sweep→scrape→retry state machine | Read-only by construction; destination separation; case journal; MCP+HTTP+CLI+GUI+TUI; 20 languages |
+| **Relift** | Free, GPL-3.0-or-later | Windows, macOS, Linux | FAT12/16/32, exFAT, NTFS, ext2/3/4, HFS+, APFS (fixture-validated); Btrfs, XFS, ReFS, F2FS, ZFS, ReiserFS, ISO 9660, UDF (experimental/quarantined) | 480 registered format identifiers (validator-gated by default; opt-in `--keep-corrupted`); fragment graph for JPEG/PNG/ZIP/Ogg/GZIP/MP4/PDF/HEIC/AVIF/OOXML/7z/MKV/WebM/MOV/AVI/WAV/RAW | LUKS1/LUKS2, BitLocker, VeraCrypt credential unlock (APFS FileVault fails closed) | MD RAID linear/0/1/4/5/6/10-near read-only; LVM2 linear+striped assembly read-only | Raw, durable-prefix resume, retry passes, ddrescue mapfile, copy→trim→sweep→scrape→retry state machine | Read-only by construction; destination separation; case journal; MCP+HTTP+CLI+GUI+TUI; 20 languages |
 | **PhotoRec / TestDisk** | Free, GPL | Windows, macOS, Linux, BSD | ext2/3/4, FAT12/16/32, NTFS, HFS+, exFAT, and many more via carving | 300+ file families / 480+ extensions; paranoid mode; brute-force fragmented JPEG; carve unallocated only | None | None | None (TestDisk repairs partitions; PhotoRec does not image) | No original filenames; `report.xml` with byte runs; resume; keep-corrupted-files option; low-memory mode |
 | **R-Studio** | Commercial | Windows, macOS, Linux | FAT12/16/32, exFAT, NTFS, ReFS, HFS/HFS+/HFSX, APFS, Ext2/3/4, XFS, UFS1/2/BigEndian, ISO9660, UStar/Tar/CPIO/Pax | Known file types / Extra Found Files; custom signatures; IntelligentScan (metadata + carving together) | BitLocker (ToGo + System), Apple CoreStorage/FileVault/Fusion Drive | Software RAID 0/1/4/5/6, custom layouts, virtual RAIDs, reverse RAID, Linux mdadm, LVM, Windows dynamic disks, Storage Spaces | Multi-pass imaging, bad-sector retries, virtual disk formats (VMDK, VHD/VHDX, E01/EWF, AFF, DMG) | Network recovery; forensic mode with audit log; file masks; recovery lists; hex editor; preview; S.M.A.R.T. |
 | **Disk Drill** | Freemium ($89/yr or $149 lifetime) | Windows, macOS | NTFS, FAT32, exFAT, APFS, HFS+, ext4, RAW disks | ~400 formats; Universal Scan; Advanced Camera Recovery (fragmented camera/drone/GoPro video) | BitLocker (once unlocked) | RAID 0/1/5/6/10, JBOD, NAS over network | Byte-to-byte backup; multi-pass imaging | Recovery chances prediction; file preview; S.M.A.R.T. monitoring; Recovery Vault (proactive); Guaranteed Recovery (macOS) |
@@ -21,7 +21,7 @@ recovery tools or claim superiority in speed, accuracy, safety, or completeness.
 ## What Relift does that competitors don't (free/open-source)
 
 - **Read-only by construction**: The `ReadOnlySource` trait exposes no write method at the type-system level — not just a policy. Every scan, carve, and recovery module receives a `&dyn ReadOnlySource` and physically cannot modify the evidence.
-- **Validator-gated carving**: A magic-byte match alone is never emitted. Every candidate must pass a format-specific structural validator. The registry has 480 format identifiers, but only validator-backed formats emit candidates.
+- **Validator-gated carving**: By default a magic-byte match alone is never emitted; every candidate must pass a format-specific structural validator (the explicit `--keep-corrupted` opt-in emits magic-only `Partial` candidates). The registry has 480 format identifiers, but only validator-backed formats emit candidates by default.
 - **Fragment graph architecture**: Bounded DFS over free ranges with physical block coverage tracking, non-overlap guarantees, alternative layout enumeration, and confidence scoring. Reconstructions are `likely`, never `verified` when fragments are joined.
 - **Priority-domain native rescue**: `rescue-domain` exports selected candidate extents as a ddrescue-compatible domain map; `image --rescue --domain-mapfile` consumes it without GNU ddrescue, confining every acquisition phase to selected `+` ranges.
 - **Post-recovery read-back manifest**: `relift recover --readback-manifest` re-reads every output from disk in a fresh pass, hashes it, and compares against the recorded hash — an independent on-disk chain-of-custody artifact.
@@ -37,9 +37,9 @@ These are tracked gaps, not bugs. Relift deliberately avoids some (in-place part
 
 | Capability | Competitors | Relift status |
 |------------|-------------|---------------|
-| APFS FileVault credential unlock | R-Studio, Disk Drill | **Implemented** — PBKDF2-HMAC-SHA512 key derivation + RFC 3394 AES key wrapping + AES-XTS decryption; wrong credentials fail closed |
+| APFS FileVault credential unlock | R-Studio, Disk Drill | **Not implemented (fail closed)** — decrypt a separate copy with a validated external tool, then scan the plaintext image |
 | Advanced camera/video fragment reconstruction | Disk Drill (Advanced Camera Recovery) | **Partial** — fragment graph covers MP4/MOV/AVI/WAV/RAW, but no camera-specific heuristic pipeline |
-| LVM2 assembly + scan | R-Studio | **Implemented** — `relift lvm detect|assemble|scan` assembles linear/striped LVs as read-only virtual sources; destination safety enforced against PV member images |
+| LVM2 assembly + scan | R-Studio | **Implemented** — `relift lvm detect\|assemble\|scan` assembles linear/striped LVs as read-only virtual sources; destination safety enforced against PV member images |
 | DDF / Intel Matrix / RAID10 far/offset | R-Studio | **Fail closed** — MD RAID covers linear/0/1/4/5/6/10-near only |
 | Windows Dynamic Disks (LDM) | R-Studio | **Not implemented** |
 | Windows Storage Spaces | R-Studio | **Not implemented** |
@@ -47,11 +47,10 @@ These are tracked gaps, not bugs. Relift deliberately avoids some (in-place part
 | Real-media accuracy scorecard | PhotoRec (20+ years), commercial tools (customer base) | **In progress** — 12-case OS-created loopback + physical USB labs; no published cross-tool scorecard yet |
 | Code signing / notarization | Commercial tools | **Not configured** — unsigned releases; CI supports it conditionally on secrets |
 | Package manager acceptance | PhotoRec (many distros) | **Submissions blocked** — Homebrew/Scoop/Flathub closed; winget open with CLA blockers |
-| Live scan pause/resume | PhotoRec | **Implemented** — `Arc<AtomicBool>` pause flag checked at volume boundaries; scan blocks and resumes without losing progress; MCP-controllable | Not implemented (cancel + resume only) |
-| Brute-force fragmented JPEG | PhotoRec | **Implemented** — tries all 8 RST start numbers, falls back to default DRI, returns Partial-confidence reconstructions | **Implemented** (CPU-intensive bruteforce mode) |
-| Keep corrupted files option | PhotoRec | **Implemented** — `--keep-corrupted` emits magic-header matches as Partial candidates | **Implemented** (keep corrupted files option) |
-| Low memory mode | PhotoRec | **Implemented** — `--low-memory` uses 256 KiB scan chunks | **Implemented** (low memory option) |
-| Low memory mode | PhotoRec | **Not implemented** |
+| Live scan pause/resume | PhotoRec | **Implemented** — `Arc<AtomicBool>` pause flag checked at volume boundaries; scan blocks and resumes without losing progress; MCP-controllable |
+| Brute-force fragmented JPEG | PhotoRec | **Implemented** — tries all 8 RST start numbers, falls back to default DRI, returns Partial-confidence reconstructions |
+| Keep corrupted files option | PhotoRec | **Implemented** — `--keep-corrupted` emits magic-header matches as Partial candidates |
+| Low memory mode | PhotoRec | **Implemented** — `--low-memory` uses 256 KiB scan chunks |
 | Network recovery | R-Studio | **Not implemented** — MCP/HTTP are local only |
 | Proactive data protection (Recovery Vault, Guaranteed Recovery) | Disk Drill | **Not in scope** — Relift is a recovery tool, not a protection tool |
 

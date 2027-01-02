@@ -71,11 +71,7 @@ struct BoxHeader {
 /// Parse the box header at absolute `offset`, bounded by `limit`. Returns
 /// None for short reads, undersized boxes, unknown-size boxes (size 0), and
 /// largesize overflow.
-fn read_box_header(
-    src: &dyn ReadOnlySource,
-    offset: u64,
-    limit: u64,
-) -> Result<Option<BoxHeader>> {
+fn read_box_header(src: &dyn ReadOnlySource, offset: u64, limit: u64) -> Result<Option<BoxHeader>> {
     if offset + 8 > limit || offset + 8 > src.len() {
         return Ok(None);
     }
@@ -207,10 +203,9 @@ impl FragmentFormat for MovFormat {
             metadata: FragmentMetadata::default(),
         }];
 
-        let pending = if chain.open_box.is_some() {
+        let pending = if let Some((start, end)) = chain.open_box {
             // The box that crossed the range boundary: its full declared
             // extent (absolute coordinates) is the continuation requirement.
-            let (start, end) = chain.open_box.unwrap();
             vec![BlockRange::new(start, end - start)]
         } else {
             // Chain ended before the range end without moov/mdat closure:
@@ -386,8 +381,8 @@ impl MovFormat {
                 break;
             }
             match &hdr.typ {
-                t if t == b"moov" => saw_moov = true,
-                t if t == b"mdat" => saw_mdat = true,
+                b"moov" => saw_moov = true,
+                b"mdat" => saw_mdat = true,
                 _ => {}
             }
             pos = box_end;
@@ -414,8 +409,8 @@ impl fmt::Display for MovFormat {
 mod tests {
     use super::*;
     use crate::source::BufferSource;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     fn box32(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -493,9 +488,8 @@ mod tests {
 
         let mut assembled = Vec::new();
         for frag in &rec.fragments {
-            assembled.extend_from_slice(
-                &src.read_vec(frag.range.start, frag.range.length()).unwrap(),
-            );
+            assembled
+                .extend_from_slice(&src.read_vec(frag.range.start, frag.range.length()).unwrap());
         }
         assert_eq!(assembled, data);
     }

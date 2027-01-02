@@ -736,7 +736,12 @@ pub fn assemble_lv(
     for id in &pv_device_ids[..n_pvs] {
         hasher.update(id.as_bytes());
     }
-    let device_id = format!("lvm:{:x}", hasher.finalize());
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let device_id = format!("lvm:{digest}");
 
     Ok(LvSource {
         lv: lv.clone(),
@@ -801,8 +806,15 @@ mod tests {
             .map(|bytes| Box::new(BufferSource::new(bytes)) as Box<dyn ReadOnlySource>)
             .collect();
         let pv_device_ids: Vec<String> = vg.pvs.iter().map(|pv| pv.device.clone()).collect();
-        assemble_lv(&lv, "vg", &vg, boxed, &pv_device_ids, Arc::new(AtomicBool::new(false)))
-            .expect("assemble")
+        assemble_lv(
+            &lv,
+            "vg",
+            &vg,
+            boxed,
+            &pv_device_ids,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("assemble")
     }
 
     #[test]
@@ -897,7 +909,10 @@ mod tests {
             "vg",
             &vg,
             Vec::new(),
-            &vg.pvs.iter().map(|pv| pv.device.clone()).collect::<Vec<_>>(),
+            &vg.pvs
+                .iter()
+                .map(|pv| pv.device.clone())
+                .collect::<Vec<_>>(),
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap_err();

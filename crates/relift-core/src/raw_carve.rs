@@ -114,11 +114,11 @@ impl IfdEntry {
 /// TIFF byte size of a field type, if valid.
 fn type_size(type_id: u16) -> Option<u64> {
     match type_id {
-        1 | 2 | 6 | 7 => Some(1),          // BYTE, ASCII, SBYTE, UNDEFINED
-        3 | 8 => Some(2),                  // SHORT, SSHORT
-        4 | 9 | 11 => Some(4),             // LONG, SLONG, FLOAT
-        5 | 10 | 12 => Some(8),            // RATIONAL, SRATIONAL, DOUBLE
-        13 | 16 | 17 | 18 => Some(4),      // IFD, LONG8 (size capped), SLONG8, IFD8
+        1 | 2 | 6 | 7 => Some(1),     // BYTE, ASCII, SBYTE, UNDEFINED
+        3 | 8 => Some(2),             // SHORT, SSHORT
+        4 | 9 | 11 => Some(4),        // LONG, SLONG, FLOAT
+        5 | 10 | 12 => Some(8),       // RATIONAL, SRATIONAL, DOUBLE
+        13 | 16 | 17 | 18 => Some(4), // IFD, LONG8 (size capped), SLONG8, IFD8
         _ => None,
     }
 }
@@ -313,11 +313,19 @@ fn collect_ifd_extents(
     let strip_offsets = entries
         .iter()
         .find(|e| e.tag == TAG_STRIP_OFFSETS)
-        .and_then(|e| read_offset_array(src, base, e, little, limit).ok().flatten());
+        .and_then(|e| {
+            read_offset_array(src, base, e, little, limit)
+                .ok()
+                .flatten()
+        });
     let strip_counts = entries
         .iter()
         .find(|e| e.tag == TAG_STRIP_BYTE_COUNTS)
-        .and_then(|e| read_offset_array(src, base, e, little, limit).ok().flatten());
+        .and_then(|e| {
+            read_offset_array(src, base, e, little, limit)
+                .ok()
+                .flatten()
+        });
     if let (Some(offsets), Some(counts)) = (strip_offsets, strip_counts) {
         if offsets.len() == counts.len() && !offsets.is_empty() {
             for (o, c) in offsets.iter().zip(counts.iter()) {
@@ -332,11 +340,19 @@ fn collect_ifd_extents(
         let tile_offsets = entries
             .iter()
             .find(|e| e.tag == TAG_TILE_OFFSETS)
-            .and_then(|e| read_offset_array(src, base, e, little, limit).ok().flatten());
+            .and_then(|e| {
+                read_offset_array(src, base, e, little, limit)
+                    .ok()
+                    .flatten()
+            });
         let tile_counts = entries
             .iter()
             .find(|e| e.tag == TAG_TILE_BYTE_COUNTS)
-            .and_then(|e| read_offset_array(src, base, e, little, limit).ok().flatten());
+            .and_then(|e| {
+                read_offset_array(src, base, e, little, limit)
+                    .ok()
+                    .flatten()
+            });
         if let (Some(offsets), Some(counts)) = (tile_offsets, tile_counts) {
             if offsets.len() == counts.len() && !offsets.is_empty() {
                 for (o, c) in offsets.iter().zip(counts.iter()) {
@@ -358,7 +374,7 @@ fn collect_ifd_extents(
                 };
                 let len = if jl.type_id == 4 || jl.type_id == 3 {
                     if jl.count == 1 && jl.type_id == 3 {
-                        u64::from(jl.value_u32(little) & 0xFFFF)
+                        jl.value_u32(little) & 0xFFFF
                     } else if jl.type_id == 4 {
                         jl.value_u32(little)
                     } else {
@@ -377,6 +393,9 @@ fn collect_ifd_extents(
     Ok(extents)
 }
 
+/// `(ifd_end_absolute, extents_relative, ifd_count, chain_complete)`.
+type IfdChainWalk = (u64, Vec<(u64, u64)>, usize, bool);
+
 /// Walk the IFD chain from the header, collecting every image-data extent.
 /// Returns `(ifd_end_absolute, extents_relative, ifd_count, chain_complete)`
 /// where `chain_complete` means the chain terminated (next offset = 0) within
@@ -387,7 +406,7 @@ fn walk_chain(
     little: bool,
     ifd0_rel: u64,
     limit: u64,
-) -> Result<Option<(u64, Vec<(u64, u64)>, usize, bool)>> {
+) -> Result<Option<IfdChainWalk>> {
     let mut ifd_rel = ifd0_rel;
     let mut extents = Vec::new();
     let mut ifd_count = 0usize;
@@ -579,11 +598,7 @@ impl FragmentFormat for RawTiffFormat {
         })
     }
 
-    fn find_header(
-        &self,
-        source: &dyn ReadOnlySource,
-        offset: u64,
-    ) -> Result<Option<u64>> {
+    fn find_header(&self, source: &dyn ReadOnlySource, offset: u64) -> Result<Option<u64>> {
         if tiff_identity(source, offset)?.is_some_and(|n| n == self.name) {
             Ok(Some(self.ifd0_block_len(source, offset)?))
         } else {
@@ -847,8 +862,8 @@ impl fmt::Display for RawTiffFormat {
 mod tests {
     use super::*;
     use crate::source::BufferSource;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     /// Build a minimal little-endian TIFF RAW file with a Make string, one
     /// strip, and a next-IFD-terminated chain. Returns the file bytes; the
@@ -919,7 +934,7 @@ mod tests {
     #[test]
     fn plain_tiff_without_make_is_not_raw() {
         let tif = build_raw_tif(b"", 128); // empty Make -> no 0x010F match
-        // Rebuild without the Make entry entirely:
+                                           // Rebuild without the Make entry entirely:
         let mut out = Vec::new();
         out.extend_from_slice(b"II*\x00");
         out.extend_from_slice(&8u32.to_le_bytes());
@@ -955,7 +970,7 @@ mod tests {
         let data = build_raw_tif(b"CANON INC.\0", 256);
         let src = BufferSource::new(data.clone());
         let f = RawTiffFormat::new("cr2");
-        assert_eq!(f.find_header(&src, 0).unwrap().unwrap() > 0, true);
+        assert!(f.find_header(&src, 0).unwrap().unwrap() > 0);
         let frag = ValidatedFragment {
             range: BlockRange::new(0, data.len() as u64),
             logical_offset: 0,
