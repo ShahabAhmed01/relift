@@ -175,8 +175,8 @@
 <p>This record separates local checks from product-release evidence. A successful synthetic test suite does not prove recovery accuracy on real devices.</p>
 <h2 id="current-full-workspace-gate-2027-01-02"><a class="header" href="#current-full-workspace-gate-2027-01-02">Current full-workspace gate (2027-01-02)</a></h2>
 <p>On Windows 11 x86_64, the release working tree passed
-<code>cargo test --workspace --all-targets --locked --no-fail-fast</code> with <strong>1300
-tests</strong>: 1084 core, 66 CLI unit, 39 CLI contract, 2 CLI case, 7 MCP stdio, 6 RAID
+<code>cargo test --workspace --all-targets --locked --no-fail-fast</code> with <strong>1301
+tests</strong>: 1085 core, 66 CLI unit, 39 CLI contract, 2 CLI case, 7 MCP stdio, 6 RAID
 integration, 11 testkit, 38 GUI backend, 46 benchmark library, and 1 benchmark
 CLI test. No test failed or was ignored. Configured Criterion smoke cases also
 completed. <code>cargo fmt --all -- --check</code>, <code>cargo clippy --workspace --all-targets --locked</code> with <code>RUSTFLAGS='-D warnings'</code>, and <code>cargo doc --workspace --no-deps --locked</code> with <code>RUSTDOCFLAGS='-D warnings'</code> passed. The GUI passed <code>npm ci</code>,
